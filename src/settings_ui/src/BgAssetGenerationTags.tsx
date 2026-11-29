@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { BgAssetForm } from "./BgAssetForm";
 import { BgAssetI2iControl } from "./BgAssetI2iControl";
 import { TagTextarea } from "./TagTextarea";
@@ -30,7 +30,7 @@ const bgThemeInlineFields: BgInlineField[] = [
 
 export function BgAssetGenerationTags({
   slot, defaults, tags, reloadTags, inventory, onStyleChange, themeSettings,
-  disabled, styleDisabled, styleLocked, keyboardEnabled, onKeyboardChange,
+  disabled, styleDisabled, styleLocked, keyboardEnabled, onKeyboardChange, extraTools,
 }: {
   slot: AssetRecord; defaults: AssetRecord; tags: AssetRecord;
   reloadTags: () => void; inventory: Resources;
@@ -38,6 +38,7 @@ export function BgAssetGenerationTags({
   themeSettings: ReturnType<typeof useBgAssetThemeSettings>;
   disabled: boolean; styleDisabled: boolean; styleLocked: boolean;
   keyboardEnabled: boolean; onKeyboardChange: (enabled: boolean) => void;
+  extraTools?: ReactNode;
 }) {
   const editorId = useId();
   const selection = useIllustrationModelSelection();
@@ -162,7 +163,7 @@ export function BgAssetGenerationTags({
   }
 
   return <div className="asset-generation-tag-groups">
-    <AssetGalleryKeyboardTools enabled={keyboardEnabled} onChange={onKeyboardChange} />
+    <AssetGalleryKeyboardTools enabled={keyboardEnabled} onChange={onKeyboardChange} extraTools={extraTools} />
     {(["theme", "style"] as const).map(section => {
       const sectionLabel = section === "style" ? "그림체" : "배경";
       const items = section === "style" ? styleFields : bgThemeInlineFields;

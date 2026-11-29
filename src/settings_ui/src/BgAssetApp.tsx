@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, Check, ChevronDown, ChevronRight, ChevronUp, Download, Images, Layers, Menu, Mountain, Palette, RefreshCw, Settings2, WandSparkles, Workflow, X } from "lucide-react";
+import { BookOpen, Check, ChevronDown, ChevronRight, ChevronUp, Download, Images, Layers, Menu, Mountain, Palette, RefreshCw, Settings2, Sparkles, WandSparkles, Workflow, X } from "lucide-react";
 import { Modal } from "./components";
 import { BackgroundModals, ModalPage, useModalWorkspace } from "./ModalWorkspace";
 import { ProgramShutdown, WorkshopSwitcher } from "./WorkshopControls";
@@ -46,7 +46,8 @@ import { BgAssetPresetSettings } from "./BgAssetPresetSettings";
 import { BgAssetThemeWorkspace } from "./BgAssetThemeWorkspace";
 import { BgAssetBatchView, type BgBatchRunRequest } from "./BgAssetBatchView";
 import { BgAssetLoreThemeView, type BgLoreBaseLinkRequest } from "./BgAssetLoreThemeView";
-import { BgAssetGallery } from "./BgAssetGallery";
+import { BgAssetGallery, type BgAssetGalleryLocation } from "./BgAssetGallery";
+import { AssetAutoRepresentativeModal, type AutoRepresentativeScope } from "./AssetAutoRepresentativeModal";
 import { BgAssetGenerationTags } from "./BgAssetGenerationTags";
 import { BgAssetExport } from "./BgAssetExport";
 import { AssetPostprocessPage } from "./AssetPostprocessPage";
@@ -85,6 +86,16 @@ function BgAssetAppContent() {
   const [collapsed, setCollapsed] = useState(false);
   const [generationToolsOpen, setGenerationToolsOpen] = useState(true);
   const [galleryKeyboardEnabled, setGalleryKeyboardEnabled] = useState(false);
+  const [galleryLocation, setGalleryLocation] = useState<BgAssetGalleryLocation>({ theme: "", place: "", atmosphere: "" });
+  const [galleryRefreshToken, setGalleryRefreshToken] = useState(0);
+  const [autoRepScope, setAutoRepScope] = useState<AutoRepresentativeScope | null>(null);
+  const handleGalleryLocationChange = useCallback((next: BgAssetGalleryLocation) => {
+    setGalleryLocation(previous => (
+      previous.theme === next.theme
+      && previous.place === next.place
+      && previous.atmosphere === next.atmosphere
+    ) ? previous : next);
+  }, []);
   const visible = mobile ? menu : !collapsed;
   const { draft, setDraft, storageError } = useBgAssetDraft();
   const tags = useBgAssetResource("tags");
@@ -496,7 +507,7 @@ function BgAssetAppContent() {
       {["generate", "batch", "lore-theme", "style", "theme"].includes(info.id) && !tags.data && !tags.error && <p role="status">배경 에셋과 프리셋을 불러오는 중…</p>}
       {tags.data && <>
         <ModalPage page="generate" pageTitle="배경 생성" active={info.id === "generate"} onNavigate={changePage} keepMounted>
-          <div className="asset-generation-view"><BgAssetGallery tags={tags.data} selection={draft.slot} postprocess={postprocessBanner} onBrowse={browseGallery} keyboardEnabled={galleryKeyboardEnabled && active && info.id === "generate"} builtinUnlockToken={themeSettings.unlockToken} onThemeDeleted={name => {
+          <div className="asset-generation-view"><BgAssetGallery tags={tags.data} selection={draft.slot} postprocess={postprocessBanner} onBrowse={browseGallery} onLocationChange={handleGalleryLocationChange} refreshToken={galleryRefreshToken} keyboardEnabled={galleryKeyboardEnabled && active && info.id === "generate"} builtinUnlockToken={themeSettings.unlockToken} onThemeDeleted={name => {
             tags.setData(previous => {
               if (!previous) return previous;
               const themes = { ...previous.themes }; delete themes[name];
@@ -538,10 +549,38 @@ function BgAssetAppContent() {
             themeSettings={themeSettings}
             keyboardEnabled={galleryKeyboardEnabled}
             onKeyboardChange={setGalleryKeyboardEnabled}
+            extraTools={<button
+              type="button"
+              className="button secondary asset-auto-rep-trigger"
+              disabled={busy || !galleryLocation.theme || !!autoRepScope}
+              title={
+                autoRepScope
+                  ? "자동 대표 설정 창이 이미 열려 있습니다."
+                  : !galleryLocation.theme
+                    ? "테마 폴더 안에서 사용할 수 있습니다."
+                    : galleryLocation.place && galleryLocation.atmosphere
+                      ? `“${galleryLocation.theme} / ${galleryLocation.place} / ${galleryLocation.atmosphere}” 또는 상위 폴더의 대표 이미지를 자동으로 설정합니다.`
+                      : galleryLocation.place
+                        ? `“${galleryLocation.theme} / ${galleryLocation.place}” 또는 테마 전체의 대표 이미지를 자동으로 설정합니다.`
+                        : `“${galleryLocation.theme}”의 모든 장소·시간대 폴더 대표 이미지를 자동으로 설정합니다.`
+              }
+              onClick={() => setAutoRepScope({
+                workspace: "bg_asset",
+                theme: galleryLocation.theme,
+                place: galleryLocation.place,
+                atmosphere: galleryLocation.atmosphere,
+              })}
+            ><Sparkles size={14} />자동 대표 설정</button>}
             disabled={busy || targetBusy || modelSelection.disabled}
             styleDisabled={stylePresets.busy}
             styleLocked={stylePresets.locked}
           /></div></>} /></div>
+          {autoRepScope && <AssetAutoRepresentativeModal
+            scope={autoRepScope}
+            onClose={() => setAutoRepScope(null)}
+            onUpdated={() => setGalleryRefreshToken(token => token + 1)}
+            onNotify={setToast}
+          />}
         </ModalPage>
 
         <ModalPage page="style" pageTitle="그림체 설정" active={info.id === "style"} onNavigate={changePage} keepMounted>

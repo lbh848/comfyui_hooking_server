@@ -205,6 +205,7 @@ export function newAssetSlot(value: AssetRecord = {}): AssetRecord {
   delete value.mask_height_percent;
   delete value.composition_preset;
   delete value.raw_composition_tags;
+  if (value.disabled !== true) delete value.disabled;
   ComfyAssetPrompt.migrateBatchChainFields(value);
   return {
     character: "", appearance: "", outfit: "", expression: "", background_preset: "",

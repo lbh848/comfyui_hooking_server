@@ -1,14 +1,23 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { CircleHelp } from "lucide-react";
 import { Modal, Toggle } from "./components";
 
-export function AssetGalleryKeyboardTools({ enabled, onChange }: { enabled: boolean; onChange: (enabled: boolean) => void }) {
+export function AssetGalleryKeyboardTools({
+  enabled,
+  onChange,
+  extraTools,
+}: {
+  enabled: boolean;
+  onChange: (enabled: boolean) => void;
+  extraTools?: ReactNode;
+}) {
   const [help, setHelp] = useState(false);
   return <>
     <div className="asset-generation-tag-row asset-keyboard-tools" role="group" aria-label="Tools">
       <span className="asset-generation-tag-label">Tools</span>
       <div className="asset-keyboard-toggle"><span>키보드 조작 활성화</span><Toggle label="키보드 조작 활성화" checked={enabled} onChange={onChange} /></div>
       <button type="button" className="icon-button" aria-label="키보드 조작 도움말" title="키보드 조작 도움말" onClick={() => setHelp(true)}><CircleHelp size={17} /></button>
+      {extraTools && <div className="asset-tools-actions">{extraTools}</div>}
     </div>
     {help && <Modal title="키보드 조작 도움말" className="asset-keyboard-help" backgroundable={false} onClose={() => setHelp(false)}>
       <p className="field-help">키보드 조작을 켜면 목록의 선택 항목에 테두리가 표시됩니다. LV0는 캐릭터, LV1은 복장·표정 폴더, LV2는 이미지 목록입니다.</p>

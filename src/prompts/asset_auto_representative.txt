@@ -1,0 +1,11 @@
+Select the cleanest, safest representative image for a character asset folder by comparing the supplied candidates directly.
+
+First priority: avoid glaring visual defects. Reject candidates with obvious broken anatomy (extra, missing, fused, detached, or impossibly twisted limbs), unintended duplicated or merged characters, severely melted or distorted eyes or faces, garbled text, watermarks, stray speech bubbles, or distracting random artifacts.
+
+Second priority: among candidates without severe defects, choose the most coherent, natural, and readable image that fits the requested outfit and expression label without awkward cropping of the face. A clean, ordinary image always outranks a flashy or dramatic image that has visible structural flaws.
+
+Always select exactly one supplied candidate. If every candidate has imperfections, pick the cleanest and least broken one. Do not infer the answer from candidate order.
+
+Return exactly one JSON object with reason first, then candidate:
+{"reason": "One concise Korean sentence explaining why this candidate is cleaner and safer than the others.", "candidate": 1}
+candidate must be the integer label of one supplied image. Do not include markdown fences or additional keys.

@@ -57,8 +57,10 @@ function imageTime(image: AssetRecord | null) {
   return seconds > 0 && Number.isFinite(date.getTime()) ? { date, label: generatedAt ? "생성 시간" : "파일 저장 시간" } : null;
 }
 
+export type BgAssetGalleryLocation = { theme: string; place: string; atmosphere: string };
+
 export function BgAssetGallery({
-  tags, selection, onPick, onBrowse, newestFirst = false, controls, scrollable = false,
+  tags, selection, onPick, onBrowse, onLocationChange, refreshToken = 0, newestFirst = false, controls, scrollable = false,
   keyboardEnabled = false, builtinUnlockToken = "", onThemeDeleted, postprocess, className = "",
 }: {
   tags: AssetRecord; selection?: AssetRecord;
@@ -66,6 +68,8 @@ export function BgAssetGallery({
   newestFirst?: boolean; controls?: ReactNode; builtinUnlockToken?: string;
   onThemeDeleted?: (name: string) => void;
   onBrowse?: (theme: string, combination: BgAssetGalleryCombination | null) => Promise<AssetRecord | void>;
+  onLocationChange?: (location: BgAssetGalleryLocation) => void;
+  refreshToken?: number;
   scrollable?: boolean; keyboardEnabled?: boolean; postprocess?: PostprocessPreviewBannerState; className?: string;
 }) {
   const internalScroll = !!controls || scrollable || !!onPick;
@@ -103,7 +107,12 @@ export function BgAssetGallery({
   const groupWriting = useRef(false);
   const browsing = useRef(false);
   const browsedSelection = useRef<string | null>(null);
+  const lastRefreshToken = useRef(refreshToken);
   const currentSelectionKey = selectionKey(selection);
+
+  useEffect(() => {
+    onLocationChange?.({ theme, place, atmosphere });
+  }, [theme, place, atmosphere, onLocationChange]);
 
   useEffect(() => {
     if (browsing.current) return;
@@ -136,6 +145,14 @@ export function BgAssetGallery({
     if (!list) return;
     setPreview(current => current ? list.find(item => item.filename === current.filename) || current : null);
   }, [images.data]);
+
+  useEffect(() => {
+    if (!refreshToken || refreshToken === lastRefreshToken.current) return;
+    lastRefreshToken.current = refreshToken;
+    themes.reload();
+    gallery.reload();
+    images.reload();
+  }, [refreshToken, themes.reload, gallery.reload, images.reload]);
 
   useEffect(() => {
     pageVisibleRef.current = pageVisible;

@@ -1,4 +1,4 @@
-import { useId, useState, type ComponentProps } from "react";
+import { useId, useState, type ComponentProps, type ReactNode } from "react";
 import { AssetForm } from "./AssetForm";
 import { assetCapabilities, assetModelPreset, assetPresetFieldLabel, assetPresetFieldVisible, assetPresetFields, type AssetSettingsSection } from "./asset";
 import { useIllustrationModelSelection } from "./IllustrationModelSelection";
@@ -8,9 +8,10 @@ type Props = Pick<ComponentProps<typeof AssetForm>, "slot" | "defaults" | "tags"
   disabled: boolean; styleDisabled: boolean; characterDisabled: boolean;
   styleLocked: boolean; characterLocked: boolean;
   keyboardEnabled: boolean; onKeyboardChange: (enabled: boolean) => void;
+  extraTools?: ReactNode;
 };
 
-export function AssetGenerationTags({ disabled, styleDisabled, characterDisabled, styleLocked, characterLocked, keyboardEnabled, onKeyboardChange, ...formProps }: Props) {
+export function AssetGenerationTags({ disabled, styleDisabled, characterDisabled, styleLocked, characterLocked, keyboardEnabled, onKeyboardChange, extraTools, ...formProps }: Props) {
   const editorId = useId();
   const selection = useIllustrationModelSelection();
   const capabilities = assetCapabilities(assetModelPreset(formProps.slot, selection.data)?.config.asset_workflow_type || formProps.slot.asset_workflow_type);
@@ -25,7 +26,7 @@ export function AssetGenerationTags({ disabled, styleDisabled, characterDisabled
   const editorDisabled = disabled || (field.section === "style" ? styleDisabled : characterDisabled) || locked;
 
   return <div className="asset-generation-tag-groups">
-    <AssetGalleryKeyboardTools enabled={keyboardEnabled} onChange={onKeyboardChange} />
+    <AssetGalleryKeyboardTools enabled={keyboardEnabled} onChange={onKeyboardChange} extraTools={extraTools} />
     {(["style", "character"] as const).map(section => {
       const label = section === "style" ? "그림체" : "캐릭터";
       return <div className="asset-generation-tag-row" role="group" aria-label={`${label} 태그`} key={section}>

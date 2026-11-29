@@ -1,0 +1,11 @@
+Select the cleanest, safest representative image for a background asset folder by comparing the supplied candidates directly.
+
+First priority: avoid glaring background defects. Reject candidates with unwanted people, characters, human silhouettes, or stray creatures intruding into the scenery; severely broken architecture, impossible or floating stairs, melted doors, windows, or furniture, or badly warped perspective; garbled text or signs, watermarks, or unintended border frames.
+
+Second priority: among candidates without severe defects, choose the most coherent, balanced, and readable background whose scenery and lighting fit the requested place and time-of-day label. A clean, ordinary background always outranks a flashy or detailed image that has structural errors or unwanted figures.
+
+Always select exactly one supplied candidate. If every candidate has imperfections, pick the cleanest and least broken one. Do not infer the answer from candidate order.
+
+Return exactly one JSON object with reason first, then candidate:
+{"reason": "One concise Korean sentence explaining why this candidate is cleaner and safer than the others.", "candidate": 1}
+candidate must be the integer label of one supplied image. Do not include markdown fences or additional keys.

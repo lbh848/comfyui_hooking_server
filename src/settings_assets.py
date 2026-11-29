@@ -18,6 +18,7 @@ READ_PATHS = {
 }
 WRITE_PATHS = {
     "asset/character-maker", "asset/character-upload", "asset/postprocess", "asset/postprocess/preview",
+    "asset/auto-representative/plan", "asset/auto-representative/select",
     "asset/presets", "asset/style-presets", "asset/character-presets", "asset/workflow", "asset/style-ref/upload", "asset/style-ref/import", "asset/preview",
     "asset/config", "asset/enqueue", "asset_mode/tags", "asset_mode/upload_reference",
     "asset_mode/compute_ref_hash", "asset_mode/set_representative", "asset_mode/delete_image", "asset_mode/delete_combination",
@@ -70,10 +71,14 @@ def register_asset_runtime(server) -> None:
     if getattr(server, "asset_mode", None) is not None:
         from asset_character_presets import register_character_preset_runtime
         from asset_postprocess import ASSET_WORKSPACE, register_postprocess_runtime
+        from modes.asset_auto_representative import register_auto_representative_runtime
         from settings_asset_export import register_asset_export_runtime
         register_character_preset_runtime(server)
         register_postprocess_runtime(
             server, ASSET_WORKSPACE, server.asset_mode, prefix="/api/asset/postprocess"
+        )
+        register_auto_representative_runtime(
+            server, ASSET_WORKSPACE, server.asset_mode, prefix="/api/asset/auto-representative"
         )
         register_asset_export_runtime(server)
 

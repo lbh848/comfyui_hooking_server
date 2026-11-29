@@ -30,6 +30,7 @@ READ_PATHS = {
 WRITE_PATHS = {
     "tags", "style-presets", "style-presets/import-from-asset", "theme-presets", "theme-maker",
     "postprocess", "postprocess/preview",
+    "auto-representative/plan", "auto-representative/select",
     "theme/bulk-update",
     "lore-theme/generate", "lore-theme/cancel", "lore-theme/save",
     "model/presets", "model/workflow", "model/style-ref/upload", "model/style-ref/import",
@@ -188,6 +189,10 @@ def register_bg_asset_runtime(server) -> None:
     bg_mode = server.bg_asset_mode
     bg_postprocess_store = register_postprocess_runtime(
         server, BG_ASSET_WORKSPACE, bg_mode, prefix="/api/bg-asset/postprocess"
+    )
+    from modes.asset_auto_representative import register_auto_representative_runtime
+    register_auto_representative_runtime(
+        server, BG_ASSET_WORKSPACE, bg_mode, prefix="/api/bg-asset/auto-representative"
     )
 
     async def sampling_options(request: web.Request) -> web.Response:

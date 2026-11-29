@@ -7,7 +7,7 @@ export const imageTypes: Record<string, string> = {
   gif: "image/gif", bmp: "image/bmp", avif: "image/avif",
 };
 export const maxAssetSize = 50 * 1024 * 1024;
-export const maxArchiveSizeGb = 4;
+export const maxArchiveSizeGb = 10;
 export const maxTotalSize = maxArchiveSizeGb * 1024 * 1024 * 1024;
 export const maxMetadataSize = 32 * 1024 * 1024;
 const maxZipTailRead = 22 + 0xffff + 20;
@@ -201,16 +201,36 @@ async function openZipArchive(archive: File, signal: AbortSignal) {
     }
   }
 
-  async function readEntry(entry: ZipEntry): Promise<Uint8Array<ArrayBuffer>> {
+  async function readLocalHeader(entry: ZipEntry, includePayload: boolean): Promise<{
+    headerOffset: number;
+    dataOffset: number;
+    probe: Uint8Array<ArrayBuffer>;
+  }> {
     signal.throwIfAborted();
     if (entry.flags & 0x0001) throw new Error(`${entry.name}: 암호화된 ZIP 항목은 지원하지 않습니다.`);
     const headerOffset = baseOffset + entry.localHeaderOffset;
     if (headerOffset + 30 > archive.size) throw new Error(`${entry.name}: ZIP 항목 헤더가 손상되었습니다.`);
-    const probeEnd = Math.min(archive.size, headerOffset + 30 + entry.nameLength + localHeaderSlack + entry.compressedSize);
+    const probeEnd = includePayload
+      ? Math.min(archive.size, headerOffset + 30 + entry.nameLength + localHeaderSlack + entry.compressedSize)
+      : headerOffset + 30;
     const probe = await readRange(headerOffset, probeEnd);
     const headerView = new DataView(probe.buffer, probe.byteOffset, 30);
     if (headerView.getUint32(0, true) !== 0x04034b50) throw new Error(`${entry.name}: ZIP 항목 헤더가 손상되었습니다.`);
     const dataOffset = 30 + headerView.getUint16(26, true) + headerView.getUint16(28, true);
+    const dataStart = headerOffset + dataOffset;
+    const dataEnd = dataStart + entry.compressedSize;
+    if (!Number.isSafeInteger(dataStart) || !Number.isSafeInteger(dataEnd) || dataEnd > archive.size) {
+      throw new Error(`${entry.name}: ZIP 항목 데이터가 손상되었습니다.`);
+    }
+    return { headerOffset, dataOffset, probe };
+  }
+
+  async function readEntry(entry: ZipEntry): Promise<Uint8Array<ArrayBuffer>> {
+    const supported = entry.compression === 0 || entry.compression === 8;
+    const { headerOffset, dataOffset, probe } = await readLocalHeader(entry, supported);
+    if (!supported) {
+      throw new Error(`${entry.name}: 지원하지 않는 ZIP 압축 방식입니다 (${entry.compression}).`);
+    }
     const compressed = dataOffset + entry.compressedSize <= probe.length
       ? probe.subarray(dataOffset, dataOffset + entry.compressedSize)
       : await readRange(headerOffset + dataOffset, headerOffset + dataOffset + entry.compressedSize);
@@ -219,13 +239,24 @@ async function openZipArchive(archive: File, signal: AbortSignal) {
         ? compressed
         : compressed.slice();
     }
-    if (entry.compression === 8) {
-      return inflateSync(compressed, { out: new Uint8Array(entry.originalSize) });
-    }
-    throw new Error(`${entry.name}: 지원하지 않는 ZIP 압축 방식입니다 (${entry.compression}).`);
+    return inflateSync(compressed, { out: new Uint8Array(entry.originalSize) });
   }
 
-  return { entries, readEntry };
+  async function readEntryFile(entry: ZipEntry, filename: string, mime: string): Promise<File> {
+    if (entry.compression === 0) {
+      const { headerOffset, dataOffset } = await readLocalHeader(entry, false);
+      if (entry.compressedSize !== entry.originalSize) {
+        throw new Error(`${entry.name}: ZIP 항목 크기가 일치하지 않습니다.`);
+      }
+      const dataStart = headerOffset + dataOffset;
+      const slice = archive.slice(dataStart, dataStart + entry.compressedSize, mime);
+      return new File([slice], filename, { type: mime, lastModified: archive.lastModified });
+    }
+    const bytes = await readEntry(entry);
+    return new File([bytes], filename, { type: mime, lastModified: archive.lastModified });
+  }
+
+  return { entries, readEntry, readEntryFile };
 }
 
 // RisuAI maps card.json's data.assets names to ZIP entries using embeded://.
@@ -293,20 +324,20 @@ export async function collectCharxImages(source: FileList | DataTransfer | Itera
       for (let index = 0; index < assets.length; index++) {
         signal.throwIfAborted();
         const asset = assets[index];
-        let bytes: Uint8Array<ArrayBuffer>;
+        let file: File;
         if (asset.uri.startsWith("data:")) {
           const encoded = asset.uri.slice(asset.uri.indexOf(",") + 1);
           if (encoded.length > Math.ceil(maxAssetSize / 3) * 4) throw new Error(`${asset.filename}: 이미지 한 장은 50MB 이하여야 합니다.`);
-          bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+          const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+          file = new File([bytes], asset.filename, { type: asset.mime, lastModified: archive.lastModified });
         } else {
           const entry = zip.entries.get(asset.path)!;
           onProgress?.(`${archive.name} · 이미지 ${(index + 1).toLocaleString()}/${assets.length.toLocaleString()} 읽는 중…`);
-          bytes = await zip.readEntry(entry);
+          file = await zip.readEntryFile(entry, asset.filename, asset.mime);
         }
-        totalSize += bytes.length;
+        totalSize += file.size;
         if (totalSize > maxTotalSize) throw new Error(`선택한 이미지의 전체 크기가 ${maxArchiveSizeGb}GB를 넘습니다.`);
-        files.push({ file: new File([bytes], asset.filename, { type: asset.mime, lastModified: archive.lastModified }),
-          path: `${archive.name}/${asset.filename}` });
+        files.push({ file, path: `${archive.name}/${asset.filename}` });
         if (performance.now() - lastYield >= yieldIntervalMs) {
           await new Promise(resolve => setTimeout(resolve, 0));
           lastYield = performance.now();

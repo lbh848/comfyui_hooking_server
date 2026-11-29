@@ -17,6 +17,7 @@ type FolderDeleteTarget = { character: string; url?: string } & (
 );
 type SortOrder = AssetGallerySortOrder;
 export type AssetGalleryFocusTarget = { character: string; outfit: string; expression: string; token: number };
+export type AssetGalleryLocation = { character: string; outfit: string; expression: string };
 const selectionKey = (value?: AssetRecord) => JSON.stringify([value?.character, value?.outfit, value?.expression]);
 
 function originalRegionMask(positive: unknown) {
@@ -51,9 +52,11 @@ function imageTime(image: AssetRecord | null) {
   return seconds > 0 && Number.isFinite(date.getTime()) ? { date, label: generatedAt ? "생성 시간" : "파일 저장 시간" } : null;
 }
 
-export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBrowse, newestFirst = false, controls, scrollable = false, keyboardEnabled = false, builtinUnlockToken = "", onCharacterDeleted, postprocess, className = "" }: {
+export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBrowse, onLocationChange, refreshToken = 0, newestFirst = false, controls, scrollable = false, keyboardEnabled = false, builtinUnlockToken = "", onCharacterDeleted, postprocess, className = "" }: {
   tags: AssetRecord; selection?: AssetRecord; focusTarget?: AssetGalleryFocusTarget | null; onPick?: (url: string, image: AssetRecord) => void | Promise<void>; newestFirst?: boolean; controls?: ReactNode; builtinUnlockToken?: string; onCharacterDeleted?: (name: string) => void;
   onBrowse?: (character: string, combination: AssetGalleryCombination | null) => Promise<AssetRecord | void>;
+  onLocationChange?: (location: AssetGalleryLocation) => void;
+  refreshToken?: number;
   scrollable?: boolean;
   keyboardEnabled?: boolean;
   postprocess?: PostprocessPreviewBannerState;
@@ -97,6 +100,14 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
   const browsing = useRef(false);
   const browsedSelection = useRef<string | null>(null);
   const lastFocusToken = useRef(0);
+  const lastRefreshToken = useRef(refreshToken);
+  useEffect(() => {
+    onLocationChange?.({
+      character,
+      outfit: combination?.outfit || "",
+      expression: combination?.expression || "",
+    });
+  }, [character, combination?.outfit, combination?.expression, onLocationChange]);
   useEffect(() => {
     if (browsing.current) return;
     const fromGallery = browsedSelection.current === selectionKey(selection);
@@ -123,6 +134,13 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
     gallery.reload();
     images.reload();
   }, [focusTarget, characters.reload, gallery.reload, images.reload]);
+  useEffect(() => {
+    if (!refreshToken || refreshToken === lastRefreshToken.current) return;
+    lastRefreshToken.current = refreshToken;
+    characters.reload();
+    gallery.reload();
+    images.reload();
+  }, [refreshToken, characters.reload, gallery.reload, images.reload]);
   useEffect(() => {
     const list: AssetRecord[] | undefined = images.data?.images;
     if (!list) return;

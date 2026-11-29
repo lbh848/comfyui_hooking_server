@@ -2,9 +2,10 @@ import { ArrowRight } from "lucide-react";
 import { Badge } from "./components";
 import { assetCapabilities, assetModelPreset, assetPresetFieldLabel, assetPresetFieldVisible, assetPresetFields, type AssetRecord } from "./asset";
 
-export function AssetChainDiff({ previous, slot, index, stylePresets, models }: {
-  previous?: AssetRecord; slot: AssetRecord; index: number; stylePresets: AssetRecord[]; models: AssetRecord | null;
+export function AssetChainDiff({ previous, previousIndex, slot, index, stylePresets, models }: {
+  previous?: AssetRecord; previousIndex?: number; slot: AssetRecord; index: number; stylePresets: AssetRecord[]; models: AssetRecord | null;
 }) {
+  const compareNumber = (previousIndex ?? (index - 1)) + 1;
   const changes: { key: string; label: string; before: string; after: string }[] = [];
   const presetName = (id: string, presets: AssetRecord[]) => id ? presets.find(preset => preset.id === id)?.name || "찾을 수 없는 프리셋" : "선택 안 함";
   if (previous) {
@@ -24,7 +25,7 @@ export function AssetChainDiff({ previous, slot, index, stylePresets, models }: 
   }
   return <section className="asset-chain-diff" aria-label={`슬롯 ${index + 1} DIFF`}>
     <div className="asset-chain-diff-heading"><h3>DIFF</h3>{previous && <>
-      <span>슬롯 {String(index).padStart(2, "0")} → {String(index + 1).padStart(2, "0")}</span>
+      <span>슬롯 {String(compareNumber).padStart(2, "0")} → {String(index + 1).padStart(2, "0")}</span>
       <Badge>{changes.length}개 변경</Badge>
     </>}</div>
     {!previous ? <p>첫 슬롯 · 비교할 이전 슬롯이 없습니다.</p> : !changes.length ? <p>이전 슬롯과 같은 프리셋입니다.</p> :

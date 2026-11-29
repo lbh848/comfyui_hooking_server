@@ -3396,7 +3396,15 @@ class AssetMode:
             "filename": filename,
         }
 
-    def set_representative(self, character: str, outfit: str, expression: str, filename: str) -> dict:
+    def set_representative(
+        self,
+        character: str,
+        outfit: str,
+        expression: str,
+        filename: str,
+        *,
+        toggle: bool = True,
+    ) -> dict:
         img_dir = os.path.join(
             self.asset_dir,
             self._safe_dirname(character),
@@ -3412,6 +3420,11 @@ class AssetMode:
                 os.remove(rep_path)
             return {"success": True, "action": "unset"}
 
+        if not toggle:
+            target_path = os.path.join(img_dir, filename)
+            if os.path.basename(filename) != filename or not os.path.isfile(target_path):
+                return {"success": False, "error": f"대표로 설정할 이미지 파일을 찾을 수 없습니다: {filename}"}
+
         current_rep = ""
         if os.path.isfile(rep_path):
             try:
@@ -3421,8 +3434,10 @@ class AssetMode:
                 pass
 
         if current_rep == filename:
-            os.remove(rep_path)
-            return {"success": True, "action": "unset"}
+            if toggle:
+                os.remove(rep_path)
+                return {"success": True, "action": "unset"}
+            return {"success": True, "action": "kept"}
 
         with open(rep_path, "w", encoding="utf-8") as f:
             json.dump({"filename": filename}, f, ensure_ascii=False)
