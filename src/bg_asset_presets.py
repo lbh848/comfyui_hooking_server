@@ -39,6 +39,7 @@ BG_I2I_DEFAULT_DENOISE = 0.6
 BG_I2I_MIN_DENOISE = 0.05
 BG_I2I_MAX_DENOISE = 1.0
 BG_I2I_STATIC_EXTENSIONS = {".png", ".webp", ".jpg", ".jpeg", ".bmp"}
+BG_BULK_I2I_MODES = ("none", "missing_only", "overwrite", "denoise_only", "disable")
 
 
 def build_bg_i2i_image_entry(
@@ -557,12 +558,15 @@ class BgAssetThemePresets:
         i2i_mode: str = "none",
         i2i_denoise: object = BG_I2I_DEFAULT_DENOISE,
         i2i_place_images: dict[str, dict | None] | None = None,
+        i2i_clear_images: bool = False,
         builtin_unlock_token: object = None,
     ) -> dict:
-        """Atomically add/remove time slots and/or link i2i reference images across places."""
+        """Atomically add/remove time slots and/or update i2i reference links across places."""
         clean_theme = _validate_folder_segment(theme_name, "테마 이름")
-        if i2i_mode not in {"none", "missing_only", "overwrite", "denoise_only"}:
-            raise ValueError("I2I 일괄 연결 방식을 확인하세요.")
+        if i2i_mode not in BG_BULK_I2I_MODES:
+            raise ValueError("I2I 일괄 설정 방식을 확인하세요.")
+        if not isinstance(i2i_clear_images, bool):
+            raise ValueError("기준 이미지 연결 비우기 옵션 형식을 확인하세요.")
 
         normalized_adds: list[tuple[str, dict]] = []
         seen_add_keys: set[str] = set()
@@ -606,7 +610,7 @@ class BgAssetThemePresets:
 
         normalized_denoise = (
             _normalize_i2i_denoise(i2i_denoise, strict=True)
-            if i2i_mode != "none"
+            if i2i_mode in {"missing_only", "overwrite", "denoise_only"}
             else BG_I2I_DEFAULT_DENOISE
         )
 
@@ -676,6 +680,7 @@ class BgAssetThemePresets:
             linked_places: list[str] = []
             overwritten_places: list[str] = []
             denoise_updated_places: list[str] = []
+            disabled_places: list[str] = []
             i2i_skipped_places: list[str] = []
             i2i_missing_places: list[str] = []
             changed = False
@@ -713,43 +718,55 @@ class BgAssetThemePresets:
 
                 if i2i_mode != "none":
                     existing_images = place.get("i2i_images") or []
-                    existing_valid = bool(
-                        place.get("i2i_enabled")
-                        and existing_images
-                        and os.path.isfile(str(existing_images[0].get("local_path") or ""))
-                    )
-                    resolved_images = normalized_i2i_entries.get(place_name)
-                    if i2i_mode == "denoise_only":
-                        if existing_valid:
-                            if place.get("i2i_denoise") != normalized_denoise:
-                                place["i2i_denoise"] = normalized_denoise
-                                denoise_updated_places.append(place_name)
-                                changed = True
+                    if i2i_mode == "disable":
+                        was_enabled = bool(place.get("i2i_enabled"))
+                        had_images = bool(existing_images)
+                        if was_enabled or (i2i_clear_images and had_images):
+                            place["i2i_enabled"] = False
+                            if i2i_clear_images:
+                                place["i2i_images"] = []
+                            disabled_places.append(place_name)
+                            changed = True
+                        else:
+                            i2i_skipped_places.append(place_name)
+                    else:
+                        existing_valid = bool(
+                            place.get("i2i_enabled")
+                            and existing_images
+                            and os.path.isfile(str(existing_images[0].get("local_path") or ""))
+                        )
+                        resolved_images = normalized_i2i_entries.get(place_name)
+                        if i2i_mode == "denoise_only":
+                            if existing_valid:
+                                if place.get("i2i_denoise") != normalized_denoise:
+                                    place["i2i_denoise"] = normalized_denoise
+                                    denoise_updated_places.append(place_name)
+                                    changed = True
+                                else:
+                                    i2i_skipped_places.append(place_name)
+                            else:
+                                i2i_skipped_places.append(place_name)
+                        elif existing_valid:
+                            if i2i_mode == "overwrite":
+                                if resolved_images:
+                                    place["i2i_enabled"] = True
+                                    place["i2i_images"] = copy.deepcopy(resolved_images)
+                                    place["i2i_denoise"] = normalized_denoise
+                                    overwritten_places.append(place_name)
+                                    changed = True
+                                else:
+                                    i2i_missing_places.append(place_name)
                             else:
                                 i2i_skipped_places.append(place_name)
                         else:
-                            i2i_skipped_places.append(place_name)
-                    elif existing_valid:
-                        if i2i_mode == "overwrite":
                             if resolved_images:
                                 place["i2i_enabled"] = True
                                 place["i2i_images"] = copy.deepcopy(resolved_images)
                                 place["i2i_denoise"] = normalized_denoise
-                                overwritten_places.append(place_name)
+                                linked_places.append(place_name)
                                 changed = True
                             else:
                                 i2i_missing_places.append(place_name)
-                        else:
-                            i2i_skipped_places.append(place_name)
-                    else:
-                        if resolved_images:
-                            place["i2i_enabled"] = True
-                            place["i2i_images"] = copy.deepcopy(resolved_images)
-                            place["i2i_denoise"] = normalized_denoise
-                            linked_places.append(place_name)
-                            changed = True
-                        else:
-                            i2i_missing_places.append(place_name)
 
             normalized = normalize_bg_theme(theme, strict=True)
             if changed:
@@ -777,14 +794,17 @@ class BgAssetThemePresets:
                 "i2i": {
                     "mode": i2i_mode,
                     "denoise": normalized_denoise,
+                    "clear_images": bool(i2i_clear_images) if i2i_mode == "disable" else False,
                     "linked_places": linked_places,
                     "overwritten_places": overwritten_places,
                     "denoise_updated_places": denoise_updated_places,
+                    "disabled_places": disabled_places,
                     "skipped_places": i2i_skipped_places,
                     "missing_places": i2i_missing_places,
                     "linked_count": len(linked_places),
                     "overwritten_count": len(overwritten_places),
                     "denoise_updated_count": len(denoise_updated_places),
+                    "disabled_count": len(disabled_places),
                     "skipped_count": len(i2i_skipped_places),
                     "missing_count": len(i2i_missing_places),
                 },

@@ -54759,7 +54759,7 @@
                 key: 'pipeline', title: '파이프라인',
                 description: '출력 방식과 단계별 사용 여부를 설정합니다. OUTFIT·TIME & PLACE·PLAN은 독립적으로 끌 수 있으며, 생략한 판단은 원문을 받은 후속 LLM이 수행합니다.',
                 fields: [
-                    {key: 'illustration_model_family', label: '그림 모델', type: 'select', skipSave: true, help: 'MOSS 또는 ANIMA 그림 모델 프리셋을 선택합니다. 변경하면 활성 그림 모델 프리셋이 전환됩니다.', options: [{value: 'moss', label: 'MOSS'}, {value: 'anima', label: 'ANIMA'}], onchange: 'onIllustrationModelFamilyChange(this)'},
+                    {key: 'illustration_model_family', label: '그림 모델', type: 'select', skipSave: true, disabled: true, help: '그림 모델 설정에서 선택한 모델 계열을 자동으로 따릅니다. 모델 계열을 바꾸려면 그림 모델 설정에서 프리셋이나 그림 모델을 변경하세요.', options: [{value: 'moss', label: 'MOSS'}, {value: 'anima', label: 'ANIMA'}]},
                     {key: 'illustration_output_mode', label: '출력 모드', type: 'select', help: '원본 에셋 장수는 에셋 선택 탭에서 설정합니다. 만화 삽화 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.', options: [{value: 'illustration', label: '일반 삽화'}, {value: 'original_asset', label: '원본 에셋'}, {value: 'both', label: '일반 삽화 + 원본 에셋'}, {value: 'manga_both', label: '만화 삽화 + 원본 에셋', mossOnly: true}, {value: 'manga', label: '만화 삽화', mossOnly: true}], onchange: 'onIllustrationOutputModeChange(this)'},
                     {key: 'genre', label: '장르', type: 'select', placeholder: 'Enter a genre, era, or world setting', help: '장르를 선택하거나 Custom에서 직접 입력하세요. 배경 묘사에 영향을 미칩니다.', options: [{value: '', label: 'Not specified'}, 'Medieval fantasy', 'Modern', 'Modern fantasy', 'Cyberpunk', 'Steampunk', 'Sci-fi / Space', 'Wuxia', 'Eastern fantasy', 'Historical', 'Post-apocalyptic'], onchange: 'onIllustrationContextToggleChange(this)'},
                     {key: 'nsfw', label: 'NSFW 태깅', type: 'toggle', help: '켜면 NSFW 및 물리 접촉 지침을 추가하고, 끄면 제외합니다. 호환성 지침은 항상 적용됩니다.'},
@@ -54883,18 +54883,19 @@
         let _illustrationSettingsDirty = false;
         let _illustrationSettingsSaveTimer = null;
         let _illustrationSettingsSaving = false;
-        // 그림 모델 선택은 전역 활성 프리셋을 전환한다. 생성 설정(toggles)에는
-        // 저장하지 않고, 프리셋 목록에서 MOSS/ANIMA 계열만 골라 보여준다.
+        // 그림 모델 설정이 최상위이며, 생성 설정에서는 활성 프리셋의 모델 계열을 읽기 전용으로 따른다.
         let _illustrationPresetDocument = null;
         let _illustrationPresetFamily = '';
 
         function illustrationPresetFamilyOf(preset) {
-            // 그림 모델 선택값을 먼저 따르고, 선택값이 없는 예전 프리셋만 경로에서 이관한다.
+            // MOSS는 v3_anima 프로필에서만 동작하므로 나머지 프로필은 항상 ANIMA 계열이다.
+            const type = String(preset?.config?.illustration_workflow_type || '').toLowerCase();
+            if (type && type !== 'v3_anima') return 'anima';
             const selected = String(preset?.config?.illustration_model_family || '').toLowerCase();
             if (selected === 'moss' || selected === 'anima') return selected;
-            const paths = Object.values(preset?.config?.illustration_workflow_source_paths || {});
-            const text = [preset?.name || '', ...paths.map(value => String(value))].join(' ').toLowerCase();
-            return text.includes('moss') ? 'moss' : 'anima';
+            const paths = preset?.config?.illustration_workflow_source_paths || {};
+            const pathText = String(paths.v3_anima || '').toLowerCase();
+            return pathText.includes('moss') ? 'moss' : 'anima';
         }
 
         async function loadIllustrationModelFamily() {
@@ -54924,67 +54925,6 @@
             if (family === 'anima' && ['manga', 'manga_both'].includes(modeSelect.value)) {
                 modeSelect.value = 'illustration';
                 onIllustrationOutputModeChange(modeSelect);
-                markIllustrationContextSettingsDirty();
-            }
-        }
-
-        async function onIllustrationModelFamilyChange(select) {
-            const family = select?.value === 'moss' ? 'moss' : 'anima';
-            const documentData = _illustrationPresetDocument;
-            if (!documentData) {
-                showToast('그림 모델 프리셋을 불러오지 못했습니다.', 'error');
-                select.value = _illustrationPresetFamily || 'anima';
-                return;
-            }
-            const storageKey = `soya-illust-model-family:${family}`;
-            let remembered = '';
-            try { remembered = localStorage.getItem(storageKey) || ''; } catch (_) {}
-            // Remember the preset we are leaving so switching back restores it.
-            const leaving = (documentData.presets || []).find(
-                preset => preset.id === documentData.active_id);
-            if (leaving) {
-                try { localStorage.setItem(
-                    `soya-illust-model-family:${illustrationPresetFamilyOf(leaving)}`, leaving.id); } catch (_) {}
-            }
-            const presets = (documentData.presets || []).filter(
-                preset => illustrationPresetFamilyOf(preset) === family);
-            const target = presets.find(preset => preset.id === documentData.active_id)
-                || presets.find(preset => preset.id === remembered)
-                || presets[0];
-            if (!target) {
-                showToast(`${family.toUpperCase()} 그림 모델 프리셋이 없습니다.`, 'error');
-                select.value = _illustrationPresetFamily || 'anima';
-                return;
-            }
-            try { localStorage.setItem(storageKey, target.id); } catch (_) {}
-            if (target.id === documentData.active_id) {
-                _illustrationPresetFamily = family;
-                _illustrationContextToggles.illustration_model_family = family;
-                applyIllustrationModelFamilyToOutputMode(family);
-                return;
-            }
-            select.disabled = true;
-            try {
-                const res = await fetch('/api/illustration/presets', {
-                    method: 'POST', headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({action: 'select', target_id: target.id,
-                        preset_id: documentData.active_id, revision: documentData.revision,
-                        workshop: 'illustration'}),
-                });
-                const data = await res.json();
-                if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
-                _illustrationPresetDocument = data;
-                _illustrationPresetFamily = family;
-                _illustrationContextToggles.illustration_model_family = family;
-                applyIllustrationModelFamilyToOutputMode(family);
-                await loadCurrentConfig(true);
-                showToast(`${target.name} 모델로 전환했습니다.`, 'success');
-            } catch (e) {
-                console.error('[ILLUST_CONTEXT] 그림 모델 전환 실패:', e);
-                showToast('그림 모델 전환 실패: ' + (e.message || e), 'error');
-                select.value = _illustrationPresetFamily || 'anima';
-            } finally {
-                select.disabled = false;
             }
         }
 
@@ -55051,15 +54991,18 @@
             let control = '';
             if (field.type === 'select') {
                 const onchangeAttr = field.onchange ? ` onchange="${field.onchange}"` : '';
+                const disabledAttr = field.disabled ? ' disabled' : '';
                 let options = field.options;
                 let selectedValue = value;
-                if (field.key === 'genre') {
+                if (field.key === 'illustration_model_family') {
+                    options = (options || []).filter(option => String(option.value) === String(selectedValue ?? ''));
+                } else if (field.key === 'genre') {
                     options = [...options, {value: '__custom__', label: 'Custom'}];
                     selectedValue = field.options.some(option =>
                         String(typeof option === 'object' ? option.value : option) === String(value ?? ''))
                         ? (value ?? '') : '__custom__';
                 }
-                control = `<select id="${inputId}" data-illust-toggle="${field.key}" class="illust-setting-input"${onchangeAttr}>${_renderIllustrationContextOptions(options, selectedValue)}</select>`;
+                control = `<select id="${inputId}" data-illust-toggle="${field.key}" class="illust-setting-input"${onchangeAttr}${disabledAttr}>${_renderIllustrationContextOptions(options, selectedValue)}</select>`;
                 if (field.key === 'genre') {
                     control = `<div style="display:grid; gap:8px; width:100%;">${control}<input id="${inputId}-custom" data-illust-genre-custom class="illust-setting-input" type="text" aria-label="Custom genre" value="${escapeHtml(value ?? '')}"${placeholder}${selectedValue === '__custom__' ? '' : ' hidden'}></div>`;
                 }

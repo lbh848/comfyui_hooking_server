@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 import secrets
@@ -527,8 +528,18 @@ def register_illustration_config(server, *, model_presets=None, background_prese
 
     from illustration_model_presets import IllustrationModelPresets, apply_active_model_preset, register_model_preset_runtime
     presets = model_presets or IllustrationModelPresets(server.CONFIG_FILE)
+
+    def sync_active_model_preset():
+        before_toggles = copy.deepcopy(server.app_config.get("illustration_context_toggles"))
+        apply_active_model_preset(server.app_config, server.CONFIG_FILE, presets.builtin_file)
+        if (
+            before_toggles != server.app_config.get("illustration_context_toggles")
+            and callable(getattr(server, "save_config", None))
+        ):
+            server.save_config(server.app_config)
+
     register_model_preset_runtime(server, "illustration", presets,
-        lambda: apply_active_model_preset(server.app_config, server.CONFIG_FILE, presets.builtin_file),
+        sync_active_model_preset,
         workshop="illustration")
 
     async def prepare(request: web.Request) -> web.Response:

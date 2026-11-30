@@ -15,11 +15,13 @@ export function isMossWorkflow(path: string): boolean {
 }
 
 export function illustrationPresetFamily(preset: { config?: Record<string, unknown> } | null | undefined): "moss" | "anima" {
+  const type = String(preset?.config?.illustration_workflow_type || "").toLowerCase();
+  if (type && type !== "v3_anima") return "anima";
   const selected = String(preset?.config?.illustration_model_family || "").toLowerCase();
   if (selected === "moss" || selected === "anima") return selected;
   // Presets saved before the model selection existed fall back to the file name.
-  const paths = Object.values((preset?.config?.illustration_workflow_source_paths || {}) as Record<string, unknown>);
-  return paths.some(value => isMossWorkflow(String(value))) ? "moss" : "anima";
+  const paths = (preset?.config?.illustration_workflow_source_paths || {}) as Record<string, unknown>;
+  return isMossWorkflow(String(paths.v3_anima || "")) ? "moss" : "anima";
 }
 
 export function workflowPathKey(path: string): string {

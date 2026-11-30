@@ -73,7 +73,7 @@ export type BgThemeData = {
   places: Record<string, BgPlaceData>;
 };
 
-export type BgBulkI2iMode = "none" | "missing_only" | "overwrite" | "denoise_only";
+export type BgBulkI2iMode = "none" | "missing_only" | "overwrite" | "denoise_only" | "disable";
 
 export type BgBulkUpdateThemeResult = {
   theme_name: string;
@@ -90,14 +90,17 @@ export type BgBulkUpdateThemeResult = {
     mode: BgBulkI2iMode;
     source_time: string;
     denoise: number;
+    clear_images?: boolean;
     linked_places: string[];
     overwritten_places: string[];
     denoise_updated_places: string[];
+    disabled_places?: string[];
     skipped_places: string[];
     missing_places: string[];
     linked_count: number;
     overwritten_count: number;
     denoise_updated_count: number;
+    disabled_count?: number;
     skipped_count: number;
     missing_count: number;
   };

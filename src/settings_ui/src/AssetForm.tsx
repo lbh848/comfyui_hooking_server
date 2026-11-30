@@ -39,6 +39,7 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
   useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
   const [error, setError] = useState("");
   const characterNameError = dialog?.character && dialog.name ? validateAssetCharacterName(dialog.name, "캐릭터 이름") : "";
+  const isNaturalLanguageDialog = dialog?.category === "natural_language_presets";
   const shows = (key: string) => (!field || field === key) && (!fields || fields.includes(key));
   const characterLocked = characterReadOnly || tags.preset_scopes?.characters?.[slot.character] === "builtin" && !builtinUnlockToken;
   const tagOptions = (values: AssetRecord, category: string) => <AssetGroupedOptions items={Object.keys(values).map(name => ({ id: name, name,
@@ -57,6 +58,14 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
   }
   const number = (key: string, label: string, min: number, max: number, step = 1) => <label className="field" key={key}>{label}<input type="number" min={min} max={max} step={step} value={slot[key] ?? ""} onChange={event => onChange({ [key]: event.target.value === "" ? "" : Number(event.target.value) })} /></label>;
   const toggle = (key: string, label: string) => <label className="asset-check" key={key}><input type="checkbox" checked={!!slot[key]} onChange={event => onChange({ [key]: event.target.checked })} />{label}</label>;
+  function presetSaveButton(key: string, label: string, category: string, raw: string, text: string) {
+    return <button type="button" className="button" disabled={disabled || busy} aria-label={`${label} 프리셋으로 저장`}
+      onClick={() => {
+        setError(""); setPendingOverwrite(null);
+        setDialog({ key, category, raw, name: slot[key] ? `${slot[key]} 복사` : "", text,
+          scope: tags.preset_scopes?.[category]?.[slot[key]] || "local" });
+      }}><Save size={13} />프리셋으로 저장</button>;
+  }
   function presetFields(group: AssetSettingsSection) {
     const fields = assetPresetFields.filter(([key, , , , model, fieldSection]) => shows(key) && fieldSection === group && assetPresetFieldVisible(model, capabilities));
     if (!fields.length) return null;
@@ -71,12 +80,7 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
         {batchPatch && <option value={assetBatchSkip}>적용 안 함</option>}<option value="" disabled hidden>{label} 선택</option>
         {slot[key] && !Object.hasOwn(values, slot[key]) && <option value={slot[key]}>{slot[key]} (프리셋 없음)</option>}
         {tagOptions(values, category)}</SearchableSelect></label>;
-      const saveButton = <button type="button" className="button" disabled={disabled || busy} aria-label={`${label} 프리셋으로 저장`}
-        onClick={() => {
-          const presetCategory = category;
-          setError(""); setDialog({ key, category: presetCategory, raw, name: slot[key] ? `${slot[key]} 복사` : "", text,
-            scope: tags.preset_scopes?.[presetCategory]?.[slot[key]] || "local" });
-        }}><Save size={13} />프리셋으로 저장</button>;
+      const saveButton = presetSaveButton(key, label, category, raw, text);
       const editor = <><TagTextarea value={text} onChange={value => onChange({ [raw]: [value] })} label={mode === "inline" ? null : `${label} 태그`} ariaLabel={`${label} 태그`} rows={3} />
         {mode !== "inline" && <div className="asset-actions"><span className="field-help">{slot[key] || "직접 입력"}{changed ? " · 수정됨" : ""}</span>{saveButton}</div>}</>;
       return <div className="asset-preset-field" key={key}>
@@ -91,6 +95,36 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
         </div>}
       </div>;
     })}</div>;
+  }
+  function naturalLanguageField() {
+    if (!shows("natural_language")) return null;
+    const values = tags.natural_language_presets || {};
+    const text = typeof slot.natural_language === "string"
+      ? slot.natural_language
+      : (typeof values[slot.natural_language_preset] === "string" ? values[slot.natural_language_preset] : "");
+    const defaultText = typeof defaults?.natural_language === "string"
+      ? defaults.natural_language
+      : (typeof values[defaults?.natural_language_preset] === "string" ? values[defaults?.natural_language_preset] : "");
+    const changed = Boolean(defaults && text !== defaultText);
+    const select = <label className="field">{mode !== "inline" && "자연어 프리셋"}<SearchableSelect aria-label="자연어 프리셋" value={assetBatchSelectValue(batchPatch, ["natural_language_preset", "natural_language"], slot.natural_language_preset || "")} onChange={event => onChange(event.target.value === assetBatchSkip ? { natural_language_preset: undefined, natural_language: undefined } : { natural_language_preset: event.target.value, natural_language: values[event.target.value] || "" })}>
+      {batchPatch && <option value={assetBatchSkip}>적용 안 함</option>}<option value="" disabled hidden>자연어 프리셋 선택</option>
+      {slot.natural_language_preset && !Object.hasOwn(values, slot.natural_language_preset) && <option value={slot.natural_language_preset}>{slot.natural_language_preset} (프리셋 없음)</option>}
+      {tagOptions(values, "natural_language_presets")}</SearchableSelect></label>;
+    const saveButton = presetSaveButton("natural_language_preset", "자연어", "natural_language_presets", "natural_language", text);
+    const textarea = <label className="field">{mode !== "inline" && "자연어"}<textarea aria-label="자연어" rows={3} value={text} onChange={event => onChange({ natural_language: event.target.value, natural_language_preset: "" })} /></label>;
+    if (mode === "inline") {
+      return <><div className="asset-inline-preset-selection">{select}{saveButton}</div>{textarea}</>;
+    }
+    return <div className="asset-preset-field">
+      {mode !== "values" && select}
+      {textarea}
+      {mode !== "presets" && <div className="asset-actions"><span className="field-help">{slot.natural_language_preset || "직접 입력"}{changed ? " · 수정됨" : ""}</span>{saveButton}</div>}
+      {mode === "presets" && <div className="asset-send-actions">
+        <PresetManagementLink category="natural_language_presets" className="button secondary asset-preset-manage-link" ariaLabel="자연어 프리셋 관리" title="자연어 프리셋 이름 변경·삭제·숨김은 프리셋 관리에서 할 수 있습니다.">
+          <Settings2 size={14} aria-hidden="true" />프리셋 관리
+        </PresetManagementLink>
+      </div>}
+    </div>;
   }
   function loras(prefixes: string[]) {
     return prefixes.map(prefix => <div className="asset-options" key={prefix}>
@@ -143,7 +177,7 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
         const saved = await presetRequest<{ name: string }>("save", { category: dialog.category, name, tags_text: dialog.text,
           scope: dialog.scope, builtin_unlock_token: presetUnlockToken, operation: replacement ? "update" : "create",
           original_name: replacement?.name, target_state: "active" }, revision);
-        onChange({ [dialog.key]: saved.name, [dialog.raw]: [dialog.text] });
+        onChange({ [dialog.key]: saved.name, [dialog.raw]: isNaturalLanguageDialog ? dialog.text.trim() : [dialog.text] });
       }
       reloadTags(); setDialog(null); setPendingOverwrite(null);
     } catch (cause) { setPendingOverwrite(null); setError(cause instanceof Error ? cause.message : "저장 실패"); }
@@ -198,16 +232,7 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
           }}><Trash2 size={13} />삭제</button></div>}
       </div>}
     {presetFields("character")}
-    {shows("natural_language") && <>
-    {mode !== "values" && <label className="field">{mode !== "inline" && "자연어 프리셋"}<SearchableSelect aria-label="자연어 프리셋" value={assetBatchSelectValue(batchPatch, ["natural_language_preset", "natural_language"], slot.natural_language_preset || "")} onChange={event => onChange(event.target.value === assetBatchSkip ? { natural_language_preset: undefined, natural_language: undefined } : { natural_language_preset: event.target.value, natural_language: tags.natural_language_presets?.[event.target.value] || "" })}>
-      {batchPatch && <option value={assetBatchSkip}>적용 안 함</option>}<option value="" disabled hidden>자연어 프리셋 선택</option>{tagOptions(tags.natural_language_presets || {}, "natural_language_presets")}</SearchableSelect></label>}
-    <label className="field">{mode !== "inline" && "자연어"}<textarea aria-label="자연어" rows={3} value={slot.natural_language || ""} onChange={event => onChange({ natural_language: event.target.value, natural_language_preset: "" })} /></label>
-    {mode === "presets" && <div className="asset-send-actions">
-      <PresetManagementLink category="natural_language_presets" className="button secondary asset-preset-manage-link" ariaLabel="자연어 프리셋 관리" title="자연어 프리셋 이름 변경·삭제·숨김은 프리셋 관리에서 할 수 있습니다.">
-        <Settings2 size={14} aria-hidden="true" />프리셋 관리
-      </PresetManagementLink>
-    </div>}
-    </>}
+    {naturalLanguageField()}
     {shows("references") && (capabilities.anima || capabilities.mossReference) && <details open><summary>참조 이미지</summary>
       <AssetReferences slot={slot} onChange={onChange} showOptions={showReferenceOptions} batchPatch={batchPatch} moss={capabilities.mossReference} />
     </details>}
@@ -221,7 +246,7 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
       closeDisabled={busy} backgroundable={!pendingOverwrite} onClose={() => { if (!busy) { if (pendingOverwrite) setPendingOverwrite(null); else setDialog(null); } }}>
       {pendingOverwrite ? <>
         <p>‘{pendingOverwrite.name}’ 이름의 활성 프리셋이 이미 존재합니다.</p>
-        <p>{dialog.scope === "builtin" ? "배포" : "사용자"} 그룹의 기존 프리셋을 현재 입력한 태그로 덮어쓸까요?</p>
+        <p>{dialog.scope === "builtin" ? "배포" : "사용자"} 그룹의 기존 프리셋을 현재 입력한 {isNaturalLanguageDialog ? "자연어" : "태그"}로 덮어쓸까요?</p>
         <div className="asset-actions"><button type="button" className="button" disabled={busy} autoFocus onClick={() => setPendingOverwrite(null)}>취소</button>
           <button type="button" className="button primary" disabled={busy} onClick={() => void saveDialog(true)}>{busy ? "저장 중…" : "덮어쓰기"}</button></div>
       </> : <form className="asset-form" onSubmit={event => { event.preventDefault(); void saveDialog(); }}><label className="field">이름<input autoFocus required disabled={busy} value={dialog.name} aria-invalid={!!characterNameError} onChange={event => { setError(""); setDialog({ ...dialog, name: event.target.value }); }} /></label>
@@ -231,7 +256,7 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
             <option value="builtin">배포 그룹</option><option value="local">사용자 그룹</option>
           </select></label>
           {dialog.scope === "builtin" && <AssetScopeControls unlocked={!!presetUnlockToken} disabled={busy} onAction={presetScopeAction} />}
-          <TagTextarea value={dialog.text} onChange={text => setDialog({ ...dialog, text })} disabled={busy} rows={6} label="태그" />
+          <TagTextarea value={dialog.text} onChange={text => setDialog({ ...dialog, text })} disabled={busy} enabled={!isNaturalLanguageDialog} rows={6} label={isNaturalLanguageDialog ? "자연어" : "태그"} />
           <p className="field-help">프리셋 이름 변경·삭제·숨김은 <PresetManagementLink category={dialog.category} className="asset-inline-link" disabled={busy} onNavigate={() => setDialog(null)}>프리셋 관리</PresetManagementLink>에서 할 수 있습니다.</p>
         </>}
         {(characterNameError || error) && <p className="settings-feedback error" role="alert">{characterNameError || error}</p>}<div className="asset-actions"><button type="button" className="button" disabled={busy} onClick={() => setDialog(null)}>취소</button><button className="button primary" disabled={busy || !dialog.name.trim() || !!characterNameError || !dialog.character && dialog.scope === "builtin" && !presetUnlockToken}>{busy ? "저장 중…" : "저장"}</button></div>

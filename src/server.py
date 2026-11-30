@@ -75,19 +75,17 @@ import math
 import random
 
 # ─── AIOHTTP_NOSENDFILE: asyncio Windows sendfile 데이터 레이스 회피 ───────
-# Python 3.12.0 의 asyncio._sendfile_fallback 은 16KB bytearray 를 하나만
-# 재사용한다. 루프가 transp.write(view[:read]) 로 공유 버퍼의 뷰를 넘긴 뒤
-# 다음 반복에서 file.readinto(view) 가 같은 버퍼를 덮어쓰는 사이, 소켓이
-# 아직 이전 조각을 보내는 중이면 바이트가 변조된다. 결과: HTTP 200 + 길이는
-# 맞지만 일부 바이트가 깨져 WebP 하단이 노이즈/검게 표시. 동시 로딩时 재현율 ↑.
-# (CPython #131325, 3.12.11 에서 순서 수정됨)
+# Python 3.12(3.12.11 포함)의 asyncio.BaseEventLoop._sendfile_fallback 은 16KB
+# bytearray 를 하나만 재사용한다. Windows SelectorEventLoop(Modal SDK 가 전역
+# 정책을 SelectorEventLoop 로 전환)에서 transp.write(view[:read]) 는 memoryview 를
+# 복사하지 않고 큐에 쌓는데, 다음 반복의 file.readinto(view) 가 같은 16KB 버퍼를
+# 덮어쓰면서 전송 대기 중인 64KB(4×16KB) 블록이 다음 16KB 블록으로 중복 변조된다.
+# (결과: HTTP 200 + Content-Length 정상, 그러나 ZIP CRC-32 오류나 WebP 깨짐 발생)
 #
-# 현재 런타임은 3.12.11(수정 포함)이라 루트 원인은 해결됐으나, 런타임이
-# 3.12.0 등으로 회귀할 경우를 대비해 방어적으로 유지한다. aiohttp 가
-# loop.sendfile 을 부르지 않고 자체 _sendfile_fallback(fobj.read(chunk) 매번
-# 새 bytes) 로 보내도록 강제 — 공유 버퍼 레이스 없는 안전 경로.
-# aiohttp.web_fileresponse.NOSENDFILE 은 모듈 import 시점에 평가되므로,
-# 반드시 import aiohttp 이전에 설정해야 한다.
+# aiohttp 가 loop.sendfile 을 부르지 않고 자체 _sendfile_fallback(fobj.read(chunk)
+# 매번 새 bytes) 로 보내도록 강제한다. aiohttp.web_fileresponse.NOSENDFILE 은 모듈
+# import 시점에 평가되므로, 모든 진입점(settings_server, internal_lora_runtime,
+# server, launch)에서 반드시 import aiohttp 이전에 설정해야 한다.
 os.environ.setdefault("AIOHTTP_NOSENDFILE", "1")
 
 import aiohttp
@@ -2797,21 +2795,9 @@ def _capture_illustration_runtime_snapshot(
     toggles = illustration_context_pipeline.merged_toggles(
         raw_toggles
     )
-    # The DETAIL contract follows the active drawing model. MOSS writes absolute
-    # centered bboxes (including small props), so it gets its own DETAIL stage.
-    model_source = (
-        workflow_profiles.active_illustration_source_path(
-            config_snapshot, illustration_workflow_type
-        )
-        if workflow_profiles.illustration_local_profile(illustration_workflow_type)
-        else ""
-    )
-    # The drawing settings follow the preset's explicit model family selection.
-    # Only configs saved before that selection existed fall back to the filename.
-    toggles["illustration_model_family"] = workflow_profiles.illustration_model_family(
-        illustration_workflow_type, model_source,
-        config_snapshot.get("illustration_model_family", ""),
-    )
+    # The DETAIL contract and compatible output modes follow the active drawing model.
+    # MOSS writes absolute centered bboxes (including small props), so it gets its own DETAIL stage.
+    _sync_workshop_toggles_to_model(toggles, workshop, config_snapshot)
     toggles["moss_reference"] = False
     toggles["moss_reference_names"] = []
     if (workflow_profiles.MOSS_REFERENCE_ENABLED
@@ -12398,6 +12384,37 @@ def _workshop_toggles_source(workshop: str) -> dict:
     return copy.deepcopy(raw)
 
 
+def _sync_workshop_toggles_to_model(
+    toggles: dict,
+    workshop: str,
+    config: dict | None = None,
+) -> dict:
+    """최상위 그림 모델 설정에 맞춰 워크숍 프롬프트 토글을 동기화한다."""
+    cfg = app_config if config is None else config
+    workflow_type = cfg.get("illustration_workflow_type")
+    if workshop == "emotion":
+        # 감정 삽화 공방은 MOSS를 쓰지 않으므로 항상 ANIMA 계열로 고정한다.
+        return workflow_profiles.sync_illustration_toggles_to_model(
+            toggles,
+            workflow_type,
+            "",
+            "anima",
+        )
+    local_profile = workflow_profiles.illustration_local_profile(workflow_type)
+    source_paths = cfg.get("illustration_workflow_source_paths")
+    source_path = (
+        str(source_paths.get(local_profile) or "")
+        if local_profile and isinstance(source_paths, dict)
+        else ""
+    )
+    return workflow_profiles.sync_illustration_toggles_to_model(
+        toggles,
+        workflow_type,
+        source_path,
+        str(cfg.get("illustration_model_family") or ""),
+    )
+
+
 async def handle_api_illustration_context_toggles(request: web.Request) -> web.Response:
     """서버가 제어하는 삽화 CALL/출력 토글 조회·저장."""
     try:
@@ -12416,9 +12433,7 @@ async def handle_api_illustration_context_toggles(request: web.Request) -> web.R
             toggles.pop("genre_work_title", None)
             toggles.pop("genre_crossover_background", None)
             toggles.pop("genre_crossover_works", None)
-            toggles["prompt_format"] = workflow_profiles.illustration_prompt_format(
-                app_config.get("illustration_workflow_type")
-            )
+            _sync_workshop_toggles_to_model(toggles, workshop)
             return web.json_response({
                 "toggles": toggles
             })
@@ -12444,13 +12459,23 @@ async def handle_api_illustration_context_toggles(request: web.Request) -> web.R
         toggles.pop("genre_crossover_background", None)
         toggles.pop("genre_crossover_works", None)
         requested_prompt_format = toggles.get("prompt_format")
-        toggles["prompt_format"] = workflow_profiles.illustration_prompt_format(
-            app_config.get("illustration_workflow_type")
-        )
+        requested_model_family = toggles.get("illustration_model_family")
+        requested_output_mode = toggles.get("illustration_output_mode")
+        _sync_workshop_toggles_to_model(toggles, workshop)
         if requested_prompt_format != toggles["prompt_format"]:
             print(
                 f"[ILLUST_CONTEXT] 사용자 prompt_format 값을 자동 선택값으로 교체: "
                 f"requested={requested_prompt_format!r}, actual={toggles['prompt_format']!r}"
+            )
+        if requested_model_family != toggles["illustration_model_family"]:
+            print(
+                f"[ILLUST_CONTEXT] 그림 모델 설정 기준으로 illustration_model_family 동기화: "
+                f"requested={requested_model_family!r}, actual={toggles['illustration_model_family']!r}"
+            )
+        if requested_output_mode != toggles["illustration_output_mode"]:
+            print(
+                f"[ILLUST_CONTEXT] 그림 모델 설정 기준으로 illustration_output_mode 보정: "
+                f"requested={requested_output_mode!r}, actual={toggles['illustration_output_mode']!r}"
             )
         app_config[key] = toggles
         save_config(app_config)

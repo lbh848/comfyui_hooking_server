@@ -70,6 +70,13 @@ export function formatBgBulkUpdateSummary(
   if (result.i2i.linked_count > 0) parts.push(`I2I 연결 ${result.i2i.linked_count}곳`);
   if (result.i2i.overwritten_count > 0) parts.push(`I2I 덮어쓰기 ${result.i2i.overwritten_count}곳`);
   if (result.i2i.denoise_updated_count > 0) parts.push(`변화 강도 변경 ${result.i2i.denoise_updated_count}곳`);
+  if ((result.i2i.disabled_count ?? 0) > 0) {
+    parts.push(
+      result.i2i.clear_images
+        ? `I2I 해제·기준 이미지 비우기 ${result.i2i.disabled_count}곳`
+        : `I2I 해제 ${result.i2i.disabled_count}곳`,
+    );
+  }
   if (result.i2i.mode !== "none" && result.i2i.missing_count > 0) {
     parts.push(`이미지 없음 ${result.i2i.missing_count}곳`);
   }
@@ -129,13 +136,14 @@ export function BgAssetThemeBulkDialog({
   const [customNaturalLanguage, setCustomNaturalLanguage] = useState("");
   const [customError, setCustomError] = useState("");
 
-  // Tab 2: I2I bulk link state
+  // Tab 2: I2I bulk settings state
   const [gallery, setGallery] = useState<AssetRecord[] | null>(null);
   const [galleryError, setGalleryError] = useState("");
   const [galleryReloadToken, setGalleryReloadToken] = useState(0);
   const [i2iMode, setI2iMode] = useState<BgBulkI2iMode>("none");
   const [sourceTime, setSourceTime] = useState("");
   const [denoise, setDenoise] = useState<number>(initialDenoise);
+  const [clearI2iImages, setClearI2iImages] = useState(false);
   const sourceTimeInitialized = useRef(false);
 
   const [busyMode, setBusyMode] = useState<"apply" | "apply-and-batch" | null>(null);
@@ -369,6 +377,8 @@ export function BgAssetThemeBulkDialog({
   const i2iPreview = useMemo(() => {
     const placeMap = effectiveSourceTime ? imagesByTime.get(effectiveSourceTime) : undefined;
     let alreadyLinked = 0;
+    let enabledCount = 0;
+    let withSavedImageCount = 0;
     let unlinkedWithImage = 0;
     let totalWithImage = 0;
     let denoiseDiffCount = 0;
@@ -376,13 +386,18 @@ export function BgAssetThemeBulkDialog({
     let toLink = 0;
     let toOverwrite = 0;
     let toUpdateDenoise = 0;
+    let toDisable = 0;
     const missing: string[] = [];
 
     for (const placeName of targetPlaceList) {
       const place = themeData.places[placeName];
       const linked = isPlaceI2iLinked(place);
+      const enabled = !!place?.i2i_enabled;
+      const hasSavedImage = (place?.i2i_images?.length || 0) > 0;
       const hasImage = (placeMap?.get(placeName) || 0) > 0;
       if (hasImage) totalWithImage += 1;
+      if (enabled) enabledCount += 1;
+      if (hasSavedImage) withSavedImageCount += 1;
       if (linked) {
         alreadyLinked += 1;
         if (normalizeBgI2iDenoise(place.i2i_denoise) !== denoise) denoiseDiffCount += 1;
@@ -406,11 +421,17 @@ export function BgAssetThemeBulkDialog({
         if (linked && normalizeBgI2iDenoise(place.i2i_denoise) !== denoise) {
           toUpdateDenoise += 1;
         }
+      } else if (i2iMode === "disable") {
+        if (enabled || (clearI2iImages && hasSavedImage)) {
+          toDisable += 1;
+        }
       }
     }
 
     return {
       alreadyLinked,
+      enabledCount,
+      withSavedImageCount,
       unlinkedCount: targetPlaceList.length - alreadyLinked,
       unlinkedWithImage,
       totalWithImage,
@@ -418,10 +439,11 @@ export function BgAssetThemeBulkDialog({
       toLink,
       toOverwrite,
       toUpdateDenoise,
+      toDisable,
       missing,
-      actionableCount: toLink + toOverwrite + toUpdateDenoise,
+      actionableCount: toLink + toOverwrite + toUpdateDenoise + toDisable,
     };
-  }, [targetPlaceList, themeData.places, effectiveSourceTime, imagesByTime, i2iMode, denoise]);
+  }, [targetPlaceList, themeData.places, effectiveSourceTime, imagesByTime, i2iMode, denoise, clearI2iImages]);
 
   const loadingGallery = !i2iUnavailable && gallery === null;
   const i2iNeedsGallery = i2iMode === "missing_only" || i2iMode === "overwrite";
@@ -441,14 +463,20 @@ export function BgAssetThemeBulkDialog({
               activeTab === "i2i"
                 ? (
                   effectiveI2iMode === "none"
-                    ? "I2I 일괄 연결 방식을 선택하거나, 시간대 편집 탭에서 추가·제거할 시간대를 선택하세요."
-                    : effectiveI2iMode === "denoise_only"
-                      ? `이미 연결된 장소의 변화 강도가 모두 ${denoise.toFixed(2)}입니다. 다른 값을 선택하세요.`
-                      : effectiveI2iMode === "missing_only" && i2iPreview.unlinkedCount === 0
-                        ? "대상 장소가 모두 이미 연결되어 있습니다. 대표 이미지로 다시 맞추려면 ‘전체 덮어쓰기’를 선택하세요."
-                        : `선택한 시간대(‘${effectiveSourceTime}’)에 연결할 생성 이미지가 없습니다.`
+                    ? "I2I 일괄 설정 방식을 선택하거나, 시간대 편집 탭에서 추가·제거할 시간대를 선택하세요."
+                    : effectiveI2iMode === "disable"
+                      ? (
+                        !clearI2iImages && i2iPreview.withSavedImageCount > 0
+                          ? "대상 장소 중 I2I가 켜져 있는 곳이 없습니다. 저장된 기준 이미지 연결을 비우려면 아래 옵션을 체크하세요."
+                          : "대상 장소 중 해제할 I2I 설정이 없습니다."
+                      )
+                      : effectiveI2iMode === "denoise_only"
+                        ? `이미 연결된 장소의 변화 강도가 모두 ${denoise.toFixed(2)}입니다. 다른 값을 선택하세요.`
+                        : effectiveI2iMode === "missing_only" && i2iPreview.unlinkedCount === 0
+                          ? "대상 장소가 모두 이미 연결되어 있습니다. 대표 이미지로 다시 맞추려면 ‘전체 덮어쓰기’를 선택하세요."
+                          : `선택한 시간대(‘${effectiveSourceTime}’)에 연결할 생성 이미지가 없습니다.`
                 )
-                : "추가·제거할 시간대를 선택하거나 I2I 일괄 연결 탭에서 적용 방식을 선택하세요."
+                : "추가·제거할 시간대를 선택하거나 I2I 일괄 설정 탭에서 적용 방식을 선택하세요."
             )
             : "";
 
@@ -557,6 +585,7 @@ export function BgAssetThemeBulkDialog({
           mode: sendI2iMode,
           source_time: sendI2iMode === "missing_only" || sendI2iMode === "overwrite" ? effectiveSourceTime : "",
           denoise: normalizeBgI2iDenoise(denoise),
+          clear_images: sendI2iMode === "disable" ? clearI2iImages : false,
         },
         builtin_unlock_token: builtinUnlockToken,
       }) as BgBulkUpdateThemeResult;
@@ -574,9 +603,11 @@ export function BgAssetThemeBulkDialog({
     pendingTimeOperations.removedCount > 0 ? `-${pendingTimeOperations.removedCount}` : "",
   ].filter(Boolean).join(" / ");
 
-  const i2iTabBadge = effectiveI2iMode !== "none" && i2iPreview.actionableCount > 0
-    ? `${i2iPreview.actionableCount}곳`
-    : `${i2iPreview.alreadyLinked}/${targetPlaceList.length}`;
+  const i2iTabBadge = effectiveI2iMode === "disable" && i2iPreview.toDisable > 0
+    ? `해제 ${i2iPreview.toDisable}곳`
+    : effectiveI2iMode !== "none" && i2iPreview.actionableCount > 0
+      ? `${i2iPreview.actionableCount}곳`
+      : `${i2iPreview.alreadyLinked}/${targetPlaceList.length}`;
 
   const hasTimeDraftChanges = Object.keys(timeOverrides).length > 0 || customEntries.length > 0 || !!customName.trim();
 
@@ -601,7 +632,7 @@ export function BgAssetThemeBulkDialog({
             label="일괄 설정 탭"
             values={{
               times: timeTabBadge ? `시간대 편집 (${timeTabBadge})` : "시간대 편집",
-              i2i: `I2I 일괄 연결 (${i2iTabBadge})`,
+              i2i: `I2I 일괄 설정 (${i2iTabBadge})`,
             }}
             value={activeTab}
             disabled={busy ? ["times", "i2i"] : []}
@@ -671,8 +702,12 @@ export function BgAssetThemeBulkDialog({
                       <span className="bg-bulk-place-meta">
                         {activeTab === "i2i" ? (
                           <>
-                            <Badge tone={linked ? "lavender" : "neutral"}>
-                              {linked ? `i2i ${normalizeBgI2iDenoise(place.i2i_denoise).toFixed(2)}` : "미연결"}
+                            <Badge tone={linked ? "lavender" : place.i2i_enabled ? "rose" : "neutral"}>
+                              {linked
+                                ? `i2i ${normalizeBgI2iDenoise(place.i2i_denoise).toFixed(2)}`
+                                : place.i2i_enabled
+                                  ? "i2i 이미지 없음"
+                                  : "미연결"}
                             </Badge>
                             {!loadingGallery && !i2iUnavailable && (
                               <Badge tone={imgCount > 0 ? "green" : "neutral"}>{imgCount > 0 ? `${imgCount}장` : "없음"}</Badge>
@@ -863,7 +898,7 @@ export function BgAssetThemeBulkDialog({
           )}
         </section>
 
-        {/* ─── Tab 2: I2I 일괄 연결 ─── */}
+        {/* ─── Tab 2: I2I 일괄 설정 ─── */}
         <section
           role="tabpanel"
           id={`${tabsId}-panel-i2i`}
@@ -896,7 +931,7 @@ export function BgAssetThemeBulkDialog({
               )}
 
               <fieldset className="bg-bulk-i2i-fieldset" disabled={busy}>
-                <legend className="sr-only">I2I 일괄 연결 방식</legend>
+                <legend className="sr-only">I2I 일괄 설정 방식</legend>
                 <div className="bg-bulk-i2i-modes">
                   {([
                     {
@@ -905,6 +940,7 @@ export function BgAssetThemeBulkDialog({
                       desc: "이번 적용에서는 I2I 설정을 바꾸지 않습니다.",
                       badge: `연결 ${i2iPreview.alreadyLinked}/${targetPlaceList.length}`,
                       tone: "neutral" as const,
+                      danger: false,
                     },
                     {
                       value: "missing_only" as const,
@@ -912,6 +948,7 @@ export function BgAssetThemeBulkDialog({
                       desc: "I2I가 없는 장소에만 기준 이미지를 연결합니다.",
                       badge: loadingGallery ? "확인 중" : `${i2iPreview.unlinkedWithImage}곳 연결 가능`,
                       tone: i2iPreview.unlinkedWithImage > 0 ? "rose" as const : "neutral" as const,
+                      danger: false,
                     },
                     {
                       value: "overwrite" as const,
@@ -919,6 +956,7 @@ export function BgAssetThemeBulkDialog({
                       desc: "기존 연결도 선택한 시간대 이미지로 교체합니다.",
                       badge: loadingGallery ? "확인 중" : `${i2iPreview.totalWithImage}곳 적용 가능`,
                       tone: i2iPreview.totalWithImage > 0 ? "lavender" as const : "neutral" as const,
+                      danger: false,
                     },
                     {
                       value: "denoise_only" as const,
@@ -926,11 +964,27 @@ export function BgAssetThemeBulkDialog({
                       desc: "연결 이미지는 두고 denoise 값만 일괄 변경합니다.",
                       badge: `연결됨 ${i2iPreview.alreadyLinked}곳`,
                       tone: i2iPreview.alreadyLinked > 0 ? "lavender" as const : "neutral" as const,
+                      danger: false,
+                    },
+                    {
+                      value: "disable" as const,
+                      title: "I2I 일괄 해제",
+                      desc: "선택한 장소의 I2I 사용을 모두 끕니다.",
+                      badge: i2iPreview.enabledCount > 0
+                        ? `사용 중 ${i2iPreview.enabledCount}곳`
+                        : i2iPreview.withSavedImageCount > 0
+                          ? `이미지 저장 ${i2iPreview.withSavedImageCount}곳`
+                          : "사용 중 0곳",
+                      tone: i2iPreview.enabledCount > 0 ? "rose" as const : "neutral" as const,
+                      danger: true,
                     },
                   ]).map(option => {
                     const selected = i2iMode === option.value;
                     return (
-                      <label key={option.value} className={`bg-bulk-mode-card${selected ? " is-selected" : ""}`}>
+                      <label
+                        key={option.value}
+                        className={`bg-bulk-mode-card${selected ? " is-selected" : ""}${option.danger ? " is-danger" : ""}`}
+                      >
                         <input
                           type="radio"
                           name={`${tabsId}-i2i-mode`}
@@ -941,7 +995,11 @@ export function BgAssetThemeBulkDialog({
                         <div className="bg-bulk-mode-copy">
                           <span className="bg-bulk-mode-title">
                             <strong>{option.title}</strong>
-                            <Badge tone={selected && option.value !== "none" ? "rose" : option.tone}>{option.badge}</Badge>
+                            {option.danger && selected ? (
+                              <span className="badge bg-badge-danger">{option.badge}</span>
+                            ) : (
+                              <Badge tone={selected && option.value !== "none" ? "rose" : option.tone}>{option.badge}</Badge>
+                            )}
                           </span>
                           <span className="bg-bulk-mode-desc">{option.desc}</span>
                         </div>
@@ -955,6 +1013,26 @@ export function BgAssetThemeBulkDialog({
                 <p className="bg-bulk-soft-notice" role="status">
                   현재 대상 장소 {targetPlaceList.length}곳 중 <strong>{i2iPreview.alreadyLinked}곳</strong>에 i2i 기준 이미지가 연결되어 있습니다.
                 </p>
+              ) : i2iMode === "disable" ? (
+                <div className="bg-bulk-i2i-settings">
+                  <label className="asset-check">
+                    <input
+                      type="checkbox"
+                      checked={clearI2iImages}
+                      disabled={busy}
+                      onChange={event => {
+                        setClearI2iImages(event.target.checked);
+                        setError("");
+                      }}
+                    />
+                    등록된 기준 이미지 연결도 함께 비우기
+                  </label>
+                  <p className="field-help">
+                    {clearI2iImages
+                      ? `대상 장소 ${targetPlaceList.length}곳 중 ${i2iPreview.toDisable}곳의 I2I 사용을 끄고 기준 이미지 연결을 비웁니다. 이미 생성된 이미지 파일은 삭제되지 않습니다.`
+                      : `대상 장소 ${targetPlaceList.length}곳 중 I2I가 켜져 있는 ${i2iPreview.enabledCount}곳의 I2I 사용을 끕니다. 등록해 둔 기준 이미지는 유지되므로 필요할 때 다시 켤 수 있습니다.`}
+                  </p>
+                </div>
               ) : (
                 <div className="bg-bulk-i2i-settings">
                   <div className={`bg-bulk-i2i-options${i2iMode === "denoise_only" ? " is-single" : ""}`}>
@@ -1048,6 +1126,11 @@ export function BgAssetThemeBulkDialog({
                 {i2iPreview.toOverwrite > 0 && <Badge tone="lavender">I2I 덮어쓰기 {i2iPreview.toOverwrite}곳</Badge>}
                 {i2iPreview.toUpdateDenoise > 0 && (
                   <Badge tone="lavender">denoise {denoise.toFixed(2)} ({i2iPreview.toUpdateDenoise}곳)</Badge>
+                )}
+                {i2iPreview.toDisable > 0 && (
+                  <span className="badge bg-badge-danger">
+                    {clearI2iImages ? `I2I 해제·비우기 ${i2iPreview.toDisable}곳` : `I2I 해제 ${i2iPreview.toDisable}곳`}
+                  </span>
                 )}
               </div>
             ) : (

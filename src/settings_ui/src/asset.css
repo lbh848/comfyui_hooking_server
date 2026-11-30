@@ -894,6 +894,10 @@
 .bg-bulk-mode-card:hover { border-color: var(--rose); background: color-mix(in srgb, var(--rose-soft) 35%, var(--panel)); }
 .bg-bulk-mode-card.is-selected { border-color: var(--rose-dark); background: var(--rose-soft); box-shadow: 0 0 0 1px color-mix(in srgb, var(--rose-dark) 25%, transparent); }
 .bg-bulk-mode-card input { width: 15px; height: 15px; margin-top: 2px; flex-shrink: 0; accent-color: var(--rose-dark); }
+.bg-bulk-mode-card.is-danger { grid-column: 1 / -1; }
+.bg-bulk-mode-card.is-danger:hover { border-color: #d96b7e; background: #fff4f6; }
+.bg-bulk-mode-card.is-danger.is-selected { border-color: #c4435d; background: #fff4f6; box-shadow: 0 0 0 1px color-mix(in srgb, #c4435d 25%, transparent); }
+.bg-bulk-mode-card.is-danger input { accent-color: #c4435d; }
 .bg-bulk-mode-copy { display: grid; gap: 4px; min-width: 0; flex: 1; }
 .bg-bulk-mode-title { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; font-size: 13px; color: var(--ink); }
 .bg-bulk-mode-desc { font-size: 11px; line-height: 1.5; color: var(--secondary); }

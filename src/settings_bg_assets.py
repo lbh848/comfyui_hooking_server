@@ -17,6 +17,7 @@ from bg_asset_style_presets import (
     register_bg_style_preset_runtime,
 )
 from bg_asset_presets import (
+    BG_BULK_I2I_MODES,
     BG_I2I_DEFAULT_DENOISE,
     _validate_folder_segment,
     build_bg_i2i_image_entry,
@@ -939,11 +940,15 @@ def register_bg_asset_runtime(server) -> None:
             if raw_i2i is None:
                 raw_i2i = {}
             if not isinstance(raw_i2i, dict):
-                raise ValueError("I2I 일괄 연결 설정 형식을 확인하세요.")
+                raise ValueError("I2I 일괄 설정 형식을 확인하세요.")
             i2i_mode = str(raw_i2i.get("mode") or "none").strip()
-            if i2i_mode not in {"none", "missing_only", "overwrite", "denoise_only"}:
-                raise ValueError("I2I 일괄 연결 방식을 확인하세요.")
+            if i2i_mode not in BG_BULK_I2I_MODES:
+                raise ValueError("I2I 일괄 설정 방식을 확인하세요.")
             i2i_denoise = raw_i2i.get("denoise", BG_I2I_DEFAULT_DENOISE)
+            raw_clear_images = raw_i2i.get("clear_images", False)
+            if not isinstance(raw_clear_images, bool):
+                raise ValueError("기준 이미지 연결 비우기 옵션 형식을 확인하세요.")
+            i2i_clear_images = raw_clear_images if i2i_mode == "disable" else False
 
             clean_source_time = ""
             resolved_entries: dict[str, dict | None] | None = None
@@ -986,6 +991,7 @@ def register_bg_asset_runtime(server) -> None:
                 i2i_mode=i2i_mode,
                 i2i_denoise=i2i_denoise,
                 i2i_place_images=resolved_entries,
+                i2i_clear_images=i2i_clear_images,
                 builtin_unlock_token=body.get("builtin_unlock_token"),
             )
             result["i2i"]["source_time"] = clean_source_time

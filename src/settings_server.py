@@ -13,9 +13,14 @@ configure_utf8_stdio()
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 import webbrowser
+
+# Must be set before importing aiohttp so FileResponse avoids Python 3.12's
+# asyncio._sendfile_fallback shared-buffer race on Windows SelectorEventLoop.
+os.environ.setdefault("AIOHTTP_NOSENDFILE", "1")
 
 from aiohttp import web
 

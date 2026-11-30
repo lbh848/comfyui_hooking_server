@@ -34,6 +34,7 @@ def main() -> None:
         return
     os.chdir(SOURCE_DIR)
     os.environ["SOYA_APP"] = args.app
+    os.environ.setdefault("AIOHTTP_NOSENDFILE", "1")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(0.3)
         running = probe.connect_ex(("127.0.0.1", 8189)) == 0

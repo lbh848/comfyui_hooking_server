@@ -11,6 +11,8 @@ import socket
 import subprocess
 import sys
 
+os.environ.setdefault("AIOHTTP_NOSENDFILE", "1")
+
 import aiohttp
 import psutil
 from aiohttp import web
@@ -120,6 +122,7 @@ class InternalLoraRuntime:
                 port = probe.getsockname()[1]
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             env = {**os.environ, "NO_BROWSER": "1", "SOYA_INTERNAL_LORA_TOKEN": self.token,
+                   "AIOHTTP_NOSENDFILE": os.environ.get("AIOHTTP_NOSENDFILE", "1"),
                    "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
             with self.log_path.open("ab") as log:
                 self.process = subprocess.Popen(

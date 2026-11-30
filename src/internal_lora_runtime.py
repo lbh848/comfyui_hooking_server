@@ -16,6 +16,12 @@ import asyncio
 import os
 import secrets
 
+# Must be set before importing aiohttp: aiohttp.web_fileresponse.NOSENDFILE is
+# evaluated at import time, and Python 3.12's BaseEventLoop._sendfile_fallback
+# on Windows SelectorEventLoop reuses a single 16KB bytearray across queued
+# transport.write(memoryview) calls, corrupting large FileResponse downloads.
+os.environ.setdefault("AIOHTTP_NOSENDFILE", "1")
+
 from aiohttp import web
 from json_store import json_file_signature
 from illustration_model_presets import IllustrationModelPresets

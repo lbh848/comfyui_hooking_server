@@ -246,19 +246,33 @@ const changes = (current: IllustrationData, saved: IllustrationData | null) => O
 // A completed request must not replace edits made while it was in flight.
 const acceptSaved = (current: IllustrationData | null, sent: IllustrationData, stored: IllustrationData) => ({ ...stored, ...changes(current || {}, sent) });
 
-function ModelFamilyField({ value, disabled, onChange }: {
-  value: "moss" | "anima" | ""; disabled: boolean; onChange: (value: string) => void;
+function syncTogglesToModelFamily(current: IllustrationData | null, family: "moss" | "anima" | ""): IllustrationData | null {
+  if (!current || !family) return current;
+  const revertManga = family !== "moss" && ["manga", "manga_both"].includes(current.illustration_output_mode);
+  if (current.illustration_model_family === family && !revertManga) return current;
+  return {
+    ...current,
+    illustration_model_family: family,
+    ...(revertManga ? { illustration_output_mode: "illustration" } : {}),
+  };
+}
+
+function ModelFamilyField({ value, presetName }: {
+  value: "moss" | "anima" | ""; presetName?: string;
 }) {
-  return <div className="illust-generation-field">
+  const help = presetName
+    ? `그림 모델 설정(${presetName})에서 선택한 모델 계열을 자동으로 따릅니다. 모델 계열을 바꾸려면 그림 모델 설정에서 프리셋이나 그림 모델을 변경하세요.`
+    : "그림 모델 설정에서 선택한 모델 계열을 자동으로 따릅니다. 모델 계열을 바꾸려면 그림 모델 설정에서 프리셋이나 그림 모델을 변경하세요.";
+  return <div className="illust-generation-field" data-disabled={true}>
     <label className="illust-generation-copy" htmlFor="generation-illustration_model_family"><strong>그림 모델</strong>
-      <small className="field-help">MOSS 또는 ANIMA 그림 모델 프리셋을 선택합니다. 변경하면 활성 그림 모델 프리셋이 전환됩니다.</small>
+      <small className="field-help">{help}</small>
     </label>
     <div className="illust-generation-control">
       <select id="generation-illustration_model_family" name="illustration_model_family" aria-label="그림 모델"
-        disabled={disabled} value={value} onChange={event => onChange(event.target.value)}>
+        disabled value={value}>
         {!value && <option value="" disabled>모델 확인 중…</option>}
-        <option value="moss">MOSS</option>
-        <option value="anima">ANIMA</option>
+        {value === "moss" && <option value="moss">MOSS</option>}
+        {value === "anima" && <option value="anima">ANIMA</option>}
       </select>
     </div>
   </div>;
@@ -281,50 +295,48 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
   const togglesResource = useIllustrationResource(scopedPath("illustration_context/toggles"), false, request);
   const promptsResource = useIllustrationResource(scopedPath("illustration_context/prompts"), false, request);
   const configResource = useIllustrationResource(scopedPath("illustration/config"), false, request);
-  // Share the workshop's model selection state so switching model families here
-  // stays synchronized with the model preset editor and active model pickers.
+  // 그림 모델 설정이 최상위이며, 삽화 프롬프트 설정은 활성 프리셋의 모델 계열을 읽기 전용으로 따른다.
   const modelSelection = useIllustrationModelSelection();
   const modelPresetData = scope === "illustration" ? modelSelection.data : null;
   const activeModelPreset = (modelPresetData?.presets || []).find(
     (item: IllustrationData) => item.id === modelPresetData?.active_id);
   const modelFamily = modelPresetData ? illustrationPresetFamily(activeModelPreset) : "";
-  const [pendingModelFamily, setPendingModelFamily] = useState<"moss" | "anima" | "">("");
-  const modelAction = useIllustrationAction();
-  const ownModelPresetTargetRef = useRef("");
-  const prevModelPresetIdRef = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    const activeId = modelPresetData?.active_id;
-    if (prevModelPresetIdRef.current !== undefined && activeId !== prevModelPresetIdRef.current) {
-      if (ownModelPresetTargetRef.current && activeId === ownModelPresetTargetRef.current) {
-        ownModelPresetTargetRef.current = "";
-      } else {
-        modelAction.clear();
-      }
-    }
-    prevModelPresetIdRef.current = activeId;
-  }, [modelPresetData?.active_id, modelAction.clear]);
   const [toggles, setToggles] = useState<IllustrationData | null>(null);
   const [prompts, setPrompts] = useState<IllustrationData | null>(null);
   const [config, setConfig] = useState<IllustrationData | null>(null);
   const promptAction = useIllustrationAction();
   const form = useRef<HTMLFormElement>(null);
   const [saveDelay, setSaveDelay] = useState(600);
-  useEffect(() => { if (togglesResource.data) setToggles(togglesResource.data.toggles); }, [togglesResource.data]);
-  useEffect(() => { if (promptsResource.data) setPrompts(promptsResource.data); }, [promptsResource.data]);
-  useEffect(() => { if (configResource.data) setConfig(configResource.data.config); }, [configResource.data]);
-  // ANIMA 활성 상태에서는 만화 출력 모드를 쓸 수 없으므로, 이전에 저장된
-  // 만화 모드가 남아 있으면 일반 삽화로 되돌린다.
-  useEffect(() => {
-    if (scope !== "illustration" || modelFamily !== "anima") return;
-    setToggles(current => current && ["manga", "manga_both"].includes(current.illustration_output_mode)
-      ? { ...current, illustration_output_mode: "illustration" } : current);
-  }, [modelFamily, scope]);
   const [savedToggles, setSavedToggles] = useState<IllustrationData | null>(null);
   const [savedConfig, setSavedConfig] = useState<IllustrationData | null>(null);
   const [savedPrompts, setSavedPrompts] = useState<IllustrationData | null>(null);
-  useEffect(() => { if (togglesResource.data) setSavedToggles(togglesResource.data.toggles); }, [togglesResource.data]);
-  useEffect(() => { if (configResource.data) setSavedConfig(configResource.data.config); }, [configResource.data]);
-  useEffect(() => { if (promptsResource.data) setSavedPrompts(promptsResource.data); }, [promptsResource.data]);
+  useEffect(() => {
+    if (!togglesResource.data) return;
+    const synced = scope === "illustration"
+      ? syncTogglesToModelFamily(togglesResource.data.toggles, modelFamily)
+      : togglesResource.data.toggles;
+    setToggles(synced);
+    setSavedToggles(synced);
+  }, [togglesResource.data]);
+  useEffect(() => { if (promptsResource.data) { setPrompts(promptsResource.data); setSavedPrompts(promptsResource.data); } }, [promptsResource.data]);
+  useEffect(() => { if (configResource.data) { setConfig(configResource.data.config); setSavedConfig(configResource.data.config); } }, [configResource.data]);
+  // 그림 모델 설정에서 활성 프리셋이나 모델 계열이 바뀌면 프롬프트 설정의
+  // 모델 계열과 호환되지 않는 출력 모드(ANIMA에서의 만화 모드)를 자동 동기화한다.
+  useEffect(() => {
+    if (scope !== "illustration" || !modelFamily) return;
+    setToggles(current => syncTogglesToModelFamily(current, modelFamily));
+    setSavedToggles(current => syncTogglesToModelFamily(current, modelFamily));
+  }, [modelFamily, scope]);
+  const prevModelRevisionRef = useRef<string | undefined>(undefined);
+  const configDirtyRef = useRef(false);
+  configDirtyRef.current = !!config && !!savedConfig && !!Object.keys(changes(config, savedConfig)).length;
+  useEffect(() => {
+    const revision = scope === "illustration" ? modelPresetData?.revision : undefined;
+    if (prevModelRevisionRef.current !== undefined && revision && revision !== prevModelRevisionRef.current) {
+      if (!configDirtyRef.current) configResource.reload();
+    }
+    if (revision) prevModelRevisionRef.current = revision;
+  }, [scope, modelPresetData?.revision, configResource.reload]);
   const dirty = !!toggles && !!config && !!savedToggles && !!savedConfig && (!!Object.keys(changes(toggles, savedToggles)).length || !!Object.keys(changes(config, savedConfig)).length);
   const promptDirty = !!prompts && !!Object.keys(changes(prompts, savedPrompts)).length;
   // 감정 삽화 공방도 에셋 개수 설정 탭에서 장면 수 범위를 노출하므로 함께 검증한다.
@@ -355,75 +367,40 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
     detail: "지침 저장을 눌러 변경 사항을 저장하세요.", onReview: () => selectTab("prompts") });
 
   if (!toggles || !prompts || !config) return <Panel title="삽화 프롬프트 설정"><IllustrationLoading error={togglesResource.error || promptsResource.error || configResource.error} retry={() => { togglesResource.reload(); promptsResource.reload(); configResource.reload(); }} /></Panel>;
-  async function selectModelFamily(value: string) {
-    const family = value === "moss" ? "moss" : "anima";
-    const document = modelPresetData;
-    if (!document) return;
-    const storageKey = `soya-illust-model-family:${family}`;
-    const remembered = window.localStorage.getItem(storageKey);
-    // Remember the preset we are leaving so switching back restores it.
-    const leaving = (document.presets || []).find((item: IllustrationData) => item.id === document.active_id);
-    if (leaving) window.localStorage.setItem(
-      `soya-illust-model-family:${illustrationPresetFamily(leaving)}`, leaving.id);
-    const presets = (document.presets || []).filter(
-      (item: IllustrationData) => illustrationPresetFamily(item) === family);
-    const target = presets.find((item: IllustrationData) => item.id === document.active_id)
-      || presets.find((item: IllustrationData) => item.id === remembered)
-      || presets[0];
-    if (!target) {
-      setPendingModelFamily("");
-      return;
-    }
-    // ANIMA에서는 만화 출력 모드를 쓸 수 없으므로 일반 삽화로 되돌린다.
-    if (family === "anima" && ["manga", "manga_both"].includes(toggles?.illustration_output_mode)) {
-      setToggles(current => current ? { ...current, illustration_output_mode: "illustration" } : current);
-    }
-    window.localStorage.setItem(storageKey, target.id);
-    if (target.id === document.active_id) {
-      setPendingModelFamily("");
-      return;
-    }
-    setPendingModelFamily(family);
-    ownModelPresetTargetRef.current = target.id;
-    await modelAction.run(async () => {
-      await modelSelection.selectPreset(target.id);
-      configResource.reload();
-    }, `${target.name} 모델로 전환했습니다.`);
-    setPendingModelFamily("");
-  }
+  const effectiveToggles = scope === "illustration"
+    ? (syncTogglesToModelFamily(toggles, modelFamily) || toggles)
+    : toggles;
   function field(name: string) {
     if (name === "illustration_model_family") {
       if (scope !== "illustration") return null;
-      return <ModelFamilyField key={name} value={pendingModelFamily || modelFamily}
-        disabled={modelAction.busy || modelSelection.disabled}
-        onChange={value => void selectModelFamily(value)} />;
+      return <ModelFamilyField key={name} value={modelFamily} presetName={activeModelPreset?.name} />;
     }
     // 일반 삽화 공방은 합성 모드를 선택할 수 없으므로, 합성 모드가 저장돼
     // 있으면 출력 모드 항목 자체를 숨긴다. 감정 삽화 공방은 합성 설정 탭이
     // 없으므로 저장된 모드와 무관하게 출력 모드를 항상 노출한다.
-    if (name === "illustration_output_mode" && scope !== "emotion" && compositeOutputModes.includes(toggles!.illustration_output_mode)) return null;
+    if (name === "illustration_output_mode" && scope !== "emotion" && compositeOutputModes.includes(effectiveToggles.illustration_output_mode)) return null;
     const emotionOutputMode = scope === "emotion" && name === "illustration_output_mode";
     const emotionAssetCount = scope === "emotion" && name in emotionAssetLabels;
     // 만화 삽화 출력은 MOSS 그림 모델 전용이므로 ANIMA일 때는 선택할 수 없다.
     const outputModeOptions: ToggleOption[] = choices.illustration_output_mode.map(
       ([key, text]): ToggleOption => [key, text,
-        (pendingModelFamily || modelFamily) === "anima" && ["manga", "manga_both"].includes(key)]);
+        modelFamily === "anima" && ["manga", "manga_both"].includes(key)]);
     const retryPrefix = name.includes("_parallel_slow_retry_") ? name.split("_slow_retry_")[0] : "";
-    const mossModel = (pendingModelFamily || modelFamily) === "moss";
+    const mossModel = modelFamily === "moss";
     if (name === "moss_detail_prompt_mode" && !mossModel) return null;
     // MOSS는 DETAIL-MOSS가 만든 bbox 객체 레이아웃을 그대로 쓰므로 V3 영역 마스크 설정을 제어하지 않는다.
     const maskKeys = ["single_char_mask_enabled", "single_char_mask_skip_enabled", "single_char_mask_skip_area_percent"];
     const maskLocked = mossModel && maskKeys.includes(name);
-    const mangaMode = ["manga", "manga_both"].includes(toggles!.illustration_output_mode);
+    const mangaMode = ["manga", "manga_both"].includes(effectiveToggles.illustration_output_mode);
     if (["manga_composition_hint_enabled", "manga_disable_bubbles"].includes(name) && !mangaMode) return null;
-    const postprocessLocked = scope === "illustration" && mangaMode && !!toggles!.manga_disable_bubbles && name === "postprocess_enabled";
+    const postprocessLocked = scope === "illustration" && mangaMode && !!effectiveToggles.manga_disable_bubbles && name === "postprocess_enabled";
     const planLocked = mangaMode && (name === "call2_plan_enabled" || (dependencies[name] || []).includes("call2_plan_enabled"));
-    const disabled = postprocessLocked || planLocked || maskLocked || name === "prompt_format" || (dependencies[name] || []).some(key => !toggles![key]) || !!retryPrefix && Number(toggles![`${retryPrefix}_max_concurrency`]) < 2
-      || name === "original_asset_count" && !["original_asset", "both", "manga_both", "composite_both"].includes(toggles!.illustration_output_mode)
+    const disabled = postprocessLocked || planLocked || maskLocked || name === "prompt_format" || (dependencies[name] || []).some(key => !effectiveToggles[key]) || !!retryPrefix && Number(effectiveToggles[`${retryPrefix}_max_concurrency`]) < 2
+      || name === "original_asset_count" && !["original_asset", "both", "manga_both", "composite_both"].includes(effectiveToggles.illustration_output_mode)
       || name === "moss_dialogue_repair_enabled";
     const rawValue = name === "postprocess_enabled" ? config!.postprocess_enabled
-      : name === "moss_detail_prompt_mode" ? (toggles![name] || "tags")
-      : ["local_llm_load_after_generation", "image_model_load_at_detail", "nsfw_asset_generation_enabled", "overthinking_prevention_enabled", "npc_generation_deferred", "manga_disable_bubbles"].includes(name) ? toggles![name] ?? false : toggles![name];
+      : name === "moss_detail_prompt_mode" ? (effectiveToggles[name] || "tags")
+      : ["local_llm_load_after_generation", "image_model_load_at_detail", "nsfw_asset_generation_enabled", "overthinking_prevention_enabled", "npc_generation_deferred", "manga_disable_bubbles"].includes(name) ? effectiveToggles[name] ?? false : effectiveToggles[name];
     // Preserve the saved master switch so leaving manga releases this override.
     const value = postprocessLocked || planLocked && name === "call2_plan_enabled" || name === "moss_dialogue_repair_enabled" || maskLocked && ["single_char_mask_enabled", "single_char_mask_skip_enabled"].includes(name) ? false
       : emotionOutputMode && rawValue === "composite_both" ? "composite" : rawValue;
@@ -450,11 +427,11 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
       onBlur={event => { if (event.target.matches("input:not([type=checkbox]), textarea")) void autosave.retry(); }}>
         <fieldset className="illust-form">
           <p className="field-help">변경 사항은 자동 저장됩니다. 숫자·텍스트는 입력을 멈추거나 입력칸을 벗어나면 저장됩니다.</p>
-          <IllustrationFeedback error={modelAction.error || (scope === "illustration" ? modelSelection.resource.error : "") || autosave.error || autosave.inputError} message={modelAction.message} />
+          <IllustrationFeedback error={(scope === "illustration" ? modelSelection.resource.error : "") || autosave.error || autosave.inputError} />
           {autosave.error && <button type="button" className="button" disabled={autosave.busy || !!autosave.inputError} onClick={() => void autosave.retry()}>자동 저장 다시 시도</button>}
           {scopeGenerationGroups.map(group => <div key={group.id} role="tabpanel" id={`illust-generation-panel-${group.id}`} aria-labelledby={`illust-generation-tab-${group.id}`} data-generation-tab={group.id} hidden={generationTab !== group.id} className="illust-generation-content">
             <header className="illust-generation-heading"><h3>{group.title}</h3><p>{group.description}</p></header>
-            <div className="illust-generation-sections">{group.sections.map((section, index) => <fieldset key={index} className={`illust-generation-section${section.title ? "" : " plain"}${section.paired ? " paired" : ""}`} disabled={!!section.mode && section.mode !== (["manga", "manga_both"].includes(toggles.illustration_output_mode) ? "manga" : "illustration")}>
+            <div className="illust-generation-sections">{group.sections.map((section, index) => <fieldset key={index} className={`illust-generation-section${section.title ? "" : " plain"}${section.paired ? " paired" : ""}`} disabled={!!section.mode && section.mode !== (["manga", "manga_both"].includes(effectiveToggles.illustration_output_mode) ? "manga" : "illustration")}>
               {section.title && <legend>{section.title}</legend>}
               <div className="illust-fields">{section.keys.map(field)}</div>
               {section.dependent && <div className="illust-generation-dependent"><div className="illust-fields">{section.dependent.map(field)}</div></div>}
@@ -463,7 +440,7 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
           </div>)}
         </fieldset>
     </form>
-    <div className="illust-generation-postprocess" hidden={generationTab !== "postprocess"}>{postprocessVisited && <IllustPostprocess botName={botSelected} outputMode={toggles.illustration_output_mode} active={tab === "settings" && generationTab === "postprocess"} />}</div>
+    <div className="illust-generation-postprocess" hidden={generationTab !== "postprocess"}>{postprocessVisited && <IllustPostprocess botName={botSelected} outputMode={effectiveToggles.illustration_output_mode} active={tab === "settings" && generationTab === "postprocess"} />}</div>
       </div>
     </div>
     </Panel>
@@ -486,7 +463,7 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
       </Panel>
     </div>
     <div role="tabpanel" id="illust-prompts-panel-prompts" aria-labelledby="illust-prompts-tab-prompts" hidden={tab !== "prompts"}><div className="illust-stack">
-    {visited.has("prompts") && <IllustPromptStructure toggles={toggles} active={tab === "prompts"} revision={promptRevision} request={request} />}
+    {visited.has("prompts") && <IllustPromptStructure toggles={effectiveToggles} active={tab === "prompts"} revision={promptRevision} request={request} />}
     <IllustPromptEditor prompts={prompts} savedPrompts={savedPrompts} scope={scope} {...promptAction} onChange={(key, value) => setPrompts(current => ({ ...current, [key]: value }))}
       onSave={() => void promptAction.run(async () => {
         const edited = changes(prompts, savedPrompts);
@@ -512,7 +489,7 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
           </span>
           <span role="status"><Badge tone={autosave.error || autosave.inputError ? "rose" : undefined}>{autosave.status}</Badge></span>
         </span>}>
-        <EmotionPresetSettings toggles={toggles} onChange={patch => {
+        <EmotionPresetSettings toggles={effectiveToggles} onChange={patch => {
           setSaveDelay(600);
           setToggles(current => ({ ...current, ...patch }));
         }} onTotalCharsChange={setPresetChars} />
@@ -520,6 +497,6 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
     </div>
     <div role="tabpanel" id="illust-prompts-panel-logs" aria-labelledby="illust-prompts-tab-logs" hidden={tab !== "logs"}>{visited.has("logs") && <IllustGenerationLogs active={tab === "logs"} />}</div>
     <div role="tabpanel" id="illust-prompts-panel-history" aria-labelledby="illust-prompts-tab-history" hidden={tab !== "history"}>{visited.has("history") && <IllustHistory active={tab === "history"} />}</div>
-    <div role="tabpanel" id="illust-prompts-panel-flow" aria-labelledby="illust-prompts-tab-flow" hidden={tab !== "flow"}>{visited.has("flow") && <IllustNodeFlow toggles={toggles} botSelected={botSelected} active={tab === "flow"} request={request} scope={scope} />}</div>
+    <div role="tabpanel" id="illust-prompts-panel-flow" aria-labelledby="illust-prompts-tab-flow" hidden={tab !== "flow"}>{visited.has("flow") && <IllustNodeFlow toggles={effectiveToggles} botSelected={botSelected} active={tab === "flow"} request={request} scope={scope} />}</div>
   </div>;
 }

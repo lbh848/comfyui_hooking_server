@@ -21,6 +21,7 @@ import traceback
 from urllib.parse import quote, unquote, urlsplit
 import uuid
 import zipfile
+import zlib
 
 from aiohttp import web
 
@@ -794,7 +795,19 @@ def _read_zip_json(archive: zipfile.ZipFile, name: str):
         raise ValueError(f"안전하지 않은 링크 항목이 포함되어 있습니다: {name}")
     if info.file_size > MAX_MANIFEST_JSON_BYTES:
         raise ValueError(f"메타데이터 파일 크기가 너무 큽니다: {name}")
-    raw = archive.read(info)
+    try:
+        raw = archive.read(info)
+    except RuntimeError as exc:
+        detail = str(exc).lower()
+        if "encrypted" in detail or "password" in detail:
+            raise ValueError("암호가 설정된 ZIP 파일은 가져올 수 없습니다.") from None
+        raise ValueError(f"ZIP 파일 내부 '{name}'을(를) 읽지 못했습니다. 파일이 손상되었는지 확인하세요.") from None
+    except NotImplementedError:
+        raise ValueError("지원하지 않는 압축 방식의 ZIP 파일입니다.") from None
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError):
+        raise ValueError(
+            f"ZIP 파일이 손상되어 '{name}'을(를) 읽을 수 없습니다. 파일을 다시 익스포트하거나 다운로드한 뒤 시도하세요."
+        ) from None
     try:
         return json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -981,10 +994,23 @@ def _apply_imported_system_prompt(bot: dict, preset_info: dict, bot_data: dict, 
 def _extract_zip_entry(archive: zipfile.ZipFile, info: zipfile.ZipInfo, destination: Path) -> int:
     destination.parent.mkdir(parents=True, exist_ok=True)
     written = 0
-    with archive.open(info, "r") as reader, destination.open("wb") as writer:
-        while chunk := reader.read(STREAM_CHUNK_SIZE):
-            writer.write(chunk)
-            written += len(chunk)
+    try:
+        with archive.open(info, "r") as reader, destination.open("wb") as writer:
+            while chunk := reader.read(STREAM_CHUNK_SIZE):
+                writer.write(chunk)
+                written += len(chunk)
+    except RuntimeError as exc:
+        detail = str(exc).lower()
+        if "encrypted" in detail or "password" in detail:
+            raise ValueError("암호가 설정된 ZIP 파일은 가져올 수 없습니다.") from None
+        raise ValueError(f"ZIP 파일 내부 '{Path(info.filename).name}'을(를) 추출하지 못했습니다. 파일이 손상되었는지 확인하세요.") from None
+    except NotImplementedError:
+        raise ValueError("지원하지 않는 압축 방식의 ZIP 파일입니다.") from None
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError):
+        raise ValueError(
+            f"ZIP 파일이 손상되어 '{Path(info.filename).name}'을(를) 추출할 수 없습니다. "
+            "파일을 다시 익스포트하거나 다운로드한 뒤 시도하세요."
+        ) from None
     return written
 
 

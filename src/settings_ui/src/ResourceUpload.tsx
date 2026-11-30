@@ -50,7 +50,7 @@ export function ResourceUpload({ kind, onClose, onUploaded, notify }: {
         xhr.upload.onprogress = event => setProgress({ loaded: event.loaded, total: event.lengthComputable ? event.total : 0 });
         xhr.onload = () => {
           if (xhr.status === 201 && xhr.response?.path) resolve(xhr.response);
-          else reject(new Error(xhr.response?.error || "파일을 업로드하지 못했습니다. 설정 서버 연결을 확인하세요."));
+          else reject(new Error(xhr.response?.error || `파일을 업로드하지 못했습니다. (HTTP ${xhr.status}) 설정 서버 로그를 확인하세요.`));
         };
         xhr.onerror = () => reject(new Error("서버 연결이 끊겼습니다. 목록을 새로고침해 업로드 여부를 확인하세요."));
         xhr.onabort = () => reject(new Error("업로드가 중단되었습니다."));

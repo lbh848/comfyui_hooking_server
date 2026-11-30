@@ -176,16 +176,39 @@ def illustration_model_family(
 ) -> str:
     """그림 모델 선택값을 돌려준다.
 
-    사용자가 고른 계열이 있으면 그 값을 그대로 따르고, 예전 설정처럼 계열
-    선택값이 없을 때만 워크플로우 파일명에서 이관한다. 파일명 추측을 계속
-    우선하면 모델을 바꿔도 그리기 설정의 CharRef/MOSS 잠금이 따라오지 않는다.
+    MOSS는 v3_anima 프로필에서만 동작하므로 나머지 프로필(ANIMA+ILXL, 챈섭,
+    챈섭+ANIMA)은 항상 ANIMA 계열로 확정한다. v3_anima에서는 사용자가 고른
+    계열이 있으면 그 값을 따르고, 선택값이 없는 예전 프리셋만 파일명에서 이관한다.
     """
-    if normalize_illustration_workflow_type(workflow_type) not in ILLUSTRATION_LOCAL_PROFILES:
+    if normalize_illustration_workflow_type(workflow_type) != ILLUST_V3_ANIMA:
         return "anima"
     family = str(selected or "").strip().lower()
     if family in MODEL_FAMILIES:
         return family
     return "moss" if is_moss_workflow_source(workflow_source_path) else "anima"
+
+
+def sync_illustration_toggles_to_model(
+    toggles: dict,
+    workflow_type: str,
+    workflow_source_path: str = "",
+    model_family: str = "",
+) -> dict:
+    """최상위 그림 모델 설정에 맞춰 삽화 프롬프트 토글을 동기화한다.
+
+    그림 모델 설정이 ANIMA 계열이면 프롬프트 설정도 ANIMA로 고정하고,
+    MOSS 전용 출력 모드(만화 삽화)가 남아 있으면 일반 삽화로 자동 전환한다.
+    """
+    family = illustration_model_family(
+        workflow_type, workflow_source_path, model_family
+    )
+    toggles["prompt_format"] = illustration_prompt_format(workflow_type)
+    toggles["illustration_model_family"] = family
+    if family != "moss" and toggles.get("illustration_output_mode") in ("manga", "manga_both"):
+        toggles["illustration_output_mode"] = "illustration"
+        toggles["illustration_enabled"] = True
+        toggles["original_asset_enabled"] = False
+    return toggles
 
 
 def illustration_capabilities(
@@ -344,10 +367,13 @@ def normalize_workflow_config(config: dict) -> dict:
     )
     config["illustration_workflow_type"] = illustration_type
     local_source = illustration_local_profile(illustration_type)
+    local_source_path = (
+        config["illustration_workflow_source_paths"].get(local_source, "")
+        if local_source else ""
+    )
     config["illustration_model_family"] = illustration_model_family(
         illustration_type,
-        (config["illustration_workflow_source_paths"].get(local_source, "")
-         if local_source else ""),
+        local_source_path,
         config.get("illustration_model_family"),
     )
     config["illustration_provider"] = illustration_provider_mode(illustration_type)
@@ -372,7 +398,12 @@ def normalize_workflow_config(config: dict) -> dict:
         )
         toggles = {}
         config["illustration_context_toggles"] = toggles
-    toggles["prompt_format"] = illustration_prompt_format(illustration_type)
+    sync_illustration_toggles_to_model(
+        toggles,
+        illustration_type,
+        local_source_path,
+        config["illustration_model_family"],
+    )
 
     local_profile = illustration_local_profile(illustration_type)
     if local_profile:

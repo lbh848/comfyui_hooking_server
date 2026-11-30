@@ -597,6 +597,78 @@
           "style_lora_list": []
         }
       }
+    },
+    {
+      "id": "6a8824df545a41b2a17491da0b340155",
+      "name": "공방-MOSS용(투명배경고해상도)",
+      "settings": {
+        "defaults": {
+          "anima_artist_preset": "공방-빈 아티스트",
+          "raw_anima_artist_tags": [],
+          "anima_quality_preset": "",
+          "raw_anima_quality_tags": [],
+          "anima_negative_preset": "",
+          "raw_anima_negative_tags": [
+            "worst quality",
+            "low quality",
+            "blurry",
+            "jpeg artifacts",
+            "watermark",
+            "signature",
+            "text",
+            "bad anatomy",
+            "extra limbs",
+            "deformed"
+          ],
+          "raw_artist_tags": [],
+          "raw_quality_tags": [],
+          "raw_negative_tags": [],
+          "background_preset": "공방-투명 배경(특수)",
+          "raw_background_tags": [
+            "(transparent background:1.5)"
+          ]
+        },
+        "values": {
+          "anima_artist_preset": "공방-빈 아티스트",
+          "raw_anima_artist_tags": [],
+          "anima_quality_preset": "",
+          "raw_anima_quality_tags": [],
+          "anima_negative_preset": "",
+          "raw_anima_negative_tags": [
+            "worst quality",
+            "low quality",
+            "blurry",
+            "jpeg artifacts",
+            "watermark",
+            "signature",
+            "text",
+            "bad anatomy",
+            "extra limbs",
+            "deformed"
+          ],
+          "raw_artist_tags": [],
+          "raw_quality_tags": [],
+          "raw_negative_tags": [],
+          "background_preset": "공방-투명 배경(특수)",
+          "raw_background_tags": [
+            "(transparent background:1.5)"
+          ],
+          "img_w": 1024,
+          "img_h": 1856,
+          "seed": -1,
+          "hrf_moss": false,
+          "hrf_size": 1.5,
+          "hrf_restore_size": true,
+          "mask_area_limit_enabled": false,
+          "mask_box": {
+            "x": 0.10305343511450382,
+            "y": 0,
+            "width": 0.8101145038167938,
+            "height": 1
+          },
+          "style_lora_list": []
+        }
+      }
     }
   ]
 }

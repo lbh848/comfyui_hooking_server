@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import stat
 import tempfile
 import zipfile
+import zlib
 
 from aiohttp import BodyPartReader, web
 from PIL import Image, UnidentifiedImageError
@@ -74,12 +75,25 @@ def _publish_atomic_files(library: ResourceLibrary, target: Path, destinations: 
 
 def _extract_zip_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, destination: Path, *, max_bytes: int | None = None) -> int:
     total = 0
-    with archive.open(info, "r") as reader, destination.open("xb") as writer:
-        while chunk := reader.read(UPLOAD_CHUNK_SIZE):
-            total += len(chunk)
-            if max_bytes is not None and total > max_bytes:
-                raise ValueError("공방팩 내부 파일 크기가 허용 범위를 초과했습니다.")
-            writer.write(chunk)
+    try:
+        with archive.open(info, "r") as reader, destination.open("xb") as writer:
+            while chunk := reader.read(UPLOAD_CHUNK_SIZE):
+                total += len(chunk)
+                if max_bytes is not None and total > max_bytes:
+                    raise ValueError("공방팩 내부 파일 크기가 허용 범위를 초과했습니다.")
+                writer.write(chunk)
+    except RuntimeError as exc:
+        detail = str(exc).lower()
+        if "encrypted" in detail or "password" in detail:
+            raise ValueError("암호가 설정된 ZIP 파일은 공방팩으로 업로드할 수 없습니다.") from None
+        raise ValueError("공방팩 ZIP 내부 파일을 추출하지 못했습니다. 파일이 손상되었는지 확인하세요.") from None
+    except NotImplementedError:
+        raise ValueError("지원하지 않는 압축 방식의 ZIP 파일입니다. 표준 ZIP 형식의 공방팩 파일을 사용하세요.") from None
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError):
+        raise ValueError(
+            f"공방팩 ZIP 파일이 손상되어 '{Path(info.filename).name}'을(를) 추출할 수 없습니다. "
+            "파일을 다시 익스포트하거나 다운로드한 뒤 시도하세요."
+        ) from None
     return total
 
 
@@ -107,7 +121,7 @@ def publish_workshop_pack_upload(library: ResourceLibrary, fields: dict[str, str
 
     try:
         archive_ctx = zipfile.ZipFile(archive_path, "r")
-    except zipfile.BadZipFile:
+    except (zipfile.BadZipFile, zipfile.LargeZipFile):
         raise ValueError("올바른 ZIP 형식의 공방팩 파일이 아닙니다.") from None
 
     with archive_ctx as archive:
