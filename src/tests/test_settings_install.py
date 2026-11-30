@@ -115,7 +115,7 @@ class CleanInstallApiTests(unittest.IsolatedAsyncioTestCase):
         self.client = TestClient(TestServer(create_app(dist, self.source, installer=self.installer)))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
-        self.headers = {"Host": "127.0.0.1:8201", "X-Comfy-Settings": "1", "If-Match": revision}
+        self.headers = {"Host": "127.0.0.1:28201", "X-Comfy-Settings": "1", "If-Match": revision}
 
     async def test_confirmation_is_forwarded_and_missing_confirmation_stays_false(self):
         for confirmed in (False, True):

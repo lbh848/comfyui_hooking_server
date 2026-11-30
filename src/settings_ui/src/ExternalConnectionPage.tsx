@@ -35,7 +35,7 @@ export function ExternalConnectionPage({ connections, kind, notify }: { connecti
   return <div className="external-connection-page">
     <Panel title={kind === "tunnel" ? "Cloudflare Quick Tunnel" : "Tailscale Serve"} aside={<ExternalConnectionStatus connections={connections} kind={kind} />}>
       <div className="external-connection-body">
-        <p>{kind === "tunnel" ? "주소를 발급하면 외부에서 삽화 요청을 보낼 수 있습니다. 재발급하면 주소가 변경됩니다." : "같은 tailnet에 연결된 기기에서 사용하는 고정 주소입니다. Tailscale을 설치하고 로그인한 뒤 발급하세요. (HTTPS :8202)"}</p>
+        <p>{kind === "tunnel" ? "주소를 발급하면 외부에서 삽화 요청을 보낼 수 있습니다. 재발급하면 주소가 변경됩니다." : `같은 tailnet에 연결된 기기에서 사용하는 고정 주소입니다. Tailscale을 설치하고 로그인한 뒤 발급하세요. (HTTPS :${connections.data?.gateway.port ?? 28202})`}</p>
         <label className="field">{label}<input className="external-connection-url" readOnly value={connected ? state.url! : ""} placeholder="발급 전" onFocus={event => event.target.select()} /></label>
         <div className="external-connection-actions">
           <button className="button primary" disabled={busy || autoStarting || !state || connected || otherConnected || state.status === "unavailable" || connections.data?.gateway.status !== "running"}

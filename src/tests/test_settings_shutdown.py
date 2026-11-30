@@ -25,7 +25,7 @@ class ProgramShutdownTests(unittest.IsolatedAsyncioTestCase):
         self.app.router.add_post("/api/work", ok)
         self.client = TestClient(TestServer(self.app))
         await self.client.start_server()
-        self.headers = {"Host": "127.0.0.1:8201", "X-Comfy-Settings": "1", "X-Comfy-Settings-Schema": "2"}
+        self.headers = {"Host": "127.0.0.1:28201", "X-Comfy-Settings": "1", "X-Comfy-Settings-Schema": "2"}
         self.path = "/api/setting/shutdown"
 
     async def asyncTearDown(self):
@@ -33,7 +33,7 @@ class ProgramShutdownTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_requires_local_same_origin_request_and_current_schema(self):
         for headers, status in (
-            ({"Host": "127.0.0.1:8201"}, 403),
+            ({"Host": "127.0.0.1:28201"}, 403),
             ({**self.headers, "Host": "outside.example"}, 403),
             ({**self.headers, "Origin": "https://outside.example"}, 403),
             ({**self.headers, "Sec-Fetch-Site": "cross-site"}, 403),

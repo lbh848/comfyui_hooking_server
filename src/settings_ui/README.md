@@ -607,7 +607,7 @@ API는 `GET /api/setting/workflows`, `GET /api/setting/workflows/status`,
 설정 서버를 종료하면 이 서버에서 실행한 Comfy 프로세스도 종료합니다.
 
 원본 실행 엔진 `ComfyRuntimeManager`와 `config/settings.json`의 `appConfig.comfy_launch_profiles`,
-`comfyui_port`, `comfyui_port_2`, `comfyui_port_3`을 재사용합니다. 기본 포트는 8211, 8212, 8213입니다.
+`comfyui_port`, `comfyui_port_2`, `comfyui_port_3`을 재사용합니다. 기본 포트는 28211, 28212, 28213입니다.
 다른 실행기가 사용 중인 포트에서는 중복 실행을 거부하며, 다른 실행기의 프로세스를 종료하지 않습니다.
 설정 서버가 관리하는 Comfy가 실행 중이면 초기 설치를 차단합니다.
 `GET /api/setting/comfy-runtime`은 세 인스턴스 상태를 반환하고,
@@ -644,7 +644,7 @@ npm run build
 npm run preview
 ```
 
-주소는 **http://127.0.0.1:8201/setting**입니다. 관리 화면은 `127.0.0.1:8201`에만 바인딩하며, 외부 삽화 요청은 별도의 `8202` 포트에서 처리합니다.
+주소는 **http://127.0.0.1:28201/setting**입니다. 관리 화면은 `127.0.0.1:28201`에만 바인딩하며, 외부 삽화 요청은 별도의 `28202` 포트에서 처리합니다.
 `--no-browser`를 지정하면 브라우저를 자동으로 열지 않습니다.
 `src/settings_ui`의 `npm run preview`도 같은 Python 설정 서버를 실행합니다.
 
@@ -719,16 +719,16 @@ API 키도 설정 파일에 저장되므로 새로고침 후 유지됩니다. `c
 `PUT /api/setting/config`로 저장합니다. 두 요청 모두 `X-Comfy-Settings: 1`과 `X-Comfy-Settings-Schema: 2` 헤더가 필요합니다.
 PUT은 `application/json`만 받습니다. 설정 형식은 `settings_store.py`에서 검증합니다.
 
-외부 삽화 요청의 진입점은 `0.0.0.0:8202`입니다. RisuAI의 Comfy 요청·결과 조회·WebSocket과
+외부 삽화 요청의 진입점은 `0.0.0.0:28202`입니다. RisuAI의 Comfy 요청·결과 조회·WebSocket과
 Soya Comfy 브리지 요청만 명시적으로 허용하고, 같은 공방의 삽화 작업 서버에서 처리한 응답을 반환합니다.
-`8202`에는 관리 화면·설정·API 키·주소 발급 API가 없습니다. `8201`은 Host·Origin·Sec-Fetch-Site를
+`28202`에는 관리 화면·설정·API 키·주소 발급 API가 없습니다. `28201`은 Host·Origin·Sec-Fetch-Site를
 검사하며 외부 Origin의 요청과 CORS를 허용하지 않습니다. 외부 요청의 내부 인증 헤더나 쿠키는 전달하지 않습니다.
 
 삽화 사이드바의 **삽화 → 외부 연결 → 작업 내역 관리** 순서에서 **랜덤 주소**와 **고정 주소**를 사용합니다.
 랜덤 주소는 Cloudflare Quick Tunnel의 주소 발급·복사·재발급·연결 종료를,
 고정 주소는 Tailscale Serve의 주소 발급·복사·연결 종료를 제공합니다.
 고정 주소의 **상태 새로고침** 옆 **시작 시 자동으로 발급**을 켜면 다음 공방 시작 시 고정 주소를 자동으로 발급합니다. 기본값은 꺼짐이며, 설정은 즉시 저장됩니다. 토글을 바꿔도 현재 연결은 유지됩니다.
-두 방식 모두 `http://127.0.0.1:8202`로 연결하며, Tailscale HTTPS 포트도 `8202`입니다.
+두 방식 모두 `http://127.0.0.1:28202`로 연결하며, Tailscale HTTPS 포트도 `28202`입니다.
 한 번에 한 방식만 발급하고, 각 탭에 연결됨·미연결·확인 불가 상태를 주기적으로 갱신합니다.
 기존 공유 및 연결 가이드의 링크·Workflow JSON·설명 이미지를 그대로 제공하며 발급 주소를 가이드에도 반영합니다.
 프로그램 종료 시 공방의 연결만 정리하고 다른 포트의 Tailscale 설정은 유지합니다.

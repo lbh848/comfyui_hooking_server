@@ -879,6 +879,7 @@ def apply_installed_config(
 ) -> ConfigUpdateResult:
     from comfy_runtime import (
         COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY,
+        COMFY_LAUNCH_PORT_DEFAULTS_MIGRATION_VERSION,
         DEFAULT_COMFY_PORTS,
     )
     resolved_comfy_port = (
@@ -932,7 +933,7 @@ def apply_installed_config(
 
         direct_updates = {
             "comfyui_port": resolved_comfy_port,
-            COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY: True,
+            COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY: COMFY_LAUNCH_PORT_DEFAULTS_MIGRATION_VERSION,
             "comfy_input_dir": str(install_root / "input"),
             **default_lora_load_paths(),
             "outfit_mode_enabled": False,

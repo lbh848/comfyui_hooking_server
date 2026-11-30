@@ -1,7 +1,7 @@
 """Local-only Comfy공방 settings UI. Run after building src/settings_ui.
 
-Port 8202 accepts only the external illustration protocol and forwards it to
-the shared worker. Management stays on loopback port 8201. Settings are
+Port 28202 accepts only the external illustration protocol and forwards it to
+the shared worker. Management stays on loopback port 28201. Settings are
 persisted in the installation's config/settings.json.
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ from llm_settings import LLM_SP, LLM_SP_SLOTS, import_llm_settings, migrate_docu
 from emotion_preset_groups import EmotionPresetGroups
 
 SETTINGS_HOST = "127.0.0.1"
-SETTINGS_PORT = 8201
+SETTINGS_PORT = 28201
 SETTINGS_URL = f"http://{SETTINGS_HOST}:{SETTINGS_PORT}/setting"
 # Bump with incompatible settings UI changes; stale tabs must reload before editing.
 SETTINGS_UI_SCHEMA = "2"

@@ -246,6 +246,7 @@ from comfy_runtime import (
     COMFY_INSTANCE_IDS,
     COMFY_LAUNCH_NETWORK_DEFAULTS_MIGRATED_KEY,
     COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY,
+    COMFY_LAUNCH_PORT_DEFAULTS_MIGRATION_VERSION,
     COMFY_PORT_CONFIG_KEYS,
     DEFAULT_COMFY_LAUNCH_PROFILES,
     DEFAULT_COMFY_PORTS,
@@ -589,7 +590,7 @@ DEFAULT_CONFIG = {
     "comfyui_port_illustration": None,  # 삽화 전용 포트 (null=메인 포트 사용)
     "comfy_launch_profiles": copy.deepcopy(DEFAULT_COMFY_LAUNCH_PROFILES),
     COMFY_LAUNCH_NETWORK_DEFAULTS_MIGRATED_KEY: True,
-    COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY: True,
+    COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY: COMFY_LAUNCH_PORT_DEFAULTS_MIGRATION_VERSION,
     "comfy_task_allocations": copy.deepcopy(DEFAULT_COMFY_TASK_ALLOCATIONS),
     "comfy_task_modal_parallel": copy.deepcopy(DEFAULT_COMFY_TASK_MODAL_PARALLEL),
     "comfy_task_vast_parallel": copy.deepcopy(DEFAULT_COMFY_TASK_VAST_PARALLEL),
@@ -1531,7 +1532,7 @@ def _reset_illustration_quality_inspection_runtime() -> None:
     _illustration_quality_inspection_runtime_enabled = False
     print("[ILLUST_INSPECTION] 서버 시작: 생성 이미지 자동 검사 OFF")
 
-# ComfyUI 포트: config → 환경변수 → 기본값(8211) 순서
+# ComfyUI 포트: config → 환경변수 → 기본값(28211) 순서
 REAL_COMFY_PORT = int(app_config.get("comfyui_port", os.environ.get("REAL_COMFY_PORT", str(DEFAULT_COMFY_PORTS[1]))))
 # 삽화 전용 포트: None이면 메인 포트(REAL_COMFY_PORT) 사용
 REAL_COMFY_ILLUST_PORT = app_config.get("comfyui_port_illustration")  # None or int
@@ -24125,7 +24126,7 @@ async def handle_api_config(request: web.Request) -> web.Response:
             # ComfyUI 포트 업데이트
             global REAL_COMFY_PORT, REAL_COMFY_ILLUST_PORT
             if any(key in body for key in COMFY_PORT_CONFIG_KEYS.values()):
-                app_config[COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY] = True
+                app_config[COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY] = COMFY_LAUNCH_PORT_DEFAULTS_MIGRATION_VERSION
             if "comfyui_port" in body:
                 REAL_COMFY_PORT = int(body["comfyui_port"])
             if "comfyui_port_illustration" in body:
@@ -31314,7 +31315,7 @@ async def _tunnel_cleanup(app):
         await asyncio.to_thread(_tunnel_subprocess_loop.close)
 
 # ─── Tailscale Serve (tailnet 고정 주소) ─────────────────
-# The standalone dashboard defaults to 8189; the workshop worker uses 8202.
+# The standalone dashboard defaults to 8189; the workshop worker uses 28202.
 # 다른 포트의 기존 Serve 설정은 조회·시작·종료 과정에서 변경하지 않는다.
 _tailscale_active: bool = False
 _tailscale_url: str | None = None

@@ -10,6 +10,7 @@ from comfy_runtime import (
     COMFY_INSTANCE_IDS,
     COMFY_LAUNCH_NETWORK_DEFAULTS_MIGRATED_KEY,
     COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY,
+    COMFY_LAUNCH_PORT_DEFAULTS_MIGRATION_VERSION,
     COMFY_PORT_CONFIG_KEYS,
     DEFAULT_COMFY_PORTS,
     ComfyRuntimeManager,
@@ -86,7 +87,7 @@ class SettingsRuntime:
             profiles[str(instance_id)] = profile
             config["comfy_launch_profiles"] = profiles
             config[COMFY_LAUNCH_NETWORK_DEFAULTS_MIGRATED_KEY] = True
-            config[COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY] = True
+            config[COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY] = COMFY_LAUNCH_PORT_DEFAULTS_MIGRATION_VERSION
             config[self._port_key(instance_id)] = port
             write_config(self.path, config)
             return self._configuration(config, instance_id)

@@ -38,14 +38,14 @@ from comfy_installer.runtime_state import load_runtime_receipt
 VALID_VRAM_MODES = {"auto", "highvram", "lowvram", "novram"}
 COMFY_INSTANCE_IDS = (1, 2, 3)
 DEFAULT_COMFY_PORTS: dict[int, int] = {
-    1: 8211,
-    2: 8212,
-    3: 8213,
+    1: 28211,
+    2: 28212,
+    3: 28213,
 }
-LEGACY_DEFAULT_COMFY_PORTS: dict[int, int] = {
-    1: 8188,
-    2: 8187,
-    3: 8186,
+LEGACY_DEFAULT_COMFY_PORTS: dict[int, tuple[int, ...]] = {
+    1: (8188, 8211),
+    2: (8187, 8212),
+    3: (8186, 8213),
 }
 COMFY_PORT_CONFIG_KEYS: dict[int, str] = {
     1: "comfyui_port",
@@ -53,6 +53,7 @@ COMFY_PORT_CONFIG_KEYS: dict[int, str] = {
     3: "comfyui_port_3",
 }
 COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY = "comfy_launch_port_defaults_migrated"
+COMFY_LAUNCH_PORT_DEFAULTS_MIGRATION_VERSION = 2
 MANAGED_COMFY_ARGUMENTS = frozenset(
     {
         "--auto-launch",
@@ -303,12 +304,19 @@ def apply_comfy_launch_network_migration(
     return updated, True, tuple(hardened)
 
 
+def comfy_launch_port_migration_completed(config: dict[str, Any]) -> bool:
+    """Return True when the current safe default-port migration has already run."""
+
+    value = config.get(COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY)
+    return type(value) is int and value >= COMFY_LAUNCH_PORT_DEFAULTS_MIGRATION_VERSION
+
+
 def apply_comfy_launch_port_migration(
     config: dict[str, Any],
 ) -> tuple[dict[str, Any], bool, tuple[tuple[int, int, int], ...]]:
-    """Migrate legacy 8188/8187/8186 default ports once to 8211/8212/8213."""
+    """Migrate legacy 8188/8187/8186 and 8211/8212/8213 default ports once to 28211/28212/28213."""
 
-    if config.get(COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY) is True:
+    if comfy_launch_port_migration_completed(config):
         return config, False, ()
     if not any(key in config for key in COMFY_PORT_CONFIG_KEYS.values()):
         return config, False, ()
@@ -318,10 +326,10 @@ def apply_comfy_launch_port_migration(
     for instance_id in COMFY_INSTANCE_IDS:
         key = COMFY_PORT_CONFIG_KEYS[instance_id]
         raw_value = config.get(key)
-        legacy_port = LEGACY_DEFAULT_COMFY_PORTS[instance_id]
+        legacy_ports = LEGACY_DEFAULT_COMFY_PORTS[instance_id]
         new_port = DEFAULT_COMFY_PORTS[instance_id]
-        if key in config and type(raw_value) is int and raw_value == legacy_port:
-            candidates.append((instance_id, key, legacy_port, new_port))
+        if key in config and type(raw_value) is int and raw_value in legacy_ports:
+            candidates.append((instance_id, key, raw_value, new_port))
         else:
             effective = raw_value if type(raw_value) is int else new_port
             reserved_ports.add(effective)
@@ -342,7 +350,7 @@ def apply_comfy_launch_port_migration(
     if type(legacy_illust_port) is int and legacy_illust_port in port_map:
         updated["comfyui_port_illustration"] = port_map[legacy_illust_port]
 
-    updated[COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY] = True
+    updated[COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY] = COMFY_LAUNCH_PORT_DEFAULTS_MIGRATION_VERSION
     return updated, True, tuple(migrated)
 
 
@@ -360,7 +368,7 @@ def read_and_harden_comfy_launch_config(path: str | Path) -> dict[str, Any]:
         and "comfy_launch_profiles" in config
     )
     needs_ports = (
-        config.get(COMFY_LAUNCH_PORT_DEFAULTS_MIGRATED_KEY) is not True
+        not comfy_launch_port_migration_completed(config)
         and any(key in config for key in COMFY_PORT_CONFIG_KEYS.values())
     )
     if not needs_network and not needs_ports:

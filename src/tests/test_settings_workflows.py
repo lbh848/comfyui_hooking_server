@@ -258,11 +258,11 @@ class WorkflowApiTests(unittest.IsolatedAsyncioTestCase):
         self.client = TestClient(TestServer(create_app(self.dist, self.source, installer=self.installer, runtime=self.runtime, downloads=self.downloads)))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
-        self.headers = {"Host": "127.0.0.1:8201", "X-Comfy-Settings": "1", "X-Comfy-Settings-Schema": "2"}
+        self.headers = {"Host": "127.0.0.1:28201", "X-Comfy-Settings": "1", "X-Comfy-Settings-Schema": "2"}
         self.selection = {"releaseVersion": "v6", "selectedItemIds": ["anima", "anima"]}
 
     async def test_local_and_schema_guards_and_no_implicit_execution(self):
-        for headers in ({"Host": "127.0.0.1:8201"}, {**self.headers, "Origin": "https://example.com"}):
+        for headers in ({"Host": "127.0.0.1:28201"}, {**self.headers, "Origin": "https://example.com"}):
             response = await self.client.get("/api/setting/workflows", headers=headers)
             self.assertEqual(response.status, 403)
         response = await self.client.get("/api/setting/workflows", headers={**self.headers, "X-Comfy-Settings-Schema": "old"})
@@ -416,7 +416,7 @@ class WorkflowApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_delete_requires_current_revision_and_respects_request_guards(self):
         path, body = self.local_workflow()
         url = "/api/setting/workflows/delete"
-        for headers, status in (({"Host": "127.0.0.1:8201"}, 403),
+        for headers, status in (({"Host": "127.0.0.1:28201"}, 403),
                                 ({**self.headers, "Origin": "https://example.com"}, 403),
                                 ({**self.headers, "X-Comfy-Settings-Schema": "old"}, 409)):
             response = await self.client.post(url, headers=headers, json=body)

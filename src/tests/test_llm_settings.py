@@ -290,7 +290,7 @@ class SettingsUiCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         (dist / "index.html").write_text("<div id='root'></div>", encoding="utf-8")
         self.store = SettingsStore(self.root)
         self.revision = self.store.save(document(), '"missing"')
-        self.headers = {"Host": "127.0.0.1:8201", "X-Comfy-Settings": "1", "X-Comfy-Settings-Schema": SETTINGS_UI_SCHEMA}
+        self.headers = {"Host": "127.0.0.1:28201", "X-Comfy-Settings": "1", "X-Comfy-Settings-Schema": SETTINGS_UI_SCHEMA}
         self.client = TestClient(TestServer(create_app(dist, self.root)))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)

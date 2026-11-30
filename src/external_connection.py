@@ -11,7 +11,7 @@ import re
 
 from aiohttp import web
 
-EXTERNAL_PORT = 8202
+EXTERNAL_PORT = 28202
 EXTERNAL_TARGET = f"http://127.0.0.1:{EXTERNAL_PORT}"
 CONTROL_PREFIX = "/api/external-connection"
 EXTERNAL_ROUTES = (
@@ -61,7 +61,7 @@ def allowed_external_control(path: str, method: str) -> bool:
 
 
 def register_external_connection_control(server) -> None:
-    """Reuse the existing tunnel lifecycle in the shared worker, targeting 8202."""
+    """Reuse the existing tunnel lifecycle in the shared worker, targeting 28202."""
     server._TUNNEL_TARGET = EXTERNAL_TARGET
     server._TAILSCALE_SERVE_HTTPS_PORT = EXTERNAL_PORT
     server._TAILSCALE_SERVE_TARGET = EXTERNAL_TARGET

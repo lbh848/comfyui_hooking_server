@@ -27,7 +27,7 @@ internal static class SettingsLauncher
 
 internal sealed class WorkshopApplication : ApplicationContext
 {
-    private const string SettingsUrl = "http://127.0.0.1:8201/setting/";
+    private const string SettingsUrl = "http://127.0.0.1:28201/setting/";
     private const string StatusPrefix = "COMFY_STARTUP|";
     private readonly StartupWindow window = new StartupWindow();
     private readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer();
@@ -56,7 +56,7 @@ internal sealed class WorkshopApplication : ApplicationContext
 
     private static bool RunningServer(int timeout)
     {
-        var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:8201/api/setting/status");
+        var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:28201/api/setting/status");
         request.Proxy = null;
         request.Timeout = timeout;
         request.ReadWriteTimeout = timeout;
@@ -177,7 +177,7 @@ internal sealed class WorkshopApplication : ApplicationContext
             try
             {
                 available = RunningServer(1500);
-                if (!available) error = "8201 \ud3ec\ud2b8\ub97c \ub2e4\ub978 \ud504\ub85c\uadf8\ub7a8\uc774 \uc0ac\uc6a9\ud558\uace0 \uc788\uc2b5\ub2c8\ub2e4.";
+                if (!available) error = "28201 \ud3ec\ud2b8\ub97c \ub2e4\ub978 \ud504\ub85c\uadf8\ub7a8\uc774 \uc0ac\uc6a9\ud558\uace0 \uc788\uc2b5\ub2c8\ub2e4.";
             }
             catch (WebException) { }
             catch (Exception exception) { error = exception.Message; }

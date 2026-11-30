@@ -1,4 +1,4 @@
-"""8201 local controls and a separate, allowlisted 8202 illustration gateway."""
+"""28201 local controls and a separate, allowlisted 28202 illustration gateway."""
 from __future__ import annotations
 
 import asyncio
@@ -204,7 +204,7 @@ def register_external_connection(app, runtime, schema):
         runner = web.AppRunner(public, access_log=None, shutdown_timeout=5)
         await runner.setup()
         try:
-            # Both tunnel providers forward only to this listener, never 8201.
+            # Both tunnel providers forward only to this listener, never 28201.
             await web.TCPSite(runner, "0.0.0.0", EXTERNAL_PORT).start()
             state.update(status="running", error="")
         except OSError:
@@ -218,7 +218,7 @@ def register_external_connection(app, runtime, schema):
                 await socket.close(code=1001, message=b"Server shutdown")
             await runner.cleanup()
             state["status"] = "stopped"
-            # Stop only our 8202 mapping; the original project's 8189 mapping
+            # Stop only our 28202 mapping; the original project's 8189 mapping
             # and any other Tailscale services must remain intact.
             await stop_connections()
 

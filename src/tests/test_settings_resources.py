@@ -488,10 +488,10 @@ class ResourceApiTests(unittest.IsolatedAsyncioTestCase):
         self.client = TestClient(TestServer(create_app(self.dist, self.source)))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
-        self.headers = {"Host": "127.0.0.1:8201", "X-Comfy-Settings": "1"}
+        self.headers = {"Host": "127.0.0.1:28201", "X-Comfy-Settings": "1"}
 
     async def test_resources_require_same_origin_header_and_return_real_files(self):
-        denied = await self.client.get("/api/setting/resources", headers={"Host": "127.0.0.1:8201"})
+        denied = await self.client.get("/api/setting/resources", headers={"Host": "127.0.0.1:28201"})
         self.assertEqual(denied.status, 403)
         first = await self.client.get("/api/setting/resources", headers=self.headers)
         self.assertEqual(await first.json(), {"models": [], "loras": []})
@@ -640,7 +640,7 @@ class ResourceApiTests(unittest.IsolatedAsyncioTestCase):
         client = TestClient(TestServer(create_app(self.dist, self.source, downloads=downloads)))
         await client.start_server()
         self.addAsyncCleanup(client.close)
-        denied = await client.get("/api/setting/resources/download", headers={"Host": "127.0.0.1:8201"})
+        denied = await client.get("/api/setting/resources/download", headers={"Host": "127.0.0.1:28201"})
         self.assertEqual(denied.status, 403)
         status = await client.get("/api/setting/resources/download", headers=self.headers)
         self.assertEqual((await status.json())["state"], "idle")

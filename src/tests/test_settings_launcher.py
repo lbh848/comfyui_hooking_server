@@ -37,7 +37,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         threading.Thread(target=self.server.shutdown, daemon=True).start()
     def log_message(self, *args): pass
-server = ThreadingHTTPServer(("127.0.0.1", 8201), Handler)
+server = ThreadingHTTPServer(("127.0.0.1", 28201), Handler)
 print("서버 준비 완료", flush=True)
 server.serve_forever()
 server.server_close()
@@ -45,21 +45,21 @@ print("서버 정상 종료", flush=True)
 '''
 
 
-def make_fixture(directory, *, failure=False, waiting=False, executable=EXECUTABLE, port=8201):
+def make_fixture(directory, *, failure=False, waiting=False, executable=EXECUTABLE, port=28201):
     root = Path(directory) / "한글 경로 공방"
     source = root / "src"
     python = source / ".venv" / "Scripts"
     python.mkdir(parents=True)
     shutil.copy2(executable, root / EXECUTABLE.name)
     script = (SOURCE / "run_settings.ps1").read_text(encoding="ascii")
-    (source / "run_settings.ps1").write_text(script.replace("8201", str(port)), encoding="ascii")
+    (source / "run_settings.ps1").write_text(script.replace("28201", str(port)), encoding="ascii")
     shutil.copy2(SOURCE / ".venv" / "Scripts" / "python.exe", python / "python.exe")
     shutil.copy2(SOURCE / ".venv" / "pyvenv.cfg", python.parent / "pyvenv.cfg")
     ui = source / "settings_ui"
     for part in ("src", "public", "dist"):
         (ui / part).mkdir(parents=True)
     (ui / "dist" / "index.html").write_text("fixture", encoding="utf-8")
-    (source / "settings_server.py").write_text(SERVER.replace("8201", str(port)), encoding="utf-8")
+    (source / "settings_server.py").write_text(SERVER.replace("28201", str(port)), encoding="utf-8")
     if failure:
         (source / "fail-for-qa").touch()
     if waiting:
@@ -81,7 +81,7 @@ def wait_for(predicate, timeout=20):
     raise AssertionError("Timed out waiting for launcher")
 
 
-def running_server(port=8201):
+def running_server(port=28201):
     try:
         with urlopen(f"http://127.0.0.1:{port}/api/setting/status", timeout=.5) as response:
             return json.load(response)
@@ -106,10 +106,10 @@ class SettingsLauncherTests(unittest.TestCase):
     def setUpClass(cls):
         if not EXECUTABLE.is_file():
             raise unittest.SkipTest("Build the Windows launcher first")
-        cls.port = 8201
+        cls.port = 28201
         cls.executable = EXECUTABLE
         with socket.socket() as probe:
-            port_busy = probe.connect_ex(("127.0.0.1", 8201)) == 0
+            port_busy = probe.connect_ex(("127.0.0.1", 28201)) == 0
         if port_busy:
             # Exercise the same sources on a free port without stopping the user's app.
             with socket.socket() as probe:
@@ -121,7 +121,7 @@ class SettingsLauncherTests(unittest.TestCase):
             packaging = root / "src" / "packaging" / "windows"
             shutil.copytree(SOURCE / "packaging" / "windows", packaging)
             launcher = packaging / "SettingsLauncher.cs"
-            launcher.write_text(launcher.read_text(encoding="ascii").replace("8201", str(cls.port)), encoding="ascii")
+            launcher.write_text(launcher.read_text(encoding="ascii").replace("28201", str(cls.port)), encoding="ascii")
             result = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
                  str(packaging / "build_launcher.ps1")],

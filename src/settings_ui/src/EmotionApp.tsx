@@ -284,7 +284,7 @@ function EmotionAppContent() {
       </main>
       <BackgroundModals />
       <div className="statusbar">
-        <span><ShieldCheck size={12} />127.0.0.1:8201 <span className="status-separator">/</span> 로컬 전용</span>
+        <span><ShieldCheck size={12} />127.0.0.1:28201 <span className="status-separator">/</span> 로컬 전용</span>
       </div>
     </div>
   </div>;

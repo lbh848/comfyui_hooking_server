@@ -333,7 +333,7 @@ function IllustrationAppContent() {
         <div className="statusbar">
           <span>
             <ShieldCheck size={12} />
-            127.0.0.1:8201 <span className="status-separator">/</span> 로컬 전용
+            127.0.0.1:28201 <span className="status-separator">/</span> 로컬 전용
             {tab === "workflow" && <><span className="status-separator">/</span><IllustrationSaveStatus announce={false} /></>}
           </span>
         </div>

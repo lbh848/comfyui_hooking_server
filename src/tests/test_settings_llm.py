@@ -196,7 +196,7 @@ class LlmTestTests(unittest.IsolatedAsyncioTestCase):
         client = TestClient(TestServer(create_app(dist, self.root, llm_tests=self.service)))
         await client.start_server()
         self.addAsyncCleanup(client.close)
-        headers = {"Host": "127.0.0.1:8201", "X-Comfy-Settings": "1", "X-Comfy-Settings-Schema": SETTINGS_UI_SCHEMA, "If-Match": '"stale"'}
+        headers = {"Host": "127.0.0.1:28201", "X-Comfy-Settings": "1", "X-Comfy-Settings-Schema": SETTINGS_UI_SCHEMA, "If-Match": '"stale"'}
         stale = await client.post("/api/setting/llm/test", headers=headers, json=self.test.model_dump())
         self.assertEqual(stale.status, 409)
         self.assertEqual(self.requests, [])

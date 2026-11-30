@@ -9,10 +9,10 @@ $env:PYTHONNOUSERSITE = '1'
 Remove-Item Env:PYTHONHOME, Env:PYTHONPATH, Env:VIRTUAL_ENV, Env:CONDA_PREFIX -ErrorAction SilentlyContinue
 $sourceRoot = $PSScriptRoot
 $workshopName = 'Comfy' + [char]0xACF5 + [char]0xBC29
-$settingsUrl = 'http://127.0.0.1:8201/setting'
+$settingsUrl = 'http://127.0.0.1:28201/setting'
 $uvVersion = '0.11.8'
 $minimumUvVersion = [version]$uvVersion
-$mutex = New-Object System.Threading.Mutex($false, 'Local\ComfyWorkshopSettingsLauncher8201')
+$mutex = New-Object System.Threading.Mutex($false, 'Local\ComfyWorkshopSettingsLauncher28201')
 $ownsMutex = $false
 $exitCode = 0
 
@@ -178,12 +178,12 @@ function Test-VenvPython([string]$PythonPath, [bool]$CheckPackages) {
 
 function Open-RunningSettings {
     try {
-        $status = Invoke-RestMethod 'http://127.0.0.1:8201/api/setting/status' -TimeoutSec 2
+        $status = Invoke-RestMethod 'http://127.0.0.1:28201/api/setting/status' -TimeoutSec 2
     } catch {
         return $false
     }
     if ($status.name -ne $workshopName -or $status.mode -ne 'settings') {
-        throw 'Port 8201 is used by another application. Close it and try again.'
+        throw 'Port 28201 is used by another application. Close it and try again.'
     }
     if ($LauncherMode) { Write-StartupStatus 'ready' 'Connecting to the running workspace.' | Out-Host }
     else { Start-Process $settingsUrl }
@@ -207,14 +207,14 @@ try {
 
     $client = New-Object Net.Sockets.TcpClient
     try {
-        $portInUse = $client.ConnectAsync('127.0.0.1', 8201).Wait(500)
+        $portInUse = $client.ConnectAsync('127.0.0.1', 28201).Wait(500)
     } catch {
         $portInUse = $false
     } finally {
         $client.Dispose()
     }
     if ($portInUse) {
-        throw 'Port 8201 is busy, but Comfy Workshop is unavailable. Check the running application.'
+        throw 'Port 28201 is busy, but Comfy Workshop is unavailable. Check the running application.'
     }
 
     Add-StandardToolPaths
