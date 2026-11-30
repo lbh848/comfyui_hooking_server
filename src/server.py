@@ -4094,6 +4094,21 @@ async def submit_to_real_comfy(
 ) -> tuple[str, dict]:
     target_port = port if port is not None else resolve_comfy_port(task_key)
     url = f"http://{REAL_COMFY_HOST}:{target_port}/prompt"
+    if REAL_COMFY_HOST in {"127.0.0.1", "localhost", "::1"}:
+        from comfy_installer.execution_profile import (
+            disable_sageattention_in_prompt,
+            installed_sageattention_available,
+        )
+        if not installed_sageattention_available(os.path.join(data_root(BASE_DIR), "comfy")):
+            prompt_data, disabled_sage = disable_sageattention_in_prompt(prompt_data)
+            if disabled_sage:
+                print(
+                    "[PROXY] SageAttention 미설치(호환 설치) 환경 감지 — 자동 비활성화: "
+                    + ", ".join(
+                        f"{entry['node_id']}({entry['class_type']}: {entry['previous']}→disabled)"
+                        for entry in disabled_sage
+                    )
+                )
     payload = {"prompt": prompt_data}
     if client_id is not None:
         payload["client_id"] = client_id

@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
+from .execution_profile import is_sageattention_patch_node
+
 
 PATCH_SAGE_ATTENTION_NODE_TYPE = "PathchSageAttentionKJ"
 WORKFLOW_MODE_ACTIVE = 0
@@ -137,8 +139,7 @@ def _prepare_workflow(
         matched_nodes = 0
         changed_nodes = 0
         for node in _iter_workflow_nodes(workflow):
-            node_type = str(node.get("type") or "")
-            if node_type != PATCH_SAGE_ATTENTION_NODE_TYPE and not node_type.startswith("SoyaPathchSageAttentionKJV2_"):
+            if not is_sageattention_patch_node(node.get("type")):
                 continue
             matched_nodes += 1
             effective_mode = node.get("mode", WORKFLOW_MODE_ACTIVE)

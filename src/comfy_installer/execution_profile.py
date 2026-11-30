@@ -3,16 +3,42 @@
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import traceback
 from pathlib import Path
 from typing import Iterable, Mapping
 
 from comfy_allocation import COMFY_TASK_WORKFLOW_BINDINGS
+from .install_modes import (
+    INSTALL_MODE_CLOUD_ONLY,
+    INSTALL_MODE_NVIDIA_COMPATIBILITY,
+)
 
 
 CPU_LOCAL_TASK_KEYS = frozenset({"tag_analysis", "face_extract", "utility_debug"})
 DEFAULT_CUBLAS_WORKSPACE_CONFIG = ":4096:8"
+_SAGEATTENTION_PATCH_NODE_TYPE = "PathchSageAttentionKJ"
+_SAGEATTENTION_PATCH_V2_PREFIX = "SoyaPathchSageAttentionKJV2_"
+_SAGEATTENTION_LOADER_NODE_TYPE = "CheckpointLoaderKJ"
+_SAGEATTENTION_LOADER_V2_PREFIX = "SoyaCheckpointLoaderKJV2_"
+
+
+def is_sageattention_patch_node(class_type: object) -> bool:
+    name = str(class_type or "")
+    return (
+        name == _SAGEATTENTION_PATCH_NODE_TYPE
+        or name.startswith(_SAGEATTENTION_PATCH_V2_PREFIX)
+    )
+
+
+def is_sageattention_capable_node(class_type: object) -> bool:
+    name = str(class_type or "")
+    return (
+        is_sageattention_patch_node(name)
+        or name == _SAGEATTENTION_LOADER_NODE_TYPE
+        or name.startswith(_SAGEATTENTION_LOADER_V2_PREFIX)
+    )
 
 
 def comfy_launch_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -153,6 +179,85 @@ def custom_nodes_for_profile(nodes: list[dict], *, cpu_only: bool) -> list[dict]
         else:
             kept.append(node)
     return kept
+
+
+def installed_sageattention_available(comfy_root: str | Path) -> bool:
+    """Return False when the embedded ComfyUI runtime has no SageAttention support.
+
+    Checks the installer receipt first, then the embedded venv's site-packages.
+    When no embedded runtime exists (for example an external ComfyUI server),
+    returns True so external installations are left untouched.
+    """
+    root = Path(comfy_root)
+    receipt = root / ".installer-state" / "runtime-receipt.json"
+    try:
+        if receipt.is_file():
+            payload = json.loads(receipt.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                python = (
+                    payload.get("python")
+                    if isinstance(payload.get("python"), dict)
+                    else {}
+                )
+                if python.get("profile_kind") == "cpu" or python.get("profile_id") == "cpu":
+                    return False
+                install_mode = str(
+                    python.get("install_mode") or payload.get("install_mode") or ""
+                ).strip()
+                if install_mode in {
+                    INSTALL_MODE_NVIDIA_COMPATIBILITY,
+                    INSTALL_MODE_CLOUD_ONLY,
+                }:
+                    return False
+        site_packages_dirs = [root / ".venv" / "Lib" / "site-packages"]
+        lib_dir = root / ".venv" / "lib"
+        if lib_dir.is_dir():
+            site_packages_dirs.extend(lib_dir.glob("python*/site-packages"))
+        existing_dirs = [path for path in site_packages_dirs if path.is_dir()]
+        if existing_dirs:
+            return any(
+                (site / "sageattention").is_dir() or (site / "sageattention.py").is_file()
+                for site in existing_dirs
+            )
+    except Exception as exc:
+        print(
+            f"[COMFY_PROFILE] SageAttention 설치 여부 확인 실패: root={root}, error={exc}"
+        )
+        traceback.print_exc()
+    return True
+
+
+def disable_sageattention_in_prompt(
+    prompt: Mapping[str, object],
+) -> tuple[dict, list[dict[str, str]]]:
+    """Return a prompt copy with SageAttention nodes forced to disabled."""
+    disabled: list[dict[str, str]] = []
+    if not isinstance(prompt, Mapping):
+        return prompt, disabled
+    result: dict | None = None
+    for raw_node_id, node in prompt.items():
+        if not isinstance(node, Mapping):
+            continue
+        class_type = node.get("class_type")
+        if not is_sageattention_capable_node(class_type):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, Mapping) or "sage_attention" not in inputs:
+            continue
+        current = inputs.get("sage_attention")
+        if isinstance(current, list) or current == "disabled":
+            continue
+        if result is None:
+            result = copy.deepcopy(dict(prompt))
+        result[raw_node_id]["inputs"]["sage_attention"] = "disabled"
+        disabled.append(
+            {
+                "node_id": str(raw_node_id),
+                "class_type": str(class_type),
+                "previous": str(current),
+            }
+        )
+    return (result if result is not None else prompt), disabled
 
 
 def require_local_cpu_task(task_key: str | None, *, comfy_root: str | Path) -> None:

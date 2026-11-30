@@ -31,6 +31,7 @@ from .execution_profile import (
     comfy_launch_env,
     cpu_launch_args,
     installed_cpu_runtime,
+    is_sageattention_patch_node,
 )
 
 
@@ -1199,11 +1200,6 @@ def make_e2e_prompt(
     return prompt
 
 
-_SAGEATTENTION_BYPASS_CLASS_TYPES = frozenset(
-    {"PathchSageAttentionKJ"}
-)
-
-
 def bypass_sageattention_nodes(
     prompt: dict,
     *,
@@ -1216,8 +1212,8 @@ def bypass_sageattention_nodes(
     bypassed: list[dict[str, str]] = []
     for raw_node_id, node in result.items():
         node_id = str(raw_node_id)
-        if not isinstance(node, dict) or node.get("class_type") not in (
-            _SAGEATTENTION_BYPASS_CLASS_TYPES
+        if not isinstance(node, dict) or not is_sageattention_patch_node(
+            node.get("class_type")
         ):
             continue
         inputs = node.get("inputs")
