@@ -34,6 +34,10 @@
           "snapref_secondary_reference": "none",
           "snapref_mode": "char",
           "snapref_megapixels": 0.75,
+          "moss_ref_enabled": false,
+          "moss_ref_strength": 1,
+          "moss_ref_primary_reference": "none",
+          "moss_ref_megapixels": 0.3,
           "seed": -1,
           "face_lora_upscale_size": ""
         },
@@ -75,6 +79,10 @@
           "snapref_secondary_reference": "none",
           "snapref_mode": "char",
           "snapref_megapixels": 0.75,
+          "moss_ref_enabled": false,
+          "moss_ref_strength": 1,
+          "moss_ref_primary_reference": "none",
+          "moss_ref_megapixels": 0.3,
           "seed": -1,
           "face_lora_upscale_size": ""
         },
@@ -118,6 +126,10 @@
           "snapref_secondary_reference": "face_only",
           "snapref_mode": "char",
           "snapref_megapixels": 1,
+          "moss_ref_enabled": false,
+          "moss_ref_strength": 1,
+          "moss_ref_primary_reference": "face_only",
+          "moss_ref_megapixels": 0.3,
           "seed": -1,
           "face_lora_upscale_size": ""
         },
@@ -161,6 +173,10 @@
           "snapref_secondary_reference": "none",
           "snapref_mode": "char",
           "snapref_megapixels": 1,
+          "moss_ref_enabled": false,
+          "moss_ref_strength": 1,
+          "moss_ref_primary_reference": "none",
+          "moss_ref_megapixels": 0.3,
           "seed": -1,
           "face_lora_upscale_size": ""
         },

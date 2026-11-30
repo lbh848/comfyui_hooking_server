@@ -2816,12 +2816,16 @@ def _capture_illustration_runtime_snapshot(
     toggles["moss_reference_names"] = []
     if (workflow_profiles.MOSS_REFERENCE_ENABLED
             and toggles["illustration_model_family"] == "moss" and bot):
+        from illustration_reference_assets import build_snapref_payload, moss_reference_active
         draws = [resolve_illust_settings(bot, profile, "illustration") for profile in ("solo", "group")]
-        active_draw = next(
-            (d for d in draws if d.get("snapref_enabled") and float(d.get("snapref_strength", 1.0)) > 0),
+        active_pair = next(
+            ((d, snapref) for d in draws
+             for snapref in (build_snapref_payload(d),)
+             if moss_reference_active(snapref)),
             None,
         )
-        if active_draw is not None:
+        if active_pair is not None:
+            active_draw, active_snapref = active_pair
             toggles["moss_reference"] = True
             try:
                 from illustration_json import moss_reference_roster
@@ -2834,15 +2838,7 @@ def _capture_illustration_runtime_snapshot(
                     names, str(bot.get("name") or bot_name or ""), active_draw, characters=characters)
                 roster = moss_reference_roster({
                     "CHAR_LIST": names,
-                    # The drawing settings use snapref_* keys; the prompt
-                    # document's SNAPREF block uses the short names.
-                    "SNAPREF": {
-                        "enabled": active_draw.get("snapref_enabled", False),
-                        "strength": active_draw.get("snapref_strength", 1.0),
-                        "strength_scale": active_draw.get("snapref_strength_scale", "linear"),
-                        "secondary_reference": active_draw.get("snapref_secondary_reference", "none"),
-                        "primary_reference": active_draw.get("snapref_primary_reference", ""),
-                    },
+                    "SNAPREF": active_snapref,
                     "FACE_ID_DIR": face_dir,
                 }, os.fspath(_reference_bot_dir), limit=None)
                 toggles["moss_reference_names"] = [entry["name"] for entry in roster]
@@ -6845,7 +6841,12 @@ async def process_prompt(prompt_id: str, incoming_prompt: dict, raw_body: dict, 
                     settings = {**settings, "seed": int(settings.get("manga_seed", -1))}
                 if runtime_snapshot.get("npc_render_bot") is not None:
                     # The first representative has no existing identity image.
-                    settings = {**settings, "snapref_enabled": False, "face_id_activate": False}
+                    settings = {
+                        **settings,
+                        "snapref_enabled": False,
+                        "moss_ref_enabled": False,
+                        "face_id_activate": False,
+                    }
                 if raw_body.get("illustration_canvas"):
                     canvas_w, canvas_h = raw_body["illustration_canvas"]
                     settings = {**settings, "img_w": int(canvas_w), "img_h": int(canvas_h)}

@@ -36,7 +36,7 @@ from .updater import (
     fetch_hooking_commit, update_hooking_server,
 )
 from .workflow_library import (
-    basic_workflow_item_ids, install_managed_workflows, unpack_to_library,
+    sync_managed_workflows_from_pack, workflow_pack_needs_sync,
 )
 
 
@@ -89,6 +89,22 @@ class WorkshopUpdates:
             raise ValueError("BACKUP 경로를 확인하세요.")
         return {"path": str(self.backup_root), "bytes": _tree_logical_file_bytes(self.backup_root) if self.backup_root.is_dir() else 0}
 
+    def _bundled_workflow_pack_path(self) -> Path:
+        candidate = self.service.manifest.source_path.parent / "workflows.soyawfp"
+        if candidate.is_file():
+            return candidate
+        return Path(__file__).resolve().parent / "resources" / "workflows.soyawfp"
+
+    def _workflow_pack_needs_sync(self, manifest: InstallManifest) -> bool:
+        if not self.service.comfy_root.is_dir():
+            return False
+        return workflow_pack_needs_sync(
+            pack_path=self._bundled_workflow_pack_path(),
+            library_root=self.service.workflow_library_root,
+            manifest=manifest,
+            comfy_root=self.service.comfy_root,
+        )
+
     def _missing_default_models(self, manifest: InstallManifest) -> list[dict] | None:
         comfy_root = self.service.comfy_root
         if not (comfy_root / "main.py").is_file() or not uv_python_path(comfy_root / ".venv").is_file():
@@ -140,10 +156,11 @@ class WorkshopUpdates:
                     changes.append("의존 커스텀 노드")
                     break
         restart_required = bool(current and self.service._startup_project_head and current != self.service._startup_project_head)
+        workflow_sync_needed = self._workflow_pack_needs_sync(manifest)
         return {
             "checked_at": checked.get("checked_at"), "job": self.service.status(),
             "application": {"current": current, "target": target, "ahead": ahead, "behind": behind,
-                            "update_needed": bool(behind or checked.get("workflows_pending")),
+                            "update_needed": bool(behind or checked.get("workflows_pending") or workflow_sync_needed),
                             "commits": checked.get("commits", []), "restart_required": restart_required},
             "nodes": nodes,
             "missing_models": None if missing is None else [
@@ -256,26 +273,16 @@ class WorkshopUpdates:
                         "message": "공방을 다시 실행한 뒤 공방 업데이트를 눌러 내장 워크플로우 적용을 완료하세요."}
         if self.service.comfy_root.is_dir():
             manifest = load_install_manifest(self.service.manifest.source_path)
-            unpacked = unpack_to_library(
-                pack_path=self.service.project_root / "comfy_installer" / "resources" / "workflows.soyawfp",
-                passphrase=workflow_key, library_root=self.service.workflow_library_root,
-                work_root=self.service.work_root, manifest=manifest, log=self.service._log,
-            )
-            release = unpacked["release_version"]
-            managed_path = self.service.comfy_root / ".installer-state" / "managed-workflows.json"
-            managed = json.loads(managed_path.read_text(encoding="utf-8")) if managed_path.is_file() else {}
-            selected = {entry["item_id"] for entry in managed.get("files", {}).values()}
-            available = {item["id"] for item in manifest.workflow_items}
-            retired_item_ids = selected - available
-            selected = sorted(selected & available) or basic_workflow_item_ids(self.service.workflow_library_root, release)
             if self.service._cancel.is_set():
                 raise ValueError("공방 업데이트를 중단했습니다.")
-            selection = install_managed_workflows(
-                comfy_root=self.service.comfy_root, library_root=self.service.workflow_library_root,
-                release_version=release, selected_item_ids=selected, log=self.service._log,
-                allow_missing_models=True,
-                backup_dir=self.backup_root / "workflows" / datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f"),
-                retired_item_ids=retired_item_ids,
+            selection = sync_managed_workflows_from_pack(
+                comfy_root=self.service.comfy_root,
+                library_root=self.service.workflow_library_root,
+                pack_path=self._bundled_workflow_pack_path(),
+                passphrase=workflow_key,
+                work_root=self.service.work_root,
+                manifest=manifest,
+                log=self.service._log,
             )
             if selection.workflow_bindings:
                 apply_repaired_workflow_bindings(

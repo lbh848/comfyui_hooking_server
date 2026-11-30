@@ -17,6 +17,7 @@ import uuid
 from aiohttp import web
 from PIL import Image, PngImagePlugin
 
+from illustration_reference_assets import SNAPREF_SETTING_FIELDS
 from modes import illustration_context_pipeline as pipeline
 from modes import illustration_scene_pipeline as scene_pipeline
 from modes.illustration_npc import _character_dir, character_image_descriptor, is_generated_image, save_tracked_face
@@ -531,19 +532,7 @@ _DRAWING_MODE_BOOLEAN_FIELDS = {
     "hd_activate": "HD_ACTIVATE",
     "ed_activate": "ED_ACTIVATE",
 }
-_DRAWING_MODE_SNAPREF_FIELDS = {
-    "snapref_enabled": "enabled",
-    "snapref_preprocess": "preprocess",
-    "snapref_strength": "strength",
-    "snapref_strength_scale": "strength_scale",
-    "snapref_fidelity": "fidelity",
-    "snapref_secondary_reference": "secondary_reference",
-    "snapref_primary_reference": "primary_reference",
-    "snapref_detailer_reference": "detailer_reference",
-    "snapref_mode": "mode",
-    "snapref_megapixels": "megapixels",
-    "moss_ref_megapixels": "moss_megapixels",
-}
+_DRAWING_MODE_SNAPREF_FIELDS = SNAPREF_SETTING_FIELDS
 
 
 def _emotion_mode_settings(server, bot_name, generation_mode):

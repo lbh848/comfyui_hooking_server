@@ -494,213 +494,85 @@ def _make_file_writable(path: Path) -> None:
     path.chmod(path.stat().st_mode | stat.S_IWUSR)
 
 
-def _replace_file_atomic(source: Path, destination: Path) -> None:
-    if destination.exists():
-        if destination.is_symlink() or not destination.is_file():
-            raise WorkflowLibraryError(
-                f"워크플로우 핫픽스 대상이 일반 파일이 아닙니다: {destination}"
-            )
-        _make_file_writable(destination)
-    _write_bytes_new(destination, source.read_bytes())
+def _remove_path_force_writable(path: Path) -> None:
+    from .runtime_state import _remove_tree_force_writable
+
+    if not os.path.lexists(path):
+        return
+    if path.is_symlink() or not path.is_dir():
+        if not path.is_symlink():
+            _make_file_writable(path)
+        path.unlink()
+        return
+    _remove_tree_force_writable(path)
 
 
-def _merge_release_hotfix(
+def workflow_pack_needs_sync(
     *,
-    stage: Path,
-    destination: Path,
-    state: dict,
-    work_root: Path,
-    log: LogCallback | None,
-) -> dict[str, int]:
-    """Merge a validated pack into an existing release without deleting old files."""
-
-    if destination.is_symlink() or not destination.is_dir():
-        raise WorkflowLibraryError(
-            f"워크플로우 배포 버전 경로가 일반 폴더가 아닙니다: {destination}"
-        )
-    existing_state_path = destination / _STATE_FILENAME
-    staged_state_path = stage / _STATE_FILENAME
-    if existing_state_path.is_symlink() or not existing_state_path.is_file():
-        raise WorkflowLibraryError(
-            "동일 배포 버전 폴더의 팩 상태 파일이 안전하지 않습니다: "
-            f"{existing_state_path}"
-        )
-    if not staged_state_path.is_file():
-        raise WorkflowLibraryError(
-            f"워크플로우 핫픽스 상태 파일이 없습니다: {staged_state_path}"
-        )
-
-    raw_items = state.get("items")
-    if not isinstance(raw_items, list):
-        raise WorkflowLibraryError("워크플로우 핫픽스 항목 목록이 손상되었습니다.")
-
-    operations: list[tuple[str, Path, Path]] = []
-    seen_filenames: set[str] = set()
-    reused = 0
-    for raw_item in raw_items:
-        if not isinstance(raw_item, dict):
-            raise WorkflowLibraryError(
-                "워크플로우 핫픽스 항목이 객체가 아닙니다."
-            )
-        raw_filename = str(raw_item.get("filename", ""))
-        filename = Path(raw_filename).name
-        if not filename or raw_filename != filename:
-            raise WorkflowLibraryError(
-                f"워크플로우 핫픽스 파일명이 안전하지 않습니다: {raw_filename!r}"
-            )
-        folded = filename.casefold()
-        if folded in seen_filenames:
-            raise WorkflowLibraryError(
-                f"워크플로우 핫픽스 파일명이 중복됩니다: {filename}"
-            )
-        seen_filenames.add(folded)
-
-        source = stage / filename
-        target = destination / filename
-        if source.is_symlink() or not source.is_file():
-            raise WorkflowLibraryError(
-                f"워크플로우 핫픽스 원본이 일반 파일이 아닙니다: {source}"
-            )
-        expected_hash = str(raw_item.get("sha256", ""))
-        source_hash = _sha256_bytes(source.read_bytes())
-        if not expected_hash or source_hash != expected_hash:
-            raise WorkflowLibraryError(
-                "워크플로우 핫픽스 원본 SHA-256이 상태와 다릅니다: "
-                f"{source}"
-            )
-        if target.is_symlink():
-            raise WorkflowLibraryError(
-                f"워크플로우 핫픽스 대상이 심볼릭 링크입니다: {target}"
-            )
-        if target.exists():
-            if not target.is_file():
-                raise WorkflowLibraryError(
-                    f"워크플로우 핫픽스 대상이 파일이 아닙니다: {target}"
-                )
-            if _sha256_bytes(target.read_bytes()) == expected_hash:
-                reused += 1
-                continue
-            operations.append(("replace", source, target))
-        else:
-            operations.append(("add", source, target))
-
-    state_changed = not _files_identical(staged_state_path, existing_state_path)
-    if not operations and not state_changed:
-        _mark_distribution_files_read_only(destination)
-        if log:
-            log(
-                "[워크플로우] 동일 버전 핫픽스 병합 완료: "
-                f"{destination.name}, 재사용 {reused}개, 추가 0개, 교체 0개"
-            )
-        return {"reused": reused, "added": 0, "replaced": 0}
-
-    backup_root = work_root / f"hotfix-backup-{uuid.uuid4().hex}"
-    backup_files = backup_root / "files"
-    backup_state = backup_root / _STATE_FILENAME
-    replaced = [entry for entry in operations if entry[0] == "replace"]
-    added = [entry for entry in operations if entry[0] == "add"]
-    original_modes: dict[str, int] = {}
-    original_state_mode: int | None = None
+    pack_path: str | os.PathLike[str],
+    library_root: str | os.PathLike[str],
+    manifest: InstallManifest | None = None,
+    comfy_root: str | os.PathLike[str] | None = None,
+) -> bool:
+    """Return True when the unpacked pack or read-only managed workflows are out of sync."""
+    bundled = Path(pack_path)
+    if not bundled.is_file():
+        return False
+    project_manifest = manifest or load_install_manifest()
+    release = project_manifest.latest_workflow_release
+    release_root = (
+        Path(library_root).resolve() / DISTRIBUTION_LIBRARY_DIRNAME / release
+    )
+    state_path = release_root / _STATE_FILENAME
+    if not state_path.is_file():
+        return True
     try:
-        backup_files.mkdir(parents=True, exist_ok=False)
-        for _, _, target in replaced:
-            original_modes[target.name] = target.stat().st_mode
-            shutil.copyfile(target, backup_files / target.name)
-        if state_changed:
-            original_state_mode = existing_state_path.stat().st_mode
-            shutil.copyfile(existing_state_path, backup_state)
-    except Exception as exc:
-        print(
-            "[COMFY_INSTALL][WORKFLOW_LIBRARY] 핫픽스 롤백 백업 실패: "
-            f"release={destination.name}, backup={backup_root}, error={exc}"
-        )
-        traceback.print_exc()
-        if backup_root.exists():
-            _safe_remove_stage(backup_root, work_root)
-        raise WorkflowLibraryError(
-            f"워크플로우 핫픽스 롤백 백업 실패: {exc}"
-        ) from exc
-
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(state, dict):
+        return True
+    if state.get("release_version") != release:
+        return True
     try:
-        for _, source, target in operations:
-            _replace_file_atomic(source, target)
-        if state_changed:
-            _replace_file_atomic(staged_state_path, existing_state_path)
-        _mark_distribution_files_read_only(destination)
-    except Exception as exc:
-        print(
-            "[COMFY_INSTALL][WORKFLOW_LIBRARY] 핫픽스 병합 실패, 롤백 시작: "
-            f"release={destination.name}, error={exc}"
-        )
-        traceback.print_exc()
-        rollback_errors: list[str] = []
-        for _, _, target in added:
-            try:
-                if target.exists():
-                    if target.is_symlink() or not target.is_file():
-                        raise WorkflowLibraryError(
-                            f"추가 파일 롤백 대상이 일반 파일이 아닙니다: {target}"
-                        )
-                    _make_file_writable(target)
-                    target.unlink()
-            except Exception as rollback_exc:
-                print(
-                    "[COMFY_INSTALL][WORKFLOW_LIBRARY] 핫픽스 추가 파일 "
-                    f"롤백 실패: target={target}, error={rollback_exc}"
-                )
-                traceback.print_exc()
-                rollback_errors.append(str(rollback_exc))
-        for _, _, target in replaced:
-            original = backup_files / target.name
-            try:
-                _replace_file_atomic(original, target)
-                target.chmod(original_modes[target.name])
-            except Exception as rollback_exc:
-                print(
-                    "[COMFY_INSTALL][WORKFLOW_LIBRARY] 핫픽스 교체 파일 "
-                    f"롤백 실패: target={target}, error={rollback_exc}"
-                )
-                traceback.print_exc()
-                rollback_errors.append(str(rollback_exc))
-        if state_changed:
-            try:
-                _replace_file_atomic(backup_state, existing_state_path)
-                if original_state_mode is None:
-                    raise WorkflowLibraryError(
-                        "핫픽스 상태 파일의 원래 권한 기록이 없습니다."
-                    )
-                existing_state_path.chmod(original_state_mode)
-            except Exception as rollback_exc:
-                print(
-                    "[COMFY_INSTALL][WORKFLOW_LIBRARY] 핫픽스 상태 파일 "
-                    f"롤백 실패: target={existing_state_path}, "
-                    f"error={rollback_exc}"
-                )
-                traceback.print_exc()
-                rollback_errors.append(str(rollback_exc))
-        if rollback_errors:
-            raise WorkflowLibraryError(
-                "워크플로우 핫픽스 병합과 롤백이 모두 실패했습니다. "
-                f"복구 백업을 보존합니다: {backup_root}"
-            ) from exc
-        _safe_remove_stage(backup_root, work_root)
-        _safe_remove_stage(stage, work_root)
-        raise WorkflowLibraryError(
-            f"워크플로우 핫픽스 병합에 실패하여 기존 상태로 복구했습니다: {exc}"
-        ) from exc
-
-    _safe_remove_stage(backup_root, work_root)
-    if log:
-        log(
-            "[워크플로우] 동일 버전 핫픽스 병합 완료: "
-            f"{destination.name}, 재사용 {reused}개, "
-            f"추가 {len(added)}개, 교체 {len(replaced)}개"
-        )
-    return {
-        "reused": reused,
-        "added": len(added),
-        "replaced": len(replaced),
-    }
+        expected_pack_sha256 = _sha256_bytes(bundled.read_bytes())
+    except OSError:
+        return False
+    if state.get("pack_sha256") != expected_pack_sha256:
+        return True
+    items = state.get("items")
+    if not isinstance(items, list) or not items:
+        return True
+    known_models = {str(model["id"]) for model in project_manifest.models}
+    pack_hashes: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            return True
+        filename = Path(str(item.get("filename", ""))).name
+        if not filename or not (release_root / filename).is_file():
+            return True
+        fixed_ids = item.get("fixed_model_ids", item.get("model_ids", []))
+        if not isinstance(fixed_ids, list) or any(
+            str(model_id) not in known_models for model_id in fixed_ids
+        ):
+            return True
+        if item.get("sha256"):
+            pack_hashes.add(str(item["sha256"]))
+    if comfy_root is not None:
+        comfy = Path(comfy_root).resolve()
+        root = embedded_workflow_base_dir(comfy)
+        if root.is_dir() and root.is_relative_to(comfy):
+            for path in root.iterdir():
+                if path.is_symlink() or not path.is_file() or path.suffix.casefold() != ".json":
+                    continue
+                if not _is_read_only_file(path):
+                    continue
+                try:
+                    if _sha256_bytes(path.read_bytes()) not in pack_hashes:
+                        return True
+                except OSError:
+                    return True
+    return False
 
 
 def unpack_to_library(
@@ -736,40 +608,26 @@ def unpack_to_library(
         _write_json_new(stage / _STATE_FILENAME, state)
         destination = distributed_root / release
         distributed_root.mkdir(parents=True, exist_ok=True)
-        if destination.exists():
-            existing_state_path = destination / _STATE_FILENAME
-            if not existing_state_path.is_file():
-                raise WorkflowLibraryError(
-                    "동일 배포 버전 폴더가 있지만 팩 상태 파일이 없습니다: "
-                    f"{destination}"
-                )
-            existing = _read_json_object(existing_state_path, "기존 팩 상태")
-            if existing.get("release_version") != release:
-                raise WorkflowLibraryError(
-                    "동일 배포 버전 폴더와 기존 팩 상태 버전이 다릅니다: "
-                    f"folder={release}, "
-                    f"state={existing.get('release_version')!r}"
-                )
-            _merge_release_hotfix(
-                stage=stage,
-                destination=destination,
-                state=state,
-                work_root=work,
-                log=log,
+        if destination.is_symlink():
+            raise WorkflowLibraryError(
+                f"워크플로우 배포 버전 경로가 심볼릭 링크입니다: {destination}"
             )
-            _safe_remove_stage(stage, work)
-        else:
+        previous: Path | None = None
+        if os.path.lexists(destination):
+            previous = distributed_root / f".replacing-{release}-{uuid.uuid4().hex[:8]}"
+            os.replace(destination, previous)
+        try:
             os.replace(stage, destination)
-            if log:
-                log(
-                    f"[워크플로우] 배포 원본 풀기 완료: {release}, "
-                    f"{len(catalog)}개"
-                )
-            _mark_distribution_files_read_only(destination)
+        except Exception:
+            if previous is not None and os.path.lexists(previous) and not os.path.lexists(destination):
+                os.replace(previous, destination)
+            raise
+        if previous is not None and os.path.lexists(previous):
+            _remove_path_force_writable(previous)
+        _mark_distribution_files_read_only(destination)
         if log:
             log(
-                "[워크플로우] 배포 원본 읽기 전용 보호 완료: "
-                f"{destination}"
+                f"[워크플로우] 배포 원본 교체 완료: {release}, {len(catalog)}개"
             )
         public_state = {
             key: value
@@ -782,6 +640,8 @@ def unpack_to_library(
             "read_only": True,
         }
     except WorkflowLibraryError as exc:
+        if stage.exists():
+            _safe_remove_stage(stage, work)
         print(
             "[COMFY_INSTALL][WORKFLOW_LIBRARY] 팩 풀기 거부: "
             f"pack={pack_path}, error={exc}"
@@ -789,6 +649,8 @@ def unpack_to_library(
         traceback.print_exc()
         raise
     except Exception as exc:
+        if stage.exists():
+            _safe_remove_stage(stage, work)
         print(
             "[COMFY_INSTALL][WORKFLOW_LIBRARY] 팩 풀기 실패: "
             f"pack={pack_path}, error={exc}"
@@ -829,15 +691,17 @@ def _resolve_model_metadata(state: dict, manifest: InstallManifest, *, workflow_
     for item in state.get("items", []):
         fixed_ids = item.get("fixed_model_ids", item.get("model_ids", []))
         requirements = preset_models[item["id"]]
-        model_ids = sorted(set(fixed_ids) | requirements["ids"])
-        unknown = set(model_ids) - models.keys()
+        unknown = sorted(set(fixed_ids) - models.keys())
+        known_fixed_ids = [identity for identity in fixed_ids if identity in models]
+        model_ids = sorted(set(known_fixed_ids) | requirements["ids"])
+        errors = list(requirements["errors"])
         if unknown:
-            raise WorkflowLibraryError(
-                f"프로젝트 설치 명세에 없는 고정 모델입니다: {', '.join(sorted(unknown))}"
+            errors.append(
+                f"워크플로우 팩 업데이트가 필요합니다. 현재 설치 명세에 없는 모델: {', '.join(unknown)}"
             )
         sizes = {identity: int(models[identity]["size"]) for identity in model_ids}
-        items.append({**item, "model_ids": model_ids, "fixed_model_ids": list(fixed_ids),
-                      "preset_model_ids": sorted(requirements["ids"]), "preset_model_errors": requirements["errors"],
+        items.append({**item, "model_ids": model_ids, "fixed_model_ids": known_fixed_ids,
+                      "preset_model_ids": sorted(requirements["ids"]), "preset_model_errors": errors,
                       "model_sizes": sizes, "model_count": len(sizes),
                       "model_bytes": sum(sizes.values())})
     result["items"] = items
@@ -1393,6 +1257,117 @@ def install_managed_workflows(
         workflow_bindings=bindings, model_ids=selection.model_ids,
         workflow_files=tuple(str(path) for path, _ in planned),
     )
+
+
+def sync_managed_workflows_from_pack(
+    *,
+    comfy_root: str | os.PathLike[str],
+    library_root: str | os.PathLike[str],
+    pack_path: str | os.PathLike[str],
+    passphrase: str,
+    work_root: str | os.PathLike[str],
+    manifest: InstallManifest | None = None,
+    log: LogCallback | None = None,
+) -> WorkflowSelection:
+    """Replace the unpacked pack and silently refresh all read-only managed workflows."""
+    project_manifest = manifest or load_install_manifest()
+    library = Path(library_root).resolve()
+    release_hint = project_manifest.latest_workflow_release
+    old_id_by_filename: dict[str, str] = {}
+    old_id_by_sha256: dict[str, str] = {}
+    old_state_path = library / DISTRIBUTION_LIBRARY_DIRNAME / release_hint / _STATE_FILENAME
+    if old_state_path.is_file():
+        try:
+            old_state = json.loads(old_state_path.read_text(encoding="utf-8"))
+            for item in old_state.get("items", []) if isinstance(old_state, dict) else []:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                item_id = str(item["id"])
+                if item.get("filename"):
+                    old_id_by_filename[Path(str(item["filename"])).name.casefold()] = item_id
+                if item.get("sha256"):
+                    old_id_by_sha256[str(item["sha256"])] = item_id
+        except (OSError, ValueError):
+            pass
+
+    unpacked = unpack_to_library(
+        pack_path=pack_path,
+        passphrase=passphrase,
+        library_root=library,
+        work_root=work_root,
+        manifest=project_manifest,
+        log=log,
+    )
+    release = str(unpacked["release_version"])
+    new_items = unpacked.get("items", [])
+    available_ids = {
+        str(item["id"])
+        for item in new_items
+        if isinstance(item, dict) and item.get("id")
+    }
+    new_id_by_filename = {
+        Path(str(item["filename"])).name.casefold(): str(item["id"])
+        for item in new_items
+        if isinstance(item, dict) and item.get("id") and item.get("filename")
+    }
+
+    comfy = Path(comfy_root).resolve()
+    root = embedded_workflow_base_dir(comfy)
+    state_path = comfy / ".installer-state" / "managed-workflows.json"
+    managed_ids: set[str] = set()
+    if state_path.is_file() and not state_path.is_symlink():
+        try:
+            managed = json.loads(state_path.read_text(encoding="utf-8"))
+            for entry in (managed.get("files", {}) if isinstance(managed, dict) else {}).values():
+                if isinstance(entry, dict) and isinstance(entry.get("item_id"), str) and entry["item_id"]:
+                    managed_ids.add(entry["item_id"])
+        except (OSError, ValueError):
+            _make_file_writable(state_path)
+            state_path.unlink()
+
+    read_only_files: list[Path] = []
+    selected: set[str] = set(managed_ids & available_ids)
+    if root.is_dir() and root.is_relative_to(comfy):
+        for path in sorted(root.iterdir(), key=lambda value: value.name.casefold()):
+            if path.is_symlink() or not path.is_file() or path.suffix.casefold() != ".json":
+                continue
+            if not _is_read_only_file(path):
+                continue
+            read_only_files.append(path)
+            folded = path.name.casefold()
+            matched_id = new_id_by_filename.get(folded) or old_id_by_filename.get(folded)
+            if matched_id is None:
+                try:
+                    matched_id = old_id_by_sha256.get(_sha256_bytes(path.read_bytes()))
+                except OSError:
+                    matched_id = None
+            if matched_id in available_ids:
+                selected.add(matched_id)
+
+    retired_item_ids = managed_ids - available_ids
+    selected_list = sorted(selected) or basic_workflow_item_ids(library, release)
+    selection = install_managed_workflows(
+        comfy_root=comfy,
+        library_root=library,
+        release_version=release,
+        selected_item_ids=selected_list,
+        log=log,
+        allow_missing_models=True,
+        backup_dir=None,
+        retired_item_ids=retired_item_ids,
+    )
+
+    installed_names = {Path(path).name.casefold() for path in selection.workflow_files}
+    removed_read_only = 0
+    for path in read_only_files:
+        if path.name.casefold() in installed_names or not path.exists():
+            continue
+        _make_file_writable(path)
+        path.unlink()
+        removed_read_only += 1
+    if removed_read_only and log:
+        log(f"[워크플로우] 구버전 읽기 전용 워크플로우 {removed_read_only}개 정리 완료")
+    return selection
 
 
 def hide_unready_workflows(

@@ -7,6 +7,87 @@ from __future__ import annotations
 
 
 REFERENCE_REFS = ("body", "face")
+MOSS_REFERENCE_DELIVERY_MODES = frozenset({"none", "face_only", "llm"})
+SNAPREF_SETTING_FIELDS = {
+    "snapref_enabled": "enabled",
+    "snapref_preprocess": "preprocess",
+    "snapref_strength": "strength",
+    "snapref_strength_scale": "strength_scale",
+    "snapref_fidelity": "fidelity",
+    "snapref_secondary_reference": "secondary_reference",
+    "snapref_primary_reference": "primary_reference",
+    "snapref_detailer_reference": "detailer_reference",
+    "snapref_mode": "mode",
+    "snapref_megapixels": "megapixels",
+    "moss_ref_enabled": "moss_enabled",
+    "moss_ref_strength": "moss_strength",
+    "moss_ref_primary_reference": "moss_primary_reference",
+    "moss_ref_megapixels": "moss_megapixels",
+}
+
+
+def build_snapref_payload(settings: dict) -> dict:
+    """Build the canonical SNAPREF control payload from resolved bot drawing settings."""
+    moss_delivery = str(settings.get("moss_ref_primary_reference") or "").strip()
+    if moss_delivery not in MOSS_REFERENCE_DELIVERY_MODES:
+        moss_delivery = "none"
+    return {
+        "enabled": bool(settings.get("snapref_enabled", False)),
+        "preprocess": settings.get("snapref_preprocess", "none"),
+        "strength": settings.get("snapref_strength", 1.0),
+        "strength_scale": "linear",
+        "fidelity": settings.get("snapref_fidelity", 1.0),
+        "secondary_reference": settings.get("snapref_secondary_reference", "none"),
+        "primary_reference": settings.get("snapref_primary_reference", ""),
+        "detailer_reference": settings.get("snapref_detailer_reference", ""),
+        "model": "snapref_v2a_pre2.safetensors",
+        "mode": settings.get("snapref_mode", "char"),
+        "megapixels": settings.get("snapref_megapixels", 1.0),
+        "moss_enabled": bool(settings.get("moss_ref_enabled", False)),
+        "moss_strength": settings.get("moss_ref_strength", 1.0),
+        "moss_primary_reference": moss_delivery,
+        "moss_megapixels": settings.get("moss_ref_megapixels", 0.3),
+    }
+
+
+def moss_reference_enabled(settings) -> bool:
+    """Read MOSS reference activation, falling back to generic enabled for asset/legacy documents."""
+    if not isinstance(settings, dict):
+        return False
+    if "moss_enabled" in settings:
+        return bool(settings.get("moss_enabled"))
+    return bool(settings.get("enabled"))
+
+
+def moss_reference_strength(settings) -> float:
+    """Read MOSS reference strength, falling back to generic strength for asset/legacy documents."""
+    if not isinstance(settings, dict):
+        return 1.0
+    raw = settings["moss_strength"] if "moss_strength" in settings else settings.get("strength", 1.0)
+    return float(raw)
+
+
+def moss_reference_active(settings) -> bool:
+    """Whether MOSS reference should run for this SNAPREF control block."""
+    if not moss_reference_enabled(settings):
+        return False
+    strength = moss_reference_strength(settings)
+    if "moss_strength" in settings or settings.get("strength_scale") == "linear":
+        return strength > 0
+    return True
+
+
+def moss_reference_delivery(settings, ref=None) -> str:
+    """Select MOSS reference delivery mode, keeping MOSS independent of ANIMA stage delivery."""
+    if not isinstance(settings, dict):
+        return "none"
+    if "moss_primary_reference" in settings:
+        raw = str(settings.get("moss_primary_reference") or "").strip()
+        mode = raw if raw in MOSS_REFERENCE_DELIVERY_MODES else "none"
+        if mode == "llm":
+            return "face_only" if ref == "face" else "none"
+        return mode
+    return reference_stage_delivery(settings, "first", ref)
 
 
 def reference_stage_delivery(settings, stage, ref=None):

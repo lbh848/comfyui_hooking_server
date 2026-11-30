@@ -1,4 +1,5 @@
 import {
+  MOSS_REF_DEFAULT_MEGAPIXELS, MOSS_REF_MAX_MEGAPIXELS, MOSS_REF_MIN_MEGAPIXELS,
   mossReferenceDelivery, mossReferenceDeliveryOptions,
   referenceStageDelivery, referenceStageDeliveryOptions, referencePreprocessOptions,
 } from "./referenceSettings";
@@ -116,7 +117,16 @@ export function IllustBotGenerationSettings({ botName, readOnly, onDirtyChange, 
       onApply={settings => {
         if (readOnly) return;
         setDraft(current => current && ({ ...current, [mode]: {
-          solo: { ...current[mode].solo, snapref_primary_reference: "", snapref_detailer_reference: "", ...settings.solo },
+          solo: {
+            ...current[mode].solo,
+            snapref_primary_reference: "",
+            snapref_detailer_reference: "",
+            moss_ref_enabled: false,
+            moss_ref_strength: 1,
+            moss_ref_primary_reference: "none",
+            moss_ref_megapixels: MOSS_REF_DEFAULT_MEGAPIXELS,
+            ...settings.solo,
+          },
           group: mode === "character_auto" || groupLocked(mode) ? current[mode].group : { ...current[mode].group, ...settings.group },
         } }));
       }} />
@@ -158,12 +168,15 @@ function CommonGenerationFields({ value, tags, capabilities, readOnly, update, o
   update: (field: string, value: unknown) => void; onEdit: (field: string) => void;
 }) {
   const check = (key: string, label: string, checked = !!value[key]) => <label className="illust-check"><input type="checkbox" checked={checked} onChange={event => update(key, event.target.checked)} />{label}</label>;
-  const range = (key: string, label: string, min: number, max: number, step: number, unit = "", fallback?: number) => {
+  const range = (key: string, label: string, min: number, max: number, step: number, unit = "", fallback?: number, ariaLabel?: string) => {
     const current = value[key] ?? fallback ?? min;
-    return <label className="field illust-bot-generation-range"><span>{label}<output>{current}{unit}</output></span><input type="range" aria-label={label} min={min} max={max} step={step} value={current} onChange={event => update(key, Number(event.target.value))} /></label>;
+    return <label className="field illust-bot-generation-range"><span>{label}<output>{current}{unit}</output></span><input type="range" aria-label={ariaLabel || label} min={min} max={max} step={step} value={current} onChange={event => update(key, Number(event.target.value))} /></label>;
   };
-  const referenceEnabled = (capabilities.moss_reference && capabilities.local_advanced)
-    || (!capabilities.moss && capabilities.local_advanced && capabilities.anima_presets);
+  const mossRefEditable = !!capabilities.moss_reference && !!capabilities.local_advanced;
+  const animaRefEditable = !capabilities.moss && !!capabilities.local_advanced && !!capabilities.anima_presets;
+  const referenceEnabled = mossRefEditable || animaRefEditable;
+  const mossRefChecked = !(capabilities.moss && !capabilities.moss_reference) && !!value.moss_ref_enabled;
+  const animaRefChecked = !!value.snapref_enabled;
   return <fieldset className="illust-form" disabled={readOnly}>
     <section className="illust-bot-generation-section" data-group="presets"><h3>프롬프트 프리셋</h3><div className="illust-bot-generation-columns">
       {Object.entries(families).map(([family, label]) => <fieldset className="illust-form illust-bot-generation-family" data-family={family} disabled={!capabilities[`${family}_presets`]} key={family}>
@@ -184,20 +197,27 @@ function CommonGenerationFields({ value, tags, capabilities, readOnly, update, o
       </fieldset>)}
     </div></section>
     <fieldset className="illust-bot-generation-section illust-form" data-group="reference" disabled={!referenceEnabled}><legend>이미지 레퍼런스{capabilities.moss && !capabilities.moss_reference && <span>사용 중지</span>}</legend>
-      {check("snapref_enabled", "이미지 레퍼런스 사용", referenceEnabled && !!value.snapref_enabled)}
-      {referenceEnabled && value.snapref_enabled && <div className="illust-form illust-bot-generation-dependent">
-        {!capabilities.moss_reference && <label className="field">레퍼런스 전처리<select value={value.snapref_preprocess || "none"} onChange={event => update("snapref_preprocess", event.target.value)}>{referencePreprocessOptions.map(([optionValue, label]) => <option key={optionValue} value={optionValue}>{label}</option>)}</select></label>}
-        {range("snapref_strength", "Strength · 레퍼런스 강도", 0, 2, .05)}
-        {!capabilities.moss_reference && range("snapref_fidelity", "Fidelity · 디테일 유지", 0, 1, .05)}
-        {capabilities.moss_reference ? <>
+      <fieldset className="illust-form illust-bot-generation-family" data-family="moss" disabled={!mossRefEditable}>
+        <legend>MOSS{!capabilities.moss ? <span>현재 그림 모델에서 미사용</span> : !capabilities.moss_reference ? <span>사용 중지</span> : null}</legend>
+        {check("moss_ref_enabled", "MOSS 이미지 레퍼런스 사용", mossRefChecked)}
+        {mossRefChecked && <div className="illust-form illust-bot-generation-dependent">
+          {range("moss_ref_strength", "Strength · 레퍼런스 강도", 0, 2, .05, "", 1, "MOSS Strength · 레퍼런스 강도")}
           <div className="illust-bot-generation-columns">
-            <label className="field">레퍼런스 전달<select value={mossReferenceDelivery(value)} onChange={event => update("snapref_primary_reference", event.target.value)}>
+            <label className="field">레퍼런스 전달<select aria-label="MOSS 레퍼런스 전달" value={mossReferenceDelivery(value)} onChange={event => update("moss_ref_primary_reference", event.target.value)}>
               {mossReferenceDeliveryOptions.map(([optionValue, label]) => <option key={optionValue} value={optionValue}>{label}</option>)}
             </select></label>
-            {range("moss_ref_megapixels", "레퍼런스 해상도", .2, .6, .05, " MP", .3)}
+            {range("moss_ref_megapixels", "레퍼런스 해상도", MOSS_REF_MIN_MEGAPIXELS, MOSS_REF_MAX_MEGAPIXELS, .05, " MP", MOSS_REF_DEFAULT_MEGAPIXELS, "MOSS 레퍼런스 해상도")}
           </div>
           <p className="field-help">최대 4명의 캐릭터를 참조합니다. 참고 이미지는 자동 크롭되어 완성 이미지에 보이지 않으며, 레퍼런스 해상도 0.3 MP·강도 1.0~1.5를 권장합니다.</p>
-        </> : <>
+        </div>}
+      </fieldset>
+      <fieldset className="illust-form illust-bot-generation-family" data-family="anima" disabled={!animaRefEditable}>
+        <legend>ANIMA{(capabilities.moss || !capabilities.anima_presets) && <span>현재 그림 모델에서 미사용</span>}</legend>
+        {check("snapref_enabled", "ANIMA 이미지 레퍼런스 사용", animaRefChecked)}
+        {animaRefChecked && <div className="illust-form illust-bot-generation-dependent">
+          <label className="field">레퍼런스 전처리<select value={value.snapref_preprocess || "none"} onChange={event => update("snapref_preprocess", event.target.value)}>{referencePreprocessOptions.map(([optionValue, label]) => <option key={optionValue} value={optionValue}>{label}</option>)}</select></label>
+          {range("snapref_strength", "Strength · 레퍼런스 강도", 0, 2, .05, "", 1, "ANIMA Strength · 레퍼런스 강도")}
+          {range("snapref_fidelity", "Fidelity · 디테일 유지", 0, 1, .05, "", 1)}
           <div className="illust-bot-generation-columns">
             {([["primary", "1st sampler/디테일러/HD"], ["detailer", "FD/ED"]] as const).map(([stage, label]) =>
               <label key={stage} className="field">레퍼런스 전달 · {label}<select value={referenceStageDelivery(value, stage)} onChange={event => update(`snapref_${stage}_reference`, event.target.value)}>
@@ -205,9 +225,9 @@ function CommonGenerationFields({ value, tags, capabilities, readOnly, update, o
               </select></label>)}
           </div>
           <div className="illust-bot-generation-columns"><label className="field">참조 방식<select value={value.snapref_mode} onChange={event => update("snapref_mode", event.target.value)}><option value="char">캐릭터 외형</option><option value="cs">외형 + 화풍</option></select></label>
-            {range("snapref_megapixels", "레퍼런스 해상도", .25, 2, .25, " MP")}</div>
-        </>}
-      </div>}
+            {range("snapref_megapixels", "레퍼런스 해상도", .25, 2, .25, " MP", 1, "ANIMA 레퍼런스 해상도")}</div>
+        </div>}
+      </fieldset>
     </fieldset>
     <fieldset className="illust-bot-generation-section illust-form" data-group="enhancement" disabled={!capabilities.local_advanced}><legend>고해상도·디테일러 보정</legend>
       {range("hrf_size", "HIRESFIX 및 디테일러 적용 전 확대 배율", 1, 3, .05, "배")}

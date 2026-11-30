@@ -19,6 +19,7 @@ from collections import deque
 import time
 
 from modes.word_rules import apply_insert_rules_to_quality_parts
+from illustration_reference_assets import build_snapref_payload
 from preset_catalog import resolve_preset_tags
 from lora_paths import ASSET_LORA_FOLDER
 
@@ -1321,20 +1322,7 @@ class IllustPromptBuilder:
                 )
         positive += "\n[MULTI_CHAR]"
         positive += "\n" + json.dumps(multi_payload, ensure_ascii=False)
-        positive += "\n[SNAPREF]\n" + json.dumps({
-            "enabled": bool(settings.get("snapref_enabled", False)),
-            "preprocess": settings.get("snapref_preprocess", "none"),
-            "strength": settings.get("snapref_strength", 1.0),
-            "strength_scale": "linear",
-            "fidelity": settings.get("snapref_fidelity", 1.0),
-            "secondary_reference": settings.get("snapref_secondary_reference", "none"),
-            "primary_reference": settings.get("snapref_primary_reference", ""),
-            "detailer_reference": settings.get("snapref_detailer_reference", ""),
-            "model": "snapref_v2a_pre2.safetensors",
-            "mode": settings.get("snapref_mode", "char"),
-            "megapixels": settings.get("snapref_megapixels", 1.0),
-            "moss_megapixels": settings.get("moss_ref_megapixels", 0.3),
-        }, ensure_ascii=False)
+        positive += "\n[SNAPREF]\n" + json.dumps(build_snapref_payload(settings), ensure_ascii=False)
 
         # HRF
         hrf_activate = settings.get("hrf_activate", False)

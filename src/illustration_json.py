@@ -17,7 +17,13 @@ import re
 from pathlib import Path
 import workflow_profiles
 
-from illustration_reference_assets import REFERENCE_REFS, reference_stage_delivery
+from illustration_reference_assets import (
+    REFERENCE_REFS,
+    moss_reference_active,
+    moss_reference_delivery,
+    moss_reference_strength,
+    reference_stage_delivery,
+)
 from modes.prompt_path_normalizer import _CONTROL_BLOCK_HEADER_RE, _normalize_payload_paths
 from style_ref_storage import (
     STYLE_REF_KEY,
@@ -994,9 +1000,7 @@ def _moss_character_paths(entry: dict, bot_root: Path | None) -> tuple[list[Path
 def moss_reference_roster(fields: dict, bot_dir, *, limit: int | None = MOSS_REFERENCE_MAX_PICTURES) -> list[dict]:
     """Characters that can supply a MOSS reference picture, in roster order."""
     settings = fields.get("SNAPREF") if isinstance(fields.get("SNAPREF"), dict) else {}
-    if not settings.get("enabled"):
-        return []
-    if settings.get("strength_scale") == "linear" and float(settings.get("strength", 1.0)) <= 0:
+    if not moss_reference_active(settings):
         return []
     multi = fields.get("MULTI_CHAR") if isinstance(fields.get("MULTI_CHAR"), dict) else {}
     names = [_text(name) for name in (
@@ -1037,7 +1041,7 @@ def _moss_reference_pictures(fields: dict, bot_dir, assets: dict, layout: dict,
 
     def choose(entry):
         images, face = entry.get("images") or [], entry.get("face")
-        mode = reference_stage_delivery(settings, "first", entry.get("ref"))
+        mode = moss_reference_delivery(settings, entry.get("ref"))
         if mode == "face_only":
             return [(face, "face")] if face else ([(images[0], "representative")] if images else [])
         return [(images[0], "representative")] if images else ([(face, "face")] if face else [])
@@ -1100,7 +1104,7 @@ def _moss_reference_from_existing(fields: dict, assets: dict, layout: dict) -> l
         face = entries[0].get("face_asset") or next(
             (entry.get("asset") for entry in entries[1:] if entry.get("role") == "face"), None)
         ref = entries[0].get("ref") if entries[0].get("ref") in REFERENCE_REFS else None
-        mode = reference_stage_delivery(settings, "first", ref)
+        mode = moss_reference_delivery(settings, ref)
         if mode == "face_only" and face:
             chosen = [(face, "face")]
         else:
@@ -1126,11 +1130,9 @@ def build_moss_reference(fields: dict, bot_dir, assets: dict, layout: dict) -> d
     if not workflow_profiles.MOSS_REFERENCE_ENABLED:
         return None
     settings = fields.get("SNAPREF") if isinstance(fields.get("SNAPREF"), dict) else {}
-    if not settings.get("enabled"):
+    if not moss_reference_active(settings):
         return None
-    strength = float(settings.get("strength", 1.0))
-    if settings.get("strength_scale") == "linear" and strength <= 0:
-        return None
+    strength = moss_reference_strength(settings)
     pictures = _moss_reference_from_existing(fields, assets, layout)
     if not pictures:
         pictures = _moss_reference_pictures(

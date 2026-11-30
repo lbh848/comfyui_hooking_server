@@ -8298,7 +8298,7 @@ DEFAULT_ILLUST_SETTINGS = {
     "ed_activate": False,
     "face_id_activate": False,
     "face_id_str": 0.55,
-    "snapref_enabled": False,
+    "snapref_enabled": True,
     "snapref_preprocess": "none",
     "snapref_strength": 1.0,
     "snapref_strength_scale": "linear",
@@ -8308,6 +8308,9 @@ DEFAULT_ILLUST_SETTINGS = {
     "snapref_detailer_reference": "",
     "snapref_mode": "char",
     "snapref_megapixels": 1.0,
+    "moss_ref_enabled": False,
+    "moss_ref_strength": 1.0,
+    "moss_ref_primary_reference": "none",
     "moss_ref_megapixels": 0.3,
     "seed": -1,
     "face_lora_upscale_size": "",
@@ -8326,8 +8329,13 @@ def resolve_illust_settings(bot: dict, profile: str = "solo", generation_mode: s
     """Keep modes independent; automatic characters share one size and seed."""
     solo_key, group_key = ILLUST_GENERATION_MODES[generation_mode]
     saved = bot.get(solo_key, bot.get("illust_settings", {}) if generation_mode == "illustration" else {})
+    defaults = (
+        {**DEFAULT_ILLUST_SETTINGS, "snapref_enabled": False}
+        if generation_mode == "background"
+        else DEFAULT_ILLUST_SETTINGS
+    )
     settings = {
-        **DEFAULT_ILLUST_SETTINGS,
+        **defaults,
         **saved,
     }
     if saved.get("snapref_strength_scale") != "linear" and "snapref_strength" in saved:

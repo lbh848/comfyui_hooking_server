@@ -39,7 +39,12 @@ def normalize_settings(value, mode):
 
     if not isinstance(value, dict) or not isinstance(value.get("solo"), dict):
         raise ValueError("그리기 설정 형식을 확인하세요.")
-    solo = {key: value["solo"].get(key, default) for key, default in DEFAULT_ILLUST_SETTINGS.items()}
+    defaults = (
+        {**DEFAULT_ILLUST_SETTINGS, "snapref_enabled": False}
+        if mode == "background"
+        else DEFAULT_ILLUST_SETTINGS
+    )
+    solo = {key: value["solo"].get(key, default) for key, default in defaults.items()}
     group = solo if mode == "character_auto" else value.get("group")
     if not isinstance(group, dict) or any(key not in group for key in SIZE_FIELDS):
         raise ValueError("2인 이상 이미지 크기·시드를 확인하세요.")
@@ -51,12 +56,14 @@ def normalize_settings(value, mode):
         "snapref_detailer_reference": {"", "none", "face_only", "face", "representative", "llm"},
         "snapref_mode": {"char", "cs"},
         "snapref_strength_scale": {"linear"},
+        "moss_ref_primary_reference": {"none", "face_only", "llm"},
     }
     ranges = {
         "img_w": (256, 4096), "img_h": (256, 4096), "seed": (-1, 9007199254740991),
         "manga_scale": (0.2, 2.0), "manga_seed": (-1, 9007199254740991),
         "hrf_size": (1, 3), "snapref_strength": (0, 2), "snapref_fidelity": (0, 1),
-        "snapref_megapixels": (.25, 2), "moss_ref_megapixels": (.2, .6), "face_id_str": (0, 1),
+        "snapref_megapixels": (.25, 2), "moss_ref_strength": (0, 2),
+        "moss_ref_megapixels": (.2, .6), "face_id_str": (0, 1),
     }
     for settings in (solo, group):
         # Keep the manga resolution selection canonical and non-empty; the

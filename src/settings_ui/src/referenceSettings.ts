@@ -30,8 +30,8 @@ export function referenceStageDelivery(settings: AssetRecord, stage: "primary" |
 }
 
 export function mossReferenceDelivery(settings: AssetRecord): string {
-  const value = referenceStageDelivery(settings, "primary");
-  return mossReferenceDeliveryValues.has(value) ? value : "none";
+  const value = settings.moss_ref_primary_reference;
+  return typeof value === "string" && mossReferenceDeliveryValues.has(value) ? value : "none";
 }
 
 export function assetMossReferenceDelivery(settings: AssetRecord): string {
