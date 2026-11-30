@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bot, History, RefreshCw, Save, Settings2, Sparkles } from "lucide-react";
 import { Badge, Modal } from "./components";
 import { IllustSecondaryBot } from "./IllustSecondaryBot";
@@ -6,6 +6,7 @@ import { IllustrationFeedback, IllustrationLoading } from "./IllustBackups";
 import { SourceTags, TagEditor, TagImagePreview, TagLlmPrompt, TagViewControls, syncCharacterAppearance, tagEntries, usePromptGroups, useTagFields, withoutGender, type TagEntry, type TagGroups } from "./IllustTagEditing";
 import { query, useIllustrationAction, type IllustrationData } from "./illustration";
 import { useBotApi, useBotResource } from "./BotApiScope";
+import { usePageVisible } from "./ModalWorkspace";
 import "./illust-tag-editing.css";
 import { useUnsavedChanges } from "./unsavedChanges";
 
@@ -60,10 +61,24 @@ export function IllustCharacterTags({ botName, characterName, card, render, inde
   const faceHint = imageHint || (!face ? "LLM 자동 분류에는 이 카드의 얼굴 이미지가 필요합니다." : !String(face.prompt || "").trim() ? "LLM 자동 분류에는 얼굴 이미지의 태그 분석 결과가 필요합니다." : "");
   const history = useBotResource(saved ? `backups?${query({ bot_name: botName, manual_character: characterName, visual_profile_id: card.id })}` : null);
   const [historyPreview, setHistoryPreview] = useState<IllustrationData | null>(null);
+  const pageVisible = usePageVisible();
+  const pageVisibleRef = useRef(pageVisible);
+  pageVisibleRef.current = pageVisible;
+  const staleHistoryWhileHidden = useRef(false);
   useEffect(() => {
-    window.addEventListener("illustration-completed", history.reload);
-    return () => window.removeEventListener("illustration-completed", history.reload);
+    const onCompleted = () => {
+      if (!pageVisibleRef.current) { staleHistoryWhileHidden.current = true; return; }
+      history.reload();
+    };
+    window.addEventListener("illustration-completed", onCompleted);
+    return () => window.removeEventListener("illustration-completed", onCompleted);
   }, [history.reload]);
+  useEffect(() => {
+    if (pageVisible && staleHistoryWhileHidden.current) {
+      staleHistoryWhileHidden.current = false;
+      history.reload();
+    }
+  }, [pageVisible, history.reload]);
   function close() {
     if (!busy && (readOnly || snapshot === checkpoint || window.confirm("이 모달에서 저장하지 않은 변경을 버리고 닫을까요?"))) onClose();
   }

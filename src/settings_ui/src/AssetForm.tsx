@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import "../../frontend/static/bot_batch.js";
 import { ArrowRight, Copy, Plus, Save, Settings2, Trash2 } from "lucide-react";
+import { ASSET_FOLDER_NAME_HELP, validateAssetCharacterName } from "./assetFolderName";
 import { Modal } from "./components";
 import { TagTextarea } from "./TagTextarea";
 import { SearchableSelect } from "./SearchableSelect";
@@ -16,9 +16,9 @@ import { AssetGroupedOptions, AssetScopeControls, type AssetScopeAction } from "
 import { assetBatchSelectValue, assetBatchSkip } from "./assetBatch";
 import { PresetManagementLink } from "./PresetManagementLink";
 
-export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disabled = false, section, mode = "combined", defaults, onApplyDefaults, field, beforeCharacterChange, onCharacterSelect, onBusyChange, stylePresets, characterReadOnly = false, builtinUnlockToken = "", showReferenceOptions = true, showPresetSelectors = true, showTagEditors = true, batchPatch }: {
+export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disabled = false, section, mode = "combined", defaults, onApplyDefaults, field, fields, beforeCharacterChange, onCharacterSelect, onBusyChange, stylePresets, characterReadOnly = false, builtinUnlockToken = "", showReferenceOptions = true, showPresetSelectors = true, showTagEditors = true, batchPatch }: {
   slot: AssetRecord; tags: AssetRecord; onChange: (patch: AssetRecord) => void; reloadTags: () => void; inventory: Resources; disabled?: boolean;
-  section?: AssetSettingsSection; mode?: "values" | "presets" | "combined" | "inline"; defaults?: AssetRecord; field?: string;
+  section?: AssetSettingsSection; mode?: "values" | "presets" | "combined" | "inline"; defaults?: AssetRecord; field?: string; fields?: readonly string[];
   onApplyDefaults?: (patch: AssetRecord) => void;
   beforeCharacterChange?: (nextCharacter?: string) => Promise<boolean>; onCharacterSelect?: (name: string, tags: AssetRecord, keepValues?: boolean) => void;
   onBusyChange?: (busy: boolean) => void;
@@ -38,8 +38,8 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
   const [busy, setBusy] = useState(false);
   useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
   const [error, setError] = useState("");
-  const characterNameError = dialog?.character && dialog.name ? ComfyBotBatch.getStorageNameError(dialog.name.trim(), "캐릭터 이름") : "";
-  const shows = (key: string) => !field || field === key;
+  const characterNameError = dialog?.character && dialog.name ? validateAssetCharacterName(dialog.name, "캐릭터 이름") : "";
+  const shows = (key: string) => (!field || field === key) && (!fields || fields.includes(key));
   const characterLocked = characterReadOnly || tags.preset_scopes?.characters?.[slot.character] === "builtin" && !builtinUnlockToken;
   const tagOptions = (values: AssetRecord, category: string) => <AssetGroupedOptions items={Object.keys(values).map(name => ({ id: name, name,
     scope: tags.preset_scopes?.[category]?.[name] || "local" }))} />;
@@ -208,8 +208,8 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
       </PresetManagementLink>
     </div>}
     </>}
-    {shows("references") && capabilities.anima && <details open><summary>참조 이미지</summary>
-      <AssetReferences slot={slot} onChange={onChange} tags={tags} showOptions={showReferenceOptions} batchPatch={batchPatch} />
+    {shows("references") && (capabilities.anima || capabilities.mossReference) && <details open><summary>참조 이미지</summary>
+      <AssetReferences slot={slot} onChange={onChange} showOptions={showReferenceOptions} batchPatch={batchPatch} moss={capabilities.mossReference} />
     </details>}
     {shows("lora") && <details open><summary>캐릭터 LoRA</summary>{loras(["lora"])}</details>}
     {shows("face_lora") && capabilities.faceLora && <details open><summary>Face LoRA</summary>{loras(["face_lora"])}
@@ -225,7 +225,7 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
         <div className="asset-actions"><button type="button" className="button" disabled={busy} autoFocus onClick={() => setPendingOverwrite(null)}>취소</button>
           <button type="button" className="button primary" disabled={busy} onClick={() => void saveDialog(true)}>{busy ? "저장 중…" : "덮어쓰기"}</button></div>
       </> : <form className="asset-form" onSubmit={event => { event.preventDefault(); void saveDialog(); }}><label className="field">이름<input autoFocus required disabled={busy} value={dialog.name} aria-invalid={!!characterNameError} onChange={event => { setError(""); setDialog({ ...dialog, name: event.target.value }); }} /></label>
-        {dialog.character && <p className="field-help">영문·숫자와 _, -, .만 사용할 수 있습니다. 마침표로 끝나는 이름과 Windows 예약 이름은 사용할 수 없습니다.</p>}
+        {dialog.character && <p className="field-help">{ASSET_FOLDER_NAME_HELP}</p>}
         {!dialog.character && <>
           <label className="field">저장 그룹<select disabled={busy} value={dialog.scope} onChange={event => setDialog({ ...dialog, scope: event.target.value })}>
             <option value="builtin">배포 그룹</option><option value="local">사용자 그룹</option>

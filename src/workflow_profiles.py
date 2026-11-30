@@ -16,8 +16,8 @@ ILLUST_V3_ANIMA = "v3_anima"
 ILLUST_CHANSUB = "chansub"
 ILLUST_CHANSUB_V3_ANIMA = "chansub_v3_anima"
 
-# Keep the CharRef implementation available while its current adapter is disabled.
-MOSS_REFERENCE_ENABLED = False
+# MOSS image reference uses diptych (2x-canvas + Qwen3.5 Vision, no CharRef LoRA).
+MOSS_REFERENCE_ENABLED = True
 
 ILLUSTRATION_WORKFLOW_TYPES = (
     ILLUST_V3,
@@ -256,10 +256,14 @@ def illustration_capabilities(
 
 def asset_capabilities(workflow_type: str) -> dict:
     workflow_type = normalize_asset_workflow_type(workflow_type)
+    moss = workflow_type == ASSET_MOSS
+    moss_reference = moss and MOSS_REFERENCE_ENABLED
     return {
         "ilxl": workflow_type in (ASSET_ILXL, ASSET_ANIMA_ILXL),
         "anima": workflow_type in (ASSET_ANIMA_ILXL, ASSET_ANIMA_ONLY),
-        "moss": workflow_type == ASSET_MOSS,
+        "moss": moss,
+        "moss_reference": moss_reference,
+        "reference": workflow_type in (ASSET_ANIMA_ILXL, ASSET_ANIMA_ONLY) or moss_reference,
         "dual": workflow_type == ASSET_ANIMA_ILXL,
         "pose": workflow_type == ASSET_ILXL,
         "ipadapter": workflow_type == ASSET_ILXL,

@@ -7,7 +7,7 @@ import { AssetGroupedOptions, AssetScopeControls, type AssetScope, type AssetSco
 import { assetRequest, type AssetRecord, type useAssetResource } from "./asset";
 import { isAssetChainSlotEnabled, serializeAssetChainSlots } from "./assetBatch";
 
-type ChainPreset = { name: string; scope: AssetScope; slot_count: number; repeat: number };
+type ChainPreset = { name: string; scope: AssetScope; slot_count: number; repeat: number; batch_character_count?: number };
 export type ChainSubsetSaveRequest = { slots: AssetRecord[]; suggestedName?: string };
 const presetKey = (preset: ChainPreset) => `${preset.scope}:${preset.name}`;
 
@@ -25,6 +25,9 @@ export function AssetChainPresetControls({
   name,
   scope,
   chains,
+  batchCharacters = [],
+  batchCharacterKeepOutfit = false,
+  batchCharacterKeepExpression = true,
   repeat,
   disabled,
   subsetSaveRequest = null,
@@ -38,6 +41,9 @@ export function AssetChainPresetControls({
   name: string;
   scope?: AssetScope;
   chains: AssetRecord[];
+  batchCharacters?: string[];
+  batchCharacterKeepOutfit?: boolean;
+  batchCharacterKeepExpression?: boolean;
   repeat: number;
   disabled: boolean;
   subsetSaveRequest?: ChainSubsetSaveRequest | null;
@@ -131,7 +137,16 @@ export function AssetChainPresetControls({
       const result = await assetRequest(copy ? "chain_presets/manage" : "chain_presets/save", {
         action: copy ? "duplicate" : "save", name: trimmedName, scope: saveScope,
         ...(copy ? { source: selected?.name, source_scope: selected?.scope }
-          : { chains: slotsToSave, repeat, overwrite: !!existing }),
+          : {
+            chains: slotsToSave,
+            repeat,
+            overwrite: !!existing,
+            ...(batchCharacters.length >= 2 ? {
+              batch_characters: batchCharacters,
+              batch_character_keep_outfit: batchCharacterKeepOutfit,
+              batch_character_keep_expression: batchCharacterKeepExpression,
+            } : {}),
+          }),
         revision: resource.data?.revision, builtin_unlock_token: token,
       });
       resource.setData(result);
@@ -166,7 +181,11 @@ export function AssetChainPresetControls({
       if (preset) setLoadPreset(preset);
       else onSelect("", "local");
     }}><option value="">프리셋 선택</option><AssetGroupedOptions items={presets.map(preset => ({
-      id: presetKey(preset), name: `${preset.name} (${preset.slot_count}슬롯)`, scope: preset.scope,
+      id: presetKey(preset),
+      name: preset.batch_character_count && preset.batch_character_count >= 2
+        ? `${preset.name} (${preset.slot_count}슬롯 · ${preset.batch_character_count}명)`
+        : `${preset.name} (${preset.slot_count}슬롯)`,
+      scope: preset.scope,
     }))} /></SearchableSelect></label>
     <AssetScopeControls scope={selected?.scope} unlocked={!!token} disabled={blocked || !resource.data} onAction={change} />
     <div className="asset-actions">

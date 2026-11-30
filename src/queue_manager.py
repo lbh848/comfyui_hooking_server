@@ -1367,7 +1367,7 @@ class QueueManager:
             if isinstance(body, dict):
                 summary = {
                     key: body[key]
-                    for key in ("asset_chain_slot_id", "asset_workspace")
+                    for key in ("asset_chain_slot_id", "asset_workspace", "character")
                     if key in body
                 }
                 if summary:
@@ -4345,7 +4345,7 @@ class QueueManager:
         asset_profile = workflow_profiles.normalize_asset_workflow_type(
             body.get("asset_workflow_type") or config.get("asset_workflow_type", "ilxl")
         )
-        snapref_enabled = bool(body.get("snapref_enabled", False) and workflow_profiles.asset_capabilities(asset_profile)["anima"])
+        snapref_enabled = bool(body.get("snapref_enabled", False) and workflow_profiles.asset_capabilities(asset_profile)["reference"])
 
         workspace = body.get("asset_workspace") or params.get("asset_workspace") or "asset"
         target_asset_mode = self.bg_asset_mode if workspace == "bg_asset" else self.asset_mode

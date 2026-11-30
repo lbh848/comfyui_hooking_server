@@ -595,6 +595,53 @@ def manga_page_size_options(canvas_sizes=None):
     return options
 
 
+def _reference_choice_instruction(target_subject: str) -> str:
+    """Shared LLM body-vs-face reference selection contract for ANIMA, MOSS, and MOSS manga."""
+    return (
+        f"REFERENCE CHOICE\n{target_subject} includes exactly one `ref` string: `body` or `face`. "
+        "Compare that subject's depicted outfit with the supplied selected Profile's `default_outfit`, "
+        "or the supplied reference outfit in `lb_extra` when there is no Profile. "
+        "Use `body` when it is still essentially the supplied outfit with only minor changes. "
+        "Use `face` when it is a different outfit or the supplied outfit has changed substantially, "
+        "including major garment replacement or removal. Judge each character and each image independently. "
+        "Current tracked outfit and story state determine what is depicted; they do not replace the "
+        "reference outfit used for this comparison. If no reference outfit is supplied, use `body`. "
+        "Do not change the depicted outfit to match the reference. This field selects a reference image, "
+        "not prompt text; do not put `ref`, `body` or `face` control values into image descriptions."
+    )
+
+
+def _moss_reference_instruction(manga: bool, natural: bool) -> str:
+    reference_order = (
+        "the actor items appear across each scene's panels and cross_panel_actors"
+        if manga else "the character items appear in each image's items array"
+    )
+    reference_caption = "actor instruction" if manga else "character item's caption"
+    ref_target = (
+        "Every actor object in `panels[].actors[]` and `cross_panel_actors[]`"
+        if manga else "Every `character` item object in `items[]`"
+    )
+    return prompt_join(
+        "\n\n",
+        (
+            "REFERENCE PICTURE MODE\n"
+            "The image model receives up to 4 reference pictures assigned Picture 1 through Picture 4 in the order "
+            + reference_order + ". For every "
+            "character whose name is supplied in the reference list, preserve the complete visible "
+            "identity and current wardrobe from its selected Profile and state in its " + reference_caption + ", "
+            "including appearance, face_tags, eye_tags, eye_prompt and absolute_tags. Reference pictures "
+            "supplement those settings; they never authorize a shorter appearance summary, omission of "
+            + ("distinctive visible traits or a different outfit. Express all retained profile and wardrobe "
+               "traits in fluent natural-language English sentences without Danbooru tags or emphasis weights. "
+               if natural else "distinctive tags or a different outfit. ")
+            + "Do not write the character's identity name "
+            "in the " + reference_caption + ". Do not add Picture N markers yourself; the server adds them at "
+            "encode time. Characters without a reference keep the ordinary instruction rules.",
+            _reference_choice_instruction(ref_target),
+        ),
+    )
+
+
 def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=None,
                          past_text="", segmented="", registered_names=None,
                          plan_profiles=None, tracking=None, time_place=None,
@@ -659,23 +706,7 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
         if not reference_names:
             reference_names = list(available.values())
         if reference_names:
-            reference_order = ("the actor items appear across each scene's panels and cross_panel_actors"
-                               if manga else "the character items appear in each image's items array")
-            reference_caption = "actor instruction" if manga else "character item's caption"
-            detail_system = prompt_join("\n\n", (detail_system,
-                "REFERENCE PICTURE MODE\n"
-                "The image model receives reference pictures assigned Picture 1, 2, 3 in the order "
-                + reference_order + ". For every "
-                "character whose name is supplied in the reference list, preserve the complete visible "
-                "identity and current wardrobe from its selected Profile and state in its " + reference_caption + ", "
-                "including appearance, face_tags, eye_tags, eye_prompt and absolute_tags. Reference pictures "
-                "supplement those settings; they never authorize a shorter appearance summary, omission of "
-                + ("distinctive visible traits or a different outfit. Express all retained profile and wardrobe "
-                   "traits in fluent natural-language English sentences without Danbooru tags or emphasis weights. "
-                   if natural else "distinctive tags or a different outfit. ")
-                + "Do not write the character's identity name "
-                "in the " + reference_caption + ". Do not add Picture N markers yourself; the server adds them at "
-                "encode time. Characters without a reference keep the ordinary instruction rules."))
+            detail_system = prompt_join("\n\n", (detail_system, _moss_reference_instruction(manga, natural)))
     anchors = {f"SLOT{slot}": anchor for anchor, slot in (segment_slots or {}).items()}
     prepared = []
     for scene in batch:
@@ -818,6 +849,18 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                  "main body in front. List its home panel first in spansPanels and preserve separate actors "
                  "inside the crossed inset shots. Keep other actors and dialogue in their own panels; "
                  "do not duplicate frames as objects or draw layout labels. "
+                 "Keep every actor anatomically grounded at the bottom edge of its bbox: never stop a standing, "
+                 "leaning, or cropped figure's bbox in empty mid-air above a panel bottom or above an overlapping "
+                 "lower inset frame—extend cropped figures down to the panel bottom edge (or behind the overlapping "
+                 "inset's top border) so legs or torsos are never severed in open space, or include feet planted on the floor. "
+                 "Keep superimposed inset frames out of background actors' heads, torsos, and arms: place insets in open "
+                 "margins, corners, sky, or lower ground, and never pinch a background figure from both sides with overlapping insets. "
+                 "Keep speech balloons clear of character heads inside short panels and insets, leaving enough vertical "
+                 "height below the balloon for the framed head and shoulders without spilling past the panel bottom. "
+                 "Match actor framing to bbox proportions (use full-body framing rather than waist-up or thighs-up when a "
+                 "figure spans more than 65% of page height), and reserve spatial \"above_on_top\" strictly for physically "
+                 "lying or straddling on top of a body—use \"behind\" or \"beside_close\" with clear side/diagonal "
+                 "separation for leaning over a seat back or tapping a shoulder. "
                  "A single full-page panel is allowed only for an explicitly requested splash. "
                  "Choose image_size from page_size_options first, then author absolute centered yxyx integer bboxes. "
                  "For ordinary divisions, default to touching shared dividers with reciprocal attachedTo panelId links. "
@@ -846,6 +889,10 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                  "Include every assigned registered character and each independently depicted source-supported NPC "
                  "as a character item, and every distinct visible object "
                  "whose position matters as an object item. "
+                 "Keep every character anatomically grounded at the bottom edge of its bbox: extend cropped "
+                 "figures (bust-up, waist-up, thigh-up, knee-up) down to the canvas bottom edge or behind an "
+                 "explicit foreground occluder so limbs never terminate in empty mid-air, and keep full-body "
+                 "characters' feet planted on the ground/floor. "
                  + ("Unpack all supplied profile and state appearance/wardrobe tags into fluent "
                     "natural-language English sentences across summary.caption and every character or object "
                     "item's caption—never copy raw Danbooru/booru tags, underscores, rating labels "
@@ -1508,16 +1555,7 @@ def mask_messages(system_prompt, scene_payload, *, mask_inline=False, generation
              if manga else
              "FIELD OWNERSHIP\n`background_prompt` owns shared camera, framing, environment including static shared objects, time and lighting. `composition_prompt` owns placement, visible extent, body support, action, contact, occlusion and any permitted anonymous fragment. `regions[].character_prompt` owns only its subject's visible identity, current wardrobe or coverage and main pose/action, whether registered or NPC. Describe each fact once in its owning field. An anonymous fragment has no region or identity of its own.")
             + ("" if keyvis else " For a source-supported image with no independently depicted person, return an empty regions array and describe its composition without inventing a person."),
-            "REFERENCE CHOICE\nEvery region includes exactly one `ref` string: `body` or `face`. "
-            "Compare that region's depicted outfit with the supplied selected Profile's `default_outfit`, "
-            "or the supplied reference outfit in `lb_extra` when there is no Profile. "
-            "Use `body` when it is still essentially the supplied outfit with only minor changes. "
-            "Use `face` when it is a different outfit or the supplied outfit has changed substantially, "
-            "including major garment replacement or removal. Judge each character and each image independently. "
-            "Current tracked outfit and story state determine what is depicted; they do not replace the "
-            "reference outfit used for this comparison. If no reference outfit is supplied, use `body`. "
-            "Do not change the depicted outfit to match the reference. This field selects a reference image, "
-            "not prompt text; do not put `ref`, `body` or `face` control values into image descriptions.",
+            _reference_choice_instruction("Every region"),
             ("CANVAS\n" + variable(json.dumps({key: value for key, value in canvas_sizes.items()
                                                if key in ("solo", "group")}, ensure_ascii=False),
                                    "인물 수별 실제 캔버스 크기")

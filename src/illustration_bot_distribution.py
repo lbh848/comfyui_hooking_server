@@ -346,7 +346,14 @@ async def _handle_bot_distribution_write(request: web.Request, body, handler):
 @web.middleware
 async def bot_distribution_middleware(request: web.Request, handler):
     """Enforce the same lock on both the legacy UI and the settings gateway."""
-    if request.method not in {"POST", "DELETE"} or not request.path.startswith("/api/bot_mode/") or request.path == "/api/bot_mode/distribution" or request.path.startswith("/api/bot_mode/postprocess_"):
+    if (
+        request.method not in {"POST", "DELETE"}
+        or not request.path.startswith("/api/bot_mode/")
+        or request.path == "/api/bot_mode/distribution"
+        or request.path.startswith("/api/bot_mode/postprocess_")
+        or request.path.startswith("/api/bot_mode/export/")
+        or request.path.startswith("/api/bot_mode/import/")
+    ):
         return await handler(request)
     try:
         if request.path == "/api/bot_mode/archive":

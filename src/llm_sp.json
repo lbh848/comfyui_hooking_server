@@ -7,6 +7,7 @@
   "node_type": "SoyaGemma4Vision_mdsoya",
   "model_name": "Gemma 4 12B Uncensored",
   "quantization": "Q4_K_M",
+  "max_images": 10,
   "vram_headroom_mib": 2048,
   "vram_headroom_max_mib": 2147483647,
   "context_size": 12288,

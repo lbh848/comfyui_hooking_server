@@ -180,7 +180,7 @@ def register_external_connection(app, runtime, schema):
             await asyncio.gather(auto_start_task, return_exceptions=True)
         async with connection_lock:
             # Never launch a worker just to stop it.
-            if runtime.session and not runtime.session.closed and runtime.process and runtime.process.poll() is None:
+            if runtime.is_ready():
                 for kind in ("tunnel", "tailscale"):
                     try:
                         async with runtime.session.post(

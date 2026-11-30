@@ -1805,17 +1805,29 @@ class BotMode:
             shutil.rmtree(bot_path)
             print(f"[BOT_MODE] 봇 폴더 삭제: {bot_path}")
 
-        # soya_bot 폴더 정리
+        # soya_bot 및 임포트 전용 LoRA 폴더 정리
         try:
             config_path = str(application_config_path(BASE_DIR))
-            if os.path.isfile(config_path):
-                config = read_config(config_path)
-                comfy_input_dir = config.get("comfy_input_dir", "").strip()
-                if comfy_input_dir:
-                    soya_bot_path = os.path.join(comfy_input_dir, "soya_bot", name)
-                    if os.path.isdir(soya_bot_path):
-                        shutil.rmtree(soya_bot_path)
-                        print(f"[BOT_MODE] soya_bot 폴더 삭제: {soya_bot_path}")
+            config = read_config(config_path) if os.path.isfile(config_path) else {}
+            comfy_input_dir = config.get("comfy_input_dir", "").strip()
+            if comfy_input_dir:
+                soya_bot_path = os.path.join(comfy_input_dir, "soya_bot", name)
+                if os.path.isdir(soya_bot_path):
+                    shutil.rmtree(soya_bot_path)
+                    print(f"[BOT_MODE] soya_bot 폴더 삭제: {soya_bot_path}")
+            if not validate_bot_storage_name(name, "봇 이름"):
+                from lora_paths import resolve_lora_load_paths
+                bot_lora_root = Path(resolve_lora_load_paths(config, BASE_DIR)["bot_lora_load_path"]).resolve()
+                imported_lora_dir = (bot_lora_root / name / "Lora" / "_imported").resolve()
+                if imported_lora_dir.is_relative_to(bot_lora_root) and imported_lora_dir.is_dir():
+                    shutil.rmtree(imported_lora_dir)
+                    print(f"[BOT_MODE] 임포트 LoRA 폴더 삭제: {imported_lora_dir}")
+                    for parent in (imported_lora_dir.parent, imported_lora_dir.parent.parent):
+                        if parent.is_relative_to(bot_lora_root) and parent != bot_lora_root and parent.is_dir():
+                            try:
+                                parent.rmdir()
+                            except OSError:
+                                break
         except Exception as e:
             print(f"[BOT_MODE] soya_bot 정리 실패: {e}")
             traceback.print_exc()
@@ -3545,7 +3557,12 @@ class BotMode:
                         expr_images.append({
                             "filename": fname,
                             "path": rel,
-                            "url": f"/api/asset_mode/characters/{char_name}/outfits/{item}/expressions/{expr_name}/images/{fname}",
+                            "url": (
+                                f"/api/asset_mode/characters/{quote(char_name, safe='')}"
+                                f"/outfits/{quote(item, safe='')}"
+                                f"/expressions/{quote(expr_name, safe='')}"
+                                f"/images/{quote(fname, safe='')}"
+                            ),
                         })
                 if expr_images:
                     expressions.append({"name": expr_name, "images": expr_images})
@@ -4410,8 +4427,10 @@ class BotMode:
                 outfit = info.get("outfit", "")
                 expression = info.get("expression", "")
                 rel = f"{char_name}/{outfit}/{expression}/{fn}"
-                url = (f"/api/asset_mode/characters/{char_name}/outfits/"
-                       f"{outfit}/expressions/{expression}/images/{fn}")
+                url = (
+                    f"/api/asset_mode/characters/{quote(char_name, safe='')}/outfits/"
+                    f"{quote(outfit, safe='')}/expressions/{quote(expression, safe='')}/images/{quote(fn, safe='')}"
+                )
                 chars.append({
                     "name": char_name,
                     "rep_image": {
@@ -4443,8 +4462,10 @@ class BotMode:
                 outfit = g["outfit"]
                 expression = g["expression"]
                 rel = f"{char_name}/{outfit}/{expression}/{fn}"
-                url = (f"/api/asset_mode/characters/{char_name}/outfits/"
-                       f"{outfit}/expressions/{expression}/images/{fn}")
+                url = (
+                    f"/api/asset_mode/characters/{quote(char_name, safe='')}/outfits/"
+                    f"{quote(outfit, safe='')}/expressions/{quote(expression, safe='')}/images/{quote(fn, safe='')}"
+                )
                 rep_images.append({
                     "filename": fn, "outfit": outfit, "expression": expression,
                     "path": rel, "url": url,
@@ -4469,13 +4490,14 @@ class BotMode:
                 return _json_error("봇 이름과 캐릭터 목록이 필요합니다.")
 
             validated_characters = []
+            seen_target_names: set[str] = set()
             for index, char_info in enumerate(characters):
                 if not isinstance(char_info, dict):
                     msg = f"가져오기 항목 {index + 1}의 형식이 올바르지 않습니다."
                     print(f"[BOT_MODE] 에셋 캐릭터 가져오기 거부: {msg}")
                     return _json_error(msg)
                 original_name = str(char_info.get("name", ""))
-                requested_name = char_info.get("import_name", "")
+                requested_name = str(char_info.get("import_name", "") or "").strip()
                 char_name = requested_name if requested_name else original_name
                 validation_error = validate_bot_storage_name(
                     char_name, f"가져오기 캐릭터 이름 {index + 1}"
@@ -4487,6 +4509,15 @@ class BotMode:
                         f"name={char_name!r}, reason={validation_error}"
                     )
                     return _json_error(validation_error)
+                target_key = char_name.casefold()
+                if target_key in seen_target_names:
+                    msg = f"가져올 캐릭터 이름 '{char_name}'이(가) 중복되었습니다. 서로 다른 영문 이름을 입력하세요."
+                    print(
+                        "[BOT_MODE] 에셋 캐릭터 가져오기 이름 중복 거부: "
+                        f"bot={bot_name!r}, original={original_name!r}, name={char_name!r}"
+                    )
+                    return _json_error(msg)
+                seen_target_names.add(target_key)
                 validated_characters.append(
                     (char_info, original_name, char_name)
                 )
@@ -8277,6 +8308,7 @@ DEFAULT_ILLUST_SETTINGS = {
     "snapref_detailer_reference": "",
     "snapref_mode": "char",
     "snapref_megapixels": 1.0,
+    "moss_ref_megapixels": 0.3,
     "seed": -1,
     "face_lora_upscale_size": "",
 }

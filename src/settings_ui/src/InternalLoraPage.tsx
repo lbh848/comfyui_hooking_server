@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { ArrowLeft, Copy, Folder, Link2, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
+import { ArrowLeft, Copy, Download, Folder, Link2, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { Badge, Empty, Modal } from "./components";
 import { contextParams, loraProjectLabel, loraProjectPreview, loraRequest, prefix, query, type LoraCategory, type LoraContext, type LoraData, type LoraProject } from "./internalLora";
+import { InternalLoraExportModal } from "./InternalLoraExportModal";
 import { InternalLoraImages } from "./InternalLoraImages";
 import { InternalLoraTraining } from "./InternalLoraTraining";
 import { InternalLoraProgress } from "./InternalLoraProgress";
@@ -28,6 +29,7 @@ export function InternalLoraPage({ category, notify }: { category: LoraCategory;
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [dialog, setDialog] = useState<"create" | "duplicate" | null>(null);
+  const [exportProject, setExportProject] = useState<LoraProject | null>(null);
   const [sourceDialog, setSourceDialog] = useState<{ action: "restore" | "delete"; sourceBot: string } | null>(null);
   const refresh = useCallback(async (signal?: AbortSignal) => {
     setLoading(true); setError("");
@@ -93,16 +95,20 @@ export function InternalLoraPage({ category, notify }: { category: LoraCategory;
         </div>}</article>)}</div></section>) : !error && <Empty title={search ? "검색 결과가 없습니다" : "봇이 없습니다"}>
           {search ? "검색 조건을 변경해 주세요." : "등록된 봇이 여기에 표시됩니다."}
         </Empty>
-        : shown.length ? <div className="internal-lora-projects">{shown.map(p => <article className="internal-lora-project-card" key={JSON.stringify([p.character, p.bot, p.id, p.name])}>
+        : shown.length ? <div className="internal-lora-projects">{shown.map(p => <article className={`internal-lora-project-card${category === "asset" || category === "style" ? " has-actions" : ""}`} key={JSON.stringify([p.character, p.bot, p.id, p.name])}>
           <button type="button" className="internal-lora-project" onClick={() => setSelected(p)}><span className="internal-lora-project-icon">{loraProjectPreview(category, p) ? <img src={loraProjectPreview(category, p)} alt={`${p.name} 대표 이미지`} loading="lazy" /> : <Folder size={28} />}</span><Badge>{loraProjectLabel(p)}</Badge><h2>{p.name}</h2><p>{p.trigger || p.description || "프로젝트 열기"}</p><small>
             {category === "bot" ? `${p.profile_count ?? p.character_count}개 캐릭터 카드` : category === "style" ? <>
               학습 이미지 {p.image_count}개{p.profile && ` · ${projectProfileLabels[p.profile === "moss" ? "moss" : "anima"]}`}
             </> : projectProfileLabels[p.training_config?.profile === "moss" ? "moss" : "anima"]}
           </small></button>
           {(category === "asset" || category === "bot") && <DeleteProjectButton context={{ category, project: p, profile: "" }} iconOnly notify={notify} onDeleted={() => void refresh()} onError={setError} />}
+          {(category === "asset" || category === "style") && <div className="internal-lora-project-actions">
+            <button type="button" className="button secondary" aria-label={`${p.name} LoRA 익스포트`} onClick={() => setExportProject(p)}><Download size={14} aria-hidden="true" />익스포트</button>
+          </div>}
         </article>)}</div> : !error && <Empty title="프로젝트가 없습니다">{search ? "검색 조건을 변경해 주세요." : "프로젝트 추가로 LoRA 학습을 준비하세요."}</Empty>}
     </>}
     {(dialog === "create" || dialog === "duplicate") && <ProjectForm category={category} sources={sources} initialOwner={owner} source={dialog === "duplicate" ? selected : null} notify={notify} onClose={() => setDialog(null)} onSaved={() => { setDialog(null); void refresh(); }} />}
+    {exportProject && (category === "asset" || category === "style") && <InternalLoraExportModal category={category} project={exportProject} notify={notify} onClose={() => setExportProject(null)} />}
     {sourceDialog && <BotLoraSourceDialog {...sourceDialog} sources={sources} notify={notify} onClose={() => setSourceDialog(null)} onChanged={() => void refresh()} />}
   </div>;
 }

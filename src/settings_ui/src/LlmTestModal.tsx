@@ -33,7 +33,7 @@ export function LlmTestModal({ slot, provider, isSaved, revision, onClose }: {
   const started = useRef(0);
   const running = result.phase === "running";
   const workflow = !!llmSpProfile(slot.id);
-  const maxImages = workflow ? 1 : 6;
+  const maxImages = workflow ? Math.min(6, llmSp.max_images) : 6;
   const missing = !workflow && !provider ? "프로바이더를 선택하세요." : !workflow && !slot.model.trim() ? "모델명을 입력하세요." : !isSaved ? "설정이 저장된 후 테스트할 수 있습니다." : "";
   useEffect(() => () => controller.current?.abort(), []);
   useEffect(() => {
@@ -108,7 +108,7 @@ export function LlmTestModal({ slot, provider, isSaved, revision, onClose }: {
       <label className="field">테스트 메시지<textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="테스트할 메시지를 입력하세요" maxLength={32768} disabled={running} /></label>
       <div className="llm-test-actions">
         <button type="button" className="button secondary" disabled={running || readingImages} onClick={() => imageInput.current?.click()}><ImagePlus size={15} />{readingImages ? "이미지 읽는 중…" : "이미지 추가"}</button>
-          <input ref={imageInput} hidden type="file" aria-label="테스트 이미지 추가" accept="image/png,image/jpeg,image/webp" multiple={!workflow} disabled={running || readingImages} onChange={async (event) => {
+          <input ref={imageInput} hidden type="file" aria-label="테스트 이미지 추가" accept="image/png,image/jpeg,image/webp" multiple={maxImages > 1} disabled={running || readingImages} onChange={async (event) => {
             const files = Array.from(event.target.files || []); event.target.value = "";
             if (!files.length) return;
             if (images.length + files.length > maxImages || images.reduce((sum, image) => sum + image.size, 0) + files.reduce((sum, file) => sum + file.size, 0) > 8 * 1024 * 1024) {

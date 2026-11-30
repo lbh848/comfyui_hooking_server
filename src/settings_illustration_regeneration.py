@@ -542,6 +542,7 @@ _DRAWING_MODE_SNAPREF_FIELDS = {
     "snapref_detailer_reference": "detailer_reference",
     "snapref_mode": "mode",
     "snapref_megapixels": "megapixels",
+    "moss_ref_megapixels": "moss_megapixels",
 }
 
 

@@ -283,23 +283,31 @@ def _relative_actor_position(
     if panel_bbox and len(panel_bbox) == 4:
         panel_w = max(1.0, float(panel_bbox[3]) - float(panel_bbox[1]))
         panel_h = max(1.0, float(panel_bbox[2]) - float(panel_bbox[0]))
+        panel_cx = (float(panel_bbox[1]) + float(panel_bbox[3])) / 2.0
+        panel_cy = (float(panel_bbox[0]) + float(panel_bbox[2])) / 2.0
     else:
         all_boxes = [actor_bbox, *other_bboxes]
         panel_w = max(1.0, max(float(b[3]) for b in all_boxes) - min(float(b[1]) for b in all_boxes))
         panel_h = max(1.0, max(float(b[2]) for b in all_boxes) - min(float(b[0]) for b in all_boxes))
+        panel_cx = None
+        panel_cy = None
     margin_x = max(32.0, 0.12 * panel_w)
     margin_y = max(32.0, 0.12 * panel_h)
     other_xs = [point[0] for point in other_points]
     other_ys = [point[1] for point in other_points]
-    if actor_x < min(other_xs) - margin_x:
+    if actor_x < min(other_xs) - margin_x and (panel_cx is None or actor_x <= panel_cx):
         return "on the left"
-    if actor_x > max(other_xs) + margin_x:
+    if actor_x > max(other_xs) + margin_x and (panel_cx is None or actor_x >= panel_cx):
         return "on the right"
-    if len(other_xs) >= 2 and min(other_xs) + margin_x < actor_x < max(other_xs) - margin_x:
+    if (
+        len(other_xs) >= 2
+        and min(other_xs) + margin_x < actor_x < max(other_xs) - margin_x
+        and (panel_cx is None or abs(actor_x - panel_cx) <= 0.25 * panel_w)
+    ):
         return "in the center"
-    if actor_y < min(other_ys) - margin_y:
+    if actor_y < min(other_ys) - margin_y and (panel_cy is None or actor_y <= panel_cy):
         return "at the top"
-    if actor_y > max(other_ys) + margin_y:
+    if actor_y > max(other_ys) + margin_y and (panel_cy is None or actor_y >= panel_cy):
         return "at the bottom"
     return ""
 

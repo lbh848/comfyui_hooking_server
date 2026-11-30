@@ -67,13 +67,17 @@ def build_request(messages: list) -> dict:
                                                prompt_length + len(prefix) + min(end, right) - left])
                 paragraphs.append(prefix + paragraph)
                 prompt_length += len(prefix) + len(paragraph) + 2
-    if len(images) > 1:
-        raise ValueError("LLM_SP에는 이미지를 최대 1장까지 추가할 수 있습니다.")
+    max_images = int(LLM_SP.get("max_images", 10))
+    if len(images) > max_images:
+        raise ValueError(f"LLM_SP에는 이미지를 최대 {max_images}장까지 추가할 수 있습니다.")
     if not paragraphs:
         raise ValueError("LLM_SP 분석 프롬프트를 입력하세요.")
-    payload = {"schema": "soya.gemma4.vision.v1", "prompt": "\n\n".join(paragraphs)}
-    if images:
+    schema = "soya.gemma4.vision.v2" if len(images) > 1 else "soya.gemma4.vision.v1"
+    payload = {"schema": schema, "prompt": "\n\n".join(paragraphs)}
+    if len(images) == 1:
         payload["image"] = images[0]
+    elif len(images) > 1:
+        payload["images"] = images
     if history_ranges:
         payload["history_ranges"] = history_ranges
     return payload
@@ -281,6 +285,12 @@ async def analyze(messages: list, *, slot_id: str = LLM_SP["id"], reasoning_budg
                                 raise RuntimeError(
                                     f"Gemma 컨텍스트 한도 초과: 입력과 요청한 응답이 한도를 {int(overflow[1]):,}토큰 초과했습니다. "
                                     f"{profile['label']}의 '컨텍스트'를 늘리거나 입력을 줄이세요."
+                                )
+                            if (payload.get("schema") == "soya.gemma4.vision.v2"
+                                    and "Expected a soya.gemma4.vision.v1 JSON request." in str(details)):
+                                raise RuntimeError(
+                                    "다중 이미지 분석을 사용하려면 업데이트에서 comfyui-soya-custom-nodes를 최신 버전으로 "
+                                    "업데이트한 뒤 Comfy #1을 재시작하세요."
                                 )
                             raise RuntimeError(f"Gemma 워크플로우 실행 실패: {str(details)[:800] or 'Comfy 실행 로그를 확인하세요.'}")
                         node_output = record.get("outputs", {}).get(node_id, {})

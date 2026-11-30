@@ -22,12 +22,20 @@ export type AssetExportBatchPlan = {
   success: boolean; character_count: number; file_count: number;
   characters: (AssetExportPlan & { character: string })[];
 };
-export type AssetExpressionMappingSummary = {
+export type AssetTokenMappingSummary = {
   filled: number;
   total: number;
   extraFilled: number;
   totalFilled: number;
   samples: [string, string][];
+};
+export type AssetExpressionMappingSummary = AssetTokenMappingSummary;
+export type AssetTokenMappingBatchTarget = {
+  mapping: Record<string, string>;
+  changedCount: number;
+  beforeFilled: number;
+  afterFilled: number;
+  total: number;
 };
 export type AssetExpressionBatchTarget = {
   expressionMapping: Record<string, string>;
@@ -35,6 +43,26 @@ export type AssetExpressionBatchTarget = {
   beforeFilled: number;
   afterFilled: number;
   total: number;
+};
+export type AssetOutfitDirectBatchTarget = {
+  outfitMapping: Record<string, string>;
+  selectedOutfit: string;
+  previousValue: string;
+  changed: boolean;
+  collisionOutfits: string[];
+};
+export type AssetExpressionMappingFile = {
+  expression_mapping: Record<string, string>;
+};
+export type AssetExpressionMappingExportResult = {
+  payload: AssetExpressionMappingFile;
+  count: number;
+  extraCount: number;
+};
+export type AssetExpressionMappingImportResult = AssetExpressionBatchTarget & {
+  totalEntries: number;
+  matchedCount: number;
+  ignoredCount: number;
 };
 export type AssetSelectionSummary = {
   selectedCount: number;
@@ -59,7 +87,7 @@ const windowsReservedNames = new Set([
   ...Array.from({ length: 9 }, (_, index) => `LPT${index + 1}`),
 ]);
 
-function validateExportToken(value: string, label: string): string {
+export function validateExportToken(value: string, label: string): string {
   if (value !== value.trim()) return `${label} 치환값 '${value}'의 앞뒤 공백을 제거하세요.`;
   if (/[. ]$/.test(value)) return `${label} 치환값 '${value}'은(는) 점이나 공백으로 끝날 수 없습니다.`;
   if (value === "." || value === ".." || invalidExportTokenPattern.test(value)) {
@@ -124,30 +152,68 @@ export async function validateAssetExportBatch(characters: AssetExportCharacter[
   return response.json();
 }
 
-export function summarizeExpressionMapping(
-  expressions: string[],
-  expressionMapping: Record<string, string>,
-): AssetExpressionMappingSummary {
-  const selected = new Set(expressions);
+export function summarizeTokenMapping(
+  items: string[],
+  mapping: Record<string, string>,
+): AssetTokenMappingSummary {
+  const selected = new Set(items);
   const selectedSamples: [string, string][] = [];
-  for (const expression of expressions) {
-    const mapped = expressionMapping[expression];
-    if (typeof mapped === "string" && mapped.trim()) selectedSamples.push([expression, mapped.trim()]);
+  for (const item of items) {
+    const mapped = mapping[item];
+    if (typeof mapped === "string" && mapped.trim()) selectedSamples.push([item, mapped.trim()]);
   }
   const extraSamples: [string, string][] = [];
-  for (const [expression, mapped] of Object.entries(expressionMapping)) {
-    if (!selected.has(expression) && typeof mapped === "string" && mapped.trim()) {
-      extraSamples.push([expression, mapped.trim()]);
+  for (const [item, mapped] of Object.entries(mapping)) {
+    if (!selected.has(item) && typeof mapped === "string" && mapped.trim()) {
+      extraSamples.push([item, mapped.trim()]);
     }
   }
   const filled = selectedSamples.length;
   const extraFilled = extraSamples.length;
   return {
     filled,
-    total: expressions.length,
+    total: items.length,
     extraFilled,
     totalFilled: filled + extraFilled,
     samples: (selectedSamples.length ? selectedSamples : extraSamples).slice(0, 3),
+  };
+}
+
+export function summarizeExpressionMapping(
+  expressions: string[],
+  expressionMapping: Record<string, string>,
+): AssetExpressionMappingSummary {
+  return summarizeTokenMapping(expressions, expressionMapping);
+}
+
+export function applyTokenMappingBatch(
+  sourceMapping: Record<string, string>,
+  targetItems: string[],
+  targetMapping: Record<string, string>,
+): AssetTokenMappingBatchTarget {
+  const mapping = { ...targetMapping };
+  let changedCount = 0;
+  let beforeFilled = 0;
+  let afterFilled = 0;
+  for (const item of targetItems) {
+    const previous = typeof targetMapping[item] === "string" ? targetMapping[item] : "";
+    if (previous.trim()) beforeFilled += 1;
+    const candidate = sourceMapping[item];
+    if (typeof candidate === "string" && candidate.trim()) {
+      if (previous !== candidate) {
+        mapping[item] = candidate;
+        changedCount += 1;
+      }
+    }
+    const next = typeof mapping[item] === "string" ? mapping[item] : "";
+    if (next.trim()) afterFilled += 1;
+  }
+  return {
+    mapping,
+    changedCount,
+    beforeFilled,
+    afterFilled,
+    total: targetItems.length,
   };
 }
 
@@ -156,29 +222,135 @@ export function applyExpressionMappingBatch(
   targetExpressions: string[],
   targetMapping: Record<string, string>,
 ): AssetExpressionBatchTarget {
-  const expressionMapping = { ...targetMapping };
-  let changedCount = 0;
-  let beforeFilled = 0;
-  let afterFilled = 0;
-  for (const expression of targetExpressions) {
-    const previous = typeof targetMapping[expression] === "string" ? targetMapping[expression] : "";
-    if (previous.trim()) beforeFilled += 1;
-    const candidate = sourceMapping[expression];
-    if (typeof candidate === "string" && candidate.trim()) {
-      if (previous !== candidate) {
-        expressionMapping[expression] = candidate;
-        changedCount += 1;
-      }
-    }
-    const next = typeof expressionMapping[expression] === "string" ? expressionMapping[expression] : "";
-    if (next.trim()) afterFilled += 1;
-  }
+  const { mapping, changedCount, beforeFilled, afterFilled, total } = applyTokenMappingBatch(
+    sourceMapping,
+    targetExpressions,
+    targetMapping,
+  );
   return {
-    expressionMapping,
+    expressionMapping: mapping,
     changedCount,
     beforeFilled,
     afterFilled,
-    total: targetExpressions.length,
+    total,
+  };
+}
+
+export function applyOutfitDirectBatch(
+  mappedName: string,
+  targetOutfits: string[],
+  selectedOutfit: string,
+  currentMapping: Record<string, string>,
+): AssetOutfitDirectBatchTarget {
+  const trimmed = mappedName.trim();
+  const outfitMapping = { ...currentMapping };
+  if (!selectedOutfit || !targetOutfits.includes(selectedOutfit) || !trimmed) {
+    return { outfitMapping, selectedOutfit: "", previousValue: "", changed: false, collisionOutfits: [] };
+  }
+  const previousValue = typeof currentMapping[selectedOutfit] === "string" ? currentMapping[selectedOutfit] : "";
+  const changed = previousValue !== trimmed;
+  if (changed) outfitMapping[selectedOutfit] = trimmed;
+  const normalizedTarget = trimmed.toLocaleLowerCase();
+  const collisionOutfits = targetOutfits.filter(outfit => {
+    if (outfit === selectedOutfit) return false;
+    const other = typeof outfitMapping[outfit] === "string" ? outfitMapping[outfit].trim() : "";
+    return !!other && other.toLocaleLowerCase() === normalizedTarget;
+  });
+  return { outfitMapping, selectedOutfit, previousValue, changed, collisionOutfits };
+}
+
+export function buildExpressionMappingExport(
+  expressions: string[],
+  expressionMapping: Record<string, string>,
+): AssetExpressionMappingExportResult {
+  const exported: Record<string, string> = {};
+  const selected = new Set(expressions);
+  let selectedCount = 0;
+  for (const expression of expressions) {
+    const mapped = expressionMapping[expression];
+    if (typeof mapped === "string" && mapped.trim()) {
+      exported[expression] = mapped.trim();
+      selectedCount += 1;
+    }
+  }
+  let extraCount = 0;
+  for (const [expression, mapped] of Object.entries(expressionMapping)) {
+    if (!selected.has(expression) && typeof mapped === "string" && mapped.trim()) {
+      exported[expression] = mapped.trim();
+      extraCount += 1;
+    }
+  }
+  return {
+    payload: { expression_mapping: exported },
+    count: selectedCount + extraCount,
+    extraCount,
+  };
+}
+
+export function expressionMappingExportFilename(character: string): string {
+  const sanitized = character.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "");
+  return `${sanitized || "에셋"}_표정_매핑.json`;
+}
+
+export function parseExpressionMappingImport(value: unknown): Record<string, string> {
+  if (!isRecord(value)) throw new Error("표정 매핑 JSON 객체 파일을 선택하세요.");
+  let source: Record<string, unknown>;
+  if (Object.hasOwn(value, "expression_mapping") && typeof value.expression_mapping !== "string") {
+    if (!isRecord(value.expression_mapping)) throw new Error("JSON의 expression_mapping 항목은 객체여야 합니다.");
+    source = value.expression_mapping;
+  } else if (Object.hasOwn(value, "expressions") && typeof value.expressions !== "string") {
+    if (!isRecord(value.expressions)) throw new Error("JSON의 expressions 항목은 객체여야 합니다.");
+    source = value.expressions;
+  } else {
+    source = value;
+  }
+  const parsed: Record<string, string> = {};
+  for (const [expression, mapped] of Object.entries(source)) {
+    if (typeof mapped !== "string") {
+      throw new Error("표정 매핑 JSON 형식이 올바르지 않습니다. 표정 이름과 치환 이름(문자열)으로 구성되어야 합니다.");
+    }
+    const trimmed = mapped.trim();
+    if (!expression || !trimmed) continue;
+    parsed[expression] = trimmed;
+  }
+  return parsed;
+}
+
+export function importExpressionMapping(
+  value: unknown,
+  targetExpressions: string[],
+  targetMapping: Record<string, string>,
+): AssetExpressionMappingImportResult {
+  const imported = parseExpressionMappingImport(value);
+  const importedEntries = Object.entries(imported);
+  const importedByNfc = new Map<string, [string, string]>();
+  for (const [key, mapped] of importedEntries) {
+    const normalized = key.normalize("NFC");
+    if (!importedByNfc.has(normalized)) importedByNfc.set(normalized, [key, mapped]);
+  }
+  const uniqueTargets = [...new Set(targetExpressions)];
+  const matchedSource: Record<string, string> = {};
+  const matchedKeys = new Set<string>();
+  for (const expression of uniqueTargets) {
+    if (Object.hasOwn(imported, expression)) {
+      matchedSource[expression] = imported[expression];
+      matchedKeys.add(expression);
+      continue;
+    }
+    const fallback = importedByNfc.get(expression.normalize("NFC"));
+    if (fallback) {
+      matchedSource[expression] = fallback[1];
+      matchedKeys.add(fallback[0]);
+    }
+  }
+  const applied = applyExpressionMappingBatch(matchedSource, uniqueTargets, targetMapping);
+  const totalEntries = importedEntries.length;
+  const matchedCount = matchedKeys.size;
+  return {
+    ...applied,
+    totalEntries,
+    matchedCount,
+    ignoredCount: totalEntries - matchedCount,
   };
 }
 

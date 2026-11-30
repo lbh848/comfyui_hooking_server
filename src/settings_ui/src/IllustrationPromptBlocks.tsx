@@ -51,7 +51,12 @@ function mossPromptGroups(document: IllustrationData): PromptGroup[] {
       const title = mossItemLabels[label] || label;
       const target = group(category, title, label === "character" ? "캐릭터별 프롬프트입니다."
         : label === "object" ? "위치가 중요한 사물 프롬프트입니다." : "이미지에 넣을 텍스트 항목입니다.");
-      indices.forEach((index, position) => add(target, `${title} ${position + 1}`, ["moss", "items", index, "caption"], readOnly));
+      indices.forEach((index, position) => {
+        const item = items[index];
+        const name = typeof item?.name === "string" && item.name.trim() ? ` · ${item.name.trim()}` : "";
+        add(target, `${title} ${position + 1}${name}`, ["moss", "items", index, "caption"], readOnly);
+        if (label === "text") add(target, `${title} ${position + 1} · 대사`, ["moss", "items", index, "text"], readOnly);
+      });
     }
   }
   addLayout("generated", false);

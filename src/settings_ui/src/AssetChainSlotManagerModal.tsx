@@ -18,6 +18,7 @@ import {
   buildAssetChainGroups,
   isAssetChainSlotEnabled,
   parseAssetChainRange,
+  resolveAssetBatchCharacterSlot,
   setAssetChainSlotEnabled,
 } from "./assetBatch";
 
@@ -26,6 +27,10 @@ type StatusFilter = "all" | "active" | "inactive";
 export function AssetChainSlotManagerModal({
   chains,
   stylePresets,
+  tags,
+  batchCharacters = [],
+  batchCharacterKeepOutfit = false,
+  batchCharacterKeepExpression = true,
   disabled,
   onApply,
   onSaveSubset,
@@ -33,6 +38,10 @@ export function AssetChainSlotManagerModal({
 }: {
   chains: AssetRecord[];
   stylePresets: AssetRecord[];
+  tags: AssetRecord;
+  batchCharacters?: string[];
+  batchCharacterKeepOutfit?: boolean;
+  batchCharacterKeepExpression?: boolean;
   disabled: boolean;
   onApply: (nextChains: AssetRecord[]) => void;
   onSaveSubset: (slots: AssetRecord[], suggestedName?: string) => void;
@@ -69,9 +78,10 @@ export function AssetChainSlotManagerModal({
   );
   const inactiveCount = workingChains.length - activeCount;
 
+  const sequentialMode = batchCharacters.length >= 2;
   const hasCharacterSlot = useMemo(
-    () => workingChains.some(slot => typeof slot.character === "string" && slot.character.trim().length > 0),
-    [workingChains],
+    () => sequentialMode || workingChains.some(slot => typeof slot.character === "string" && slot.character.trim().length > 0),
+    [sequentialMode, workingChains],
   );
 
   const indexedSlots = useMemo(() => {
@@ -200,11 +210,13 @@ export function AssetChainSlotManagerModal({
   }
 
   async function selectUngeneratedSlots() {
-    const uniqueCharacters = [...new Set(
-      workingChains
-        .map(slot => (typeof slot.character === "string" ? slot.character.trim() : ""))
-        .filter(Boolean),
-    )];
+    const uniqueCharacters = sequentialMode
+      ? batchCharacters.filter(name => !!tags.characters?.[name])
+      : [...new Set(
+        workingChains
+          .map(slot => (typeof slot.character === "string" ? slot.character.trim() : ""))
+          .filter(Boolean),
+      )];
     if (!uniqueCharacters.length) return;
     setCheckingMissing(true);
     setRangeError("");
@@ -223,6 +235,16 @@ export function AssetChainSlotManagerModal({
       const missingIds = new Set<string>();
       let skippedUnassigned = 0;
       for (const slot of workingChains) {
+        if (sequentialMode) {
+          const hasMissing = uniqueCharacters.some(character => {
+            const resolved = resolveAssetBatchCharacterSlot(slot, character, tags, batchCharacterKeepOutfit, batchCharacterKeepExpression);
+            const labels = assetOutputLabels(resolved);
+            const key = `${labels.outfit}\0${labels.expression}`;
+            return (countsByCharacter.get(character)?.get(key) || 0) === 0;
+          });
+          if (hasMissing) missingIds.add(String(slot._id));
+          continue;
+        }
         const character = typeof slot.character === "string" ? slot.character.trim() : "";
         if (!character) {
           skippedUnassigned += 1;
@@ -237,7 +259,9 @@ export function AssetChainSlotManagerModal({
       const unassignedNote = skippedUnassigned > 0 ? ` (캐릭터 미지정 ${skippedUnassigned}개 제외)` : "";
       setFeedback(
         missingIds.size > 0
-          ? `미생성 슬롯 ${missingIds.size}개를 선택했습니다.${unassignedNote}`
+          ? (sequentialMode
+            ? `순차 실행 캐릭터(${uniqueCharacters.length}명) 중 미생성 이미지가 있는 슬롯 ${missingIds.size}개를 선택했습니다.`
+            : `미생성 슬롯 ${missingIds.size}개를 선택했습니다.${unassignedNote}`)
           : `확인된 모든 슬롯에 이미 생성된 이미지가 있습니다.${unassignedNote}`,
       );
     } catch (cause) {
@@ -413,7 +437,7 @@ export function AssetChainSlotManagerModal({
             {visibleItems.map(item => {
               const checked = selected.has(item.id);
               const metaParts = [
-                item.character || "캐릭터 미지정",
+                sequentialMode ? `순차 ${batchCharacters.length}명 (${batchCharacters[0]} 외 ${batchCharacters.length - 1}명)` : (item.character || "캐릭터 미지정"),
                 item.outfit ? `복장: ${item.outfit}` : "",
                 item.styleName ? `그림체: ${item.styleName}` : "",
                 item.naturalPreset ? `자연어: ${item.naturalPreset}` : "",

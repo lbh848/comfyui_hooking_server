@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { CheckSquare, Images, RefreshCw, Search, Square } from "lucide-react";
+import "../../frontend/static/bot_batch.js";
 import { Empty, Badge } from "./components";
 import { IllustrationFeedback } from "./IllustBackups";
 import { query, type IllustrationData } from "./illustration";
@@ -13,6 +14,7 @@ type WorkshopCharacter = {
   meta: string;
   hasSettings: boolean;
   exists: boolean;
+  needsImportName: boolean;
 };
 
 type WorkshopImportProps = {
@@ -37,27 +39,36 @@ export function WorkshopCharacterImport({ botName, characters, busy, onBusyChang
   const [sourceBots, setSourceBots] = useState<IllustrationData[]>([]);
   const [sourceBot, setSourceBot] = useState("");
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [importNames, setImportNames] = useState<Record<string, string>>({});
   const [search, setSearch] = useState("");
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
   const [loading, setLoading] = useState(true);
   const [revision, setRevision] = useState(0);
-  const existingNames = useMemo(() => new Set(characters.map(character => String(character.name || ""))), [characters]);
+  const existingNames = useMemo(
+    () => new Set(characters.map(character => String(character.name || "").toLocaleLowerCase())),
+    [characters],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true); setError(""); setStatus(""); setItems([]); setSelected(new Set()); setSearch("");
+    setLoading(true); setError(""); setStatus(""); setItems([]); setSelected(new Set()); setImportNames({}); setSearch("");
     if (source === "asset") {
       setSourceBots([]); setSourceBot("");
       void api.request("bot_mode/asset_chars_with_rep", undefined, controller.signal).then(data => {
         if (controller.signal.aborted) return;
-        setItems((data.characters || []).map((character: IllustrationData) => ({
-          name: String(character.name || ""),
-          thumb: assetThumb(character.rep_image?.url),
-          meta: "대표 이미지 보유",
-          hasSettings: false,
-          exists: existingNames.has(String(character.name || "")),
-        })));
+        setItems((data.characters || []).map((character: IllustrationData) => {
+          const name = String(character.name || "");
+          const needsImportName = Boolean(ComfyBotBatch.getStorageNameError(name, "캐릭터 이름"));
+          return {
+            name,
+            thumb: assetThumb(character.rep_image?.url),
+            meta: "대표 이미지 보유",
+            hasSettings: false,
+            exists: !needsImportName && existingNames.has(name.toLocaleLowerCase()),
+            needsImportName,
+          };
+        }));
       }).catch((cause: Error) => { if (!controller.signal.aborted) setError(cause.message); })
         .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     } else {
@@ -75,16 +86,18 @@ export function WorkshopCharacterImport({ botName, characters, busy, onBusyChang
   useEffect(() => {
     if (source !== "bot") return;
     const bot = sourceBots.find(item => item.name === sourceBot);
-    setSelected(new Set()); setSearch(""); setError("");
+    setSelected(new Set()); setImportNames({}); setSearch(""); setError("");
     setItems((bot?.characters || []).map((character: IllustrationData) => ({
       name: String(character.name || ""),
       thumb: character.rep_image_url ? api.media(String(character.rep_image_url)) : "",
       meta: `이미지 ${Number(character.image_count || 0).toLocaleString()}장`,
       hasSettings: !!character.has_settings,
       exists: !!character.already_exists,
+      needsImportName: false,
     })));
   }, [source, sourceBots, sourceBot]);
 
+  const itemByName = useMemo(() => new Map(items.map(item => [item.name, item])), [items]);
   const normalizedSearch = search.trim().toLocaleLowerCase();
   const visible = items.filter(item => item.name.toLocaleLowerCase().includes(normalizedSearch));
   const selectable = visible.filter(item => !item.exists);
@@ -94,17 +107,49 @@ export function WorkshopCharacterImport({ botName, characters, busy, onBusyChang
     return next;
   });
   const allSelected = selectable.length > 0 && selectable.every(item => selected.has(item.name));
+  const selectedNames = useMemo(() => [...selected], [selected]);
+  const renameTargets = useMemo(
+    () => (source === "asset" ? selectedNames.filter(name => itemByName.get(name)?.needsImportName) : []),
+    [source, selectedNames, itemByName],
+  );
+  const renameErrors = useMemo(() => {
+    const errors: Record<string, string> = {};
+    if (source !== "asset" || !renameTargets.length) return errors;
+    const targetCounts = new Map<string, number>();
+    for (const name of selectedNames) {
+      const item = itemByName.get(name);
+      const target = item?.needsImportName ? (importNames[name] || "").trim() : name;
+      if (!target) continue;
+      const key = target.toLocaleLowerCase();
+      targetCounts.set(key, (targetCounts.get(key) || 0) + 1);
+    }
+    for (const name of renameTargets) {
+      const trimmed = (importNames[name] || "").trim();
+      if (!trimmed) continue;
+      const storageError = ComfyBotBatch.getStorageNameError(trimmed, "캐릭터 이름");
+      if (storageError) {
+        errors[name] = storageError;
+      } else if (existingNames.has(trimmed.toLocaleLowerCase())) {
+        errors[name] = "현재 봇에 이미 존재하는 캐릭터 이름입니다.";
+      } else if ((targetCounts.get(trimmed.toLocaleLowerCase()) || 0) > 1) {
+        errors[name] = "선택한 다른 캐릭터와 봇 캐릭터 이름이 겹칩니다.";
+      }
+    }
+    return errors;
+  }, [source, selectedNames, renameTargets, itemByName, importNames, existingNames]);
+  const hasPendingImportNames = renameTargets.some(name => !(importNames[name] || "").trim() || !!renameErrors[name]);
 
   async function importCharacters() {
     const names = [...selected];
-    if (!names.length || busy) return;
+    if (!names.length || busy || hasPendingImportNames) return;
     onBusyChange(true); setError(""); setStatus("가져오는 중…");
     try {
       if (source === "asset") {
         setStatus("에셋 대표 이미지를 확인하는 중…");
         const details = (await Promise.all(names.map(async name => {
           const data = await api.request(`bot_mode/asset_character_rep_images?${query({ character: name })}`);
-          return { name, rep_images: data.rep_images || [] };
+          const importName = itemByName.get(name)?.needsImportName ? (importNames[name] || "").trim() : "";
+          return { name, ...(importName ? { import_name: importName } : {}), rep_images: data.rep_images || [] };
         }))).filter(item => item.rep_images.length);
         if (!details.length) throw new Error("가져올 대표 이미지가 없습니다.");
         setStatus("캐릭터 이미지를 복사하는 중…");
@@ -163,13 +208,55 @@ export function WorkshopCharacterImport({ botName, characters, busy, onBusyChang
                 <input type="checkbox" checked={!item.exists && selected.has(item.name)} disabled={busy || item.exists} onChange={() => toggle(item.name)} aria-label={`${item.name} 선택`} />
                 <span>{item.name}</span>
               </span>
-              <span className="workshop-character-meta"><span>{item.meta}</span>{item.hasSettings && <Badge tone="green">설정 포함</Badge>}{item.exists && <Badge tone="rose">이미 존재</Badge>}</span>
+              <span className="workshop-character-meta"><span>{item.meta}</span>{item.hasSettings && <Badge tone="green">설정 포함</Badge>}{item.needsImportName && <Badge>영문 이름 필요</Badge>}{item.exists && <Badge tone="rose">이미 존재</Badge>}</span>
             </label>)}
           </div>
+          {renameTargets.length > 0 && <section className="workshop-import-rename" aria-label="봇에 저장할 영문 캐릭터 이름">
+            <div className="workshop-import-rename-header">
+              <h4>봇에 저장할 영문 캐릭터 이름</h4>
+              <p className="field-help">봇 캐릭터는 영문·숫자와 _, -, .만 사용할 수 있습니다. 한글 등 영문 외 이름의 에셋 캐릭터는 봇에 저장할 영문 이름을 입력하세요.</p>
+            </div>
+            <div className="workshop-import-rename-list">
+              {renameTargets.map(name => {
+                const item = itemByName.get(name);
+                const value = importNames[name] || "";
+                const fieldError = renameErrors[name] || "";
+                return <div className="workshop-import-rename-row" key={name}>
+                  <div className="workshop-import-rename-source">
+                    {item?.thumb
+                      ? <img className="workshop-import-rename-thumb" src={item.thumb} alt="" loading="lazy" decoding="async" />
+                      : <span className="workshop-import-rename-thumb workshop-character-placeholder"><Images size={14} /></span>}
+                    <div className="workshop-import-rename-label">
+                      <strong>{name}</strong>
+                      <span className="field-help">에셋 캐릭터</span>
+                    </div>
+                  </div>
+                  <label className="field workshop-import-rename-field">
+                    <span>봇 캐릭터 이름 <span className="field-error" aria-hidden="true">*</span></span>
+                    <input
+                      type="text"
+                      value={value}
+                      disabled={busy}
+                      placeholder="영문, 숫자, _, -, ."
+                      aria-label={`${name}의 봇 캐릭터 이름`}
+                      aria-invalid={!!fieldError}
+                      onChange={event => {
+                        setError("");
+                        setImportNames(current => ({ ...current, [name]: event.target.value }));
+                      }}
+                    />
+                    {fieldError
+                      ? <span className="field-error" role="alert">{fieldError}</span>
+                      : !value.trim() && <span className="field-help">가져오기에 사용할 영문 이름을 입력하세요.</span>}
+                  </label>
+                </div>;
+              })}
+            </div>
+          </section>}
         </section>}
     <IllustrationFeedback error={error} message={status} />
     <div className="illust-actions">
-      <button type="button" className="button primary" disabled={busy || loading || !selected.size} onClick={() => void importCharacters()}>{busy ? "가져오는 중…" : `가져오기${selected.size ? ` (${selected.size})` : ""}`}</button>
+      <button type="button" className="button primary" disabled={busy || loading || !selected.size || hasPendingImportNames} onClick={() => void importCharacters()}>{busy ? "가져오는 중…" : `가져오기${selected.size ? ` (${selected.size})` : ""}`}</button>
       <button type="button" className="button" disabled={busy} onClick={onClose}>취소</button>
       <button type="button" className="button secondary" disabled={busy || loading} onClick={() => setRevision(value => value + 1)}><RefreshCw size={14} />목록 다시 불러오기</button>
       <span className="field-help">현재 봇에 이미 있는 이름은 가져올 수 없습니다.</span>

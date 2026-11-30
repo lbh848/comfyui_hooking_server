@@ -703,12 +703,13 @@ class AssetMode:
     # ─── 캐릭터 관리 ─────────────────────────
     def add_character(self, name: str) -> dict:
         try:
-            self.character_presets.change({"action": "create", "name": name})
+            result = self.character_presets.change({"action": "create", "name": name})
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
+        created_name = result["name"]
         self.load_tags()
-        self._log("character_added", {"name": name})
-        return {"success": True}
+        self._log("character_added", {"name": created_name})
+        return {"success": True, "name": created_name}
 
     def remove_character(self, name: str, builtin_unlock_token=None) -> dict:
         try:
@@ -735,22 +736,23 @@ class AssetMode:
 
     def duplicate_character(self, source_name: str, new_name: str) -> dict:
         try:
-            self.character_presets.change({"action": "duplicate", "source": source_name, "name": new_name})
+            result = self.character_presets.change({"action": "duplicate", "source": source_name, "name": new_name})
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
+        created_name = result["name"]
         self.load_tags()
         # 에셋 폴더 전체 복사
         src_dir = os.path.join(self.asset_dir, self._safe_dirname(source_name))
-        new_dir = os.path.join(self.asset_dir, self._safe_dirname(new_name))
+        new_dir = os.path.join(self.asset_dir, self._safe_dirname(created_name))
         if os.path.isdir(src_dir):
             shutil.copytree(src_dir, new_dir)
         # 이름 매핑도 복사
         mapping = self._load_name_mapping()
         if source_name in mapping:
-            mapping[new_name] = dict(mapping[source_name])
+            mapping[created_name] = dict(mapping[source_name])
             self._save_name_mapping(mapping)
-        self._log("character_duplicated", {"source": source_name, "new": new_name})
-        return {"success": True}
+        self._log("character_duplicated", {"source": source_name, "new": created_name})
+        return {"success": True, "name": created_name}
 
     def update_character(self, name: str, appearance: Optional[str] = None,
                          outfit: Optional[str] = None, expression: Optional[str] = None,
@@ -837,6 +839,8 @@ class AssetMode:
                 continue
             for expr_dir in sorted(os.listdir(outfit_path)):
                 expr_path = os.path.join(outfit_path, expr_dir)
+                if not self._has_asset_media(expr_path):
+                    continue
                 gfile = os.path.join(expr_path, "_expr_group.json")
                 if not os.path.isfile(gfile):
                     continue
@@ -1226,12 +1230,17 @@ class AssetMode:
 
             positive = ", ".join(positive_parts)
 
-        if is_anima:
-            positive += "\n[SNAPREF]\n" + json.dumps({
+        if capabilities["reference"]:
+            snapref_payload = {
                 "enabled": bool(snapref_enabled), "strength": snapref_strength,
                 "mode": snapref_mode, "megapixels": snapref_megapixels,
                 "dir": snapref_dir if snapref_enabled else "",
-            }, ensure_ascii=False)
+            }
+            if capabilities["moss_reference"]:
+                snapref_payload["moss_megapixels"] = (
+                    (preset_selections or {}).get("moss_ref_megapixels", 0.3)
+                )
+            positive += "\n[SNAPREF]\n" + json.dumps(snapref_payload, ensure_ascii=False)
         elif snapref_enabled:
             print(f"[ASSET] {asset_workflow_type}에서 지원하지 않는 Ref 이미지 옵션 무시")
         ipadapter_enabled = capabilities["ipadapter"]
@@ -2212,7 +2221,7 @@ class AssetMode:
                 return {"success": False, "error": "프롬프트가 비어있음"}
 
             # Embed original references into JSON at the shared generation boundary.
-            effective_snapref = bool(snapref_enabled and workflow_profiles.asset_capabilities(asset_workflow_type)["anima"])
+            effective_snapref = bool(snapref_enabled and workflow_profiles.asset_capabilities(asset_workflow_type)["reference"])
             if snapref_enabled and not effective_snapref:
                 print(f"[ASSET] {asset_workflow_type}에서 지원하지 않는 Ref 이미지 옵션 무시")
             from illustration_json import is_illustration_json_workflow
@@ -3019,14 +3028,9 @@ class AssetMode:
 
         images = []
         for fname in sorted(os.listdir(img_dir)):
-            if fname.startswith("_"):
+            if not self._is_asset_media_file(img_dir, fname):
                 continue
             fpath = os.path.join(img_dir, fname)
-            if not os.path.isfile(fpath):
-                continue
-            ext = os.path.splitext(fname)[1].lower()
-            if ext not in ASSET_MEDIA_EXTENSIONS:
-                continue
             prompt_data = self._load_asset_prompt_metadata(img_dir, fname)
             is_animated = self._is_animated_asset(fpath, prompt_data)
 
@@ -3468,6 +3472,72 @@ class AssetMode:
             raise ValueError("삭제할 에셋 폴더 경로가 올바르지 않습니다.")
         return target
 
+    @staticmethod
+    def _is_asset_media_file(directory: str, filename: str) -> bool:
+        if filename.startswith("_"):
+            return False
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in ASSET_MEDIA_EXTENSIONS:
+            return False
+        return os.path.isfile(os.path.join(directory, filename))
+
+    @classmethod
+    def _has_asset_media(cls, directory: str) -> bool:
+        if not os.path.isdir(directory):
+            return False
+        try:
+            return any(
+                cls._is_asset_media_file(directory, fname)
+                for fname in os.listdir(directory)
+            )
+        except OSError:
+            return False
+
+    def _cleanup_empty_outfit_dir(self, outfit_dir: Path, outfit: str) -> None:
+        """Remove an outfit directory once it has no remaining child entries."""
+        if outfit in ("Lora", AUTOMATCH_DEFAULT_OUTFIT_DIR):
+            return
+        try:
+            root = Path(self.asset_dir).resolve()
+            resolved = outfit_dir.resolve()
+            if (
+                resolved != outfit_dir
+                or not resolved.is_relative_to(root)
+                or resolved == root
+                or resolved.parent == root
+            ):
+                return
+            if outfit_dir.is_dir() and not os.listdir(outfit_dir):
+                outfit_dir.rmdir()
+        except OSError as exc:
+            print(
+                f"[ASSET_MODE] 빈 복장 폴더 정리 실패: "
+                f"path={str(outfit_dir)!r}, error={type(exc).__name__}: {exc}"
+            )
+            traceback.print_exc()
+
+    def _cleanup_empty_combination_dir(
+        self, character: str, outfit: str, expression: str
+    ) -> bool:
+        """Remove an expression directory (and empty outfit parent) when no media remains."""
+        try:
+            expr_dir = self._asset_delete_path(character, outfit, expression)
+        except ValueError:
+            return False
+        if not expr_dir.is_dir() or self._has_asset_media(str(expr_dir)):
+            return False
+        try:
+            shutil.rmtree(expr_dir)
+        except OSError as exc:
+            print(
+                f"[ASSET_MODE] 빈 표정 폴더 정리 실패: "
+                f"path={str(expr_dir)!r}, error={type(exc).__name__}: {exc}"
+            )
+            traceback.print_exc()
+            return False
+        self._cleanup_empty_outfit_dir(expr_dir.parent, outfit)
+        return True
+
     def delete_combination(self, character: str, outfit: str, expression: str) -> dict:
         """복장×표정 조합 전체(모든 이미지)를 삭제."""
         try:
@@ -3477,6 +3547,7 @@ class AssetMode:
         if not os.path.isdir(img_dir):
             return {"success": False, "error": "존재하지 않는 조합"}
         shutil.rmtree(img_dir)
+        self._cleanup_empty_outfit_dir(img_dir.parent, outfit)
         self._log("combination_deleted", {
             "character": character, "outfit": outfit, "expression": expression,
         })
@@ -3517,6 +3588,16 @@ class AssetMode:
                 )
                 traceback.print_exc()
 
+        for companion_dir in (
+            os.path.join(img_dir, "_raw"),
+            os.path.join(img_dir, "_posters"),
+        ):
+            try:
+                if os.path.isdir(companion_dir) and not os.listdir(companion_dir):
+                    os.rmdir(companion_dir)
+            except OSError:
+                pass
+
         rep_path = os.path.join(img_dir, "_representative.json")
         if os.path.isfile(rep_path):
             try:
@@ -3525,7 +3606,11 @@ class AssetMode:
                         os.remove(rep_path)
             except Exception:
                 pass
-        return {"success": True}
+
+        folder_removed = self._cleanup_empty_combination_dir(
+            character, outfit, expression
+        )
+        return {"success": True, "folder_removed": folder_removed}
 
     def upload_image(self, character: str, outfit: str, expression: str,
                      filename: str, image_data: bytes) -> dict:
@@ -3708,22 +3793,20 @@ class AssetMode:
                 image_count = 0
                 modified_at = 0.0
                 for fname in os.listdir(expr_path):
-                    if fname.startswith("_"):
+                    if not self._is_asset_media_file(expr_path, fname):
                         continue
-                    ext = os.path.splitext(fname)[1].lower()
-                    if ext in ASSET_MEDIA_EXTENSIONS:
-                        image_count += 1
-                        media_path = os.path.join(expr_path, fname)
-                        try:
-                            modified_at = max(modified_at, os.path.getmtime(media_path))
-                        except OSError as e:
-                            print(
-                                f"[ASSET_MODE] 갤러리 이미지 수정시각 조회 실패: "
-                                f"character={character!r}, outfit={outfit_dir_name!r}, "
-                                f"expression={expr_dir_name!r}, filename={fname!r}, "
-                                f"error={type(e).__name__}: {e}"
-                            )
-                            traceback.print_exc()
+                    image_count += 1
+                    media_path = os.path.join(expr_path, fname)
+                    try:
+                        modified_at = max(modified_at, os.path.getmtime(media_path))
+                    except OSError as e:
+                        print(
+                            f"[ASSET_MODE] 갤러리 이미지 수정시각 조회 실패: "
+                            f"character={character!r}, outfit={outfit_dir_name!r}, "
+                            f"expression={expr_dir_name!r}, filename={fname!r}, "
+                            f"error={type(e).__name__}: {e}"
+                        )
+                        traceback.print_exc()
 
                 if image_count > 0:
                     local_path = self.get_image_path(character, outfit_dir_name, expr_dir_name, rep_file) if rep_file else ""
@@ -3868,7 +3951,7 @@ class AssetMode:
                 found_expressions = []
                 for expr_dir_name in sorted(os.listdir(outfit_path)):
                     expr_path = os.path.join(outfit_path, expr_dir_name)
-                    if os.path.isdir(expr_path) and os.listdir(expr_path):
+                    if self._has_asset_media(expr_path):
                         found_expressions.append(expr_dir_name)
                         expressions.add(expr_dir_name)
                 if found_expressions:
@@ -4082,10 +4165,15 @@ class AssetMode:
                 or not os.path.isdir(outfit_path)
             ):
                 continue
+            found_expressions = [
+                expression_name
+                for expression_name in sorted(os.listdir(outfit_path))
+                if self._has_asset_media(os.path.join(outfit_path, expression_name))
+            ]
+            if not found_expressions:
+                continue
             available_outfits.append(outfit_name)
-            for expression_name in sorted(os.listdir(outfit_path)):
-                if os.path.isdir(os.path.join(outfit_path, expression_name)):
-                    available_expressions.add(expression_name)
+            available_expressions.update(found_expressions)
 
         def _selection(raw, available, label, empty_code):
             if raw is None:
@@ -4144,7 +4232,10 @@ class AssetMode:
             outfit_path = os.path.join(char_dir, outfit_name)
             for expression_name in sorted(os.listdir(outfit_path)):
                 expression_path = os.path.join(outfit_path, expression_name)
-                if not os.path.isdir(expression_path) or expression_name not in selected_expression_set:
+                if (
+                    expression_name not in selected_expression_set
+                    or not self._has_asset_media(expression_path)
+                ):
                     continue
                 rep_path = os.path.join(expression_path, "_representative.json")
                 rep_file = ""

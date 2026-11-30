@@ -12,6 +12,10 @@ from typing import Callable, Optional
 from urllib.parse import quote
 
 from app_paths import data_root
+from asset_folder_names import (
+    WINDOWS_RESERVED_FOLDER_STEMS as _WINDOWS_RESERVED_STEMS,
+    validate_asset_folder_name as _validate_folder_segment,
+)
 from asset_preset_scope import AssetPresetLock, without_local_reference_images, write_scope_documents
 from configuration import settings_lock
 from json_store import write_json_atomic
@@ -88,32 +92,6 @@ def _normalize_text(value: object, label: str, *, strict: bool) -> str:
     if strict:
         raise ValueError(f"{label} 형식을 확인하세요.")
     return ""
-
-
-_WINDOWS_RESERVED_STEMS = {
-    "CON", "PRN", "AUX", "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-}
-
-
-def _validate_folder_segment(name: object, label: str) -> str:
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError(f"{label}을(를) 입력하세요.")
-    clean = name.strip()
-    if len(clean) > 80:
-        raise ValueError(f"{label}은(는) 80자 이하로 입력하세요.")
-    invalid = list(dict.fromkeys(
-        ch for ch in clean if not (ch.isalnum() or ch in (" ", "_", "-", "."))
-    ))
-    if invalid:
-        bad = ", ".join(repr(ch) for ch in invalid)
-        raise ValueError(f"{label}에 사용할 수 없는 문자가 있습니다: {bad}. 한글·영문·숫자와 공백, _, -, .만 사용할 수 있습니다.")
-    if clean in {".", ".."} or clean.endswith("."):
-        raise ValueError(f"{label}은(는) 마침표로만 구성하거나 마침표로 끝낼 수 없습니다.")
-    if clean.split(".", 1)[0].upper() in _WINDOWS_RESERVED_STEMS:
-        raise ValueError(f"{label}에 Windows 예약 이름 {clean!r}을(를) 사용할 수 없습니다.")
-    return clean
 
 
 def _normalize_lora_list(value: object, *, strict: bool) -> list[dict]:

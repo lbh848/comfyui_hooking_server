@@ -69,6 +69,10 @@ export function loraProjectPreview(category: LoraCategory, project: LoraProject)
 export const loraSessionsByPriority = (sessions: LoraData[]) => sessions.slice().sort((a, b) => (a.priority_rank || Number.MAX_SAFE_INTEGER) - (b.priority_rank || Number.MAX_SAFE_INTEGER));
 export const loraSessionSummary = (session: LoraData) =>
   `LoRA ${session.step_count}개${session.has_final ? " · 최종 포함" : ""}`;
+export function loraCheckpointLabel(step: { name?: string; step?: number | null; is_final?: boolean }): string {
+  if (typeof step.step !== "number") return step.name || "";
+  return `${step.is_final ? "최종 · " : ""}${step.step.toLocaleString("ko-KR")} STEP`;
+}
 export async function addLoraImages(context: LoraContext, rows: LoraData[], source: string, test = false, shared = false) {
   const params = contextParams(context);
   if (source === "bot" && context.category === "bot") return loraRequest("bot_lora/training_images/add_from_bot", { ...params, filenames: rows.map(row => row.filename) });

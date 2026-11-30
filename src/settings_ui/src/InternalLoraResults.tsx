@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Check, RefreshCw, Star, Trash2 } from "lucide-react";
 import { Badge, Empty, Modal } from "./components";
-import { contextParams, enc, loraRepresentative, loraRequest, loraSessionSummary, loraSessionsByPriority, mediaUrl, prefix, query, type LoraContext, type LoraData } from "./internalLora";
+import { contextParams, enc, loraCheckpointLabel, loraRepresentative, loraRequest, loraSessionSummary, loraSessionsByPriority, mediaUrl, prefix, query, type LoraContext, type LoraData } from "./internalLora";
 
 type LoraResultsProps = {
   context: LoraContext; detail: LoraData; refresh: () => Promise<void>; notify: (message: string) => void; initialSession?: string; trainingRevision?: number;
@@ -152,7 +152,7 @@ function LoraResultsContent({ context, detail, refresh, notify, initialSession, 
             const isSessionRepresentative = sessionRepresentative?.safetensors === step.safetensors;
             const withoutPreviews = !step.previews.length && (context.profile === "moss" || !!step.moss_report);
             return <article className="panel internal-lora-step" key={step.name}>
-              <div className="internal-lora-toolbar"><strong>{checkpointLabel(step)}</strong><div className="internal-lora-actions">
+              <div className="internal-lora-toolbar"><strong>{loraCheckpointLabel(step)}</strong><div className="internal-lora-actions">
                 {isEntrySession(session) && entryRepresentative?.safetensors === step.safetensors && <Badge tone="rose">엔트리 대표</Badge>}
                 {isSessionRepresentative && <Badge tone="rose">세션 대표</Badge>}<Badge>Loss {step.avr_loss ?? step.loss?.toPrecision(4) ?? "—"}</Badge>
               </div></div>
@@ -194,13 +194,8 @@ function LoraResultsContent({ context, detail, refresh, notify, initialSession, 
   </div>;
 }
 
-function checkpointLabel(step: LoraData) {
-  if (typeof step.step !== "number") return step.name;
-  return `${step.is_final ? "최종 · " : ""}${step.step.toLocaleString("ko-KR")} STEP`;
-}
-
 function LossChart({ steps }: { steps: LoraData[] }) {
-  const rows = steps.map(step => ({ name: checkpointLabel(step), loss: step.avr_loss ?? step.loss }))
+  const rows = steps.map(step => ({ name: loraCheckpointLabel(step), loss: step.avr_loss ?? step.loss }))
     .filter(row => row.loss != null && Number.isFinite(Number(row.loss)));
   if (!rows.length) return <p className="field-help">Loss 데이터가 없습니다.</p>;
   const values = rows.map(row => Number(row.loss)); const min = Math.min(...values); const max = Math.max(...values); const range = max - min || 1;

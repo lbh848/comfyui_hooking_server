@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronLeft, ChevronRight, CopyCheck, Download, Eye, RefreshCw, Sparkles, SquaresIntersect } from "lucide-react";
-import { Empty, Modal, Note, Panel } from "./components";
+import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronLeft, ChevronRight, CopyCheck, Download, Eye, RefreshCw, Sparkles, SquaresIntersect, Upload } from "lucide-react";
+import { Empty, Modal, Note, Panel, SettingsTabs } from "./components";
 import { AssetExportCharacters } from "./AssetExportCharacters";
 import { ExportPostprocessChoice } from "./AssetPostprocessPage";
 import type { PostprocessPreviewBannerState } from "./assetPostprocess";
 import { assetMedia, assetRequest, assetResponse, useAssetResource, type AssetRecord } from "./asset";
-import { applyAssetSelectionBatch, applyExpressionMappingBatch, assetExportFormats, assetNameMapping, assetNamingLabels, downloadAssetExport, getNameMappingSaveError, summarizeAssetSelection, summarizeExpressionMapping, validateAssetExport, validateAssetExportBatch, type AssetExportBatchPlan, type AssetExportIssue, type AssetExportPlan, type AssetNameMapping } from "./assetNameMapping";
+import { applyAssetChainRangeSelection } from "./assetBatch";
+import { applyAssetSelectionBatch, applyOutfitDirectBatch, applyTokenMappingBatch, assetExportFormats, assetNameMapping, assetNamingLabels, buildExpressionMappingExport, downloadAssetExport, expressionMappingExportFilename, getNameMappingSaveError, importExpressionMapping, summarizeAssetSelection, summarizeExpressionMapping, summarizeTokenMapping, validateAssetExport, validateAssetExportBatch, validateExportToken, type AssetExportBatchPlan, type AssetExportIssue, type AssetExportPlan, type AssetNameMapping } from "./assetNameMapping";
 import "./assetExport.css";
 import { useIllustrationSaveReport } from "./IllustrationSaveStatus";
 import { useUnsavedChanges } from "./unsavedChanges";
@@ -18,6 +19,8 @@ type ExpressionPreview = {
   character: string; expression: string; loading: boolean; error: string; items: ExpressionPreviewItem[];
 };
 type SelectionBatchKind = "expression" | "outfit";
+type MappingBatchKind = "expression" | "outfit";
+type OutfitBatchMode = "copy" | "direct";
 const steps = ["캐릭터 선택", "표정 선택", "복장 선택", "이름 설정", "내보내기 확인"];
 const stepDescriptions = [
   "함께 내보낼 캐릭터를 선택한 뒤 다음 단계로 이동하세요.",
@@ -47,10 +50,38 @@ function ExportIssues({ issues, warning = false }: { issues: AssetExportIssue[];
 function ExportOptionGrid({ label, items, visible, selected, disabled, onChange }: {
   label: string; items: string[]; visible: string[]; selected: string[]; disabled: boolean; onChange: (value: string[]) => void;
 }) {
+  const [anchor, setAnchor] = useState<string | null>(null);
+  const shiftPressedRef = useRef(false);
   if (!items.length) return <Empty title={`내보낼 ${label}이 없습니다`}>에셋 생성에서 이미지를 먼저 준비하세요.</Empty>;
   if (!visible.length) return <Empty title="검색 결과가 없습니다">다른 검색어를 입력하세요.</Empty>;
-  return <div className="asset-export-selection">{visible.map(item => <label className="asset-export-option" key={item}>
-    <input type="checkbox" checked={selected.includes(item)} disabled={disabled} onChange={event => onChange(event.target.checked ? [...selected, item] : selected.filter(value => value !== item))} /><span>{item}</span>
+  function toggleItem(item: string, nextChecked: boolean, shiftKey: boolean) {
+    const result = applyAssetChainRangeSelection(new Set(selected), visible, item, anchor, nextChecked, shiftKey);
+    setAnchor(result.anchor);
+    const ordered = items.filter(value => result.selected.has(value));
+    for (const value of result.selected) {
+      if (!items.includes(value)) ordered.push(value);
+    }
+    onChange(ordered);
+  }
+  return <div className="asset-export-selection">{visible.map(item => <label
+    className="asset-export-option"
+    key={item}
+    onMouseDown={event => {
+      shiftPressedRef.current = event.shiftKey;
+      if (event.shiftKey) event.preventDefault();
+    }}
+  >
+    <input
+      type="checkbox"
+      checked={selected.includes(item)}
+      disabled={disabled}
+      onKeyDown={event => { shiftPressedRef.current = event.shiftKey; }}
+      onChange={event => {
+        const shift = shiftPressedRef.current;
+        shiftPressedRef.current = false;
+        toggleItem(item, event.target.checked, shift);
+      }}
+    /><span>{item}</span>
   </label>)}</div>;
 }
 
@@ -64,6 +95,7 @@ function ExportSelection({ label, items, selected, disabled, onChange, actions }
       <div className="asset-export-toolbar"><label className="field">{label} 검색<input type="search" value={search} onChange={event => setSearch(event.target.value)} /></label>
         <div className="asset-actions"><button type="button" className="button secondary" disabled={disabled || !items.length} onClick={() => onChange([...items])}>전체 선택</button><button type="button" className="button secondary" disabled={disabled || !selected.length} onClick={() => onChange([])}>전체 해제</button></div>
       </div>
+      {!!items.length && <p className="field-help asset-export-range-hint"><kbd>Shift</kbd><span>+ 클릭으로 범위를 한 번에 선택하거나 해제할 수 있습니다.</span></p>}
       <ExportOptionGrid label={label} items={items} visible={visible} selected={selected} disabled={disabled} onChange={onChange} />
     </div>
   </Panel>;
@@ -90,6 +122,7 @@ function ExportCharacterSelector({
 }) {
   const activeDraft = drafts[activeCharacter];
   const activeExpressionSummary = activeDraft ? summarizeExpressionMapping(activeDraft.expressions, activeDraft.mapping.expression_mapping) : null;
+  const activeOutfitSummary = activeDraft ? summarizeTokenMapping(activeDraft.outfits, activeDraft.mapping.outfit_mapping) : null;
   const activeIndex = characters.indexOf(activeCharacter);
   return <section className="asset-export-character-picker" aria-label="설정할 캐릭터">
     <header className="asset-export-character-picker-header">
@@ -99,7 +132,7 @@ function ExportCharacterSelector({
         {activeDraft && <span className="field-help">
           {mode === "expression"
             ? `표정 ${activeDraft.expressions.length} / ${activeDraft.info.expressions.length}개 선택`
-            : `표정 ${activeExpressionSummary?.filled ?? 0} / ${activeExpressionSummary?.total ?? 0}개 채워짐 · 복장 ${activeDraft.outfits.length}개`}
+            : `표정 ${activeExpressionSummary?.filled ?? 0} / ${activeExpressionSummary?.total ?? 0}개 · 복장 ${activeOutfitSummary?.filled ?? 0} / ${activeOutfitSummary?.total ?? 0}개 채워짐`}
         </span>}
       </div>
       {actions && <div className="asset-export-character-picker-actions">{actions}</div>}
@@ -112,9 +145,10 @@ function ExportCharacterSelector({
         const hasSaveError = !!saveErrors[name];
         const emptyExpressions = mode === "expression" && !!draft && draft.expressions.length === 0;
         const expressionSummary = draft && mode === "naming" ? summarizeExpressionMapping(draft.expressions, draft.mapping.expression_mapping) : null;
+        const outfitSummary = draft && mode === "naming" ? summarizeTokenMapping(draft.outfits, draft.mapping.outfit_mapping) : null;
         const detail = !draft ? "불러오는 중…"
           : mode === "expression" ? `표정 ${draft.expressions.length} / ${draft.info.expressions.length} 선택`
-            : `표정 ${expressionSummary!.filled} / ${expressionSummary!.total} 채워짐`;
+            : `표정 ${expressionSummary!.filled}/${expressionSummary!.total} · 복장 ${outfitSummary!.filled}/${outfitSummary!.total}`;
         return <button
           key={name}
           type="button"
@@ -182,6 +216,7 @@ function ExportOutfitGroups({
         <button type="button" className="button secondary" disabled={disabled || !totalSelected} onClick={() => onChangeAll(false)}>모든 캐릭터 전체 해제</button>
       </div>}
     </div>
+    {totalAvailable > 0 && <p className="field-help asset-export-range-hint"><kbd>Shift</kbd><span>+ 클릭으로 캐릭터별 복장 범위를 한 번에 선택하거나 해제할 수 있습니다.</span></p>}
     {!visibleGroups.length ? <Empty title="검색 결과가 없습니다">다른 검색어를 입력하세요.</Empty>
       : <div className="asset-export-outfit-groups">
         {visibleGroups.map(({ name, draft, items, visible }) => <Panel
@@ -225,6 +260,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
   const [step, setStep] = useState(0);
   const stepContent = useRef<HTMLDivElement>(null);
   const stepHeading = useRef<HTMLHeadingElement>(null);
+  const expressionMappingInputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState("");
   const writing = useRef(false);
   const [error, setError] = useState("");
@@ -235,8 +271,11 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
   const [batchValidation, setBatchValidation] = useState<{ key: string; plan: AssetExportBatchPlan } | null>(null);
   const [validating, setValidating] = useState(false);
   const [expressionPreview, setExpressionPreview] = useState<ExpressionPreview | null>(null);
-  const [batchApplyOpen, setBatchApplyOpen] = useState(false);
+  const [mappingBatchKind, setMappingBatchKind] = useState<MappingBatchKind | null>(null);
   const [batchApplySource, setBatchApplySource] = useState("");
+  const [outfitBatchMode, setOutfitBatchMode] = useState<OutfitBatchMode>("copy");
+  const [directOutfitName, setDirectOutfitName] = useState("");
+  const [directOutfitTargets, setDirectOutfitTargets] = useState<Record<string, string>>({});
   const [selectionBatchKind, setSelectionBatchKind] = useState<SelectionBatchKind | null>(null);
   const [selectionBatchSource, setSelectionBatchSource] = useState("");
   const [qualityDraft, setQualityDraft] = useState("");
@@ -246,6 +285,8 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
   const [autosaveErrors, setAutosaveErrors] = useState<Record<string, string>>({});
   const autosavingRef = useRef(false);
   const mountedRef = useRef(false);
+  const wasActiveRef = useRef(false);
+  const lastLoadRevisionRef = useRef(0);
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
   const autosaveErrorsRef = useRef(autosaveErrors);
@@ -286,20 +327,58 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
   const batchKey = JSON.stringify(batchCharacters);
   const batchReady = !!selectedCharacters.length && batchCharacters.length === selectedCharacters.length;
   const batchPlan = batchReady && batchValidation?.key === batchKey ? batchValidation.plan : null;
-  const batchSourceOptions = batchApplyOpen ? selectedCharacters.flatMap(name => {
+  const mappingBatchLabel = mappingBatchKind === "outfit" ? "복장" : "표정";
+  const mappingBatchOtherLabel = mappingBatchKind === "outfit" ? "표정" : "복장";
+  const batchSourceOptions = mappingBatchKind ? selectedCharacters.flatMap(name => {
     const draft = drafts[name];
     if (!draft) return [];
-    return [{ name, draft, dirty: isDraftDirty(draft), summary: summarizeExpressionMapping(draft.expressions, draft.mapping.expression_mapping) }];
+    const items = mappingBatchKind === "outfit" ? draft.outfits : draft.expressions;
+    const mapping = mappingBatchKind === "outfit" ? draft.mapping.outfit_mapping : draft.mapping.expression_mapping;
+    return [{ name, draft, dirty: isDraftDirty(draft), summary: summarizeTokenMapping(items, mapping) }];
   }) : [];
   const selectedBatchSource = batchSourceOptions.find(item => item.name === batchApplySource) || null;
-  const batchTargets = selectedBatchSource ? selectedCharacters.flatMap(name => {
+  const batchTargets = mappingBatchKind && selectedBatchSource ? selectedCharacters.flatMap(name => {
     if (name === selectedBatchSource.name) return [];
     const draft = drafts[name];
     if (!draft) return [];
-    return [{ name, ...applyExpressionMappingBatch(selectedBatchSource.draft.mapping.expression_mapping, draft.expressions, draft.mapping.expression_mapping) }];
+    const sourceMap = mappingBatchKind === "outfit"
+      ? selectedBatchSource.draft.mapping.outfit_mapping
+      : selectedBatchSource.draft.mapping.expression_mapping;
+    const targetItems = mappingBatchKind === "outfit" ? draft.outfits : draft.expressions;
+    const targetMap = mappingBatchKind === "outfit" ? draft.mapping.outfit_mapping : draft.mapping.expression_mapping;
+    return [{ name, ...applyTokenMappingBatch(sourceMap, targetItems, targetMap) }];
   }) : [];
   const batchTotalChanges = batchTargets.reduce((sum, item) => sum + item.changedCount, 0);
   const batchHasUsableSource = batchSourceOptions.some(item => item.summary.totalFilled > 0);
+  const directOutfitTrimmed = directOutfitName.trim();
+  const directOutfitError = directOutfitTrimmed ? validateExportToken(directOutfitTrimmed, "복장") : "";
+  const directOutfitQuickGroups = mappingBatchKind === "outfit" ? (() => {
+    const counts = new Map<string, number>();
+    let singleCount = 0;
+    for (const name of selectedCharacters) {
+      const draft = drafts[name];
+      if (!draft) continue;
+      if (draft.outfits.length === 1) singleCount += 1;
+      for (const outfit of new Set(draft.outfits)) {
+        counts.set(outfit, (counts.get(outfit) || 0) + 1);
+      }
+    }
+    const items = [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "ko"))
+      .map(([outfit, count]) => ({ outfit, count }));
+    return { singleCount, items };
+  })() : { singleCount: 0, items: [] as { outfit: string; count: number }[] };
+  const directOutfitPreview = mappingBatchKind === "outfit" ? selectedCharacters.flatMap(name => {
+    const draft = drafts[name];
+    if (!draft) return [];
+    const picked = directOutfitTargets[name] || "";
+    const validPicked = draft.outfits.includes(picked) ? picked : "";
+    const applied = applyOutfitDirectBatch(directOutfitTrimmed, draft.outfits, validPicked, draft.mapping.outfit_mapping);
+    return [{ name, outfits: draft.outfits, currentMapping: draft.mapping.outfit_mapping, picked: validPicked, ...applied }];
+  }) : [];
+  const directOutfitSelectedCount = directOutfitPreview.filter(item => !!item.picked).length;
+  const directOutfitChangedCount = directOutfitPreview.filter(item => item.changed).length;
+  const directOutfitCollisionNames = directOutfitPreview.filter(item => item.collisionOutfits.length > 0).map(item => item.name);
   const selectionBatchLabel = selectionBatchKind === "outfit" ? "복장" : "표정";
   const selectionBatchSourceOptions = selectionBatchKind ? selectedCharacters.flatMap(name => {
     const draft = drafts[name];
@@ -327,19 +406,42 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
     if (initialCharacter && names.includes(initialCharacter)) { setCharacter(initialCharacter); setSelectedCharacters([initialCharacter]); }
   }, [active, characters.data, initialCharacter, names]);
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      wasActiveRef.current = false;
+      return;
+    }
+    const refreshExisting = !wasActiveRef.current || loadRevision !== lastLoadRevisionRef.current;
+    wasActiveRef.current = true;
+    lastLoadRevisionRef.current = loadRevision;
     const controller = new AbortController();
     setLoadError("");
-    // Load every selected character, including those whose editor has not been opened.
+    // Load every selected character, and refresh folder catalogs when returning to the export page.
     void (async () => {
       for (const name of selectedCharacters) {
         if (controller.signal.aborted) return;
-        if (drafts[name]) continue;
+        const existing = draftsRef.current[name];
+        if (existing && !refreshExisting) continue;
         try {
           const info = await assetRequest(`asset_mode/name_mapping/${encodeURIComponent(name)}`, undefined, controller.signal);
           if (controller.signal.aborted) return;
           const mapping = assetNameMapping(info);
-          setDrafts(previous => ({ ...previous, [name]: { info, mapping, saved: JSON.stringify(mapping), outfits: [...info.outfits], expressions: [...info.expressions] } }));
+          setDrafts(previous => {
+            const current = previous[name];
+            if (!current) {
+              return { ...previous, [name]: { info, mapping, saved: JSON.stringify(mapping), outfits: [...info.outfits], expressions: [...info.expressions] } };
+            }
+            const nextOutfits: string[] = info.outfits || [];
+            const nextExpressions: string[] = info.expressions || [];
+            return {
+              ...previous,
+              [name]: {
+                ...current,
+                info: { ...current.info, outfits: nextOutfits, expressions: nextExpressions, outfit_expressions: info.outfit_expressions },
+                outfits: nextOutfits.filter(outfit => current.outfits.includes(outfit) || !current.info.outfits.includes(outfit)),
+                expressions: nextExpressions.filter(expression => current.expressions.includes(expression) || !current.info.expressions.includes(expression)),
+              },
+            };
+          });
         } catch (cause) {
           if (!controller.signal.aborted) setLoadError(previous => [previous, `${name}: ${(cause as Error).message}`].filter(Boolean).join("\n"));
         }
@@ -368,7 +470,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
   }, [active, step]);
   useEffect(() => { setExpressionPreview(null); }, [character]);
   useEffect(() => {
-    if (step !== 3) { setBatchApplyOpen(false); setBatchApplySource(""); }
+    if (step !== 3) { setMappingBatchKind(null); setBatchApplySource(""); }
     if ((selectionBatchKind === "expression" && step !== 1) || (selectionBatchKind === "outfit" && step !== 2)) {
       setSelectionBatchKind(null); setSelectionBatchSource("");
     }
@@ -496,7 +598,41 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
     setCharacter(name); setError(""); setValidationError("");
   }
   function editCharacter(name: string) { setCharacter(name); setStep(3); setError(""); setValidationError(""); }
-  function closeBatchApplyModal() { setBatchApplyOpen(false); setBatchApplySource(""); }
+  function openMappingBatchModal(kind: MappingBatchKind) {
+    setBatchApplySource("");
+    if (kind === "outfit") {
+      const hasFilledSource = selectedCharacters.some(name => {
+        const draft = drafts[name];
+        return !!draft && summarizeTokenMapping(draft.outfits, draft.mapping.outfit_mapping).totalFilled > 0;
+      });
+      setOutfitBatchMode(hasFilledSource ? "copy" : "direct");
+      setDirectOutfitName("");
+      const initialTargets: Record<string, string> = {};
+      for (const name of selectedCharacters) {
+        const draft = drafts[name];
+        if (draft?.outfits.length === 1) initialTargets[name] = draft.outfits[0];
+      }
+      setDirectOutfitTargets(initialTargets);
+    }
+    setMappingBatchKind(kind);
+  }
+  function closeBatchApplyModal() { setMappingBatchKind(null); setBatchApplySource(""); }
+  function selectDirectOutfitByOriginal(originalOutfit: string) {
+    const next: Record<string, string> = {};
+    for (const name of selectedCharacters) {
+      const draft = drafts[name];
+      if (draft?.outfits.includes(originalOutfit)) next[name] = originalOutfit;
+    }
+    setDirectOutfitTargets(next);
+  }
+  function selectDirectSingleOutfitCharacters() {
+    const next: Record<string, string> = {};
+    for (const name of selectedCharacters) {
+      const draft = drafts[name];
+      if (draft?.outfits.length === 1) next[name] = draft.outfits[0];
+    }
+    setDirectOutfitTargets(next);
+  }
   function openSelectionBatchModal(kind: SelectionBatchKind, initialSource = "") {
     const draft = initialSource ? drafts[initialSource] : undefined;
     const hasSelection = !!draft && (kind === "expression" ? draft.expressions.length > 0 : draft.outfits.length > 0);
@@ -528,23 +664,43 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
       ? `${sourceName}의 선택 ${label}(${sourceCount}개)을 ${updates.size}명에 일괄 적용했습니다. (${emptyCount}명은 일치하는 ${label}이 없어 선택이 비어 있습니다.)`
       : `${sourceName}의 선택 ${label}(${sourceCount}개)을 ${updates.size}명에 일괄 적용했습니다.`);
   }
-  function applyBatchExpressions() {
-    if (!selectedBatchSource || !batchTargets.length || !batchTotalChanges) return;
+  function applyBatchMappings() {
+    if (!mappingBatchKind || !selectedBatchSource || !batchTargets.length || !batchTotalChanges) return;
+    const kind = mappingBatchKind;
+    const label = kind === "outfit" ? "복장" : "표정";
+    const field = kind === "outfit" ? "outfit_mapping" : "expression_mapping";
     const sourceName = selectedBatchSource.name;
-    const updates = new Map(batchTargets.filter(item => item.changedCount > 0).map(item => [item.name, item.expressionMapping]));
+    const updates = new Map(batchTargets.filter(item => item.changedCount > 0).map(item => [item.name, item.mapping]));
     setDrafts(previous => {
       const next = { ...previous };
-      for (const [targetName, expressionMapping] of updates) {
+      for (const [targetName, nextMapping] of updates) {
         const draft = previous[targetName];
         if (!draft) continue;
-        next[targetName] = { ...draft, mapping: { ...draft.mapping, expression_mapping: expressionMapping } };
+        next[targetName] = { ...draft, mapping: { ...draft.mapping, [field]: nextMapping } };
       }
       return next;
     });
     clearAutosaveErrors([...updates.keys()]);
     setValidation(null); setBatchValidation(null); setError(""); setValidationError("");
     closeBatchApplyModal();
-    notify(`${sourceName}의 표정 치환 이름을 ${updates.size}명(${batchTotalChanges}개 항목)에 일괄 적용했습니다.`);
+    notify(`${sourceName}의 ${label} 치환 이름을 ${updates.size}명(${batchTotalChanges}개 항목)에 일괄 적용했습니다.`);
+  }
+  function applyDirectOutfitNames() {
+    if (!directOutfitTrimmed || directOutfitError || !directOutfitChangedCount) return;
+    const updates = new Map(directOutfitPreview.filter(item => item.changed).map(item => [item.name, item.outfitMapping]));
+    setDrafts(previous => {
+      const next = { ...previous };
+      for (const [targetName, outfitMapping] of updates) {
+        const draft = previous[targetName];
+        if (!draft) continue;
+        next[targetName] = { ...draft, mapping: { ...draft.mapping, outfit_mapping: outfitMapping } };
+      }
+      return next;
+    });
+    clearAutosaveErrors([...updates.keys()]);
+    setValidation(null); setBatchValidation(null); setError(""); setValidationError("");
+    closeBatchApplyModal();
+    notify(`복장 치환 이름 ‘${directOutfitTrimmed}’을 ${updates.size}명에 일괄 지정했습니다.`);
   }
   async function openExpressionPreview(expression: string) {
     const previewCharacter = character;
@@ -612,6 +768,51 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
     update({ mapping: assetNameMapping(result.mapping, entry.mapping) });
     notify("LLM 결과를 반영했습니다.");
   }
+  function exportExpressionMapping() {
+    if (!entry) return;
+    const { payload, count, extraCount } = buildExpressionMappingExport(entry.expressions, entry.mapping.expression_mapping);
+    if (!count) {
+      notify("내보낼 표정 매핑이 없습니다.");
+      return;
+    }
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    downloadAssetExport(blob, expressionMappingExportFilename(character));
+    notify(extraCount > 0
+      ? `표정 매핑 ${count}개(선택 외 ${extraCount}개 포함)를 JSON으로 내보냈습니다.`
+      : `표정 매핑 ${count}개를 JSON으로 내보냈습니다.`);
+  }
+  async function importExpressionMappingFile(file: File) {
+    const targetCharacter = character;
+    const raw = (await file.text()).replace(/^\uFEFF/, "");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error("표정 매핑 JSON 파일을 읽을 수 없습니다. 올바른 JSON 형식인지 확인하세요.");
+    }
+    const current = draftsRef.current[targetCharacter];
+    if (!current) return;
+    const result = importExpressionMapping(parsed, current.expressions, current.mapping.expression_mapping);
+    if (!result.totalEntries) {
+      notify("가져올 표정 매핑이 비어 있습니다.");
+      return;
+    }
+    const ignoredSuffix = result.ignoredCount > 0 ? ` (일치하지 않는 ${result.ignoredCount}개 무시)` : "";
+    if (!result.matchedCount) {
+      notify(`현재 선택된 표정과 일치하는 항목이 없습니다.${ignoredSuffix}`);
+      return;
+    }
+    if (!result.changedCount) {
+      notify(`일치하는 표정 매핑 ${result.matchedCount}개가 이미 같은 값입니다.${ignoredSuffix}`);
+      return;
+    }
+    updateDraft(targetCharacter, {
+      mapping: { ...current.mapping, expression_mapping: result.expressionMapping },
+    });
+    notify(result.changedCount === result.matchedCount
+      ? `표정 매핑 ${result.changedCount}개를 불러왔습니다.${ignoredSuffix}`
+      : `일치하는 표정 매핑 ${result.matchedCount}개 중 ${result.changedCount}개를 변경했습니다.${ignoredSuffix}`);
+  }
   function refresh() {
     characters.reload(); setError(""); setLoadError(""); setValidation(null); setBatchValidation(null); setLoadRevision(value => value + 1);
     setDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([, draft]) => isDraftDirty(draft))));
@@ -621,8 +822,17 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
     setDrafts(previous => {
       const draft = previous[character];
       if (!draft) return previous;
-      const expressions: string[] = info.expressions;
-      return { ...previous, [character]: { ...draft, info: { ...draft.info, expressions }, expressions: expressions.filter(expression => draft.expressions.includes(expression) || !draft.info.expressions.includes(expression)) } };
+      const outfits: string[] = info.outfits || [];
+      const expressions: string[] = info.expressions || [];
+      return {
+        ...previous,
+        [character]: {
+          ...draft,
+          info: { ...draft.info, outfits, expressions, outfit_expressions: info.outfit_expressions },
+          outfits: outfits.filter(outfit => draft.outfits.includes(outfit) || !draft.info.outfits.includes(outfit)),
+          expressions: expressions.filter(expression => draft.expressions.includes(expression) || !draft.info.expressions.includes(expression)),
+        },
+      };
     });
     setValidation(null); setBatchValidation(null);
   }
@@ -639,6 +849,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
     notify(expressions.length ? `선택한 캐릭터의 공통 표정 ${expressions.length}개를 선택했습니다.` : "선택한 캐릭터 모두에게 있는 표정이 없습니다.");
   }
   const missingSelection = !entry?.outfits.length || !entry?.expressions.length;
+  const hasExportableExpressionMapping = !!entry && summarizeExpressionMapping(entry.expressions, entry.mapping.expression_mapping).totalFilled > 0;
   const emptyExpressionCount = batchReady ? selectedCharacters.filter(name => !drafts[name]?.expressions.length).length : 0;
   const emptyOutfitCount = batchReady ? selectedCharacters.filter(name => !drafts[name]?.outfits.length).length : 0;
   const nextDisabled = !!busy || (
@@ -695,15 +906,26 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
           : "기준 캐릭터의 선택된 표정을 나머지 선택한 캐릭터에 일괄 적용합니다."}
         onClick={() => openSelectionBatchModal("expression", character)}
       ><CopyCheck size={14} aria-hidden="true" />표정 선택 일괄 적용</button>
-      : step === 3 ? <button
-        type="button"
-        className="button secondary"
-        disabled={!!busy || !batchReady || selectedCharacters.length < 2}
-        title={selectedCharacters.length < 2
-          ? "캐릭터를 2명 이상 선택하면 표정 치환 이름을 일괄 적용할 수 있습니다."
-          : "기준 캐릭터의 표정 치환 이름을 나머지 선택한 캐릭터에 일괄 적용합니다."}
-        onClick={() => { setBatchApplySource(""); setBatchApplyOpen(true); }}
-      ><CopyCheck size={14} aria-hidden="true" />표정 이름 일괄 적용</button> : undefined}
+      : step === 3 ? <>
+        <button
+          type="button"
+          className="button secondary"
+          disabled={!!busy || !batchReady || selectedCharacters.length < 2}
+          title={selectedCharacters.length < 2
+            ? "캐릭터를 2명 이상 선택하면 복장 치환 이름을 일괄 적용할 수 있습니다."
+            : "복장 치환 이름을 여러 캐릭터에 일괄 적용하거나 직접 지정합니다."}
+          onClick={() => openMappingBatchModal("outfit")}
+        ><CopyCheck size={14} aria-hidden="true" />복장 이름 일괄 적용</button>
+        <button
+          type="button"
+          className="button secondary"
+          disabled={!!busy || !batchReady || selectedCharacters.length < 2}
+          title={selectedCharacters.length < 2
+            ? "캐릭터를 2명 이상 선택하면 표정 치환 이름을 일괄 적용할 수 있습니다."
+            : "기준 캐릭터의 표정 치환 이름을 나머지 선택한 캐릭터에 일괄 적용합니다."}
+          onClick={() => openMappingBatchModal("expression")}
+        ><CopyCheck size={14} aria-hidden="true" />표정 이름 일괄 적용</button>
+      </> : undefined}
     />}
     {step === 2 && !!selectedCharacters.length && <ExportOutfitGroups
       characters={selectedCharacters}
@@ -747,8 +969,15 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
           </Panel>;
         })}
         <div className="asset-actions asset-export-tools">
-          <button className="button" disabled={!!busy || missingSelection} title="기존 정상 매핑을 유지하고 빈 이름과 충돌 이름만 수정합니다." onClick={() => void run("LLM 자동 수정 중…", () => llm("auto_fix"))}><Sparkles size={14} />LLM 자동 수정</button>
-          <button className="button" disabled={!!busy || missingSelection} title="선택 범위의 이름을 새 추천으로 교체합니다." onClick={() => void run("LLM 전체 매핑 중…", () => llm("full"))}><Sparkles size={14} />LLM 전체 매핑</button>
+          <button type="button" className="button" disabled={!!busy || missingSelection} title="기존 정상 매핑을 유지하고 빈 이름과 충돌 이름만 수정합니다." onClick={() => void run("LLM 자동 수정 중…", () => llm("auto_fix"))}><Sparkles size={14} aria-hidden="true" />LLM 자동 수정</button>
+          <button type="button" className="button" disabled={!!busy || missingSelection} title="선택 범위의 이름을 새 추천으로 교체합니다." onClick={() => void run("LLM 전체 매핑 중…", () => llm("full"))}><Sparkles size={14} aria-hidden="true" />LLM 전체 매핑</button>
+          <button type="button" className="button" disabled={!!busy || !hasExportableExpressionMapping} title={hasExportableExpressionMapping ? "현재 캐릭터의 표정 매핑만 JSON 파일로 내보냅니다." : "내보낼 표정 매핑이 없습니다."} onClick={exportExpressionMapping}><Download size={14} aria-hidden="true" />표정 매핑 Export</button>
+          <button type="button" className="button" disabled={!!busy || !entry.expressions.length} title={entry.expressions.length ? "JSON 파일에서 표정 매핑을 불러옵니다. 일치하지 않는 표정은 무시됩니다." : "선택된 표정이 없습니다."} onClick={() => expressionMappingInputRef.current?.click()}><Upload size={14} aria-hidden="true" />표정 매핑 Import</button>
+          <input ref={expressionMappingInputRef} hidden type="file" accept=".json,application/json" onChange={event => {
+            const file = event.target.files?.[0];
+            if (file) void run("표정 매핑 불러오는 중…", () => importExpressionMappingFile(file));
+            event.target.value = "";
+          }} />
         </div>
         <Panel title="내보내기 확인" aside={<button className="button" disabled={!!busy || validating} onClick={() => void run("확인 중…", async () => { await validate(); })}><RefreshCw size={14} />다시 확인</button>}>
           <div className="asset-export-body">
@@ -806,9 +1035,17 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
       </figure>)}</div>
     </>}
   </Modal>}
-  {batchApplyOpen && <Modal title="표정 이름 일괄 적용" className="asset-export-batch-modal" backgroundable={false} onClose={closeBatchApplyModal}>
+  {mappingBatchKind && <Modal title={`${mappingBatchLabel} 이름 일괄 적용`} className="asset-export-batch-modal" backgroundable={false} onClose={closeBatchApplyModal}>
     <div className="asset-export-batch-body">
-    <p className="field-help">기준으로 사용할 캐릭터를 선택하면 채워진 표정 치환 이름을 나머지 선택한 캐릭터에 일괄 적용합니다. 캐릭터 이름, 복장, 출력 설정은 유지됩니다.</p>
+    {mappingBatchKind === "outfit" && <SettingsTabs
+      id="asset-export-outfit-batch-mode"
+      label="복장 이름 일괄 적용 방식"
+      values={{ copy: "기준 캐릭터 복사", direct: "직접 입력 일괄 지정" }}
+      value={outfitBatchMode}
+      onChange={value => setOutfitBatchMode(value as OutfitBatchMode)}
+    />}
+    {(mappingBatchKind === "expression" || outfitBatchMode === "copy") ? <>
+    <p className="field-help">기준으로 사용할 캐릭터를 선택하면 채워진 {mappingBatchLabel} 치환 이름을 나머지 선택한 캐릭터에 일괄 적용합니다. 캐릭터 이름, {mappingBatchOtherLabel}, 출력 설정은 유지됩니다.</p>
     <section className="asset-export-batch-section" aria-label="소스 선택">
       <h3 className="asset-export-batch-section-title">소스 선택</h3>
       <div className="asset-export-batch-sources" role="group" aria-label="소스 선택">
@@ -818,7 +1055,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
           const tone = summary.total > 0 && summary.filled === summary.total ? "is-complete" : summary.totalFilled > 0 ? "is-partial" : "is-empty";
           const sampleText = summary.samples.length
             ? `예: ${summary.samples.map(([sourceKey, mapped]) => `${sourceKey} → ${mapped}`).join(", ")}${summary.totalFilled > summary.samples.length ? ` 외 ${summary.totalFilled - summary.samples.length}개` : ""}`
-            : "채워진 표정 치환 이름이 없습니다.";
+            : `채워진 ${mappingBatchLabel} 치환 이름이 없습니다.`;
           return <button
             key={name}
             type="button"
@@ -836,7 +1073,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
               </span>
             </span>
             <span className="asset-export-batch-source-stats">
-              <span>표정 {summary.filled} / {summary.total}개 채워짐{summary.extraFilled > 0 ? ` · 외 ${summary.extraFilled}개` : ""}</span>
+              <span>{mappingBatchLabel} {summary.filled} / {summary.total}개 채워짐{summary.extraFilled > 0 ? ` · 외 ${summary.extraFilled}개` : ""}</span>
               <span>{ratio}%</span>
             </span>
             <span className={`asset-export-batch-progress ${tone}`} aria-hidden="true"><span style={{ width: `${ratio}%` }} /></span>
@@ -845,7 +1082,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
         })}
       </div>
     </section>
-    {!batchHasUsableSource && <p className="field-help">아직 표정 치환 이름이 채워진 캐릭터가 없습니다. 먼저 기준 캐릭터의 표정 이름을 입력한 뒤 다시 시도하세요.</p>}
+    {!batchHasUsableSource && <p className="field-help">아직 {mappingBatchLabel} 치환 이름이 채워진 캐릭터가 없습니다. 먼저 기준 캐릭터의 {mappingBatchLabel} 이름을 입력{mappingBatchKind === "outfit" ? "하거나 ‘직접 입력 일괄 지정’ 탭을 사용" : "한 뒤 다시 시도"}하세요.</p>}
     {selectedBatchSource && <section className="asset-export-batch-preview" aria-label="적용 대상 미리보기">
       <header className="asset-export-batch-preview-header">
         <strong>적용 대상 ({batchTargets.length}명)</strong>
@@ -855,17 +1092,93 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
         {batchTargets.map(target => <div className="asset-export-batch-target-row" key={target.name}>
           <strong>{target.name}</strong>
           <span className="asset-export-batch-target-meta">
-            <span>표정 {target.beforeFilled}/{target.total} → {target.afterFilled}/{target.total}개</span>
+            <span>{mappingBatchLabel} {target.beforeFilled}/{target.total} → {target.afterFilled}/{target.total}개</span>
             <span className={`badge${target.changedCount > 0 ? " rose" : ""}`}>{target.changedCount > 0 ? `${target.changedCount}개 변경` : "변경 없음"}</span>
           </span>
         </div>)}
       </div>
-      {batchTotalChanges === 0 && <p className="field-help">다른 캐릭터의 선택된 표정에 새로 반영할 변경 사항이 없습니다.</p>}
+      {batchTotalChanges === 0 && <p className="field-help">다른 캐릭터의 선택된 {mappingBatchLabel}에 새로 반영할 변경 사항이 없습니다.</p>}
     </section>}
+    </> : <>
+    <p className="field-help">복장 치환 이름(예: casual, school, nude)을 직접 입력해 선택한 캐릭터들의 대상 복장에 한 번에 지정합니다. 원본 복장 폴더 이름이 캐릭터마다 달라도 일괄 지정할 수 있습니다.</p>
+    <label className="field">복장 치환 이름
+      <input
+        type="text"
+        autoFocus
+        placeholder="예: casual, school, nude"
+        value={directOutfitName}
+        aria-invalid={!!directOutfitError}
+        onChange={event => setDirectOutfitName(event.target.value)}
+      />
+    </label>
+    {directOutfitError && <p className="settings-feedback error" role="alert">{directOutfitError}</p>}
+    <section className="asset-export-batch-section" aria-label="대상 복장 빠른 선택">
+      <h3 className="asset-export-batch-section-title">대상 복장 빠른 선택</h3>
+      <div className="asset-export-direct-quick">
+        {directOutfitQuickGroups.singleCount > 0 && <button type="button" className="button secondary small" onClick={selectDirectSingleOutfitCharacters}>단일 복장 캐릭터 ({directOutfitQuickGroups.singleCount}명)</button>}
+        {directOutfitQuickGroups.items.map(({ outfit, count }) => <button
+          key={outfit}
+          type="button"
+          className="button secondary small"
+          onClick={() => selectDirectOutfitByOriginal(outfit)}
+        >{outfit} ({count}명)</button>)}
+        {directOutfitSelectedCount > 0 && <button type="button" className="button secondary small" onClick={() => setDirectOutfitTargets({})}>선택 해제</button>}
+      </div>
+    </section>
+    <section className="asset-export-batch-preview" aria-label="적용 대상 캐릭터">
+      <header className="asset-export-batch-preview-header">
+        <strong>적용 대상 ({directOutfitSelectedCount} / {directOutfitPreview.length}명 선택)</strong>
+        <span className="badge">{directOutfitChangedCount > 0 ? `${directOutfitChangedCount}명 변경` : "변경 없음"}</span>
+      </header>
+      <div className="asset-export-batch-targets asset-export-direct-targets">
+        {directOutfitPreview.map(target => {
+          const singleOutfit = target.outfits.length === 1 ? target.outfits[0] : "";
+          const checked = !!target.picked;
+          const collision = target.collisionOutfits.length > 0;
+          return <div className={`asset-export-batch-target-row asset-export-direct-row${checked ? " is-selected" : ""}`} key={target.name}>
+            <div className="asset-export-direct-head">
+              {singleOutfit ? <label className="asset-check">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={event => setDirectOutfitTargets(previous => ({ ...previous, [target.name]: event.target.checked ? singleOutfit : "" }))}
+                />
+                <strong>{target.name}</strong>
+              </label> : <strong>{target.name}</strong>}
+              <span className="asset-export-batch-target-meta">
+                {collision ? <span className="badge rose">중복 주의</span>
+                  : !checked ? <span className="badge">제외</span>
+                    : target.changed ? <span className="badge rose">변경</span>
+                      : directOutfitTrimmed ? <span className="badge">동일</span>
+                        : <span className="badge">대상 선택</span>}
+              </span>
+            </div>
+            <div className="asset-export-direct-detail">
+              {singleOutfit ? <span className="field-help">
+                {singleOutfit}{target.currentMapping[singleOutfit] ? ` (현재: ${target.currentMapping[singleOutfit]})` : ""}{checked && directOutfitTrimmed ? ` → ${directOutfitTrimmed}` : ""}
+              </span> : <select
+                aria-label={`${target.name} 대상 복장`}
+                value={target.picked}
+                onChange={event => setDirectOutfitTargets(previous => ({ ...previous, [target.name]: event.target.value }))}
+              >
+                <option value="">적용 안 함 (복장 {target.outfits.length}개)</option>
+                {target.outfits.map(outfit => <option key={outfit} value={outfit}>
+                  {outfit}{target.currentMapping[outfit] ? ` (현재: ${target.currentMapping[outfit]})` : ""}
+                </option>)}
+              </select>}
+            </div>
+          </div>;
+        })}
+      </div>
+      {!!directOutfitCollisionNames.length && <Note>같은 캐릭터의 다른 복장에도 ‘{directOutfitTrimmed}’이 지정되어 파일명이 겹칠 수 있습니다: {directOutfitCollisionNames.join(", ")}</Note>}
+    </section>
+    </>}
     </div>
     <div className="modal-actions">
       <button type="button" className="button secondary" onClick={closeBatchApplyModal}>취소</button>
-      <button type="button" className="button primary" disabled={!selectedBatchSource || batchTotalChanges === 0} onClick={applyBatchExpressions}>표정 이름 일괄 적용</button>
+      {(mappingBatchKind === "expression" || outfitBatchMode === "copy")
+        ? <button type="button" className="button primary" disabled={!selectedBatchSource || batchTotalChanges === 0} onClick={applyBatchMappings}>{mappingBatchLabel} 이름 일괄 적용</button>
+        : <button type="button" className="button primary" disabled={!directOutfitTrimmed || !!directOutfitError || directOutfitChangedCount === 0} onClick={applyDirectOutfitNames}>복장 이름 일괄 적용 ({directOutfitChangedCount}명)</button>}
     </div>
   </Modal>}
   {selectionBatchKind && <Modal title={`${selectionBatchLabel} 선택 일괄 적용`} className="asset-export-batch-modal" backgroundable={false} onClose={closeSelectionBatchModal}>

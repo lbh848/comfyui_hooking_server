@@ -1240,7 +1240,19 @@ def parse_easy_edit_request(positive: str) -> dict | None:
             f"session={session_id}, slot={slot}, length={len(direction)}"
         )
         return None
-    return {"session_id": session_id, "slot": slot, "direction": direction}
+    raw_seed_mode = str(payload.get("seed_mode") or "fixed").strip().lower()
+    if raw_seed_mode not in ("fixed", "random"):
+        print(
+            f"[ILLUST_CONTEXT:EDIT] 잘못된 seed_mode, fixed 사용: "
+            f"session={session_id}, slot={slot}, seed_mode={raw_seed_mode!r}"
+        )
+        raw_seed_mode = "fixed"
+    return {
+        "session_id": session_id,
+        "slot": slot,
+        "direction": direction,
+        "seed_mode": raw_seed_mode,
+    }
 
 
 def create_session(session_id: str, context: str, *, workshop: str | None = None) -> dict:

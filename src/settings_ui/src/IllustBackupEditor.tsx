@@ -23,13 +23,15 @@ export function IllustBackupEditor({ item, onClose }: { item: IllustrationData; 
   const [showFaces, setShowFaces] = useState(true);
   const [original, setOriginal] = useState(true);
   const [allowMaskEdit, setAllowMaskEdit] = useState(false);
+  const [seedMode, setSeedMode] = useState<"fixed" | "random">("fixed");
   const [responseLanguage, setResponseLanguage] = useState("en");
   const [promptView, setPromptView] = useState("generated");
   const promptTabsId = useId();
+  const seedGroupId = useId();
   const info = item.conversion_info || {};
   const faces = info.face_positions || [];
   const imagePath = original && item.raw_url ? item.raw_url : item.image_url;
-  const editedLayout = editResult.illustration_multi_char?.layout;
+  const editedLayout = editResult.moss_layout || editResult.illustration_multi_char?.layout;
   const layout = prompt.data?.moss_layout || info.illustration_multi_char?.layout;
   const hasRegions = !!layout?.regions?.length;
   function applyDocument(document: IllustrationData) {
@@ -64,6 +66,10 @@ export function IllustBackupEditor({ item, onClose }: { item: IllustrationData; 
   // MOSS backups are edited as their layout/controller document. Tag blocks
   // are shown read-only from the backup's assembled V3 prompt for reference.
   const mossDocument = !!document && typeof document.moss === "object" && typeof document.workflow === "object";
+  const documentSeed = mossDocument ? document?.workflow?.seed
+    : document?.schema === "soya.illustration.v2" ? document?.fields?.SEED
+    : document?.workflow?.seed;
+  const currentSeed = typeof documentSeed === "number" && Number.isFinite(documentSeed) ? documentSeed : null;
   // MOSS tags live in the layout document itself (summary/items), so the same
   // tag tabs edit the document that the redraw uses.
   const activePromptView = promptView;
@@ -73,8 +79,12 @@ export function IllustBackupEditor({ item, onClose }: { item: IllustrationData; 
     await action.run(async () => {
       const result = await illustrationRequest("llm_edit_prompt", { name: item.name, ...source, prompt_json: document, direction,
         allow_mask_edit: allowMaskEdit, illustration_multi_char: editResult.illustration_multi_char, illustration_flow_run_id: editResult.illustration_flow_run_id });
+      if (result.parse_failed) throw new Error(result.plan || "LLM 응답을 파싱하지 못해 원본을 유지했습니다.");
       if (!result.prompt_json) throw new Error("수정된 JSON을 받지 못했습니다.");
-      applyDocument(result.prompt_json); setSource({ positive: result.positive, negative: result.negative }); setEditResult(result);
+      const hasEditedMossItems = Array.isArray(result.prompt_json?.moss?.items) && result.prompt_json.moss.items.length > 0;
+      applyDocument(result.prompt_json);
+      setSource({ positive: result.positive, negative: result.negative });
+      setEditResult(previous => ({ ...result, moss_layout: result.moss_layout ?? (hasEditedMossItems ? previous.moss_layout : undefined) }));
     }, "프롬프트를 수정했습니다. 태그 블록을 확인하고 다시 그리기를 누르세요.");
     setPending("");
   }
@@ -95,8 +105,10 @@ export function IllustBackupEditor({ item, onClose }: { item: IllustrationData; 
     setPending("draw");
     await action.run(async () => {
       await illustrationRequest("reschedule_with_modified_prompt", { name: item.name, ...source, prompt_json: document,
-        identity_edit: editResult.identity_edit, illustration_multi_char: editResult.illustration_multi_char, illustration_flow_run_id: editResult.illustration_flow_run_id });
-    }, "수정한 프롬프트로 다시 그리기를 작업 큐에 등록했습니다.");
+        seed_mode: seedMode, identity_edit: editResult.identity_edit, illustration_multi_char: editResult.illustration_multi_char, illustration_flow_run_id: editResult.illustration_flow_run_id });
+    }, seedMode === "random"
+      ? "수정한 프롬프트로 다시 그리기를 작업 큐에 등록했습니다. (시드 변경)"
+      : "수정한 프롬프트로 다시 그리기를 작업 큐에 등록했습니다. (시드 고정)");
     setPending("");
   }
   return <Modal title="삽화 수정" onClose={onClose} closeDisabled={action.busy} className="illust-backup-editor">
@@ -115,8 +127,8 @@ export function IllustBackupEditor({ item, onClose }: { item: IllustrationData; 
           <div className="illust-actions">{item.raw_url && <button className="button" onClick={() => setOriginal(value => !value)}>{original ? "합성본 보기" : "원본 보기"}</button>}
             <a className="button" href={illustrationMedia(imagePath)} download><Download size={14} />다운로드</a></div>
         </section>
-        {editedLayout && <section className="illust-backup-editor-mask"><h3>재생성에 적용할 마스크 영역</h3>
-          <IllustrationPreviewImage path={imagePath} alt="수정한 마스크 영역" layout={editedLayout} showMask />
+        {editedLayout && <section className="illust-backup-editor-mask"><h3>{mossDocument ? "재생성에 적용할 영역" : "재생성에 적용할 마스크 영역"}</h3>
+          <IllustrationPreviewImage path={imagePath} alt={mossDocument ? "수정한 영역" : "수정한 마스크 영역"} layout={editedLayout} showMask />
           <IllustrationMaskLegend layout={editedLayout} />
         </section>}
       </aside>
@@ -137,21 +149,27 @@ export function IllustBackupEditor({ item, onClose }: { item: IllustrationData; 
           <section role="tabpanel" id={`${promptTabsId}-panel-submitted`} aria-labelledby={`${promptTabsId}-tab-submitted`} hidden={activePromptView !== "submitted"} className="illust-backup-editor-json"><header><h3>제출된 JSON</h3><span className="field-help">ComfyUI에 실제로 전송된 문서</span></header>
             {!submitted.data ? <IllustrationLoading error={submitted.error} retry={submitted.reload} /> : submitted.data.submitted_prompt ? <IllustrationPrompt value={submitted.data.submitted_prompt} title="제출된 JSON" /> : <p className="field-help">저장된 제출 JSON이 없습니다.</p>}
           </section>
-          {!mossDocument && <section className="illust-backup-easy-edit"><h3>편하게 수정</h3><label className="field">수정 방향<textarea rows={3} readOnly={action.busy} value={direction} onChange={event => setDirection(event.target.value)} placeholder="바꾸고 싶은 표정, 자세, 배경 등을 입력하세요." /></label>
-            <div className="illust-backup-easy-edit-actions">{(layout || editedLayout) && <label className="illust-check"><input type="checkbox" checked={allowMaskEdit} disabled={action.busy} onChange={event => setAllowMaskEdit(event.target.checked)} />마스크 영역도 수정</label>}
+          <section className="illust-backup-easy-edit"><h3>편하게 수정</h3><label className="field">수정 방향<textarea rows={3} readOnly={action.busy} value={direction} onChange={event => setDirection(event.target.value)} placeholder="바꾸고 싶은 표정, 자세, 배경 등을 입력하세요." /></label>
+            <div className="illust-backup-easy-edit-actions">{(layout || editedLayout) && <label className="illust-check"><input type="checkbox" checked={allowMaskEdit} disabled={action.busy} onChange={event => setAllowMaskEdit(event.target.checked)} />{mossDocument ? "영역도 수정" : "마스크 영역도 수정"}</label>}
               <div className="illust-backup-easy-edit-submit">
                 <label className="illust-check">답변 언어<select aria-label="답변 언어" value={responseLanguage} disabled={action.busy} onChange={event => void changeLanguage(event.target.value)}><option value="en">영어</option><option value="ko">한국어</option></select></label>
                 <button className="button" disabled={action.busy || !document || !direction.trim()} onClick={() => void editPrompt()}>{pending === "edit" ? <LoaderCircle size={15} className="illust-manual-spinner" /> : <Sparkles size={15} />}{pending === "edit" ? "수정 중…" : "편하게 수정"}</button>
               </div></div>
             {editResult.plan && <div className="illust-backup-edit-result"><strong>수정 결과</strong><pre>{typeof editResult.plan === "string" ? editResult.plan : JSON.stringify(editResult.plan, null, 2)}</pre></div>}
-          </section>}
-          {mossDocument && <p className="field-help" role="note">MOSS 태그는 서머리·캐릭터·오브젝트 단위로 표시됩니다. 생성 태그에서 수정한 내용은 투영 JSON과 다시 그리기에 반영되고, 레이아웃·샘플링 설정은 투영 JSON에서 수정합니다.</p>}
+          </section>
+          {mossDocument && <p className="field-help" role="note">MOSS 태그는 서머리·캐릭터·오브젝트 단위로 표시됩니다. 편하게 수정이나 생성 태그에서 수정한 내용은 투영 JSON과 다시 그리기에 반영되고, 샘플링 설정은 투영 JSON에서 수정합니다.</p>}
         </>}
       </div>
     </div>
-    <footer className="illust-backup-editor-footer"><div className="illust-backup-editor-feedback"><IllustrationFeedback {...action} />{pending === "edit" && <p className="field-help" role="status">수정 방향을 반영하고 있습니다.</p>}</div><div className="illust-actions">
-      <button className="button" disabled={action.busy} onClick={onClose}>닫기</button>
-      <button className="button primary" disabled={action.busy || !document} onClick={() => void redraw()}>{pending === "draw" ? <LoaderCircle size={15} className="illust-manual-spinner" /> : <RefreshCw size={15} />}{pending === "draw" ? "등록 중…" : "수정한 프롬프트로 다시 그리기"}</button>
+    <footer className="illust-backup-editor-footer"><div className="illust-backup-editor-feedback"><IllustrationFeedback {...action} />{pending === "edit" && <p className="field-help" role="status">수정 방향을 반영하고 있습니다.</p>}</div><div className="illust-backup-editor-footer-controls">
+      <fieldset className="illust-manual-count" disabled={action.busy || !document}><legend>시드</legend><div className="illust-manual-options">
+        <label title={currentSeed !== null ? `현재 시드(${currentSeed}) 유지` : "현재 시드 유지"}><input type="radio" name={seedGroupId} value="fixed" checked={seedMode === "fixed"} onChange={() => setSeedMode("fixed")} /><span>시드 고정</span></label>
+        <label title="다시 그릴 때 새 랜덤 시드 적용"><input type="radio" name={seedGroupId} value="random" checked={seedMode === "random"} onChange={() => setSeedMode("random")} /><span>시드 변경</span></label>
+      </div></fieldset>
+      <div className="illust-actions">
+        <button className="button" disabled={action.busy} onClick={onClose}>닫기</button>
+        <button className="button primary" disabled={action.busy || !document} onClick={() => void redraw()}>{pending === "draw" ? <LoaderCircle size={15} className="illust-manual-spinner" /> : <RefreshCw size={15} />}{pending === "draw" ? "등록 중…" : "수정한 프롬프트로 다시 그리기"}</button>
+      </div>
     </div></footer>
   </Modal>;
 }

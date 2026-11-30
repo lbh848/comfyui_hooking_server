@@ -214,10 +214,70 @@ def history(workshop="illustration"):
              } for run in reversed(list(runs.values()))]
 
 
-def record_backup(backup_name):
+_PREVIEW_IMAGE_COMPACT_MIN_BYTES = 256 * 1024
+_TRANSIENT_NODE_FIELDS = frozenset({"_cached_moss_layout", "_preview_image_from_backup"})
+
+
+def _is_webp_bytes(data: bytes) -> bool:
+    return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
+def _compact_preview_image_bytes(image_bytes: bytes) -> bytes:
+    """Re-encode oversized raw PNG flow previews to WebP off the event loop."""
+    if (
+        not isinstance(image_bytes, bytes)
+        or len(image_bytes) <= _PREVIEW_IMAGE_COMPACT_MIN_BYTES
+        or _is_webp_bytes(image_bytes)
+    ):
+        return image_bytes
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageOps
+
+        with Image.open(BytesIO(image_bytes)) as opened:
+            image = ImageOps.exif_transpose(opened)
+            image = image.convert("RGBA" if "A" in image.getbands()
+                                  or "transparency" in image.info else "RGB")
+            image.info.clear()
+            out = BytesIO()
+            image.save(out, format="WEBP", quality=88, method=2)
+            encoded = out.getvalue()
+            if encoded and len(encoded) < len(image_bytes):
+                return encoded
+    except Exception:
+        pass
+    return image_bytes
+
+
+def record_backup(backup_name, *, preview_image_bytes=None):
     run = _run.get()
     if run is None or run.get("kind") != "illustration":
         return None
+    if isinstance(preview_image_bytes, bytes) and preview_image_bytes:
+        # Reuse the already-encoded backup WebP (~150 KB) instead of keeping a
+        # duplicate 2.5 MB raw PNG in RAM and data/illustration_flow/.
+        target_node = None
+        for node_id in _frontier.get():
+            candidate = run["nodes"].get(node_id)
+            if not candidate:
+                continue
+            if candidate.get("kind") == "image" or candidate.get("image_url"):
+                target_node = candidate
+                break
+            for dep_id in candidate.get("dependencies") or ():
+                dep = run["nodes"].get(dep_id)
+                if dep and (dep.get("kind") == "image" or dep.get("image_url")):
+                    target_node = dep
+                    break
+            if target_node is not None:
+                break
+        if target_node is not None:
+            target_node["_preview_image"] = preview_image_bytes
+            target_node["_preview_image_from_backup"] = True
+            if not target_node.get("image_url"):
+                target_node["image_url"] = (
+                    f"/api/illustration_flow?run={run['id']}&node={target_node['id']}&image=1&v={time.time_ns()}"
+                )
     names = run.setdefault("backup_names", [])
     if backup_name not in names:
         names.append(backup_name)
@@ -268,6 +328,14 @@ def _write_history(payloads, retained):
                 if cached is not None and (cached[0] is value or cached[0] == value):
                     filename = cached[1]
                 else:
+                    if key == "_preview_image" and isinstance(value, bytes):
+                        compacted = _compact_preview_image_bytes(value)
+                        if compacted is not value:
+                            live_run = _history.get(run_id)
+                            live_node = (live_run or {}).get("nodes", {}).get(node_id)
+                            if live_node is not None and live_node.get(key) is value:
+                                live_node[key] = compacted
+                            value = compacted
                     data = (value if key in _HISTORY_IMAGE_FIELDS else
                             json.dumps(serializable(value), ensure_ascii=False, allow_nan=False,
                                        separators=(",", ":")).encode("utf-8"))
@@ -319,6 +387,8 @@ async def _persist_history():
             for node_id, node in run["nodes"].items():
                 copied_node = {}
                 for field_key, field_val in node.items():
+                    if field_key in _TRANSIENT_NODE_FIELDS:
+                        continue
                     if field_key in _HISTORY_STORED_FIELD_SET:
                         copied_node[field_key] = field_val
                     else:
@@ -345,14 +415,53 @@ async def flush_history(_app=None):
         await _history_task
 
 
+def _compact_submitted_prompt(value):
+    """Strip heavy inline base64 asset blobs from flow-stored submitted_prompt copies.
+
+    The real backup file under data/workflow_backup/*_submitted_prompt.json retains
+    full Base64 bytes for regeneration. Flow nodes only inspect layout/settings and
+    already display reference images via image_url, so carrying 1..4 MB of Base64
+    per image node only bloats RAM, disk I/O, and detail responses.
+    """
+    if not isinstance(value, dict):
+        return value
+    assets = value.get("assets")
+    if not isinstance(assets, dict) or not assets:
+        return value
+    compact_assets = {}
+    changed_any = False
+    for key, entry in assets.items():
+        if isinstance(entry, dict) and isinstance(entry.get("data"), str):
+            raw_len = len(entry["data"])
+            compact_assets[key] = {
+                **{k: v for k, v in entry.items() if k != "data"},
+                "bytes": (raw_len * 3) // 4,
+                "omitted": True,
+            }
+            changed_any = True
+        elif isinstance(entry, str) and len(entry) > 256:
+            compact_assets[key] = {"bytes": (len(entry) * 3) // 4, "omitted": True}
+            changed_any = True
+        else:
+            compact_assets[key] = entry
+    if not changed_any:
+        return value
+    return {**value, "assets": compact_assets}
+
+
 def _moss_preview_layout(node):
     """Normalized bbox layout for a MOSS generation node, if it has one."""
     prompt = node.get("submitted_prompt")
     if not isinstance(prompt, dict) or not isinstance(prompt.get("moss"), dict):
         return None
+    cached = node.get("_cached_moss_layout")
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] is prompt:
+        return cached[1]
     try:
         from modes.moss_prompt_builder import preview_layout
-        return preview_layout(prompt)
+        layout = preview_layout(prompt)
+        node["_cached_moss_layout"] = (prompt, layout)
+        return layout
     except Exception as exc:
         print(f"[ILLUST_FLOW:MOSS] bbox 미리보기 변환 실패: node={node.get('id')!r}, error={exc}")
         traceback.print_exc()
@@ -380,7 +489,7 @@ def snapshot(run=None, *, kind="illustration", workshop="illustration"):
     nodes = []
     for node in run["nodes"].values():
         preview = {k: copy.deepcopy(v) for k, v in node.items()
-                   if k not in {"input", "input_variables", "output", "submitted_prompt", "attempts", "_preview_image", "_preview_mask", "_preview_source", "call1_state_table", "time_place_state_table", "profile_state_table", "emotion_state_table", "validation_warnings"}}
+                   if k not in {"input", "input_variables", "output", "submitted_prompt", "attempts", "_preview_image", "_preview_mask", "_preview_source", "_cached_moss_layout", "_preview_image_from_backup", "call1_state_table", "time_place_state_table", "profile_state_table", "emotion_state_table", "validation_warnings"}}
         preview["attempt_count"] = sum(
             event.get("type") == "attempt_start" for event in node.get("attempts", []))
         preview["validation_warnings"] = [
@@ -393,7 +502,7 @@ def snapshot(run=None, *, kind="illustration", workshop="illustration"):
         if moss_layout is not None:
             preview["moss_layout"] = moss_layout
         nodes.append(preview)
-    return {key: copy.deepcopy(value) for key, value in run.items() if key not in {"nodes", "publish_pending", "_active_llm_tasks", "_frontier", "_preview_thumbnails"}} | {
+    return {key: copy.deepcopy(value) for key, value in run.items() if key not in {"nodes", "publish_pending", "_active_llm_tasks", "_frontier", "_preview_thumbnails", "_ref_image_urls"}} | {
         "nodes": nodes,
     }
 
@@ -408,8 +517,11 @@ def detail(run_id, node_id):
                 _mark_changed(run)
             if node is None:
                 return None
-            details = {key: copy.deepcopy(value) for key, value in node.items()
-                       if key not in {"_preview_image", "_preview_mask", "_preview_source"}}
+            details = {
+                key: copy.deepcopy(value)
+                for key, value in node.items()
+                if key not in {"_preview_image", "_preview_mask", "_preview_source", "_cached_moss_layout", "_preview_image_from_backup"}
+            }
             moss_layout = _moss_preview_layout(node)
             if moss_layout is not None:
                 details["moss_layout"] = moss_layout
@@ -429,17 +541,18 @@ def preview_image(run_id, node_id, *, source=False):
 
 
 async def preview_thumbnail(run_id, node_id, *, source=False):
-    """Share a small, metadata-free image between viewers of the same node."""
+    """Share a small, metadata-free image between viewers of the same node (deduped by content hash)."""
     image_bytes = preview_image(run_id, node_id, source=source)
     if not image_bytes:
         return None
     run = find_run(run_id)
     # Keep derived images with their retained run, outside persisted history.
-    # Replacing a node's image also replaces its thumbnail on the next read.
+    # Deduplicate by content digest so repeated reference images across multi-page
+    # manga runs only decode/encode one WebP thumbnail instead of N copies.
     cache = run.setdefault("_preview_thumbnails", {})
-    key = (node_id, source)
-    cached = cache.get(key)
-    if cached is None or cached[0] is not image_bytes:
+    digest = hashlib.sha256(image_bytes).digest()
+    cached = cache.get(digest)
+    if cached is None:
         def build():
             from io import BytesIO
             from PIL import Image, ImageOps
@@ -455,13 +568,13 @@ async def preview_thumbnail(run_id, node_id, *, source=False):
                 return output.getvalue()
 
         cached = (image_bytes, asyncio.create_task(asyncio.to_thread(build)))
-        cache[key] = cached
+        cache[digest] = cached
     try:
         # A viewer closing must not cancel a conversion another viewer needs.
         return await asyncio.shield(cached[1])
     except Exception:
-        if cache.get(key) is cached:
-            cache.pop(key)
+        if cache.get(digest) is cached:
+            cache.pop(digest)
         raise
 
 
@@ -674,6 +787,7 @@ def record_reference_images(prompt_json, *, decoded_assets=None):
         dependencies = [key for key in generation["dependencies"]
                         if run["nodes"].get(key, {}).get("kind") != "reference"]
         node_ids = []
+        ref_urls = run.setdefault("_ref_image_urls", {})
         for entry in pictures:
             if not isinstance(entry, dict):
                 continue
@@ -687,18 +801,24 @@ def record_reference_images(prompt_json, *, decoded_assets=None):
             role = {"face": "얼굴 이미지", "second_representative": "두 번째 대표 이미지"}.get(kind, "대표 이미지")
             picture = entry.get("picture")
             node_id = f"{generation['id']}-reference-{len(node_ids)}"
-            label = f"CharRef 레퍼런스 · Picture {picture} · {character or '참조'}"
+            label = f"MOSS 레퍼런스 · Picture {picture} · {character or '참조'}"
             if node_id not in run["nodes"]:
                 add_node(run, label, dependencies=dependencies, node_id=node_id,
                          kind="reference", executor="process", layout_group="reference_preprocessing",
                          **({"prompt_id": generation["prompt_id"]} if generation.get("prompt_id") else {}))
             url = f"/api/illustration_flow?run={run['id']}&node={node_id}&image=1"
-            update(run, node_id, label=label, dependencies=dependencies, status="completed",
-                   image_url=f"{url}&v={asset}", source_image_url=f"{url}&source=1&v={source}",
-                   input={"character": character, "reference": role, "picture": picture},
-                   output={"reference": role, "picture": picture},
-                   _preview_image=asset_bytes(assets, asset),
-                   _preview_source=asset_bytes(assets, source))
+            shared_image_url = ref_urls.setdefault(asset, f"{url}&v={asset}")
+            preview_fields = {
+                "label": label, "dependencies": dependencies, "status": "completed",
+                "image_url": shared_image_url,
+                "input": {"character": character, "reference": role, "picture": picture},
+                "output": {"reference": role, "picture": picture},
+                "_preview_image": asset_bytes(assets, asset),
+            }
+            if source != asset and source in assets:
+                preview_fields["source_image_url"] = ref_urls.setdefault(source, f"{url}&source=1&v={source}")
+                preview_fields["_preview_source"] = asset_bytes(assets, source)
+            update(run, node_id, **preview_fields)
             node_ids.append(node_id)
         if node_ids:
             update(run, generation["id"], dependencies=list(dict.fromkeys([*dependencies, *node_ids])))
@@ -900,14 +1020,7 @@ def _mark_changed(run):
     changed(run)
 
 
-def changed(run):
-    global _history_task
-    run["revision"] += 1
-    run["updated_at"] = time.time()
-    if _history.get(run["id"]) is run:
-        _history_dirty.add(run["id"])
-        if _history_task is None or _history_task.done():
-            _history_task = asyncio.create_task(_persist_history())
+def _schedule_ws_publish(run):
     latest_runs = (_latest, _latest_video, _latest_video_input, _latest_lora_feedback)
     if any(run is latest for latest in latest_runs) and _notify is not None:
         event_type = {
@@ -936,7 +1049,20 @@ def changed(run):
             asyncio.create_task(publish())
 
 
+def changed(run):
+    global _history_task
+    run["revision"] += 1
+    run["updated_at"] = time.time()
+    if _history.get(run["id"]) is run:
+        _history_dirty.add(run["id"])
+        if _history_task is None or _history_task.done():
+            _history_task = asyncio.create_task(_persist_history())
+    _schedule_ws_publish(run)
+
+
 def add_node(run, label, *, dependencies=(), node_id=None, **fields):
+    if "submitted_prompt" in fields:
+        fields["submitted_prompt"] = _compact_submitted_prompt(fields["submitted_prompt"])
     node_id = node_id or uuid.uuid4().hex
     run["nodes"][node_id] = {
         "id": node_id, "label": label, "dependencies": list(dict.fromkeys(dependencies)),
@@ -948,6 +1074,8 @@ def add_node(run, label, *, dependencies=(), node_id=None, **fields):
 
 
 def update(run, node_id, **fields):
+    if "submitted_prompt" in fields:
+        fields["submitted_prompt"] = _compact_submitted_prompt(fields["submitted_prompt"])
     node = run["nodes"][node_id]
     if fields.get("status") == "processing" and node["started_at"] is None:
         fields.setdefault("started_at", time.time())
@@ -1375,7 +1503,7 @@ def queue_progress(item):
             run["updated_at"] = time.time()
             has_subscribers = getattr(_notify, "has_subscribers", None)
             if _notify is not None and (has_subscribers is None or has_subscribers("illustration_flow")):
-                changed(run)
+                _schedule_ws_publish(run)
             return
         update(run, node_id, progress=item.progress, summary=f"진행률 {item.progress:g}%",
                progress_detail=serializable(item.progress_detail))
@@ -1452,8 +1580,10 @@ def queue_execution(fn):
             node = run["nodes"][node_id]
             image_bytes = getattr(item, "generated_image_bytes", None)
             if isinstance(image_bytes, bytes) and image_bytes:
-                node["_preview_image"] = image_bytes
-                update(run, node_id, image_url=f"/api/illustration_flow?run={run['id']}&node={node_id}&image=1&v={time.time_ns()}")
+                if not node.get("_preview_image_from_backup"):
+                    node["_preview_image"] = image_bytes
+                if not node.get("image_url") or not node.get("_preview_image_from_backup"):
+                    update(run, node_id, image_url=f"/api/illustration_flow?run={run['id']}&node={node_id}&image=1&v={time.time_ns()}")
             output = serializable(result)
             failed = isinstance(result, dict) and result.get("success") is False
             cancelled = bool(root and run.get("cancel_requested"))

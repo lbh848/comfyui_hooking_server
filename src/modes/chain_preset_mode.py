@@ -65,6 +65,23 @@ class ChainPresetMode:
         with settings_lock(self.catalog_path):
             return {"presets": self.list_presets(), "revision": self.revision()}
 
+    @staticmethod
+    def _normalize_batch_characters(raw) -> list[str]:
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            raise ValueError("순차 실행 캐릭터 목록 형식이 잘못되었습니다.")
+        result = []
+        seen = set()
+        for item in raw:
+            if not isinstance(item, str):
+                raise ValueError("순차 실행 캐릭터 이름은 문자열이어야 합니다.")
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+        return result
+
     def change(self, body):
         """Apply group edits through the same lock used by save and delete."""
         if not isinstance(body, dict):
@@ -86,8 +103,16 @@ class ChainPresetMode:
             if scope == "builtin" or action == "scope":
                 self.lock.require(body)
             if action == "save":
-                result = self._save_preset(name, body.get("chains"), body.get("repeat", 1),
-                                           overwrite=body.get("overwrite", True), scope=scope)
+                result = self._save_preset(
+                    name,
+                    body.get("chains"),
+                    body.get("repeat", 1),
+                    overwrite=body.get("overwrite", True),
+                    scope=scope,
+                    batch_characters=body.get("batch_characters"),
+                    batch_character_keep_outfit=bool(body.get("batch_character_keep_outfit", False)),
+                    batch_character_keep_expression=bool(body.get("batch_character_keep_expression", True)),
+                )
             elif action == "delete":
                 result = self._delete_preset(name, scope=scope)
             elif action == "duplicate":
@@ -96,7 +121,15 @@ class ChainPresetMode:
                 source = self.load_preset(body.get("source", ""), scope=body.get("source_scope", "local"))
                 if source is None:
                     raise ValueError("원본 체인 프리셋을 찾을 수 없습니다.")
-                result = self._save_preset(name, source["chains"], source.get("repeat", 1), overwrite=False)
+                result = self._save_preset(
+                    name,
+                    source["chains"],
+                    source.get("repeat", 1),
+                    overwrite=False,
+                    batch_characters=source.get("batch_characters"),
+                    batch_character_keep_outfit=bool(source.get("batch_character_keep_outfit", False)),
+                    batch_character_keep_expression=bool(source.get("batch_character_keep_expression", True)),
+                )
             else:
                 source = Path(self._preset_path(name, scope=body.get("source_scope", "local")))
                 if not source.is_file():
@@ -164,11 +197,44 @@ class ChainPresetMode:
             }
         return {"success": True, "name": name}
 
-    def save_preset(self, name, chains, repeat, *, overwrite=True, scope="local", builtin_unlock_token=None):
-        return self.change({"action": "save", "name": name, "chains": chains, "repeat": repeat,
-                            "overwrite": overwrite, "scope": scope, "builtin_unlock_token": builtin_unlock_token})
+    def save_preset(
+        self,
+        name,
+        chains,
+        repeat,
+        *,
+        overwrite=True,
+        scope="local",
+        builtin_unlock_token=None,
+        batch_characters=None,
+        batch_character_keep_outfit=False,
+        batch_character_keep_expression=True,
+    ):
+        return self.change({
+            "action": "save",
+            "name": name,
+            "chains": chains,
+            "repeat": repeat,
+            "overwrite": overwrite,
+            "scope": scope,
+            "builtin_unlock_token": builtin_unlock_token,
+            "batch_characters": batch_characters,
+            "batch_character_keep_outfit": batch_character_keep_outfit,
+            "batch_character_keep_expression": batch_character_keep_expression,
+        })
 
-    def _save_preset(self, name, chains, repeat, *, overwrite=True, scope="local"):
+    def _save_preset(
+        self,
+        name,
+        chains,
+        repeat,
+        *,
+        overwrite=True,
+        scope="local",
+        batch_characters=None,
+        batch_character_keep_outfit=False,
+        batch_character_keep_expression=True,
+    ):
         if not self._validate_name(name):
             print(f"[CHAIN_PRESET] 저장 실패: 잘못된 프리셋 이름 (name={name!r})")
             return {"success": False, "error": "잘못된 프리셋 이름입니다"}
@@ -178,6 +244,7 @@ class ChainPresetMode:
                 f"(name={name!r}, type={type(chains).__name__})"
             )
             return {"success": False, "error": "체인 슬롯 데이터 형식이 잘못되었습니다"}
+        normalized_batch_characters = self._normalize_batch_characters(batch_characters)
 
         name = name.strip()
         try:
@@ -218,6 +285,10 @@ class ChainPresetMode:
                 "repeat": repeat,
                 "saved_at": datetime.now().isoformat(),
             }
+            if len(normalized_batch_characters) >= 2:
+                data["batch_characters"] = normalized_batch_characters
+                data["batch_character_keep_outfit"] = bool(batch_character_keep_outfit)
+                data["batch_character_keep_expression"] = bool(batch_character_keep_expression)
             self._write_json_atomic(filepath, data)
             log.info("체인 프리셋 저장: %s (%d슬롯)", name, len(chains))
             return {"success": True, "name": name}
@@ -302,6 +373,12 @@ class ChainPresetMode:
                         f"[CHAIN_PRESET] {state} 목록 이름 불일치: 파일명을 사용 "
                         f"(stored={stored_name!r}, filename={canonical_name!r})"
                     )
+                raw_batch_characters = data.get("batch_characters")
+                batch_character_count = (
+                    len(raw_batch_characters)
+                    if isinstance(raw_batch_characters, list) and len(raw_batch_characters) >= 2
+                    else 0
+                )
                 presets.append(
                     {
                         "name": canonical_name,
@@ -309,6 +386,7 @@ class ChainPresetMode:
                         "repeat": data.get("repeat", 1),
                         "saved_at": data.get("saved_at", ""),
                         "scope": scope,
+                        **({"batch_character_count": batch_character_count} if batch_character_count >= 2 else {}),
                     }
                 )
             except Exception as e:

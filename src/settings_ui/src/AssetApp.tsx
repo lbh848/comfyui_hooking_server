@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Download, Eye, Images, Layers, ListChecks, ListPlus, LoaderCircle, Menu, Palette, Play, Plus, RefreshCw, Settings2, Sparkles, SquareDashedMousePointer, Trash2, Upload, UserRound, WandSparkles, Workflow, X } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, Download, Eye, Images, Layers, ListChecks, ListPlus, LoaderCircle, Menu, Palette, Play, Plus, RefreshCw, Settings2, SlidersHorizontal, Sparkles, SquareDashedMousePointer, Trash2, Upload, UserRound, Users, WandSparkles, Workflow, X } from "lucide-react";
 import { Badge, Empty, Modal, Panel, Toggle } from "./components";
 import { BackgroundModals, ModalPage, useModalWorkspace } from "./ModalWorkspace";
 import { ProgramShutdown, WorkshopSwitcher } from "./WorkshopControls";
@@ -20,9 +20,10 @@ import { IllustModelPresets } from "./IllustModelPresets";
 import { AssetChainPresetControls, type ChainSubsetSaveRequest } from "./AssetChainPresetControls";
 import { AssetChainBulkAddModal } from "./AssetChainBulkAddModal";
 import { AssetChainSlotManagerModal } from "./AssetChainSlotManagerModal";
+import { AssetBatchBulkModal, type AssetBatchBulkApplyPayload, type AssetBatchBulkTab } from "./AssetBatchBulkModal";
 import { AssetBatchPresets } from "./AssetBatchPresets";
 import { AssetBatchSettings } from "./AssetBatchSettings";
-import { assetBatchSettingsValues, assetBatchSlot, excludeAssetBatchSection, isAssetChainSlotEnabled, serializeAssetChainSlots, setAssetChainSlotEnabled, updateAssetBatchPatch } from "./assetBatch";
+import { assetBatchSlot, isAssetChainSlotEnabled, normalizeAssetBatchCharacters, resolveAssetBatchCharacterSlot, serializeAssetChainSlots, setAssetChainSlotEnabled } from "./assetBatch";
 import { AssetChainDiff } from "./AssetChainDiff";
 import { AssetPresetSettings } from "./AssetPresetSettings";
 import { useAssetCharacterSettings } from "./useAssetCharacterSettings";
@@ -31,16 +32,17 @@ import { useAssetStylePresets } from "./useAssetStylePresets";
 import { AssetStyleSelectionDialog } from "./AssetStyleSelectionDialog";
 import { AssetGallery, type AssetGalleryFocusTarget, type AssetGalleryLocation } from "./AssetGallery";
 import { AssetAutoRepresentativeModal, type AutoRepresentativeScope } from "./AssetAutoRepresentativeModal";
+import { AssetGenerationLoraReferenceModal, isAssetReferenceActive } from "./AssetGenerationLoraReferenceModal";
 import { AssetExport } from "./AssetExport";
 import { AssetPostprocessPage } from "./AssetPostprocessPage";
 import { useWorkspacePostprocess, type AssetPostprocessSettings } from "./assetPostprocess";
 import { AssetGenerationControls, type AssetGenerationControlsProps } from "./AssetGenerationControls";
 import { AssetGenerationTags } from "./AssetGenerationTags";
 import { AssetGenerationStatus } from "./AssetGenerationStatus";
-import { assetChainGenerationStatus, type AssetQueueState } from "./assetGenerationQueue";
+import { assetChainCharacterProgress, assetChainGenerationStatus, type AssetQueueState } from "./assetGenerationQueue";
 import type { AssetGalleryCombination } from "./assetGallerySelection";
 import { AssetMaskGeneration } from "./AssetMaskGeneration";
-import { applyActiveAssetModel, assetRequest, assetModelPreset, assetPresetFields, assetStyleValues, buildAssetRequest, buildCharacterUploadRequest, getAssetPresetValues, loadAssetCharacterSettings, newAssetSlot, requireAssetStylePreset, snapshotAssetSlot, uploadAssetReferences, useAssetDraft, useAssetResource, type AssetRecord, type AssetSettingsSection } from "./asset";
+import { applyActiveAssetModel, assetCapabilities, assetRequest, assetModelPreset, assetPresetFields, assetStyleValues, buildAssetRequest, buildCharacterUploadRequest, getAssetPresetValues, loadAssetCharacterSettings, newAssetSlot, requireAssetStylePreset, snapshotAssetSlot, uploadAssetReferences, useAssetDraft, useAssetResource, type AssetRecord, type AssetSettingsSection } from "./asset";
 import "./illust.css";
 import "./asset.css";
 
@@ -99,14 +101,23 @@ function AssetAppContent() {
   const [error, setError] = useState("");
   const [toast, setToastMessage] = useState<{ message: string; duration: number } | null>(null);
   const setToast = useCallback((message: string, duration = 6000) => setToastMessage(message ? { message, duration } : null), []);
-  const [dialog, setDialog] = useState<"preview" | "bulk" | "mask" | "chain-bulk-add" | "chain-slot-manager" | null>(null);
+  const [dialog, setDialog] = useState<"preview" | "bulk" | "mask" | "chain-bulk-add" | "chain-slot-manager" | "lora-reference" | null>(null);
   const [preview, setPreview] = useState<AssetRecord | null>(null);
-  const [bulk, setBulk] = useState<AssetRecord>({});
-  const bulkValues = assetBatchSlot(assetBatchSettingsValues(bulk), modelSelection.data);
-  const [bulkKeepExpression, setBulkKeepExpression] = useState(true);
-  const [bulkActiveOnly, setBulkActiveOnly] = useState(false);
+  const [bulkInitialTab, setBulkInitialTab] = useState<AssetBatchBulkTab>("single");
+  const [previewCharacter, setPreviewCharacter] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
   const chains: AssetRecord[] = draft.chains.map((slot: AssetRecord) => assetBatchSlot(slot, modelSelection.data));
+  const batchCharacters = normalizeAssetBatchCharacters(draft.batch_characters);
+  const batchCharacterMode = batchCharacters.length >= 2;
+  const batchCharacterKeepOutfit = !!draft.batch_character_keep_outfit;
+  const batchCharacterKeepExpression = draft.batch_character_keep_expression !== false;
+  const activePreviewCharacter = batchCharacterMode
+    ? (batchCharacters.includes(previewCharacter) ? previewCharacter : batchCharacters[0])
+    : "";
+  const activePreviewIndex = activePreviewCharacter ? batchCharacters.indexOf(activePreviewCharacter) : -1;
+  const missingBatchCharacters = batchCharacterMode && tags.data
+    ? batchCharacters.filter(name => !tags.data?.characters?.[name])
+    : [];
   const activeChainEntries = chains
     .map((slot, index) => ({ slot, index }))
     .filter(({ slot }) => isAssetChainSlotEnabled(slot));
@@ -118,6 +129,26 @@ function AssetAppContent() {
   const [batchQueue, setBatchQueue] = useState<AssetQueueState | null>(null);
   const [characterUploadFocus, setCharacterUploadFocus] = useState<AssetGalleryFocusTarget | null>(null);
   const generatingChains = assetChainGenerationStatus(batchQueue);
+  const chainSlotIds = chains.map(slot => String(slot._id));
+  const batchCharacterProgress = batchCharacterMode ? assetChainCharacterProgress(batchQueue, chainSlotIds) : new Map();
+  const hasActiveBatchRun = batchCharacterProgress.size > 0;
+  const runningBatchCharacters = batchCharacters.filter(name => batchCharacterProgress.get(name)?.state === "running");
+  const primaryRunningCharacter = runningBatchCharacters[0] || "";
+  const primaryRunningIndex = primaryRunningCharacter ? batchCharacters.indexOf(primaryRunningCharacter) : -1;
+  const primaryRunningProgress = primaryRunningCharacter ? batchCharacterProgress.get(primaryRunningCharacter) : null;
+  const lastFollowedRunningRef = useRef("");
+  useEffect(() => {
+    if (!hasActiveBatchRun) {
+      lastFollowedRunningRef.current = "";
+      return;
+    }
+    if (primaryRunningCharacter && primaryRunningCharacter !== lastFollowedRunningRef.current) {
+      setPreviewCharacter(primaryRunningCharacter);
+      lastFollowedRunningRef.current = primaryRunningCharacter;
+    }
+  }, [hasActiveBatchRun, primaryRunningCharacter]);
+  const effectiveCharacterCount = batchCharacterMode ? batchCharacters.length : 1;
+  const totalBatchImages = activeChains.length * effectiveCharacterCount * Math.max(1, Number.isInteger(draft.repeat) ? draft.repeat : 1);
   const characterSettings = useAssetCharacterSettings(draft, setDraft, tags);
   const characterMaker = useAssetCharacterMaker(draft, characterSettings);
   const stylePresets = useAssetStylePresets(draft, setDraft, tags.data || {});
@@ -186,6 +217,11 @@ function AssetAppContent() {
   const activeModel = assetModelPreset({}, modelSelection.data);
   const activeModelId = activeModel?.id;
   const activeWorkflowType = activeModel?.config.asset_workflow_type;
+  const activeGenerationCapabilities = assetCapabilities(activeWorkflowType || draft.slot.asset_workflow_type);
+  const activeGenerationLoraCount = (draft.slot.lora_enabled ? (draft.slot.lora_list || []).length : 0)
+    + (activeGenerationCapabilities.faceLora && draft.slot.face_lora_enabled ? (draft.slot.face_lora_list || []).length : 0);
+  const activeGenerationReference = isAssetReferenceActive(draft.slot, activeGenerationCapabilities);
+  const activeGenerationLoraReferenceCount = activeGenerationLoraCount + (activeGenerationReference ? 1 : 0);
   useEffect(() => {
     if (!activeModelId || !activeWorkflowType) return;
     setDraft(previous => applyActiveAssetModel(previous, activeModelId, activeWorkflowType));
@@ -217,24 +253,72 @@ function AssetAppContent() {
     }
     finally { submitting.current = false; setBusy(false); }
   }
-  async function generate(slots: AssetRecord[], repeat: number, label = "에셋 생성", trackChainSlots = false, slotNumbers?: number[]) {
+  async function generate(
+    slots: AssetRecord[],
+    repeat: number,
+    label = "에셋 생성",
+    trackChainSlots = false,
+    slotNumbers?: number[],
+    sequentialCharacters: string[] = [],
+    sequentialKeepOutfit = false,
+    sequentialKeepExpression = true,
+  ) {
     if (!tags.data) throw new Error("프리셋을 먼저 불러오세요.");
     if (!slots.length) throw new Error(trackChainSlots ? "활성화된 체인 슬롯이 없습니다. 슬롯을 하나 이상 활성화하세요." : "체인 슬롯을 추가하세요.");
     if (!Number.isInteger(repeat) || repeat < 1) throw new Error("생성 횟수를 1 이상으로 입력하세요.");
     if (modelSelection.disabled) throw new Error("그림 모델 설정을 저장한 뒤 생성하세요.");
-    const [settings, styles] = await Promise.all([assetRequest("asset/presets"), assetRequest("asset/style-presets")]);
+    const isSequential = sequentialCharacters.length >= 2;
+    const [freshTags, settings, styles] = await Promise.all([
+      isSequential ? assetRequest("asset_mode/tags") : Promise.resolve(tags.data),
+      assetRequest("asset/presets"),
+      assetRequest("asset/style-presets"),
+    ]);
+    if (isSequential) {
+      tags.setData(freshTags);
+      const missing = sequentialCharacters.filter(name => !freshTags.characters?.[name]);
+      if (missing.length) {
+        throw new Error(`순차 실행 목록에서 찾을 수 없는 캐릭터가 있습니다: ${missing.join(", ")}`);
+      }
+    }
     for (const [index, slot] of slots.entries()) {
       const slotNumber = slotNumbers?.[index] ?? (index + 1);
       try { requireAssetStylePreset(slot, styles); }
       catch (cause) { throw new Error(`슬롯 ${slotNumber}: ${(cause as Error).message}`); }
-      if (!slot.character?.trim()) throw new Error(slots.length === 1 && !trackChainSlots ? "캐릭터를 선택하세요." : `슬롯 ${slotNumber}: 캐릭터를 선택하세요.`);
+      if (!isSequential && !slot.character?.trim()) throw new Error(slots.length === 1 && !trackChainSlots ? "캐릭터를 선택하세요." : `슬롯 ${slotNumber}: 캐릭터를 선택하세요.`);
       const preset = assetModelPreset(slot, settings);
       if (!preset?.config.asset_workflow_source_paths[preset.config.asset_workflow_type]) throw new Error(`슬롯 ${slotNumber}: 그림 모델 설정에서 워크플로우를 선택하세요.`);
       if (![slot.img_w, slot.img_h].every(value => Number.isFinite(value) && value > 0)) throw new Error(`슬롯 ${slotNumber}: 이미지 크기를 확인하세요.`);
     }
+    if (isSequential) {
+      const allJobs: AssetRecord[] = [];
+      for (const charName of sequentialCharacters) {
+        const charJobs: AssetRecord[] = [];
+        for (const [index, slot] of slots.entries()) {
+          const slotNumber = slotNumbers?.[index] ?? (index + 1);
+          const resolved = resolveAssetBatchCharacterSlot(slot, charName, freshTags, sequentialKeepOutfit, sequentialKeepExpression);
+          try {
+            charJobs.push({
+              ...await buildAssetRequest(resolved, freshTags, settings, styles),
+              ...(trackChainSlots ? { asset_chain_slot_id: slot._id } : {}),
+            });
+          } catch (cause) {
+            throw new Error(`${charName} · 슬롯 ${slotNumber}: ${(cause as Error).message}`);
+          }
+        }
+        for (let r = 0; r < repeat; r += 1) {
+          for (const job of charJobs) allJobs.push(structuredClone(job));
+        }
+      }
+      const result = await assetRequest("asset/enqueue", {
+        label: `${label} (${sequentialCharacters.length}명 순차)`,
+        jobs: allJobs,
+      });
+      setToast(`${result.count}개 에셋(${sequentialCharacters.length}명 × ${slots.length}슬롯${repeat > 1 ? ` × ${repeat}회` : ""})을 작업 큐에 추가했습니다.`);
+      return;
+    }
     const jobs: AssetRecord[] = [];
     for (const slot of slots) jobs.push({
-      ...await buildAssetRequest(slot, tags.data, settings, styles),
+      ...await buildAssetRequest(slot, freshTags, settings, styles),
       ...(trackChainSlots ? { asset_chain_slot_id: slot._id } : {}),
     });
     const result = await assetRequest("asset/enqueue", { label, jobs: Array.from({ length: repeat }, () => jobs).flat() });
@@ -271,7 +355,80 @@ function AssetAppContent() {
   function addChain(slot = newAssetSlot()) { setDraft(previous => ({ ...previous, chains: [...previous.chains, newAssetSlot(slot)] })); }
   function createChain() {
     const slot = newAssetSlot();
-    setDraft(previous => ({ ...previous, chains: [slot], repeat: 1, preset: "", presetScope: "local" }));
+    setDraft(previous => ({ ...previous, chains: [slot], batch_characters: [], batch_character_keep_outfit: false, batch_character_keep_expression: true, repeat: 1, preset: "", presetScope: "local" }));
+    setPreviewCharacter("");
+  }
+  function openBulkModal(initialTab?: AssetBatchBulkTab) {
+    setBulkInitialTab(initialTab ?? (batchCharacterMode ? "multi" : "single"));
+    setError("");
+    setDialog("bulk");
+  }
+  function applyBulkSettings(payload: AssetBatchBulkApplyPayload) {
+    const hasSlotPatch = Object.keys(payload.slotPatch).length > 0;
+    setDraft(previous => ({
+      ...previous,
+      ...(hasSlotPatch ? {
+        chains: previous.chains.map((slot: AssetRecord) => (
+          payload.activeOnly && !isAssetChainSlotEnabled(slot) ? slot : { ...slot, ...structuredClone(payload.slotPatch) }
+        )),
+      } : {}),
+      ...(payload.batchCharacters !== undefined ? { batch_characters: payload.batchCharacters } : {}),
+      ...(payload.batchCharacterKeepOutfit !== undefined ? { batch_character_keep_outfit: payload.batchCharacterKeepOutfit } : {}),
+      ...(payload.batchCharacterKeepExpression !== undefined ? { batch_character_keep_expression: payload.batchCharacterKeepExpression } : {}),
+    }));
+    if (payload.batchCharacters && payload.batchCharacters.length >= 2) {
+      setPreviewCharacter(payload.batchCharacters[0]);
+    } else if (payload.batchCharacters !== undefined) {
+      setPreviewCharacter("");
+    }
+    setDialog(null);
+    setToast(payload.summary);
+  }
+  function moveBatchCharacter(index: number, direction: -1 | 1) {
+    const target = index + direction;
+    if (target < 0 || target >= batchCharacters.length) return;
+    const next = [...batchCharacters];
+    [next[index], next[target]] = [next[target], next[index]];
+    setDraft(previous => ({ ...previous, batch_characters: next }));
+  }
+  function removeBatchCharacter(name: string) {
+    const remaining = batchCharacters.filter(item => item !== name);
+    if (remaining.length >= 2) {
+      setDraft(previous => ({ ...previous, batch_characters: remaining }));
+      if (previewCharacter === name) setPreviewCharacter(remaining[0]);
+      setToast(`순차 실행 목록에서 ${name}을(를) 제외했습니다. (${remaining.length}명 남음)`);
+      return;
+    }
+    const lastChar = remaining[0] || "";
+    const catalog = tags.data;
+    setDraft(previous => ({
+      ...previous,
+      batch_characters: [],
+      batch_character_keep_outfit: false,
+      batch_character_keep_expression: true,
+      ...(lastChar && catalog?.characters?.[lastChar] ? {
+        chains: previous.chains.map((slot: AssetRecord) => resolveAssetBatchCharacterSlot(slot, lastChar, catalog, batchCharacterKeepOutfit, batchCharacterKeepExpression)),
+      } : {}),
+    }));
+    setPreviewCharacter("");
+    setToast(lastChar
+      ? `${lastChar} 1명만 남아 순차 실행을 해제하고 ${lastChar} 설정을 슬롯에 반영했습니다.`
+      : "캐릭터 순차 실행을 해제했습니다.");
+  }
+  function clearBatchCharacters() {
+    setDraft(previous => ({ ...previous, batch_characters: [], batch_character_keep_outfit: false, batch_character_keep_expression: true }));
+    setPreviewCharacter("");
+    setToast("캐릭터 순차 실행을 해제했습니다.");
+  }
+  function toggleBatchCharacterKeepExpression() {
+    const next = !batchCharacterKeepExpression;
+    setDraft(previous => ({ ...previous, batch_character_keep_expression: next }));
+    setToast(next ? "순차 실행 시 슬롯별 표정·구도를 유지합니다." : "순차 실행 시 각 캐릭터의 저장된 표정·구도를 사용합니다.");
+  }
+  function toggleBatchCharacterKeepOutfit() {
+    const next = !batchCharacterKeepOutfit;
+    setDraft(previous => ({ ...previous, batch_character_keep_outfit: next }));
+    setToast(next ? "순차 실행 시 체인 슬롯의 복장을 유지합니다." : "순차 실행 시 각 캐릭터의 저장된 복장을 사용합니다.");
   }
   async function loadBatchPreset(section: AssetSettingsSection, id: string, onChange: (patch: AssetRecord) => void) {
     if (section === "character") {
@@ -289,10 +446,35 @@ function AssetAppContent() {
   async function loadPreset(append: boolean, name: string, scope: string) {
     const preset = await assetRequest(`chain_presets/${encodeURIComponent(name)}?scope=${scope}`);
     const next = (preset.chains || []).map((slot: AssetRecord) => newAssetSlot({ ...slot, asset_workflow_type: slot.asset_workflow_type || modelSelection.data?.config.asset_workflow_type || "anima_only" }));
-    setDraft(previous => ({ ...previous, chains: append ? [...previous.chains, ...next] : next, repeat: append ? previous.repeat : preset.repeat || 1 }));
+    const presetBatchCharacters = normalizeAssetBatchCharacters(preset.batch_characters);
+    const hasPresetBatch = presetBatchCharacters.length >= 2;
+    setDraft(previous => {
+      const prevBatch = normalizeAssetBatchCharacters(previous.batch_characters);
+      const nextBatch = append ? (prevBatch.length >= 2 ? prevBatch : (hasPresetBatch ? presetBatchCharacters : [])) : (hasPresetBatch ? presetBatchCharacters : []);
+      const nextKeepOutfit = append
+        ? (prevBatch.length >= 2 ? !!previous.batch_character_keep_outfit : (hasPresetBatch ? !!preset.batch_character_keep_outfit : false))
+        : (hasPresetBatch ? !!preset.batch_character_keep_outfit : false);
+      const nextKeepExpression = append
+        ? (prevBatch.length >= 2 ? previous.batch_character_keep_expression !== false : (hasPresetBatch ? preset.batch_character_keep_expression !== false : true))
+        : (hasPresetBatch ? preset.batch_character_keep_expression !== false : true);
+      return {
+        ...previous,
+        chains: append ? [...previous.chains, ...next] : next,
+        batch_characters: nextBatch,
+        batch_character_keep_outfit: nextKeepOutfit,
+        batch_character_keep_expression: nextKeepExpression,
+        repeat: append ? previous.repeat : preset.repeat || 1,
+      };
+    });
+    if (!append && hasPresetBatch) setPreviewCharacter(presetBatchCharacters[0]);
+    else if (!append) setPreviewCharacter("");
     const activeCount = next.filter(isAssetChainSlotEnabled).length;
     const inactiveCount = next.length - activeCount;
-    const statusSuffix = inactiveCount > 0 ? ` (활성 ${activeCount} · 비활성 ${inactiveCount})` : "";
+    const statusParts = [
+      inactiveCount > 0 ? `활성 ${activeCount} · 비활성 ${inactiveCount}` : "",
+      hasPresetBatch ? `캐릭터 ${presetBatchCharacters.length}명 순차` : "",
+    ].filter(Boolean);
+    const statusSuffix = statusParts.length ? ` (${statusParts.join(" · ")})` : "";
     setToast(`${next.length}개 체인 슬롯을 ${append ? "추가했습니다" : "불러왔습니다"}${statusSuffix}.`);
   }
   const portableFields: Record<string, [string, string]> = Object.fromEntries(assetPresetFields.map(([key, , category, raw]) => [key, [category, raw]]));
@@ -313,7 +495,13 @@ function AssetAppContent() {
       }
       result.push(value);
     }
-    const url = URL.createObjectURL(new Blob([JSON.stringify({ version: 1, chains: result, repeat: draft.repeat }, null, 2)], { type: "application/json" }));
+    const payload: AssetRecord = { version: 1, chains: result, repeat: draft.repeat };
+    if (batchCharacterMode) {
+      payload.batch_characters = batchCharacters;
+      payload.batch_character_keep_outfit = batchCharacterKeepOutfit;
+      payload.batch_character_keep_expression = batchCharacterKeepExpression;
+    }
+    const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
     const link = document.createElement("a"); link.href = url; link.download = `${draft.preset || "에셋 체인"}.json`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   async function importChains(file: File) {
@@ -333,7 +521,23 @@ function AssetAppContent() {
       }
       next.push(slot);
     }
-    setDraft(previous => ({ ...previous, chains: [...previous.chains, ...next], repeat: previous.chains.length ? previous.repeat : data.repeat || 1 }));
+    const importedBatchCharacters = normalizeAssetBatchCharacters(data.batch_characters);
+    const hasImportedBatch = importedBatchCharacters.length >= 2;
+    setDraft(previous => {
+      const prevBatch = normalizeAssetBatchCharacters(previous.batch_characters);
+      const useImported = hasImportedBatch && prevBatch.length < 2;
+      return {
+        ...previous,
+        chains: [...previous.chains, ...next],
+        ...(useImported ? {
+          batch_characters: importedBatchCharacters,
+          batch_character_keep_outfit: !!data.batch_character_keep_outfit,
+          batch_character_keep_expression: data.batch_character_keep_expression !== false,
+        } : {}),
+        repeat: previous.chains.length ? previous.repeat : data.repeat || 1,
+      };
+    });
+    if (hasImportedBatch && !batchCharacterMode) setPreviewCharacter(importedBatchCharacters[0]);
     const activeCount = next.filter(isAssetChainSlotEnabled).length;
     const inactiveCount = next.length - activeCount;
     setToast(`${next.length}개 체인 슬롯을 추가했습니다${inactiveCount > 0 ? ` (활성 ${activeCount} · 비활성 ${inactiveCount})` : ""}.`);
@@ -371,6 +575,7 @@ function AssetAppContent() {
     : stylePresets.busy ? "그림체 프리셋을 처리 중입니다. 완료된 뒤 생성할 수 있습니다."
     : !stylePresets.resource.data ? stylePresets.error
       ? "그림체 프리셋을 불러오지 못했습니다. 그림체 설정에서 다시 불러오세요." : "그림체 프리셋을 불러오는 중입니다."
+    : missingBatchCharacters.length > 0 ? `순차 실행 목록에서 삭제된 캐릭터(${missingBatchCharacters.join(", ")})를 제외하거나 변경하세요.`
     : missingChainStyle >= 0 ? `슬롯 ${missingChainStyle + 1}: 그림체 불러오기를 선택하세요. 일괄 설정으로 전체 슬롯에 적용할 수도 있습니다.` : "";
   const presetActive = info.id === "style" || info.id === "character" || info.id === "postprocess";
   return <div className={`app-shell asset-shell ${visible ? "sidebar-expanded" : "sidebar-collapsed"}${info.id === "generate" ? " asset-generation-active" : ""}${presetActive ? " asset-preset-active" : ""}${info.id === "export" ? " asset-export-active" : ""}${modals.some(item => item.backgrounded) ? " has-background-modals" : ""}`}>
@@ -415,7 +620,18 @@ function AssetAppContent() {
               const characters = { ...previous.characters }; delete characters[name];
               return { ...previous, characters };
             });
-            setDraft(previous => previous.slot.character !== name ? previous : { ...previous, characterSettingsDirty: false, slot: { ...previous.slot, character: "" } });
+            setDraft(previous => {
+              const prevBatch = normalizeAssetBatchCharacters(previous.batch_characters).filter(item => item !== name);
+              const nextBatch = prevBatch.length >= 2 ? prevBatch : [];
+              const resetSlot = previous.slot.character === name;
+              if (!resetSlot && nextBatch.length === normalizeAssetBatchCharacters(previous.batch_characters).length) return previous;
+              return {
+                ...previous,
+                ...(resetSlot ? { characterSettingsDirty: false, slot: { ...previous.slot, character: "" } } : {}),
+                batch_characters: nextBatch,
+                ...(nextBatch.length < 2 ? { batch_character_keep_outfit: false, batch_character_keep_expression: true } : {}),
+              };
+            });
           }} controls={<><div className="asset-generation-tools">
             <button type="button" className="button" aria-expanded={generationToolsOpen} aria-controls="asset-generation-tag-tools" onClick={() => setGenerationToolsOpen(open => !open)}>
               {generationToolsOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}{generationToolsOpen ? "도구 접기" : "도구 펼치기"}
@@ -424,29 +640,56 @@ function AssetAppContent() {
             <div className="asset-generation-run"><AssetGenerationControls {...generationControls}><button type="button" className="button" disabled={busy || !!generationControls.disabledReason} onClick={() => setDialog("mask")}><SquareDashedMousePointer size={15} />마스크 기반 다인 생성</button></AssetGenerationControls></div>
           </div><div id="asset-generation-tag-tools" hidden={!generationToolsOpen}><AssetGenerationTags {...formProps} slot={draft.slot} defaults={draft.defaults} onChange={changeSlot}
             keyboardEnabled={galleryKeyboardEnabled} onKeyboardChange={setGalleryKeyboardEnabled}
-            extraTools={<button
-              type="button"
-              className="button secondary asset-auto-rep-trigger"
-              disabled={busy || !galleryLocation.character || !!autoRepScope}
-              title={
-                autoRepScope
-                  ? "자동 대표 설정 창이 이미 열려 있습니다."
-                  : !galleryLocation.character
-                    ? "캐릭터 폴더 안에서 사용할 수 있습니다."
-                    : galleryLocation.outfit && galleryLocation.expression
-                      ? `“${galleryLocation.character} / ${galleryLocation.outfit} / ${galleryLocation.expression}” 또는 캐릭터 전체의 대표 이미지를 자동으로 설정합니다.`
-                      : `“${galleryLocation.character}”의 모든 복장·표정 폴더 대표 이미지를 자동으로 설정합니다.`
-              }
-              onClick={() => setAutoRepScope({
-                workspace: "asset",
-                character: galleryLocation.character,
-                outfit: galleryLocation.outfit,
-                expression: galleryLocation.expression,
-              })}
-            ><Sparkles size={14} />자동 대표 설정</button>}
+            extraTools={<>
+              <button
+                type="button"
+                className="button secondary asset-auto-rep-trigger asset-lora-ref-trigger"
+                disabled={busy || !galleryLocation.character || characterMaker.busy || makerTargetBusy || modelSelection.disabled}
+                title={!galleryLocation.character
+                  ? "캐릭터 폴더 안에서 사용할 수 있습니다."
+                  : "현재 캐릭터에 적용할 LoRA와 레퍼런스를 확인하고 변경합니다."}
+                onClick={() => setDialog("lora-reference")}
+              >
+                <SlidersHorizontal size={14} aria-hidden="true" />
+                LoRA · 레퍼런스
+                {galleryLocation.character && activeGenerationLoraReferenceCount > 0 && <Badge tone="rose">{activeGenerationLoraReferenceCount}</Badge>}
+              </button>
+              <button
+                type="button"
+                className="button secondary asset-auto-rep-trigger"
+                disabled={busy || !galleryLocation.character || !!autoRepScope}
+                title={
+                  autoRepScope
+                    ? "자동 대표 설정 창이 이미 열려 있습니다."
+                    : !galleryLocation.character
+                      ? "캐릭터 폴더 안에서 사용할 수 있습니다."
+                      : galleryLocation.outfit && galleryLocation.expression
+                        ? `“${galleryLocation.character} / ${galleryLocation.outfit} / ${galleryLocation.expression}” 또는 캐릭터 전체의 대표 이미지를 자동으로 설정합니다.`
+                        : `“${galleryLocation.character}”의 모든 복장·표정 폴더 대표 이미지를 자동으로 설정합니다.`
+                }
+                onClick={() => setAutoRepScope({
+                  workspace: "asset",
+                  character: galleryLocation.character,
+                  outfit: galleryLocation.outfit,
+                  expression: galleryLocation.expression,
+                })}
+              ><Sparkles size={14} />자동 대표 설정</button>
+            </>}
             disabled={busy || characterMaker.busy || makerTargetBusy || modelSelection.disabled}
             styleDisabled={stylePresets.busy} characterDisabled={characterSettings.scopeBusy}
             styleLocked={stylePresets.locked} characterLocked={characterSettings.locked} /></div></>} /></div>
+          {dialog === "lora-reference" && !!galleryLocation.character && <AssetGenerationLoraReferenceModal
+            {...formProps}
+            slot={draft.slot}
+            onChange={changeSlot}
+            disabled={busy || characterMaker.busy || makerTargetBusy || modelSelection.disabled}
+            characterDisabled={characterSettings.scopeBusy}
+            characterLocked={characterSettings.locked}
+            characterStatus={characterSettings.status}
+            characterError={characterSettings.error}
+            onNavigate={target => { setDialog(null); changePage(target); }}
+            onClose={() => setDialog(null)}
+          />}
           {autoRepScope && <AssetAutoRepresentativeModal
             scope={autoRepScope}
             onClose={() => setAutoRepScope(null)}
@@ -468,7 +711,7 @@ function AssetAppContent() {
           <Panel
             title={<>체인 구성 {inactiveChainCount > 0
               ? <><Badge tone="green">활성 {activeChains.length} / {chains.length}개</Badge><Badge tone="neutral">비활성 {inactiveChainCount}개</Badge></>
-              : <Badge>{chains.length}개 슬롯</Badge>}</>}
+              : <Badge>{chains.length}개 슬롯</Badge>}{batchCharacterMode && <Badge tone="lavender">캐릭터 {batchCharacters.length}명 순차</Badge>}</>}
             aside={<div className="asset-actions">
               <button type="button" className="button secondary small" aria-expanded={batchToolsOpen} aria-controls="asset-batch-tools" onClick={() => setBatchToolsOpen(open => !open)}>
                 {batchToolsOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}{batchToolsOpen ? "도구 접기" : "도구 펼치기"}
@@ -476,15 +719,19 @@ function AssetAppContent() {
               <AssetGenerationStatus onOpenQueue={() => changePage("work-queue")} onStateChange={setBatchQueue} />
             </div>}
           >
-            <div className="asset-batch-toolbar"><AssetChainPresetControls resource={presets} name={draft.preset} scope={draft.presetScope} chains={chains} repeat={draft.repeat} disabled={busy}
+            <div className="asset-batch-toolbar"><AssetChainPresetControls resource={presets} name={draft.preset} scope={draft.presetScope} chains={chains} batchCharacters={batchCharacters} batchCharacterKeepOutfit={batchCharacterKeepOutfit} batchCharacterKeepExpression={batchCharacterKeepExpression} repeat={draft.repeat} disabled={busy}
               subsetSaveRequest={subsetSaveRequest}
               onSubsetSaveClose={() => setSubsetSaveRequest(null)}
               onCreate={createChain}
               onSelect={(preset, presetScope) => setDraft(previous => ({ ...previous, preset, presetScope }))}
               onLoad={loadPreset} notify={setToast} />
-              <div className="asset-actions"><button className="button" disabled={busy || !chains.length} onClick={() => { setBulk({}); setBulkKeepExpression(true); setBulkActiveOnly(false); setError(""); setDialog("bulk"); }}><Settings2 size={14} />일괄 설정</button><button className="button" disabled={busy || !chains.length} onClick={() => void run(exportChains)}><Download size={14} />공유</button><button className="button" disabled={busy} onClick={() => fileInput.current?.click()}><Upload size={14} />로드</button><input ref={fileInput} hidden type="file" accept=".json,application/json" onChange={event => { const file = event.target.files?.[0]; if (file) void run(() => importChains(file)); event.target.value = ""; }} /></div>
+              <div className="asset-actions"><button className="button" disabled={busy || !chains.length} onClick={() => openBulkModal()}><Settings2 size={14} />일괄 설정</button><button className="button" disabled={busy || !chains.length} onClick={() => void run(exportChains)}><Download size={14} />공유</button><button className="button" disabled={busy} onClick={() => fileInput.current?.click()}><Upload size={14} />로드</button><input ref={fileInput} hidden type="file" accept=".json,application/json" onChange={event => { const file = event.target.files?.[0]; if (file) void run(() => importChains(file)); event.target.value = ""; }} /></div>
               <label className="field">반복<input type="number" min="1" step="1" value={draft.repeat} onChange={event => setDraft({ ...draft, repeat: Number(event.target.value) })} /></label><button type="button" className="button primary" aria-disabled={!!batchBlockedReason} title={batchBlockedReason || undefined}
-                onClick={() => { if (batchBlockedReason) setToast(batchBlockedReason); else void run(() => generate(activeChains, draft.repeat, "에셋 일괄 생성", true, activeChainEntries.map(entry => entry.index + 1)), true); }}><Play size={15} />{busy ? "처리 중…" : inactiveChainCount > 0 ? `생성 시작 · 활성 ${activeChains.length}슬롯 (${activeChains.length * draft.repeat}장)` : `생성 시작 · ${activeChains.length * draft.repeat}장`}</button></div>
+                onClick={() => { if (batchBlockedReason) setToast(batchBlockedReason); else void run(() => generate(activeChains, draft.repeat, "에셋 일괄 생성", true, activeChainEntries.map(entry => entry.index + 1), batchCharacters, batchCharacterKeepOutfit, batchCharacterKeepExpression), true); }}><Play size={15} />{busy ? "처리 중…" : batchCharacterMode
+                  ? `생성 시작 · ${batchCharacters.length}명 × ${inactiveChainCount > 0 ? "활성 " : ""}${activeChains.length}슬롯 (${totalBatchImages}장)`
+                  : inactiveChainCount > 0
+                    ? `생성 시작 · 활성 ${activeChains.length}슬롯 (${totalBatchImages}장)`
+                    : `생성 시작 · ${totalBatchImages}장`}</button></div>
             <div id="asset-batch-tools" className="asset-generation-tag-row asset-batch-tools-row" role="group" aria-label="Tools" hidden={!batchToolsOpen}>
               <span className="asset-generation-tag-label">Tools</span>
               <div className="asset-actions asset-batch-tools-actions">
@@ -512,18 +759,126 @@ function AssetAppContent() {
             </div>
             {presets.error && <p className="settings-feedback error" role="alert">{presets.error}</p>}
           </Panel>
+          {batchCharacterMode && (
+            <Panel
+              className={`asset-chain-character-strip${runningBatchCharacters.length > 0 ? " is-running" : ""}`}
+              title={<>
+                <Users size={15} aria-hidden="true" />
+                <span>캐릭터 순차 실행</span>
+                <Badge tone="rose">{batchCharacters.length}명</Badge>
+                {primaryRunningCharacter && (
+                  <button
+                    type="button"
+                    className="asset-chain-generating asset-chain-running-jump"
+                    title="실행 중인 캐릭터로 아래 체인 미리보기를 맞춥니다."
+                    onClick={() => setPreviewCharacter(primaryRunningCharacter)}
+                  >
+                    <LoaderCircle size={12} aria-hidden="true" />
+                    실행 중: {runningBatchCharacters.join(", ")}
+                    {primaryRunningProgress?.percent !== null && primaryRunningProgress?.percent !== undefined && ` · ${primaryRunningProgress.percent}%`}
+                  </button>
+                )}
+                <Badge tone="neutral">{batchCharacterKeepExpression ? "슬롯 표정·구도 유지" : "캐릭터별 표정·구도 적용"}</Badge>
+                <Badge tone="neutral">{batchCharacterKeepOutfit ? "슬롯 복장 유지" : "캐릭터별 복장 적용"}</Badge>
+              </>}
+              aside={<div className="asset-actions asset-chain-character-strip-actions">
+                <button type="button" className="button secondary small" disabled={busy} onClick={toggleBatchCharacterKeepExpression}>
+                  {batchCharacterKeepExpression ? "캐릭터별 표정으로 전환" : "슬롯 표정 유지로 전환"}
+                </button>
+                <button type="button" className="button secondary small" disabled={busy} onClick={toggleBatchCharacterKeepOutfit}>
+                  {batchCharacterKeepOutfit ? "캐릭터별 복장으로 전환" : "슬롯 복장 유지로 전환"}
+                </button>
+                <button type="button" className="button secondary small" disabled={busy || !chains.length} onClick={() => openBulkModal("multi")}>
+                  <Settings2 size={13} />캐릭터 편집
+                </button>
+                <button type="button" className="button secondary small" disabled={busy} onClick={clearBatchCharacters}>
+                  <X size={13} />순차 실행 해제
+                </button>
+              </div>}
+            >
+              <div className="asset-chain-character-strip-body">
+                <ol className="asset-chain-character-flow" aria-label="순차 실행 캐릭터 목록">
+                  {batchCharacters.map((name, index) => {
+                    const selected = name === activePreviewCharacter;
+                    const progress = batchCharacterProgress.get(name);
+                    const isRunning = progress?.state === "running";
+                    const isPending = progress?.state === "pending";
+                    const isCompleted = progress?.state === "completed"
+                      || (!progress && hasActiveBatchRun && primaryRunningIndex > index);
+                    const missing = !tags.data?.characters?.[name];
+                    const expectedPerCharacter = activeChains.length * Math.max(1, Number.isInteger(draft.repeat) ? draft.repeat : 1);
+                    const remainingForChar = progress ? progress.runningCount + progress.pendingCount : 0;
+                    const displayTotal = progress
+                      ? Math.max(progress.totalCount, expectedPerCharacter >= remainingForChar ? expectedPerCharacter : progress.totalCount)
+                      : 0;
+                    const displayCurrent = progress && displayTotal > 0
+                      ? Math.max(1, displayTotal - progress.pendingCount)
+                      : 0;
+                    return <li key={name} className="asset-chain-character-flow-item">
+                      <div className={`asset-chain-character-chip${selected ? " is-selected" : ""}${isRunning ? " is-generating" : isCompleted ? " is-completed" : isPending ? " is-pending" : ""}${missing ? " is-missing" : ""}`}>
+                        <button
+                          type="button"
+                          className="asset-chain-character-chip-main"
+                          aria-pressed={selected}
+                          aria-current={isRunning ? "step" : undefined}
+                          disabled={busy}
+                          title={missing
+                            ? `${name}: 저장된 캐릭터를 찾을 수 없습니다.`
+                            : isRunning
+                              ? [progress.title, progress.label, progress.detail].filter(Boolean).join("\n")
+                              : `${name} 설정으로 아래 체인 슬롯을 미리봅니다.`}
+                          onClick={() => setPreviewCharacter(name)}
+                        >
+                          <span className="asset-bulk-char-order">{index + 1}</span>
+                          <strong>{name}</strong>
+                          {missing && <span className="asset-chain-character-missing">없음</span>}
+                          {isRunning && <span className="asset-chain-generating" role="status">
+                            <LoaderCircle size={12} aria-hidden="true" />
+                            실행 중{progress.percent !== null && ` · ${progress.percent}%`}
+                            {displayTotal > 1 && ` (${displayCurrent}/${displayTotal})`}
+                          </span>}
+                          {isPending && <span className="asset-chain-character-state is-pending">대기 {progress.pendingCount}</span>}
+                          {isCompleted && <span className="asset-chain-character-state is-completed"><Check size={11} aria-hidden="true" />완료</span>}
+                        </button>
+                        <div className="asset-chain-character-chip-controls">
+                          <button type="button" className="icon-button" aria-label={`${name} 앞으로 이동`} disabled={busy || index === 0} onClick={() => moveBatchCharacter(index, -1)}><ChevronLeft size={12} /></button>
+                          <button type="button" className="icon-button" aria-label={`${name} 뒤로 이동`} disabled={busy || index === batchCharacters.length - 1} onClick={() => moveBatchCharacter(index, 1)}><ChevronRight size={12} /></button>
+                          <button type="button" className="icon-button" aria-label={`${name} 순차 실행에서 제외`} disabled={busy} onClick={() => removeBatchCharacter(name)}><X size={12} /></button>
+                        </div>
+                      </div>
+                      {index < batchCharacters.length - 1 && <ArrowRight size={14} className="asset-bulk-order-arrow" aria-hidden="true" />}
+                    </li>;
+                  })}
+                </ol>
+                <p className="field-help asset-chain-character-strip-help">
+                  활성 {activeChains.length}슬롯 × {batchCharacters.length}명{draft.repeat > 1 ? ` × ${draft.repeat}회` : ""} = 총 {totalBatchImages}장 · 생성 중에는 실행 중인 캐릭터로 자동 전환되며, 다른 캐릭터를 클릭해 미리볼 수도 있습니다.
+                </p>
+              </div>
+            </Panel>
+          )}
           <ol className="asset-chain-list" role="list" aria-label="체인 슬롯 생성 순서">{displayedChains.map(({ slot, index, enabled }, displayIndex) => {
             const generation = generatingChains.get(slot._id);
             const previousVisible = displayIndex > 0 ? displayedChains[displayIndex - 1] : undefined;
+            const resolvedSlot = batchCharacterMode && activePreviewCharacter && tags.data?.characters?.[activePreviewCharacter]
+              ? resolveAssetBatchCharacterSlot(slot, activePreviewCharacter, tags.data, batchCharacterKeepOutfit, batchCharacterKeepExpression)
+              : slot;
+            const previousResolvedSlot = previousVisible
+              ? (batchCharacterMode && activePreviewCharacter && tags.data?.characters?.[activePreviewCharacter]
+                ? resolveAssetBatchCharacterSlot(previousVisible.slot, activePreviewCharacter, tags.data, batchCharacterKeepOutfit, batchCharacterKeepExpression)
+                : previousVisible.slot)
+              : undefined;
             const styleName = stylePresets.presets.find(item => item.id === slot.asset_style_preset_id)?.name || "";
             const disabledSummary = [
-              slot.expression ? `표정·구도: ${slot.expression}` : "표정·구도 미지정",
-              slot.outfit ? `복장: ${slot.outfit}` : "",
+              resolvedSlot.expression ? `표정·구도: ${resolvedSlot.expression}` : "표정·구도 미지정",
+              resolvedSlot.outfit ? `복장: ${resolvedSlot.outfit}` : "",
               styleName ? `그림체: ${styleName}` : "",
               slot.natural_language_preset ? `자연어: ${slot.natural_language_preset}` : "",
             ].filter(Boolean).join(" · ");
+            const runningCharPrefix = batchCharacterMode && generation?.characters?.length && !generation.characters.includes(activePreviewCharacter)
+              ? `${generation.characters.join(", ")} · `
+              : "";
             return <li key={slot._id} className={`asset-chain-step${generation ? " is-generating" : ""}${enabled ? "" : " is-disabled"}`} aria-current={generation ? "step" : undefined} style={{ "--asset-chain-row": Math.floor(displayIndex / 2) + 1 } as CSSProperties}><Panel
-              title={<>{String(index + 1).padStart(2, "0")} <span>{slot.character || "체인 슬롯"}</span>{slot.expression && <span className="asset-chain-slot-expression">{slot.expression}</span>}<Badge>{assetModelPreset(slot, modelSelection.data)?.name || "그림 모델 선택"}</Badge>{generation && <span className="asset-chain-generating" role="status" title={[generation.title, generation.label, generation.detail].filter(Boolean).join("\n")}><LoaderCircle size={13} aria-hidden="true" />생성 중{generation.percent !== null && ` · ${generation.percent}%`}</span>}</>}
+              title={<>{String(index + 1).padStart(2, "0")} <span>{batchCharacterMode ? activePreviewCharacter : (slot.character || "체인 슬롯")}</span>{batchCharacterMode && <Badge tone="lavender">순차 {activePreviewIndex + 1}/{batchCharacters.length}</Badge>}{resolvedSlot.expression && <span className="asset-chain-slot-expression">{resolvedSlot.expression}</span>}<Badge>{assetModelPreset(slot, modelSelection.data)?.name || "그림 모델 선택"}</Badge>{generation && <span className="asset-chain-generating" role="status" title={[generation.title, generation.label, generation.detail].filter(Boolean).join("\n")}><LoaderCircle size={13} aria-hidden="true" />{runningCharPrefix}생성 중{generation.percent !== null && ` · ${generation.percent}%`}</span>}</>}
               aside={<div className="asset-actions asset-chain-card-actions">
                 <div className="asset-chain-active-toggle">
                   <span className={enabled ? "is-active" : "is-inactive"}>{enabled ? "활성" : "비활성"}</span>
@@ -536,11 +891,17 @@ function AssetAppContent() {
               </div>}
             >
             {enabled ? <>
-              <div className="asset-panel-body asset-chain-presets"><AssetBatchPresets slot={slot} tags={tags.data!} stylePresets={stylePresets.presets} disabled={busy || stylePresets.busy || characterSettings.busy}
+              <div className="asset-panel-body asset-chain-presets"><AssetBatchPresets slot={resolvedSlot} tags={tags.data!} stylePresets={stylePresets.presets} disabled={busy || stylePresets.busy || characterSettings.busy}
+                characterLockedLabel={batchCharacterMode ? `${activePreviewCharacter} 미리보기 (총 ${batchCharacters.length}명 순차)` : ""}
                 onLoad={(section, id) => void run(() => loadBatchPreset(section, id, patch => changeChain(slot._id, patch)))} /></div>
-              <AssetChainDiff previous={previousVisible?.slot} previousIndex={previousVisible?.index} slot={slot} index={index} stylePresets={stylePresets.presets} models={modelSelection.data} />
-              <AssetBatchSettings {...formProps} slot={slot} onChange={patch => changeChain(slot._id, patch)} />
-              <div className="asset-chain-preview"><button className="button" disabled={busy || !chainStyleReady(slot)} onClick={() => void run(async () => { setPreview(await previewAsset(slot)); setDialog("preview"); })}>프롬프트 미리보기</button></div>
+              <AssetChainDiff previous={previousResolvedSlot} previousIndex={previousVisible?.index} slot={resolvedSlot} index={index} stylePresets={stylePresets.presets} models={modelSelection.data} />
+              <AssetBatchSettings
+                {...formProps}
+                slot={resolvedSlot}
+                sequentialCharacterMode={batchCharacterMode ? { character: activePreviewCharacter, total: batchCharacters.length, keepOutfit: batchCharacterKeepOutfit, keepExpression: batchCharacterKeepExpression } : null}
+                onChange={patch => changeChain(slot._id, patch)}
+              />
+              <div className="asset-chain-preview"><button className="button" disabled={busy || !chainStyleReady(slot)} onClick={() => void run(async () => { setPreview(await previewAsset(resolvedSlot)); setDialog("preview"); })}>프롬프트 미리보기{batchCharacterMode ? ` (${activePreviewCharacter})` : ""}</button></div>
             </> : (
               <div className="asset-chain-disabled-summary">
                 <p><strong>생성에서 제외됨</strong> · {disabledSummary}</p>
@@ -576,7 +937,7 @@ function AssetAppContent() {
     </main><BackgroundModals /><div className="statusbar"><span>Comfy공방 · 에셋</span><span>{busy ? "처리 중…" : "작성 내용 자동 보관"}</span></div></div>
     <AssetStyleSelectionDialog presets={stylePresets} models={modelSelection.data} disabled={busy || characterMaker.busy || makerTargetBusy || modelSelection.disabled} />
     {toast && <div className="toast" role="status"><Check size={17} /><span>{toast.message}</span><button className="icon-button" aria-label="알림 닫기" onClick={() => setToast("")}><X size={14} /></button></div>}
-    {dialog === "preview" && preview && <Modal title="프롬프트 미리보기" className="asset-modal" backgroundable={false} onClose={() => setDialog(null)}><pre className="asset-prompt">{JSON.stringify(preview.prompt_json, null, 2)}</pre></Modal>}
+    {dialog === "preview" && preview && <Modal title="프롬프트 미리보기" className="asset-modal" backgroundable={false} onClose={() => setDialog(null)}><pre className="asset-prompt">{JSON.stringify(preview.prompt_json, (key, value) => key === "data" && typeof value === "string" && value.length > 200 ? `<base64 · ${value.length.toLocaleString()} chars>` : value, 2)}</pre></Modal>}
     {dialog === "mask" && tags.data && <AssetMaskGeneration slot={draft.slot} tags={tags.data} count={draft.count} inventory={inventory} reloadTags={tags.reload} onClose={() => setDialog(null)} onQueued={count => { setDialog(null); setToast(`마스크 기반 생성 ${count}개를 작업 큐에 추가했습니다.`); }} />}
     {dialog === "chain-bulk-add" && tags.data && <AssetChainBulkAddModal
       tags={tags.data}
@@ -595,9 +956,13 @@ function AssetAppContent() {
       }}
       onClose={() => setDialog(null)}
     />}
-    {dialog === "chain-slot-manager" && <AssetChainSlotManagerModal
+    {dialog === "chain-slot-manager" && tags.data && <AssetChainSlotManagerModal
       chains={chains}
       stylePresets={stylePresets.presets}
+      tags={tags.data}
+      batchCharacters={batchCharacters}
+      batchCharacterKeepOutfit={batchCharacterKeepOutfit}
+      batchCharacterKeepExpression={batchCharacterKeepExpression}
       disabled={busy}
       onApply={nextChains => {
         setDraft(previous => ({ ...previous, chains: nextChains }));
@@ -608,35 +973,28 @@ function AssetAppContent() {
       onSaveSubset={(slots, suggestedName) => setSubsetSaveRequest({ slots, suggestedName })}
       onClose={() => { setSubsetSaveRequest(null); setDialog(null); }}
     />}
-    {dialog === "bulk" && tags.data && <Modal title="일괄 설정" className="asset-modal" closeDisabled={busy} onClose={() => { if (!busy) setDialog(null); }}>
-      <p>캐릭터와 그림체를 불러오면 저장된 적용값으로 이 창을 채웁니다. 아래 적용 버튼을 누르면 이 창에서 수정한 최종 설정값을 대상 슬롯에 적용합니다. ‘적용 안 함’을 선택한 항목은 슬롯별 기존 값을 유지합니다.</p>
-      <AssetBatchPresets slot={bulk} tags={tags.data} stylePresets={stylePresets.presets} disabled={busy || stylePresets.busy || characterSettings.busy}
-        onExclude={section => setBulk(previous => excludeAssetBatchSection(previous, section))}
-        onLoad={(section, id) => void run(() => loadBatchPreset(section, id, patch => setBulk(previous => updateAssetBatchPatch(previous, patch))))} />
-      <label className="asset-check"><input type="checkbox" checked={bulkKeepExpression} disabled={busy} onChange={event => setBulkKeepExpression(event.target.checked)} />슬롯별 표정·구도 유지</label>
-      <p className="field-help">체크를 해제하면 불러오거나 편집한 표정·구도도 대상 슬롯에 적용합니다.</p>
-      {inactiveChainCount > 0 && (
-        <label className="asset-check">
-          <input type="checkbox" checked={bulkActiveOnly} disabled={busy || !activeChains.length} onChange={event => setBulkActiveOnly(event.target.checked)} />
-          활성 슬롯에만 적용 ({activeChains.length}개 · 비활성 {inactiveChainCount}개 유지)
-        </label>
-      )}
-      <button className="button" disabled={busy} onClick={() => { const { _id, ...settings } = draft.slot; setBulk(structuredClone(settings)); }}>현재 적용값 불러오기</button>
-      <AssetBatchSettings {...formProps} slot={bulkValues} batchPatch={bulk} onChange={patch => setBulk(previous => updateAssetBatchPatch(previous, patch))} />
-      {error && <p className="settings-feedback error" role="alert">{error}</p>}
-      <div className="asset-actions"><button className="button" disabled={busy} onClick={() => setDialog(null)}>취소</button><button className="button primary" disabled={busy || !(bulkActiveOnly ? activeChains.length : chains.length)} onClick={() => {
-        const patch = { ...bulkValues };
-        if (bulkKeepExpression) { delete patch.expression; delete patch.raw_expression_tags; }
-        const targetCount = bulkActiveOnly ? activeChains.length : chains.length;
-        setDraft(previous => ({
-          ...previous,
-          chains: previous.chains.map((slot: AssetRecord) => (
-            bulkActiveOnly && !isAssetChainSlotEnabled(slot) ? slot : { ...slot, ...structuredClone(patch) }
-          )),
-        }));
-        setDialog(null);
-        setToast(bulkActiveOnly ? `활성 슬롯 ${targetCount}개에 일괄 설정을 적용했습니다.` : `${targetCount}개 슬롯에 일괄 설정을 적용했습니다.`);
-      }}>{bulkActiveOnly ? `활성 슬롯 ${activeChains.length}개에 적용` : "전체 슬롯에 적용"}</button></div>
-    </Modal>}
+    {dialog === "bulk" && tags.data && <AssetBatchBulkModal
+      initialTab={bulkInitialTab}
+      tags={tags.data}
+      stylePresets={stylePresets.presets}
+      inventory={inventory}
+      currentSlot={draft.slot}
+      chainsCount={chains.length}
+      activeChainsCount={activeChains.length}
+      inactiveChainsCount={inactiveChainCount}
+      repeat={Number.isInteger(draft.repeat) && draft.repeat > 0 ? draft.repeat : 1}
+      initialBatchCharacters={batchCharacters}
+      initialKeepOutfit={batchCharacterKeepOutfit}
+      initialKeepExpression={batchCharacterKeepExpression}
+      modelSelection={modelSelection.data}
+      busy={busy}
+      styleBusy={stylePresets.busy}
+      characterBusy={characterSettings.busy}
+      error={error}
+      reloadTags={tags.reload}
+      onLoadPreset={(section, id, apply) => void run(() => loadBatchPreset(section, id, apply))}
+      onApply={applyBulkSettings}
+      onClose={() => setDialog(null)}
+    />}
   </div>;
 }

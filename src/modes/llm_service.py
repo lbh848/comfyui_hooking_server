@@ -5993,24 +5993,47 @@ async def _consume_stream_attempt(
                         record[target_key] = event[source_key]
                 record["last_event_at"] = time.time()
                 if event_type == "delta" and coordinator.active_attempt_ids()[:1] == [stream_id]:
-                    illustration_flow.llm_metadata(**{
-                        key: record[key] for key in LLM_STREAM_TIMING_FIELDS
-                    }, last_event_at=record["last_event_at"],
-                        tps=_public_stream_state(record)["tps"])
-                payload = {
-                    **metadata,
-                    **event,
-                    "stream_id": stream_id,
-                    "llm_slot": llm_slot,
-                    "partial_text": str(record.get("text", "") or ""),
-                    "partial_length": len(str(record.get("text", "") or "")),
-                    "partial_reasoning": str(record.get("reasoning_text", "") or ""),
-                    "partial_reasoning_length": len(str(record.get("reasoning_text", "") or "")),
-                    **_stream_record_event_fields(record),
-                }
-                coordinator.snapshots[stream_id] = _public_stream_state(record)
-                await _emit_request_stream_observer(payload)
-                await _emit_stream_event(payload)
+                    timing_phase = (
+                        record["thinking_started_at"] is not None,
+                        record["response_started_at"] is not None,
+                    )
+                    if record.get("_flow_timing_reported") != timing_phase:
+                        record["_flow_timing_reported"] = timing_phase
+                        illustration_flow.llm_metadata(**{
+                            key: record[key] for key in LLM_STREAM_TIMING_FIELDS
+                        }, last_event_at=record["last_event_at"],
+                            tps=_public_stream_state(record)["tps"])
+                now_ts = record["last_event_at"]
+                should_refresh_snapshot = (
+                    event_type != "delta"
+                    or (now_ts - float(record.get("_snapshot_updated_at") or 0.0)) >= 0.5
+                )
+                if should_refresh_snapshot:
+                    record["_snapshot_updated_at"] = now_ts
+                    coordinator.snapshots[stream_id] = _public_stream_state(record)
+                notify_has_subs = getattr(_stream_notify_func, "has_subscribers", None)
+                need_emit = (
+                    event_type != "delta"
+                    or _stream_observer_ctx.get() is not None
+                    or (
+                        _stream_notify_func is not None
+                        and (not callable(notify_has_subs) or notify_has_subs())
+                    )
+                )
+                if need_emit:
+                    payload = {
+                        **metadata,
+                        **event,
+                        "stream_id": stream_id,
+                        "llm_slot": llm_slot,
+                        "partial_text": str(record.get("text", "") or ""),
+                        "partial_length": len(str(record.get("text", "") or "")),
+                        "partial_reasoning": str(record.get("reasoning_text", "") or ""),
+                        "partial_reasoning_length": len(str(record.get("reasoning_text", "") or "")),
+                        **_stream_record_event_fields(record),
+                    }
+                    await _emit_request_stream_observer(payload)
+                    await _emit_stream_event(payload)
                 if event_type in ("done", "error"):
                     break
                 continue

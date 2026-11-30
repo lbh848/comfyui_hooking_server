@@ -1,4 +1,4 @@
-import { assetModelPreset, assetPresetFields, copyAssetCharacterSettings, copyAssetStyleSettings, getAssetPresetValues, newAssetSlot, type AssetRecord, type AssetSettingsSection } from "./asset";
+import { assetModelPreset, assetPresetFields, copyAssetCharacterSettings, copyAssetStyleSettings, getAssetPresetValues, loadAssetCharacterSettings, newAssetSlot, type AssetRecord, type AssetSettingsSection } from "./asset";
 
 export const assetBatchSkip = "__asset_batch_skip__";
 export const ASSET_CHAIN_GROUP_OTHER = "__other__";
@@ -202,4 +202,43 @@ export function excludeAssetBatchSection(patch: AssetRecord, section: AssetSetti
   const values = section === "character" ? copyAssetCharacterSettings({}, patch).values : copyAssetStyleSettings({}, patch).values;
   const keys = new Set([...Object.keys(values), section === "character" ? "character" : "asset_style_preset_id"]);
   return Object.fromEntries(Object.entries(patch).filter(([key]) => !keys.has(key)));
+}
+
+export function normalizeAssetBatchCharacters(characters: unknown): string[] {
+  if (!Array.isArray(characters)) return [];
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of characters) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+export function isAssetBatchCharacterMode(characters: unknown): boolean {
+  return normalizeAssetBatchCharacters(characters).length >= 2;
+}
+
+// Single source of truth for resolving a template chain slot for a character during
+// sequential multi-character mode (used by card display, preview, missing-slot check, and submission).
+export function resolveAssetBatchCharacterSlot(
+  slot: AssetRecord,
+  characterName: string,
+  tags: AssetRecord,
+  keepOutfit: boolean,
+  keepExpression = true,
+): AssetRecord {
+  const characterValues = loadAssetCharacterSettings(characterName, tags).values;
+  if (keepExpression) {
+    delete characterValues.expression;
+    delete characterValues.raw_expression_tags;
+  }
+  if (keepOutfit) {
+    delete characterValues.outfit;
+    delete characterValues.raw_outfit_tags;
+  }
+  return { ...slot, ...structuredClone(characterValues), character: characterName };
 }

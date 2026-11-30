@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import "../../frontend/static/bot_visual_guide.js";
-import { ArrowLeft, ChevronRight, Copy, Crop, Images, LockKeyhole, LockKeyholeOpen, Pencil, Plus, RefreshCw, Trash2, Upload, X } from "lucide-react";
+import { ArrowLeft, ArrowLeftRight, ChevronRight, Copy, Crop, Images, LockKeyhole, LockKeyholeOpen, Pencil, Plus, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
 import { Badge, Empty, Modal, Panel } from "./components";
 import { IllustCharacterTags } from "./IllustCharacterTags";
@@ -16,6 +16,7 @@ import { IllustLoraBatch } from "./IllustLoraBatch";
 import { IllustCharacterSummary } from "./IllustCharacterSummary";
 import { CharacterImportedLore } from "./IllustCharacterLore";
 import { IllustLoreLinking, loreLinkingTitle } from "./IllustLoreLinking";
+import { IllustBotTransfer } from "./IllustBotTransfer";
 import { EmotionOutfitDetail, EmotionProfileTree } from "./EmotionProfileTree";
 import { useCharacterImageRegeneration } from "./useCharacterImageRegeneration";
 import { usePageVisible } from "./ModalWorkspace";
@@ -82,6 +83,7 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
   const [representativeBatches, setRepresentativeBatches] = useState<{ name: string; characters: IllustrationData[] }[]>([]);
   const [loraBatchBots, setLoraBatchBots] = useState<string[]>([]);
   const [loreLinkingBots, setLoreLinkingBots] = useState<string[]>([]);
+  const [transferBot, setTransferBot] = useState<string | null>(null);
   const [secondaryBotBatches, setSecondaryBotBatches] = useState<{ name: string; characters: IllustrationData[] }[]>([]);
   const [gallery, setGallery] = useState<{ botName: string; name: string } | null>(null);
   const listScroll = useRef(0);
@@ -134,8 +136,13 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
     if (operation === "duplicate") { await onBotSelected(values.name); setBotName(values.name); }
     setDistributionDialog(null); distribution.reload(); resource.reload();
   }, operation === "unlock" ? "배포 잠금을 해제했습니다." : operation === "lock" ? "배포 잠금을 설정했습니다." : operation === "duplicate" ? "사용자 봇으로 복제했습니다." : "봇 구분을 저장했습니다.");
+  const initialBotsLoaded = useRef(false);
   useEffect(() => { if (bot) setOpenedBots(current => new Set([...current, bot.name])); }, [bot?.name]);
-  useEffect(() => { if (resource.data) { onCatalogChange(); distribution.reload(); } }, [resource.data, onCatalogChange, distribution.reload]);
+  useEffect(() => {
+    if (!resource.data) return;
+    if (!initialBotsLoaded.current) { initialBotsLoaded.current = true; return; }
+    onCatalogChange(); distribution.reload();
+  }, [resource.data, onCatalogChange, distribution.reload]);
   useEffect(() => {
     if (!resource.data) return;
     setBotName(resource.data!.bots.find((item: IllustrationData) => item.name === botSelected)?.name || "");
@@ -214,6 +221,7 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
         if (existing) existing.restore();
         else setLoreLinkingBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
       }}>로어북 연결</button>}
+      {!emotionScope && <button className="button" disabled={distributionBusy} onClick={() => setTransferBot(bot.name)}><ArrowLeftRight size={14} />익스포트/임포트</button>}
     </div></Panel>}
     {bot && gallery && <nav className="illust-breadcrumb" aria-label="봇 설정 위치">
       <button type="button" onClick={() => setGallery(null)}>{bot.name}</button><ChevronRight size={14} /><span aria-current="page">{gallery.name} · 전체 이미지</span>
@@ -234,6 +242,7 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
           const generatedCharacters = visibleCharacters.filter((entry: IllustrationData) => entry.npc_generated);
           const renderCharacter = (entry: IllustrationData) => <div key={entry.name} hidden={gallery ? gallery.botName !== item.name || gallery.name !== entry.name : !entry.name.toLocaleLowerCase().includes(term)}>
             <CharacterEditor botName={item.name} characterName={entry.name} cardData={entry.card_data} onReload={refreshCharacterStatus} embedded inventory={inventory} refreshKey={cardRevision}
+              active={pageVisible && item.name === bot?.name}
               compact={viewMode === "compact"} patchStatus={item.name === bot?.name ? patchStatus.data?.[entry.name] : undefined} patchLoading={!patchStatus.data && !patchStatus.error} patchError={patchStatus.error}
               gallery={gallery?.botName === item.name && gallery?.name === entry.name} onOpenImages={() => { listScroll.current = window.scrollY; setGallery({ botName: item.name, name: entry.name }); }} onClose={() => setGallery(null)}
               readOnly={isLocked(item.name) || distributionBusy} onDelete={() => setDeleteTarget({ name: entry.name, character: true })} allowRename onRenamed={() => { setGallery(null); setSearch(""); }}
@@ -257,6 +266,10 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
     {loraBatchBots.map(name => <IllustLoraBatch key={name} botName={name} inventory={inventory} readOnly={isLocked(name) || distributionBusy || !bots.some(item => item.name === name)} onClose={() => setLoraBatchBots(current => current.filter(value => value !== name))} onChanged={refreshCharacterStatus} />)}
     {loreLinkingBots.map(name => <IllustLoreLinking key={name} botName={name} readOnly={isLocked(name) || distributionBusy || !bots.some(item => item.name === name)}
       onClose={() => setLoreLinkingBots(current => current.filter(value => value !== name))} onChanged={refreshCharacterStatus} />)}
+    {transferBot && <IllustBotTransfer botName={transferBot} existingBotNames={bots.map(item => String(item.name || ""))}
+      onClose={() => setTransferBot(null)}
+      onCatalogChange={() => { resource.reload(); distribution.reload(); onCatalogChange(); }}
+      onOpenBot={name => { resource.reload(); distribution.reload(); openBot(name); }} />}
     {dataPreparationBots.map(name => <IllustDataPreparation key={name} botName={name} characters={bots.find(item => item.name === name)?.characters || []}
       initialBackgrounded={restoredBots.current.has(`preparation:${name}`)}
       readOnly={isLocked(name) || distributionBusy} onClose={() => { restoredBots.current.delete(`preparation:${name}`); setDataPreparationBots(current => current.filter(value => value !== name)); }} onChanged={refreshCharacterStatus} onRunningChange={onPreparationRunningChange} />)}
@@ -287,11 +300,11 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
   </div>;
 }
 
-export function CharacterEditor({ botName, characterName, cardData, onReload, onClose, initialCardId = "", tagsOnly = false, readOnly = false, embedded = false, gallery = false, onOpenImages, onEnter, onDelete, inventory, persona = false, onPersona, personaBusy = false, refreshKey = 0, compact = false, patchStatus, patchLoading = false, patchError = "", allowRename = false, onRenamed, showProfileTree = false }: {
+export function CharacterEditor({ botName, characterName, cardData, onReload, onClose, initialCardId = "", tagsOnly = false, readOnly = false, embedded = false, gallery = false, onOpenImages, onEnter, onDelete, inventory, persona = false, onPersona, personaBusy = false, refreshKey = 0, active = true, compact = false, patchStatus, patchLoading = false, patchError = "", allowRename = false, onRenamed, showProfileTree = false }: {
   botName: string; characterName: string; onClose: () => void; initialCardId?: string; readOnly?: boolean;
   embedded?: boolean; gallery?: boolean; tagsOnly?: boolean; onOpenImages?: () => void; onEnter?: () => void; onDelete?: () => void; inventory?: Resources;
   persona?: boolean; onPersona?: (value: boolean) => void; personaBusy?: boolean;
-  refreshKey?: number; cardData?: IllustrationData; onReload?: () => void;
+  refreshKey?: number; active?: boolean; cardData?: IllustrationData; onReload?: () => void;
   compact?: boolean; patchStatus?: IllustrationData; patchLoading?: boolean; patchError?: string;
   allowRename?: boolean; onRenamed?: (newName: string) => void; showProfileTree?: boolean;
 }) {
@@ -343,11 +356,13 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
   }, [initialCardId, data]);
   const card = draft?.profiles[index];
   const savedCard = base?.profiles.find((item: IllustrationData) => item.id === card?.id);
-  const images = useIllustrationResource(card ? api.path(`bot_mode/images?${query({ bot: botName, character: characterName, ...(savedCard ? { visual_card_id: card.id } : {}) })}`) : null);
+  const [imagesActivated, setImagesActivated] = useState(active);
+  useEffect(() => { if (active) setImagesActivated(true); }, [active]);
+  const images = useIllustrationResource(card && imagesActivated ? api.path(`bot_mode/images?${query({ bot: botName, character: characterName, ...(savedCard ? { visual_card_id: card.id } : {}) })}`) : null, true);
   const loadedRevision = useRef(refreshKey);
   useEffect(() => {
-    if (loadedRevision.current !== refreshKey) { loadedRevision.current = refreshKey; images.reload(); if (!dirty && !cardData) resource.reload(); }
-  }, [refreshKey, dirty, cardData, resource.reload, images.reload]);
+    if (active && loadedRevision.current !== refreshKey) { loadedRevision.current = refreshKey; images.reload(); if (!dirty && !cardData) resource.reload(); }
+  }, [active, refreshKey, dirty, cardData, resource.reload, images.reload]);
   const regeneration = useCharacterImageRegeneration(botName, characterName, !!images.data?.images.some((item: IllustrationData) => item.generated), () => {
     images.reload(); onReload?.();
   });

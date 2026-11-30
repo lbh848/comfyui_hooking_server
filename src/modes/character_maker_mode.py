@@ -28,6 +28,7 @@ from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from llm_settings import LLM_SP, LLM_SP_SLOTS
 from . import llm_prompt_edit
 from . import llm_service
 from .danbooru_rag import DanbooruRagError, get_danbooru_rag_service
@@ -3021,6 +3022,13 @@ class CharacterMakerService:
                     bbox_regions,
                     banner_color="#be123c",
                 )
+                try:
+                    primary_slot, fallback_slot = llm_service._routing_for("character_maker_feedback")
+                except Exception:
+                    primary_slot, fallback_slot = "", ""
+                if primary_slot in LLM_SP_SLOTS or (fallback_slot in LLM_SP_SLOTS if fallback_slot else False):
+                    remaining_slots = max(0, int(LLM_SP.get("max_images", 10)) - len(vision_images))
+                    bbox_crops = bbox_crops[:remaining_slots]
                 for crop_item in bbox_crops:
                     crop_pos = len(vision_images) + 1
                     vision_images.append((

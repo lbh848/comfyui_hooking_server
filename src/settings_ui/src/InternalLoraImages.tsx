@@ -218,6 +218,7 @@ export function ImagePicker({
   initialSource = "asset",
   title = "이미지 추가",
   maxSelect,
+  submitLabel,
   backgroundable = true,
 }: {
   context?: LoraContext;
@@ -227,8 +228,10 @@ export function ImagePicker({
   initialSource?: "asset" | "bot";
   title?: string;
   maxSelect?: number;
+  submitLabel?: string;
   backgroundable?: boolean;
 }) {
+  const singleSelect = maxSelect === 1;
   const [source, setSource] = useState<string>(initialSource); const [owners, setOwners] = useState<LoraData[]>([]); const [owner, setOwner] = useState(""); const [botChar, setBotChar] = useState("");
   const [gallery, setGallery] = useState<LoraData>({}); const [group, setGroup] = useState<LoraData | null>(null); const [images, setImages] = useState<LoraData[]>([]); const [selected, setSelected] = useState<LoraData[]>([]); const [search, setSearch] = useState(""); const [loadError, setLoadError] = useState(""); const [actionError, setActionError] = useState(""); const [busy, setBusy] = useState(false);
   const [ownersLoading, setOwnersLoading] = useState(true); const [loading, setLoading] = useState(false);
@@ -256,7 +259,8 @@ export function ImagePicker({
     void request.then(r => {
       if (controller.signal.aborted) return;
       const rows = source === "asset" ? Object.entries(r.characters).map(([name, character]) => ({ name, id: name, group: (character as LoraData).group || "", scope: r.scopes[name] }))
-        .sort((a, b) => a.name.localeCompare(b.name, "ko")) : r.bots;
+        .sort((a, b) => a.name.localeCompare(b.name, "ko"))
+        : (r.bots || []).filter((bot: LoraData) => isBotContext || bot.source_connected !== false);
       setOwners(rows); setRepresentatives(r.representatives || {});
       setOwner(source === "asset" ? "" : isBotContext ? botProjectName : rows.find((bot: LoraData) => bot.characters?.length)?.name || rows[0]?.name || "");
     }).catch(e => { if (!controller.signal.aborted) setLoadError(e.message); }).finally(() => { if (!controller.signal.aborted) setOwnersLoading(false); });
@@ -287,11 +291,23 @@ export function ImagePicker({
           await Promise.all(Array.from({ length: Math.min(4, characters.length) }, async () => {
             while (next < characters.length && !controller.signal.aborted) {
               const index = next++;
-              const name = characters[index].name;
+              const characterEntry = characters[index];
+              const name = characterEntry.name;
+              const repImages = new Set<string>(
+                (characterEntry.profiles || []).flatMap((profile: LoraData) => (Array.isArray(profile.rep_images) ? profile.rep_images : [])),
+              );
               try {
                 const result = await loraRequest(`bot_lora/char_available_images/${enc(owner)}/${enc(name)}?${params}`, undefined, controller.signal);
                 batches[index] = (result.images || []).filter((img: LoraData) => !isBotContext || img.source !== "face")
-                  .map((img: LoraData) => ({ filename: img.filename, is_representative: img.is_representative, type: "bot", bot: owner, character: name, url: `${apiRoot}/bot_lora/char_image/${enc(owner)}/${enc(name)}/${enc(img.filename)}?${params}` }));
+                  .map((img: LoraData) => ({
+                    filename: img.filename,
+                    source: img.source,
+                    is_representative: Boolean(img.is_representative || img.is_profile_representative || repImages.has(img.filename)),
+                    type: "bot",
+                    bot: owner,
+                    character: name,
+                    url: `${apiRoot}/bot_lora/char_image/${enc(owner)}/${enc(name)}/${enc(img.filename)}?${params}`,
+                  }));
               } catch (cause) {
                 next = characters.length;
                 throw new Error(`${name}: ${(cause as Error).message}`);
@@ -326,11 +342,26 @@ export function ImagePicker({
   const pending = loading || ownersLoading;
   const galleryScope = JSON.stringify([source, owner, activeBotCharacter, group, normalizedSearch]);
   const overLimit = maxSelect !== undefined && selected.length > maxSelect;
+  const selectedItem = selected[0];
+  const singleSummary = selectedItem
+    ? `선택됨 · ${selectedItem.type === "bot" ? `${selectedItem.bot} / ${selectedItem.character}` : selectedItem.character} / ${selectedItem.filename}`
+    : "이미지를 1장 선택하세요";
+  const confirmLabel = submitLabel || `${selected.length}장 추가`;
+  const busyLabel = submitLabel ? "적용 중…" : "추가 중…";
   function selectImages(rows: LoraData[], checked: boolean) {
     const rowKeys = new Set(rows.map(key));
     if (!checked) {
       setActionError("");
       setSelected(current => current.filter(img => !rowKeys.has(key(img))));
+      return;
+    }
+    if (singleSelect) {
+      if (rows.length !== 1) {
+        setActionError("폴더를 열어 사용할 이미지를 1장 선택하세요.");
+        return;
+      }
+      setActionError("");
+      setSelected([rows[0]]);
       return;
     }
     const additions = rows.filter(img => !selectedKeys.has(key(img)));
@@ -347,8 +378,8 @@ export function ImagePicker({
   function imageChoices(rows: LoraData[]) {
     return <div className="internal-lora-images">{rows.map(img => {
       const checked = selectedKeys.has(key(img));
-      const limitReached = maxSelect !== undefined && selected.length >= maxSelect && !checked;
-      return <label className={`internal-lora-image internal-lora-image-choice${checked ? " selected" : ""}`} key={key(img)}><img src={mediaUrl(img.url)} alt={img.filename} loading="lazy" decoding="async" /><span className="internal-lora-image-caption">{img.is_representative && <Badge tone="rose">대표 이미지</Badge>}<span className="internal-lora-check"><input type="checkbox" aria-label={`${source === "bot" ? `${img.character} · ` : ""}${img.filename} 선택`} disabled={busy || limitReached} checked={checked} onChange={e => selectImages([img], e.target.checked)} /><span>{img.filename}</span></span></span></label>;
+      const limitReached = !singleSelect && maxSelect !== undefined && selected.length >= maxSelect && !checked;
+      return <label className={`internal-lora-image internal-lora-image-choice${checked ? " selected" : ""}`} key={key(img)}><img src={mediaUrl(img.url)} alt={img.filename} loading="lazy" decoding="async" /><span className="internal-lora-image-caption">{img.is_representative && <Badge tone="rose">대표 이미지</Badge>}{img.source === "face" && <Badge>얼굴 이미지</Badge>}<span className="internal-lora-check"><input type="checkbox" aria-label={`${source === "bot" ? `${img.character} · ` : ""}${img.filename} 선택`} disabled={busy || limitReached} checked={checked} onChange={e => selectImages([img], e.target.checked)} /><span>{img.filename}</span></span></span></label>;
     })}</div>;
   }
   return <Modal title={title} backgroundable={backgroundable} onClose={onClose} closeDisabled={busy} className="internal-lora-modal internal-lora-picker-modal"><div className="internal-lora-form">
@@ -368,19 +399,27 @@ export function ImagePicker({
       {browsingCharacters && <label className="field">캐릭터 검색<span className="search-field"><Search size={16} /><input type="search" disabled={busy || ownersLoading} placeholder="캐릭터 이름" value={ownerSearch} onChange={event => setOwnerSearch(event.target.value)} /></span></label>}
       {!browsingCharacters && <label className="field">{browsingBotCharacters ? "캐릭터 검색" : browsingGroups ? "복장·표정 검색" : "이미지 검색"}<span className="search-field"><Search size={16} /><input type="search" disabled={busy} placeholder={browsingBotCharacters ? "캐릭터 이름" : browsingGroups ? "복장 또는 표정 이름" : "파일 이름"} value={search} onChange={e => setSearch(e.target.value)} /></span></label>}
     </div>
-    {maxSelect !== undefined ? <p className="field-help">최대 {maxSelect}장까지 선택할 수 있습니다. 폴더를 열어 원하는 이미지를 선택하세요. {source === "bot" ? "봇이나 폴더를 바꿔도 선택은 유지됩니다." : "캐릭터나 폴더를 바꿔도 선택은 유지됩니다."}</p>
-      : source === "bot" && !isBotContext && <p className="field-help">캐릭터 전체 선택 후 제외할 캐릭터의 체크를 해제하세요. 폴더를 열면 이미지를 개별 선택할 수 있습니다. 봇이나 폴더를 바꿔도 선택은 유지됩니다.</p>}
-    {loadError && <div className="internal-lora-actions"><p className="field-error" role="alert">{loadError}</p>{owner && <button className="button" disabled={busy || pending} onClick={() => setImageRevision(value => value + 1)}>이미지 다시 불러오기</button>}</div>}
+    {singleSelect
+      ? <p className="field-help">폴더를 열어 사용할 이미지를 1장 선택하세요.{allowBot ? " 이미지 출처에서 에셋과 봇을 전환할 수 있습니다." : ""}</p>
+      : maxSelect !== undefined
+        ? <p className="field-help">최대 {maxSelect}장까지 선택할 수 있습니다. 폴더를 열어 원하는 이미지를 선택하세요. {source === "bot" ? "봇이나 폴더를 바꿔도 선택은 유지됩니다." : "캐릭터나 폴더를 바꿔도 선택은 유지됩니다."}</p>
+        : source === "bot" && !isBotContext && <p className="field-help">캐릭터 전체 선택 후 제외할 캐릭터의 체크를 해제하세요. 폴더를 열면 이미지를 개별 선택할 수 있습니다. 봇이나 폴더를 바꿔도 선택은 유지됩니다.</p>}
+    {loadError && <div className="internal-lora-actions"><p className="field-error" role="alert">{loadError}</p>{owner && <button type="button" className="button" disabled={busy || pending} onClick={() => setImageRevision(value => value + 1)}>이미지 다시 불러오기</button>}</div>}
     {actionError && <p className="field-error" role="alert">{actionError}</p>}
     <div className="internal-lora-picker-scroll" ref={scrollArea} tabIndex={0} role="region" aria-label={regionLabel} aria-busy={pending}>
     {pending ? <p role="status">{regionLabel}을 불러오는 중입니다…</p> : !loadError && (browsingBotCharacters ? <>
-      <ImageSelection total={folderImages.length} selected={folderImages.filter(img => selectedKeys.has(key(img))).length} disabled={busy} label={normalizedSearch ? "검색된 캐릭터 전체 선택" : "캐릭터 전체 선택"} onChange={checked => selectImages(folderImages, checked)} />
+      {!singleSelect && <ImageSelection total={folderImages.length} selected={folderImages.filter(img => selectedKeys.has(key(img))).length} disabled={busy} label={normalizedSearch ? "검색된 캐릭터 전체 선택" : "캐릭터 전체 선택"} onChange={checked => selectImages(folderImages, checked)} />}
       <div className="internal-lora-picker-folders">{shownBotCharacters.map(character => {
         const rows = botImageGroups.get(character.name) || [];
         const count = rows.filter(img => selectedKeys.has(key(img))).length;
-        return <div className={`internal-lora-picker-folder${count ? " selected" : ""}`} key={character.name}>
-          <label className="internal-lora-picker-folder-check"><input type="checkbox" aria-label={`${character.name} 전체 선택`} checked={rows.length > 0 && count === rows.length} ref={input => { if (input) input.indeterminate = count > 0 && count < rows.length; }} disabled={busy || !rows.length} onChange={event => selectImages(rows, event.target.checked)} /></label>
-          <button type="button" disabled={busy} aria-label={`${character.name} 폴더 열기`} onClick={() => { setBotChar(character.name); setSearch(""); setActionError(""); }}><FolderOpen size={36} /><strong>{character.name}</strong><small>{rows.length ? `${count} / ${rows.length}장 선택` : "이미지 없음"}</small></button>
+        const cover = rows.find(img => img.is_representative) || rows.find(img => img.source !== "face") || rows[0];
+        return <div className={`internal-lora-picker-folder${count ? " selected" : ""}${singleSelect ? " is-single" : ""}`} key={character.name}>
+          {!singleSelect && <label className="internal-lora-picker-folder-check"><input type="checkbox" aria-label={`${character.name} 전체 선택`} checked={rows.length > 0 && count === rows.length} ref={input => { if (input) input.indeterminate = count > 0 && count < rows.length; }} disabled={busy || !rows.length} onChange={event => selectImages(rows, event.target.checked)} /></label>}
+          <button type="button" disabled={busy} aria-label={`${character.name} 폴더 열기`} onClick={() => { setBotChar(character.name); setSearch(""); setActionError(""); }}>
+            <span className="internal-lora-picker-folder-preview">{cover ? <img src={mediaUrl(cover.url)} alt={`${character.name} 대표 이미지`} loading="lazy" decoding="async" /> : <FolderOpen size={36} />}</span>
+            <strong>{character.name}</strong>
+            <small>{rows.length ? (singleSelect ? (count ? `선택됨 · ${rows.length}장` : `${rows.length}장`) : `${count} / ${rows.length}장 선택`) : "이미지 없음"}</small>
+          </button>
         </div>;
       })}</div>
       {!shownBotCharacters.length && <Empty title={normalizedSearch ? "검색 결과가 없습니다" : !owner ? "봇을 선택하세요" : "캐릭터가 없습니다"}>{normalizedSearch ? "다른 캐릭터 이름으로 검색하세요." : "이미지를 가져올 봇을 선택하세요."}</Empty>}
@@ -393,12 +432,12 @@ export function ImagePicker({
         onOpen={item => { setGroup(item); setSearch(""); setActionError(""); }} onDelete={() => {}} onAction={async () => false} />
       {!gallery.gallery?.length && <Empty title="에셋 이미지가 없습니다">다른 캐릭터를 선택하거나 에셋에서 이미지를 생성하세요.</Empty>}
     </> : <>
-      <ImageSelection total={visible.length} selected={visibleSelected} disabled={busy} label={normalizedSearch ? "검색된 이미지 전체 선택" : "이 폴더 이미지 전체 선택"} onChange={checked => selectImages(visible, checked)} />
+      {!singleSelect && <ImageSelection total={visible.length} selected={visibleSelected} disabled={busy} label={normalizedSearch ? "검색된 이미지 전체 선택" : "이 폴더 이미지 전체 선택"} onChange={checked => selectImages(visible, checked)} />}
       <ProgressiveGallery items={visible} scope={galleryScope} paused={busy}>{imageChoices}</ProgressiveGallery>
       {!visible.length && <Empty title={normalizedSearch ? "검색 결과가 없습니다" : "이미지가 없습니다"}>{normalizedSearch ? "다른 파일 이름으로 검색하세요." : "다른 복장·표정이나 캐릭터를 선택하세요."}</Empty>}
     </>)}
     </div>
-    <div className="internal-lora-picker-footer"><div className="internal-lora-selection-summary"><strong role="status">{source === "bot" ? `${selectedCharacters}명 · ` : ""}총 {selected.length}{maxSelect !== undefined ? ` / 최대 ${maxSelect}` : ""}장 선택</strong><button className="button" disabled={busy || !selected.length} onClick={() => { setSelected([]); setActionError(""); }}>전체 선택 해제</button></div><div className="internal-lora-actions"><button className="button" disabled={busy} onClick={onClose}>취소</button><button className="button primary" disabled={busy || !selected.length || overLimit} onClick={async () => { setBusy(true); setActionError(""); try { await onAdd(selected, source); } catch (e) { setActionError((e as Error).message); } finally { setBusy(false); } }}>{busy ? "추가 중…" : `${selected.length}장 추가`}</button></div></div>
+    <div className="internal-lora-picker-footer"><div className="internal-lora-selection-summary"><strong role="status">{singleSelect ? singleSummary : `${source === "bot" ? `${selectedCharacters}명 · ` : ""}총 ${selected.length}${maxSelect !== undefined ? ` / 최대 ${maxSelect}` : ""}장 선택`}</strong><button type="button" className="button" disabled={busy || !selected.length} onClick={() => { setSelected([]); setActionError(""); }}>{singleSelect ? "선택 해제" : "전체 선택 해제"}</button></div><div className="internal-lora-actions"><button type="button" className="button" disabled={busy} onClick={onClose}>취소</button><button type="button" className="button primary" disabled={busy || !selected.length || overLimit} onClick={async () => { setBusy(true); setActionError(""); try { await onAdd(selected, source); } catch (e) { setActionError((e as Error).message); } finally { setBusy(false); } }}>{busy ? busyLabel : confirmLabel}</button></div></div>
   </div></Modal>;
 }
 

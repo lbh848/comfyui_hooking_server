@@ -34,19 +34,23 @@ BOT_JSON_PATH = os.path.join(ASSET_DATA_DIR, "bot.json")
 # meta(use_custom 토글). effective = (use_custom && custom) ? custom : builtin.
 LLM_EDIT_PROMPT_DIR = os.path.join(data_root(BASE_DIR), "prompts", "llm_prompt_edit")
 
-# builtin(배포용·읽기전용) 템플릿 — system 역할 / user 지시 V3 / user 지시 V1
+# builtin(배포용·읽기전용) 템플릿 — system 역할 / user 지시 V3 / V1 / 챈섭 / MOSS
 LLM_EDIT_BUILTIN_FILE = os.path.join(LLM_EDIT_PROMPT_DIR, "system.txt")
 LLM_EDIT_BUILTIN_SYSTEM_CHANSUB_FILE = os.path.join(LLM_EDIT_PROMPT_DIR, "system_chansub.txt")
+LLM_EDIT_BUILTIN_SYSTEM_MOSS_FILE = os.path.join(LLM_EDIT_PROMPT_DIR, "system_moss.txt")
 LLM_EDIT_BUILTIN_USER_V3_FILE = os.path.join(LLM_EDIT_PROMPT_DIR, "user_template.txt")
 LLM_EDIT_BUILTIN_USER_V1_FILE = os.path.join(LLM_EDIT_PROMPT_DIR, "user_template_v1.txt")
 LLM_EDIT_BUILTIN_USER_CHANSUB_FILE = os.path.join(LLM_EDIT_PROMPT_DIR, "user_template_chansub.txt")
+LLM_EDIT_BUILTIN_USER_MOSS_FILE = os.path.join(LLM_EDIT_PROMPT_DIR, "user_template_moss.txt")
 
 # custom(이 PC 전용·편집가능) 템플릿 — 슬롯별 파일. 빈 칸이면 해당 슬롯은 builtin 폴백.
 LLM_EDIT_CUSTOM_FILE = os.path.join(ASSET_DATA_DIR, "llm_prompt_edit_custom.txt")  # system
 LLM_EDIT_CUSTOM_SYSTEM_CHANSUB_FILE = os.path.join(ASSET_DATA_DIR, "llm_prompt_edit_custom_system_chansub.txt")
+LLM_EDIT_CUSTOM_SYSTEM_MOSS_FILE = os.path.join(ASSET_DATA_DIR, "llm_prompt_edit_custom_system_moss.txt")
 LLM_EDIT_CUSTOM_USER_V3_FILE = os.path.join(ASSET_DATA_DIR, "llm_prompt_edit_custom_user_v3.txt")
 LLM_EDIT_CUSTOM_USER_V1_FILE = os.path.join(ASSET_DATA_DIR, "llm_prompt_edit_custom_user_v1.txt")
 LLM_EDIT_CUSTOM_USER_CHANSUB_FILE = os.path.join(ASSET_DATA_DIR, "llm_prompt_edit_custom_user_chansub.txt")
+LLM_EDIT_CUSTOM_USER_MOSS_FILE = os.path.join(ASSET_DATA_DIR, "llm_prompt_edit_custom_user_moss.txt")
 
 LLM_EDIT_META_FILE = os.path.join(ASSET_DATA_DIR, "llm_prompt_edit_meta.json")
 
@@ -77,6 +81,24 @@ DEFAULT_SYSTEM_CHANSUB_PROMPT = (
     "symptom-countering tags on top of the conflict. Preserve ComfyUI parenthesized weight syntax. "
     "Return only valid JSON with plan, positive, and negative fields. Never add LoRA syntax or "
     "workflow control blocks."
+)
+
+DEFAULT_SYSTEM_MOSS_PROMPT = (
+    "You are an expert causal prompt debugger and editor for a MOSS-Image layout prompt. "
+    "Treat the user's edit direction as the desired visual outcome, not as a request to append one "
+    "obvious phrase. Analyze the generated image (if provided) together with the MOSS summary "
+    "caption and every layout item as one unified constraint set. Before editing, identify the "
+    "most likely root cause of the unwanted result, including mutually incompatible poses, actions, "
+    "or held objects; contradictions between the summary caption and item captions; duplicated or "
+    "stale descriptions; framing or crop mismatches; and occlusion conflicts. Remove, rewrite, or "
+    "merge the causal conflicts into one physically coherent MOSS scene. Preserve the existing "
+    "caption writing style (fluent natural-language English sentences if the current captions are "
+    "natural prose, or compact English tags with concise prose if the current captions use tags). "
+    "Preserve character identity traits, keep character LoRA triggers out of your output (the "
+    "application injects them automatically), and never add negative prompts or negated "
+    "instructions into positive captions. Revise bounding-box coordinates or add new object items "
+    "only when layout editing is explicitly enabled in this request. Return ONLY a valid JSON "
+    "object - no other text, no markdown code fences, no explanations."
 )
 
 DEFAULT_USER_V3_TEMPLATE = (
@@ -197,6 +219,76 @@ DEFAULT_USER_CHANSUB_TEMPLATE = (
     "7. Return only JSON with plan in {response_language} and English positive/negative fields."
 )
 
+DEFAULT_USER_MOSS_TEMPLATE = (
+    "## User edit direction\n{direction}\n\n"
+    "## Current MOSS layout (JSON)\n{moss_scene}\n\n"
+    "## Instructions\n"
+    "1. Look at the provided image (if any) and the current MOSS layout above (`summary.caption` "
+    "and every entry in `items`, if present) to understand the scene.\n"
+    "2. Treat the user's direction as the desired visual outcome, not as a literal request to "
+    "append or emphasize a single matching word.\n"
+    "3. Before rewriting, causally audit the direction, the visible image, `summary.caption`, and "
+    "every item together. In `plan`, write a concrete root-cause diagnosis and binding edit "
+    "decisions: name the exact current details you will remove, rewrite, merge, or add, and "
+    "describe the coherent replacement scene. The `plan` is binding work that the returned "
+    "`summary` and `items` must carry out, not commentary about a hoped-for result.\n"
+    "4. Fix the cause before treating the symptom. If pose, action, held-object, interaction, "
+    "subject-count, framing, or occlusion details conflict across `summary.caption` and `items`, "
+    "replace them with one unambiguous and physically feasible description. Update every affected "
+    "location so no stale copy remains in `summary.caption` or any item.\n"
+    "5. Respect MOSS field ownership:\n"
+    "   - `summary.caption` owns the shared setting, background, environment, lighting, weather, "
+    "camera framing/angle, overall composition, and spatial/contact/occlusion relations between "
+    "subjects and objects. Do not use character proper names in `summary.caption`; refer to people "
+    "by visible placement, pose, or minimal distinguishing traits.\n"
+    "   - Each `character` item owns that person's visible identity, face/eye traits, hair, "
+    "outfit, expression, gaze, posture, and subject-local actions. Preserve each character's core "
+    "identity traits unless the user explicitly asks to change them, and keep each character "
+    "caption subject-local.\n"
+    "   - Each `object` item owns a distinct positioned prop, object, or manga panel frame. If the "
+    "user asks to remove an object item completely (not a manga panel frame), mark that item with "
+    "`\"remove\": true` and remove stale references to it everywhere.\n"
+    "   - Each `text` item owns a manga speech bubble or text box (`caption` describes the bubble "
+    "appearance/placement; `text` is the exact lettering inside it). Preserve `text` verbatim "
+    "unless the user asks to edit the dialogue; set `\"remove\": true` only if the user asks to "
+    "remove that bubble.\n"
+    "6. Match the writing style of the existing captions:\n"
+    "   - If the current captions are written in fluent natural-language English sentences, keep "
+    "every edited `summary.caption` and item `caption` in fluent natural-language English sentences "
+    "without raw Danbooru tags, underscores, rating labels, quality tags, art-style tags, or "
+    "emphasis weights, and express removed clothing positively as bare skin instead of negated "
+    "garment words.\n"
+    "   - If the current captions use compact English Danbooru-style tags (optionally paired with "
+    "concise English prose), keep that style.\n"
+    "   - On manga pages, preserve existing panel-region prefixes (such as `\"Within the "
+    "upper-left framed scene, ...\"`) unless the user asks to restructure panels.\n"
+    "   - Do not include character LoRA trigger tokens (the server restores them automatically).\n"
+    "7. Keep unchanged parts intact and avoid unnecessary rewrites, while updating every detail "
+    "that your causal audit identifies as contributing to the unwanted result.\n"
+    "8. When `items` is present in the input, include every original `index` exactly once in the "
+    "returned `items` array. Never remove `character` items. Return complete edited captions (not "
+    "diffs or deltas).\n"
+    "9. Write `plan` first in {response_language}, then write `summary.caption` and item `caption` "
+    "fields in English (keep `text` items in their requested or original dialogue language). "
+    "Before returning, verify that every edit claimed in `plan` is actually executed in the "
+    "returned JSON.\n\n"
+    "## Output (JSON schema - return ONLY a JSON object in this form)\n"
+    "{\n"
+    '  "plan": "concrete root-cause diagnosis and binding edit plan that the following summary and '
+    'items execute (write in {response_language})",\n'
+    '  "summary": {\n'
+    '    "caption": "complete edited shared scene, setting, lighting, framing, composition, and '
+    'spatial relations"\n'
+    "  },\n"
+    '  "items": [\n'
+    "    {\n"
+    '      "index": 0,\n'
+    '      "caption": "complete edited visible description for item 0"\n'
+    "    }\n"
+    "  ]\n"
+    "}"
+)
+
 # builtin 텍스트 로드 캐시 — 경로별 mtime 기반
 _builtin_cache = {}  # path -> (mtime, text)
 
@@ -232,6 +324,13 @@ def _load_system_chansub_builtin() -> str:
     )
 
 
+def _load_system_moss_builtin() -> str:
+    """MOSS 레이아웃 편집 system 역할 builtin 템플릿 로드."""
+    return _load_builtin_text(
+        LLM_EDIT_BUILTIN_SYSTEM_MOSS_FILE, DEFAULT_SYSTEM_MOSS_PROMPT
+    )
+
+
 def _load_user_v3_builtin() -> str:
     """user 지시 V3 builtin 템플릿 로드."""
     return _load_builtin_text(LLM_EDIT_BUILTIN_USER_V3_FILE, DEFAULT_USER_V3_TEMPLATE)
@@ -249,18 +348,33 @@ def _load_user_chansub_builtin() -> str:
     )
 
 
-# 슬롯 정의 — builtin 로더 / custom 경로 매핑. 드롭다운 편집 대상 5종.
+def _load_user_moss_builtin() -> str:
+    """MOSS 레이아웃 편집 user 지시 builtin 템플릿 로드."""
+    return _load_builtin_text(
+        LLM_EDIT_BUILTIN_USER_MOSS_FILE, DEFAULT_USER_MOSS_TEMPLATE
+    )
+
+
+# 슬롯 정의 — builtin 로더 / custom 경로 매핑.
 SLOTS = {
     "system": {"builtin": _load_llm_edit_builtin, "custom_file": LLM_EDIT_CUSTOM_FILE},
     "system_chansub": {
         "builtin": _load_system_chansub_builtin,
         "custom_file": LLM_EDIT_CUSTOM_SYSTEM_CHANSUB_FILE,
     },
+    "system_moss": {
+        "builtin": _load_system_moss_builtin,
+        "custom_file": LLM_EDIT_CUSTOM_SYSTEM_MOSS_FILE,
+    },
     "user_v3": {"builtin": _load_user_v3_builtin, "custom_file": LLM_EDIT_CUSTOM_USER_V3_FILE},
     "user_v1": {"builtin": _load_user_v1_builtin, "custom_file": LLM_EDIT_CUSTOM_USER_V1_FILE},
     "user_chansub": {
         "builtin": _load_user_chansub_builtin,
         "custom_file": LLM_EDIT_CUSTOM_USER_CHANSUB_FILE,
+    },
+    "user_moss": {
+        "builtin": _load_user_moss_builtin,
+        "custom_file": LLM_EDIT_CUSTOM_USER_MOSS_FILE,
     },
 }
 
@@ -390,7 +504,7 @@ def _effective_text(slot: str, custom_text: str = None, use_custom: bool = None)
     text = custom_text if use_custom and custom_text.strip() else SLOTS[slot]["builtin"]()
     language = {"en": "English", "ko": "Korean"}[response_language]
     text = text.replace("{response_language}", language)
-    if slot in ("system", "system_chansub"):
+    if slot in ("system", "system_chansub", "system_moss"):
         text += (
             f"\n\n## Response language\nWrite the plan and explanatory response text in {language}. "
             "This selected response language takes precedence over language instructions in the "
@@ -410,6 +524,11 @@ def get_effective_system_prompt_chansub() -> str:
     return _effective_text("system_chansub")
 
 
+def get_effective_system_prompt_moss() -> str:
+    """MOSS 레이아웃 프롬프트 편집에 사용할 system 프롬프트."""
+    return _effective_text("system_moss")
+
+
 def get_effective_user_template_v3() -> str:
     """실제 LLM 호출에 사용할 user 지시(V3) 템플릿."""
     return _effective_text("user_v3")
@@ -423,6 +542,11 @@ def get_effective_user_template_v1() -> str:
 def get_effective_user_template_chansub() -> str:
     """실제 LLM 호출에 사용할 챈섭 Comfy user 지시 템플릿."""
     return _effective_text("user_chansub")
+
+
+def get_effective_user_template_moss() -> str:
+    """실제 LLM 호출에 사용할 MOSS 레이아웃 user 지시 템플릿."""
+    return _effective_text("user_moss")
 
 # 빌드본 포맷 감지에 필요한 블럭 헤더들
 REQUIRED_HEADERS = [
@@ -1714,13 +1838,22 @@ def detect_v1_format(positive: str) -> bool:
     return True
 
 
+def detect_moss_format(positive: object) -> bool:
+    """MOSS 레이아웃·워크플로우 JSON 문서 여부."""
+    from illustration_json import is_moss_prompt
+    return is_moss_prompt(positive)
+
+
 def detect_format(positive: str, provider: str = "") -> str:
     """빌드본 프롬프트 포맷 자동 감지.
 
-    반환: "v3" | "v1" | "chansub" | ""(지원 불가)
+    반환: "moss" | "v3" | "v1" | "chansub" | ""(지원 불가)
+    - moss: MOSS 레이아웃·컨트롤러 JSON 문서({"moss": ..., "workflow": ...})
     - v3: 삽화 빌드본(ANIMA_CONTENT/ANIMA_ALL/SDXL 등 8개 헤더)
     - v1: ILXL/UPSCALE 스타일(배치/비삽화 백업 V1)
     """
+    if detect_moss_format(positive):
+        return "moss"
     if (provider or "").strip().lower() == "chansub":
         return "chansub"
     if detect_build_format(positive):
@@ -1959,3 +2092,430 @@ def reassemble_v1(positive: str, parsed_v1: dict, parsed: dict) -> tuple:
             return positive, scene
 
     return result, scene
+
+
+# ─── MOSS 레이아웃 프롬프트 지원 ──────────────────────────────
+
+
+def parse_moss_document(source: object) -> dict:
+    """MOSS 문서(dict 또는 JSON 문자열)를 검증하고 깊은 복사본을 반환한다."""
+    from illustration_json import is_moss_document
+
+    candidate = source
+    if isinstance(candidate, str):
+        try:
+            candidate = json.loads(candidate)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"MOSS 문서 JSON 파싱 실패: {exc}") from exc
+    if not is_moss_document(candidate):
+        raise ValueError("유효한 MOSS 문서(moss/workflow)가 아닙니다.")
+    return deepcopy(candidate)
+
+
+def _moss_canvas_size(document: dict) -> tuple[int, int]:
+    """MOSS 레이아웃과 컨트롤러에서 캔버스 크기(width, height)를 결정한다."""
+    moss = document.get("moss") if isinstance(document.get("moss"), dict) else {}
+    workflow = document.get("workflow") if isinstance(document.get("workflow"), dict) else {}
+    size = moss.get("image_size") if isinstance(moss.get("image_size"), dict) else {}
+    try:
+        width = int(size.get("width") or workflow.get("width") or 1024)
+        height = int(size.get("height") or workflow.get("height") or 1024)
+    except (TypeError, ValueError):
+        width, height = 1024, 1024
+    return max(16, width), max(16, height)
+
+
+def _moss_character_trigger_cores(document: dict) -> dict[str, set[str]]:
+    """MOSS 컨트롤러의 캐릭터별 MOSS LoRA 트리거 코어 집합을 수집한다."""
+    workflow = document.get("workflow") if isinstance(document.get("workflow"), dict) else {}
+    loras = workflow.get("loras") if isinstance(workflow.get("loras"), dict) else {}
+    if str(loras.get("filter") or "").strip() not in {"", "moss"}:
+        return {}
+    from modes.illust_prompt_builder import IllustPromptBuilder
+
+    cores_by_char: dict[str, set[str]] = {}
+    for entry in loras.get("list") or []:
+        if not isinstance(entry, dict) or entry.get("BASE") != "moss":
+            continue
+        if entry.get("enabled", True) is False:
+            continue
+        char_name = str(entry.get("CHAR") or "").strip().casefold()
+        trigger = str(entry.get("trigger") or "").strip()
+        try:
+            strength = float(entry.get("str", 1.0))
+        except (TypeError, ValueError):
+            strength = 0.0
+        if not char_name or not trigger or not strength:
+            continue
+        cores = cores_by_char.setdefault(char_name, set())
+        for tag in IllustPromptBuilder._split_top_level_tags(trigger):
+            core = IllustPromptBuilder._top_level_tag_core(tag)
+            if core:
+                cores.add(core)
+    return cores_by_char
+
+
+def _strip_leading_triggers(caption: str, trigger_cores: set[str]) -> str:
+    """선행 쉼표 구분 LoRA 트리거 토큰만 제거해 자연어/태그 본문을 보존한다."""
+    text = str(caption or "").strip()
+    if not text or not trigger_cores:
+        return text
+    from modes.illust_prompt_builder import IllustPromptBuilder
+
+    closing_for = {"(": ")", "[": "]", "{": "}"}
+    while text:
+        stack = []
+        escaped = False
+        comma_idx = -1
+        for index, char in enumerate(text):
+            if escaped:
+                escaped = False
+                continue
+            if char == "\\":
+                escaped = True
+                continue
+            if char in closing_for:
+                stack.append(closing_for[char])
+                continue
+            if stack and char == stack[-1]:
+                stack.pop()
+                continue
+            if char == "," and not stack:
+                comma_idx = index
+                break
+        head = text[:comma_idx].strip() if comma_idx >= 0 else text.strip()
+        if IllustPromptBuilder._top_level_tag_core(head) not in trigger_cores:
+            break
+        if comma_idx < 0:
+            return ""
+        text = text[comma_idx + 1:].lstrip()
+    return text
+
+
+def _moss_original_items(document: dict) -> list[dict]:
+    moss = document.get("moss") if isinstance(document.get("moss"), dict) else {}
+    raw_items = moss.get("items")
+    if not isinstance(raw_items, list):
+        return []
+    return [item for item in raw_items if isinstance(item, dict)]
+
+
+def extract_moss_scene(document: dict, *, include_bbox: bool = False) -> dict:
+    """LLM에 전달할 MOSS 장면 JSON을 추출한다(컨트롤러/assets/트리거 제외)."""
+    moss = document.get("moss") if isinstance(document.get("moss"), dict) else {}
+    summary = moss.get("summary") if isinstance(moss.get("summary"), dict) else {}
+    scene: dict = {
+        "summary": {"caption": str(summary.get("caption") or "").strip()},
+    }
+    orig_items = _moss_original_items(document)
+    if not orig_items:
+        return scene
+
+    width, height = _moss_canvas_size(document)
+    if include_bbox:
+        scene["image_size"] = {"width": width, "height": height}
+
+    trigger_cores = _moss_character_trigger_cores(document)
+    extracted_items = []
+    for index, item in enumerate(orig_items):
+        label = str(item.get("label") or "character").strip().lower()
+        name = str(item.get("name") or "").strip()
+        caption = str(item.get("caption") or "").strip()
+        if label == "character" and name:
+            caption = _strip_leading_triggers(caption, trigger_cores.get(name.casefold(), set()))
+        entry: dict = {
+            "index": index,
+            "label": label,
+            "caption": caption,
+        }
+        if name and label != "text":
+            entry["name"] = name
+        if label == "text":
+            entry["text"] = str(item.get("text") or "").strip()
+        if include_bbox and isinstance(item.get("bbox"), (list, tuple)) and len(item["bbox"]) == 4:
+            entry["bbox"] = list(item["bbox"])
+        extracted_items.append(entry)
+    scene["items"] = extracted_items
+    return scene
+
+
+def _moss_edit_contract(document: dict, *, allow_bbox_edit: bool = False) -> str:
+    """MOSS 문서 형태(요약 전용/레이아웃 편집 허용 여부)에 맞는 추가 계약을 반환한다."""
+    orig_items = _moss_original_items(document)
+    if not orig_items:
+        return (
+            "\n\n## Summary-only MOSS layout\n"
+            "This MOSS prompt has no `items` array. Return ONLY `plan` and `summary` "
+            "(`{\"plan\": \"...\", \"summary\": {\"caption\": \"...\"}}`); omit `items`."
+        )
+    if not allow_bbox_edit:
+        return ""
+    width, height = _moss_canvas_size(document)
+    half_w, half_h = width // 2, height // 2
+    return (
+        "\n\n## Regional layout editing: enabled\n"
+        f"Canvas image_size: {{\"width\": {width}, \"height\": {height}}}.\n"
+        "Coordinate contract (`abs_centralized`, `yxyx` integer pixels):\n"
+        "- The origin `(0, 0)` is the EXACT CENTER of the image.\n"
+        "- The y axis grows DOWNWARD; the x axis grows RIGHTWARD.\n"
+        f"- `bbox = [y0, x0, y1, x1]` with integers `{-half_h} <= y0 < y1 <= {half_h}` "
+        f"and `{-half_w} <= x0 < x1 <= {half_w}`.\n"
+        "- Move and resize bboxes to match the edited framing, pose, and relative positions. "
+        "Keep character boxes tight around each character's intended visible body/hair/limbs, "
+        "and overlap boxes naturally when characters touch, embrace, pin, or stack; never split "
+        "directly interacting characters into disjoint halves. Keep object and text boxes tight "
+        "around their visible extent.\n"
+        "- Return `\"bbox\": [y0, x0, y1, x1]` on EVERY non-removed item in `items` (including "
+        "unchanged items).\n"
+        "- If the user's direction calls for adding a distinct positioned prop or object, you may "
+        "append a new item without `index`: `{\"label\": \"object\", \"name\": \"short role\", "
+        "\"caption\": \"...\", \"bbox\": [y0, x0, y1, x1]}`. Do NOT add or remove `character` items.\n"
+        "- Describe the actual layout/bbox changes in `plan` using the selected response language."
+    )
+
+
+def build_moss_llm_messages(
+    direction: str,
+    document: dict,
+    *,
+    allow_bbox_edit: bool = False,
+) -> list:
+    """MOSS 레이아웃 편집용 LLM(비전) messages를 구성한다."""
+    orig_items = _moss_original_items(document)
+    bbox_enabled = bool(allow_bbox_edit and orig_items)
+    system = get_effective_system_prompt_moss()
+    if bbox_enabled:
+        system += (
+            " For this request, editing scope also includes MOSS bounding-box coordinates and "
+            "optional new object items. Return revised integer bboxes as specified below."
+        )
+    template = get_effective_user_template_moss()
+    scene = extract_moss_scene(document, include_bbox=bbox_enabled)
+    user = _substitute_placeholders(template, {
+        "direction": direction,
+        "moss_scene": json.dumps(scene, ensure_ascii=False, indent=2),
+    })
+    user += _moss_edit_contract(document, allow_bbox_edit=bbox_enabled)
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+
+
+def _extract_moss_summary_caption(parsed: object) -> str:
+    if not isinstance(parsed, dict):
+        return ""
+    summary = parsed.get("summary")
+    if isinstance(summary, dict):
+        caption = summary.get("caption")
+        return caption.strip() if isinstance(caption, str) else ""
+    if isinstance(summary, str):
+        return summary.strip()
+    caption = parsed.get("summary_caption")
+    return caption.strip() if isinstance(caption, str) else ""
+
+
+def _parse_moss_item_index(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("MOSS 항목 index가 bool입니다")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    raise ValueError(f"MOSS 항목 index가 정수가 아닙니다: {value!r}")
+
+
+def validate_moss_edit_result(
+    parsed: object,
+    document: dict,
+    *,
+    allow_bbox_edit: bool = False,
+) -> tuple[bool, str]:
+    """MOSS 편집 LLM 응답 JSON의 구조와 항목 무결성을 검증한다."""
+    if not isinstance(parsed, dict):
+        return False, "MOSS 편집 응답이 JSON 객체가 아닙니다"
+    summary_caption = _extract_moss_summary_caption(parsed)
+    if not summary_caption:
+        return False, "MOSS 편집 응답의 summary.caption이 비어 있습니다"
+
+    orig_items = _moss_original_items(document)
+    if not orig_items:
+        return True, ""
+
+    returned_items = parsed.get("items")
+    if not isinstance(returned_items, list):
+        return False, "MOSS 편집 응답에 items 배열이 없습니다"
+
+    seen_indices: set[int] = set()
+    for pos, entry in enumerate(returned_items):
+        if not isinstance(entry, dict):
+            return False, f"MOSS items[{pos}]가 JSON 객체가 아닙니다"
+        try:
+            idx = _parse_moss_item_index(entry.get("index"))
+        except ValueError as exc:
+            return False, str(exc)
+        if idx is None:
+            label = str(entry.get("label") or "").strip().lower()
+            if label == "character":
+                return False, "MOSS 장면 편집에서는 새 캐릭터 항목을 추가할 수 없습니다"
+            continue
+        if not 0 <= idx < len(orig_items):
+            return False, f"MOSS 항목 index가 범위를 벗어났습니다: {idx}"
+        if idx in seen_indices:
+            return False, f"MOSS 항목 index가 중복되었습니다: {idx}"
+        seen_indices.add(idx)
+
+        orig = orig_items[idx]
+        orig_label = str(orig.get("label") or "character").strip().lower()
+        remove = entry.get("remove") is True
+        if remove:
+            if orig_label == "character":
+                return False, f"캐릭터 항목(index={idx})은 제거할 수 없습니다"
+            continue
+        caption = entry.get("caption")
+        if not isinstance(caption, str) or not caption.strip():
+            return False, f"MOSS 항목(index={idx})의 caption이 비어 있습니다"
+        if orig_label == "text" and "text" in entry and not isinstance(entry.get("text"), str):
+            return False, f"MOSS 텍스트 항목(index={idx})의 text가 문자열이 아닙니다"
+
+    missing = [i for i in range(len(orig_items)) if i not in seen_indices]
+    if missing:
+        return False, f"MOSS 편집 응답에서 기존 항목 index가 누락되었습니다: {missing}"
+    return True, ""
+
+
+def reassemble_moss(
+    document: dict,
+    parsed: dict,
+    *,
+    allow_bbox_edit: bool = False,
+    word_rules_fn=None,
+) -> tuple[dict, dict, str, bool]:
+    """LLM 편집 결과를 MOSS 문서에 반영하고 컨트롤러·assets·LoRA 트리거를 보존한다.
+
+    반환: (updated_document, {"plan": plan_text}, bbox_error_text, layout_changed)
+    """
+    from modes.moss_prompt_builder import (
+        MOSS_BBOX_COORD_SPACE,
+        MOSS_BBOX_FORMAT,
+        add_character_lora_triggers,
+        clamp_centered_bbox,
+    )
+
+    valid, reason = validate_moss_edit_result(
+        parsed, document, allow_bbox_edit=allow_bbox_edit
+    )
+    if not valid:
+        raise ValueError(reason)
+
+    updated = deepcopy(document)
+    moss = updated.setdefault("moss", {})
+    summary = moss.get("summary")
+    summary_out = deepcopy(summary) if isinstance(summary, dict) else {}
+    summary_out["caption"] = _extract_moss_summary_caption(parsed)
+
+    plan_raw = parsed.get("plan", "")
+    plan_text = str(plan_raw).strip() if plan_raw is not None else ""
+
+    orig_items = _moss_original_items(document)
+    bbox_errors: list[str] = []
+    layout_changed = False
+
+    if orig_items:
+        width, height = _moss_canvas_size(document)
+        returned_items = parsed.get("items") or []
+        by_index: dict[int, dict] = {}
+        new_entries: list[dict] = []
+        for entry in returned_items:
+            idx = _parse_moss_item_index(entry.get("index"))
+            if idx is None:
+                new_entries.append(entry)
+            else:
+                by_index[idx] = entry
+
+        rebuilt_items: list[dict] = []
+        for idx, orig in enumerate(orig_items):
+            entry = by_index[idx]
+            orig_label = str(orig.get("label") or "character").strip().lower()
+            if entry.get("remove") is True and orig_label in ("object", "text"):
+                layout_changed = True
+                continue
+
+            item_out = deepcopy(orig)
+            item_out["label"] = orig_label
+            item_out["caption"] = str(entry.get("caption") or "").strip()
+
+            if orig_label == "object":
+                new_name = entry.get("name")
+                if isinstance(new_name, str) and new_name.strip():
+                    item_out["name"] = new_name.strip()
+            elif orig_label == "text":
+                if isinstance(entry.get("text"), str):
+                    item_out["text"] = entry["text"].strip()
+
+            if allow_bbox_edit:
+                raw_bbox = entry.get("bbox")
+                clamped = clamp_centered_bbox(raw_bbox, width, height) if raw_bbox is not None else None
+                if clamped is not None:
+                    if list(item_out.get("bbox") or []) != clamped:
+                        layout_changed = True
+                    item_out["bbox"] = clamped
+                else:
+                    label_desc = str(orig.get("name") or f"{orig_label} {idx + 1}")
+                    bbox_errors.append(f"{label_desc}: 유효한 bbox가 없어 기존 영역을 유지했습니다")
+                    print(
+                        f"[LLM_EDIT:MOSS] bbox 검증 실패, 기존 좌표 유지: "
+                        f"index={idx}, label={label_desc!r}, bbox={raw_bbox!r}"
+                    )
+            rebuilt_items.append(item_out)
+
+        if allow_bbox_edit:
+            for pos, entry in enumerate(new_entries):
+                new_label = str(entry.get("label") or "").strip().lower()
+                new_caption = str(entry.get("caption") or "").strip()
+                if new_label != "object" or not new_caption:
+                    continue
+                raw_bbox = entry.get("bbox")
+                clamped = clamp_centered_bbox(raw_bbox, width, height) if raw_bbox is not None else None
+                if clamped is None:
+                    new_name = str(entry.get("name") or f"object +{pos + 1}").strip()
+                    bbox_errors.append(f"{new_name}: 새 오브젝트의 bbox가 올바르지 않아 추가하지 않았습니다")
+                    print(
+                        f"[LLM_EDIT:MOSS] 새 오브젝트 bbox 검증 실패, 생략: "
+                        f"name={new_name!r}, bbox={raw_bbox!r}"
+                    )
+                    continue
+                new_item: dict = {"label": "object", "caption": new_caption, "bbox": clamped}
+                new_name = str(entry.get("name") or "").strip()
+                if new_name:
+                    new_item["name"] = new_name
+                rebuilt_items.append(new_item)
+                layout_changed = True
+
+        if rebuilt_items:
+            updated_moss: dict = {
+                "summary": summary_out,
+                "items": rebuilt_items,
+                "bbox_coord_space": MOSS_BBOX_COORD_SPACE,
+                "bbox_format": MOSS_BBOX_FORMAT,
+                "image_size": {"width": width, "height": height},
+            }
+        else:
+            updated_moss = {"summary": summary_out}
+    else:
+        updated_moss = {"summary": summary_out}
+
+    if callable(word_rules_fn):
+        char_count = sum(
+            1 for item in (updated_moss.get("items") or [])
+            if isinstance(item, dict) and str(item.get("label") or "").lower() == "character"
+        )
+        updated_moss = word_rules_fn(updated_moss, char_count or None)
+
+    workflow = updated.get("workflow") if isinstance(updated.get("workflow"), dict) else {}
+    add_character_lora_triggers(updated_moss, workflow.get("loras") or {})
+    updated["moss"] = updated_moss
+    return updated, {"plan": plan_text}, "; ".join(bbox_errors), layout_changed
+

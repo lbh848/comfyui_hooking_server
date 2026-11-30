@@ -4,9 +4,9 @@ import hashlib
 import json
 from pathlib import Path
 
+from asset_folder_names import validate_asset_character_name
 from asset_preset_scope import AssetPresetLock, write_scope_documents, without_local_reference_images
 from configuration import settings_lock
-from lora_paths import validate_lora_storage_name
 from preset_locations import PRESET_LOCATIONS
 
 
@@ -55,10 +55,8 @@ class AssetCharacterPresets:
             builtin["version"] = 1
             documents = {"local": local, "builtin": builtin}
             if action in {"create", "duplicate"}:
-                name_error = validate_lora_storage_name(name, "캐릭터 이름")
-                if name_error:
-                    raise ValueError(name_error)
-                if name in catalog["characters"]:
+                name = validate_asset_character_name(name, "캐릭터 이름")
+                if any(existing.casefold() == name.casefold() for existing in catalog["characters"]):
                     raise ValueError("이미 존재하는 캐릭터입니다.")
                 if action == "duplicate":
                     source = catalog["characters"].get(body.get("source"))

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import "../../frontend/static/asset_prompt.js";
 import type { AssetCapabilities, AssetRecord } from "../../frontend/static/asset_prompt";
-import { assetReferenceSettings } from "./referenceSettings";
+import { assetMossReferenceDelivery, assetReferenceSettings } from "./referenceSettings";
 import type { MaskBox } from "./assetMaskRequest";
 export type { AssetCapabilities, AssetRecord };
 export const assetWorkflowTypes = { anima_only: "ANIMA", anima_ilxl: "ANIMA+ILXL", moss: "MOSS" };
@@ -74,7 +74,7 @@ export function applyAssetStyleSettings(draft: AssetRecord, preset: AssetRecord)
     defaults: { ...draft.defaults, ...settings.defaults }, slot: { ...draft.slot, ...settings.values, asset_style_preset_id: preset.id } };
 }
 const assetCharacterValueKeys = ["snapref_enabled", "snapref_images", "snapref_face_images", "snapref_secondary_images", "snapref_strength", "snapref_mode", "snapref_megapixels",
-  "snapref_strength_scale", "snapref_preprocess", "snapref_fidelity", "snapref_secondary_reference",
+  "moss_ref_megapixels", "snapref_strength_scale", "snapref_preprocess", "snapref_fidelity", "snapref_secondary_reference",
   "lora_enabled", "lora_list", "face_lora_enabled", "face_lora_list", "face_crop_top", "face_crop_bottom", "face_lora_upscale_size", "face_tags", "eye_tags"];
 const assetCharacterDefaultKeys = [...assetSettingsKeys.character,
   ...assetPresetFields.filter(field => field[5] === "character").flatMap(field => [field[0], field[3]])];
@@ -224,9 +224,12 @@ export function useAssetDraft() {
   const [draft, setDraft] = useState<AssetRecord>(() => {
     try { const saved = JSON.parse(localStorage.getItem("comfy-workshop-asset") || "null"); if (saved?.slot && Array.isArray(saved.chains)) return { ...saved, slot: newAssetSlot({ ...saved.slot, asset_style_preset_id: saved.slot.asset_style_preset_id ?? saved.stylePresetId ?? "" }), defaults: newAssetSlot(structuredClone(saved.defaults || saved.slot)),
       // Keep queued jobs linked after a reload; new/copied/imported slots still get fresh IDs.
-      chains: saved.chains.map((slot: AssetRecord) => ({ ...newAssetSlot(slot), ...(typeof slot._id === "string" && slot._id ? { _id: slot._id } : {}) })) }; }
+      chains: saved.chains.map((slot: AssetRecord) => ({ ...newAssetSlot(slot), ...(typeof slot._id === "string" && slot._id ? { _id: slot._id } : {}) })),
+      batch_characters: Array.isArray(saved.batch_characters) ? saved.batch_characters.filter((item: unknown): item is string => typeof item === "string" && !!item.trim()) : [],
+      batch_character_keep_outfit: !!saved.batch_character_keep_outfit,
+      batch_character_keep_expression: saved.batch_character_keep_expression !== false }; }
     catch (cause) { console.error("[ASSET] Draft load failed", cause); }
-    return { slot: newAssetSlot(), defaults: newAssetSlot(), chains: [], repeat: 1, count: 1, preset: "" };
+    return { slot: newAssetSlot(), defaults: newAssetSlot(), chains: [], batch_characters: [], batch_character_keep_outfit: false, batch_character_keep_expression: true, repeat: 1, count: 1, preset: "" };
   });
   const [storageError, setStorageError] = useState("");
   const initialized = useRef(false);
@@ -248,24 +251,29 @@ function prepareAssetSlot(slot: AssetRecord, tags: AssetRecord, selection: Asset
   if (!preset) throw new Error("그림 모델 프리셋을 선택하세요.");
   slot = { ...slot, ...assetReferenceSettings(slot), natural_language: slot.natural_language ?? tags.natural_language_presets?.[slot.natural_language_preset] ?? "", natural_language_preset: "", asset_workflow_type: preset.config.asset_workflow_type };
   const capabilities = assetCapabilities(slot.asset_workflow_type);
+  const referenceSupported = capabilities.anima || capabilities.mossReference;
   if (capabilities.anima && slot.snapref_enabled && styles.reference_modes_version !== 1)
     throw new Error("새 참조 이미지 모드를 사용하려면 프로그램을 재시작한 뒤 다시 시도하세요.");
-  const resolved: AssetRecord = { ...slot, composition_preset: "", raw_composition_tags: [], ref_enabled: false, style_ref_enabled: false, pose_enabled: false, hrf_control_net: false, snapref_enabled: capabilities.anima && !!slot.snapref_enabled };
+  if (capabilities.mossReference && slot.snapref_enabled && !styles.moss_reference_supported)
+    throw new Error("MOSS 참조 이미지를 사용하려면 프로그램을 재시작한 뒤 다시 시도하세요.");
+  const snaprefEnabled = referenceSupported && !!slot.snapref_enabled;
+  const resolved: AssetRecord = { ...slot, composition_preset: "", raw_composition_tags: [], ref_enabled: false, style_ref_enabled: false, pose_enabled: false, hrf_control_net: false, snapref_enabled: snaprefEnabled };
   const referencing = resolved.snapref_enabled && slot.snapref_strength > 0;
-  if (referencing && !slot.snapref_images?.length && !(slot.snapref_secondary_reference === "face_only" && slot.snapref_face_images?.length))
-    throw new Error(slot.snapref_secondary_reference === "face_only" ? "Ref 이미지가 켜져 있지만 얼굴 이미지와 대표 이미지가 모두 없습니다." : "Ref 이미지가 켜져 있지만 대표 이미지가 없습니다.");
+  const delivery = capabilities.mossReference ? assetMossReferenceDelivery(slot) : slot.snapref_secondary_reference;
+  if (referencing && !slot.snapref_images?.length && !(delivery === "face_only" && slot.snapref_face_images?.length))
+    throw new Error(delivery === "face_only" ? "Ref 이미지가 켜져 있지만 얼굴 이미지와 대표 이미지가 모두 없습니다." : "Ref 이미지가 켜져 있지만 대표 이미지가 없습니다.");
   const references = (key: string, enabled: boolean) => enabled ? (slot[`${key}_images`] || []).map((image: AssetRecord) => ({ filename: image.name || image.filename, local_path: image.local_path })) : [];
-  const job = {
+  const job: AssetRecord = {
     character: slot.character, ...assetOutputLabels(slot),
     asset_style_preset_id: style.id, asset_model_preset_id: preset.id, asset_workflow_type: capabilities.type,
     face_id_enabled: false,
     reference_images: references("ref", false),
     style_ref_enabled: false,
     style_ref_images: references("style_ref", false),
-    snapref_enabled: capabilities.anima && !!slot.snapref_enabled,
-    snapref_images: references("snapref", capabilities.anima && !!slot.snapref_enabled).slice(0, 1),
-    snapref_face_images: references("snapref_face", capabilities.anima && !!slot.snapref_enabled).slice(0, 1),
-    snapref_secondary_images: references("snapref_secondary", capabilities.anima && !!slot.snapref_enabled).slice(0, 1),
+    snapref_enabled: snaprefEnabled,
+    snapref_images: references("snapref", snaprefEnabled).slice(0, 1),
+    snapref_face_images: references("snapref_face", snaprefEnabled).slice(0, 1),
+    snapref_secondary_images: references("snapref_secondary", capabilities.anima && snaprefEnabled).slice(0, 1),
     snapref_dir: "", ...assetReferenceSettings(slot),
   };
   return { slot: resolved, job };
@@ -276,9 +284,11 @@ export async function buildRegionalAssetRequest(slots: AssetRecord[], regions: A
   const prepared = slots.map(slot => prepareAssetSlot(slot, tags, selection, styles));
   const layout = { composition_prompt: composition, regions };
   const document = await ComfyAssetPrompt.buildAssetMaskPromptData(prepared.map(item => item.slot), tags, layout);
-  const references = prepared.flatMap(({ job }, index) => job.snapref_enabled ? [{ CHAR: regions[index].name,
-    images: job.snapref_images, face_images: job.snapref_face_images, secondary_images: job.snapref_secondary_images }] : []);
-  return { ...prepared[0].job, prompt_json: document, snapref_enabled: references.length > 0, snapref_images: [], regional_references: references };
+  const references = prepared.flatMap(({ job }, index) => job.snapref_enabled && job.snapref_strength > 0 ? [{ CHAR: regions[index].name,
+    images: job.snapref_images, face_images: job.snapref_face_images, secondary_images: job.snapref_secondary_images,
+    secondary_reference: job.snapref_secondary_reference }] : []);
+  const primaryRefJob = prepared.find(({ job }) => job.snapref_enabled && job.snapref_strength > 0)?.job || prepared[0].job;
+  return { ...prepared[0].job, moss_ref_megapixels: primaryRefJob.moss_ref_megapixels, prompt_json: document, snapref_enabled: references.length > 0, snapref_images: [], regional_references: references };
 }
 
 export function assetStyleMaskBox(slot: AssetRecord): MaskBox {

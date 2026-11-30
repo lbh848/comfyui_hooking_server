@@ -47,7 +47,7 @@ const kindLabels = { snapshot: "수동 보관", proposal: "AI 제안", apply: "A
 const valueLabels: Record<string, string> = {
   ...Object.fromEntries(assetPresetFields.filter(field => field[5] === "character").flatMap(([key, label, , raw]) => [[key, `${label} 프리셋`], [raw, label]])),
   natural_language: "자연어", natural_language_preset: "자연어 프리셋", snapref_enabled: "참조 이미지 사용", snapref_images: "참조 이미지",
-  snapref_strength: "참조 강도", snapref_mode: "참조 모드", snapref_megapixels: "참조 해상도", lora_enabled: "캐릭터 LoRA 사용", lora_list: "캐릭터 LoRA",
+  snapref_strength: "참조 강도", snapref_mode: "참조 모드", snapref_megapixels: "참조 해상도", moss_ref_megapixels: "MOSS 참조 해상도", lora_enabled: "캐릭터 LoRA 사용", lora_list: "캐릭터 LoRA",
   snapref_preprocess: "참조 이미지 전처리", snapref_secondary_reference: "참조 이미지 전달", snapref_fidelity: "참조 디테일 유지",
   snapref_strength_scale: "참조 강도 기준", snapref_face_images: "얼굴 참조 이미지", snapref_secondary_images: "두 번째 대표 이미지",
   face_lora_enabled: "Face LoRA 사용", face_lora_list: "Face LoRA", face_crop_top: "얼굴 상단 여백", face_crop_bottom: "얼굴 하단 여백",

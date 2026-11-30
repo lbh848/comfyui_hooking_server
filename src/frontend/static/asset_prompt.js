@@ -16,6 +16,7 @@ globalThis.ComfyAssetPrompt = (() => {
                 ilxl: normalized === 'ilxl' || normalized === 'anima_ilxl',
                 anima: normalized === 'anima_ilxl' || normalized === 'anima_only',
                 moss: normalized === 'moss',
+                mossReference: normalized === 'moss',
                 dual: normalized === 'anima_ilxl',
                 pose: normalized === 'ilxl',
                 ipadapter: normalized === 'ilxl',
@@ -157,14 +158,18 @@ globalThis.ComfyAssetPrompt = (() => {
             }
 
             let positiveFull = positiveTags;
-            if (capabilities.anima) {
-                positiveFull += '\n[SNAPREF]\n' + JSON.stringify({
+            if (capabilities.anima || capabilities.mossReference) {
+                const snapref = {
                     enabled: !!slot.snapref_enabled, strength: slot.snapref_strength ?? 0,
                     mode: slot.snapref_mode || 'char', megapixels: slot.snapref_megapixels ?? 1,
                     strength_scale: slot.snapref_strength_scale || 'log', fidelity: slot.snapref_fidelity ?? 1,
                     preprocess: slot.snapref_preprocess || 'none', secondary_reference: slot.snapref_secondary_reference || 'none',
                     dir: slot.snapref_enabled ? (slot.snapref_dir || '') : '',
-                });
+                };
+                if (capabilities.mossReference) {
+                    snapref.moss_megapixels = slot.moss_ref_megapixels ?? 0.3;
+                }
+                positiveFull += '\n[SNAPREF]\n' + JSON.stringify(snapref);
             }
             positiveFull += `\n[FACE_ID_ACTIVATE]\n${capabilities.ipadapter && slot.ref_enabled ? 'true' : 'false'}`;
             positiveFull += `\n[FACE_ID_STR]\n${slot.ref_strength || 0.55}`;
@@ -362,7 +367,12 @@ globalThis.ComfyAssetPrompt = (() => {
                         .map(item => ({ ...item, CHAR: names[index] }))) };
                 if (activeKey) fields[activeKey] = fields[dataKey].list.length > 0;
             }
-            fields.SNAPREF = { ...fields.SNAPREF, enabled: primaryCapabilities.anima && slots.some(slot => slot.snapref_enabled), references: [] };
+            const referenceSupported = primaryCapabilities.anima || primaryCapabilities.mossReference;
+            const referenceActive = slot => !!slot.snapref_enabled && (slot.snapref_strength_scale !== 'linear' || (slot.snapref_strength ?? 1) > 0);
+            const refIndex = slots.findIndex(referenceActive);
+            const fallbackRefIndex = refIndex >= 0 ? refIndex : slots.findIndex(slot => !!slot.snapref_enabled);
+            const refSettings = (fallbackRefIndex >= 0 ? documents[fallbackRefIndex].document.fields.SNAPREF : fields.SNAPREF) || {};
+            fields.SNAPREF = { ...refSettings, enabled: referenceSupported && slots.some(slot => slot.snapref_enabled), references: [] };
             delete fields.SNAPREF.dir;
             return document;
         }

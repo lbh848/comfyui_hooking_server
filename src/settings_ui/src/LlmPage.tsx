@@ -198,7 +198,7 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
                 help="모델을 불러올 때 GPU에 남겨 둘 메모리의 목표값입니다. 다음 요청부터 적용됩니다." />
               <label className="field">응답 방식<input readOnly value="스트리밍" /></label>
             </div>
-            <p className="field-help">Comfy #1에서 프롬프트에 응답합니다. 이미지는 선택 사항이며 1장까지 추가할 수 있습니다. 응답 후 모델을 유지하고, 같은 Comfy에서 그림 작업을 시작할 때 해제합니다.</p>
+            <p className="field-help">Comfy #1에서 프롬프트에 응답합니다. 이미지는 선택 사항이며 최대 {llmSp.max_images}장까지 전달할 수 있습니다. 응답 후 모델을 유지하고, 같은 Comfy에서 그림 작업을 시작할 때 해제합니다.</p>
           </div> : <div className="panel-body form-stack" key={slot.id}>
             <div className="llm-fields">
               <label className="field">프로바이더

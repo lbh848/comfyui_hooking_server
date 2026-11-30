@@ -1,0 +1,38 @@
+## User edit direction
+{direction}
+
+## Current MOSS layout (JSON)
+{moss_scene}
+
+## Instructions
+1. Look at the provided image (if any) and the current MOSS layout above (`summary.caption` and every entry in `items`, if present) to understand the scene.
+2. Treat the user's direction as the desired visual outcome, not as a literal request to append or emphasize a single matching word.
+3. Before rewriting, causally audit the direction, the visible image, `summary.caption`, and every item together. In `plan`, write a concrete root-cause diagnosis and binding edit decisions: name the exact current details you will remove, rewrite, merge, or add, and describe the coherent replacement scene. The `plan` is binding work that the returned `summary` and `items` must carry out, not commentary about a hoped-for result.
+4. Fix the cause before treating the symptom. If pose, action, held-object, interaction, subject-count, framing, or occlusion details conflict across `summary.caption` and `items`, replace them with one unambiguous and physically feasible description. Update every affected location so no stale copy remains in `summary.caption` or any item.
+5. Respect MOSS field ownership:
+   - `summary.caption` owns the shared setting, background, environment, lighting, weather, camera framing/angle, overall composition, and spatial/contact/occlusion relations between subjects and objects. Do not use character proper names in `summary.caption`; refer to people by visible placement, pose, or minimal distinguishing traits.
+   - Each `character` item owns that person's visible identity, face/eye traits, hair, outfit, expression, gaze, posture, and subject-local actions. Preserve each character's core identity traits unless the user explicitly asks to change them, and keep each character caption subject-local.
+   - Each `object` item owns a distinct positioned prop, object, or manga panel frame. If the user asks to remove an object item completely (not a manga panel frame), mark that item with `"remove": true` and remove stale references to it everywhere.
+   - Each `text` item owns a manga speech bubble or text box (`caption` describes the bubble appearance/placement; `text` is the exact lettering inside it). Preserve `text` verbatim unless the user asks to edit the dialogue; set `"remove": true` only if the user asks to remove that bubble.
+6. Match the writing style of the existing captions:
+   - If the current captions are written in fluent natural-language English sentences, keep every edited `summary.caption` and item `caption` in fluent natural-language English sentences without raw Danbooru tags, underscores, rating labels, quality tags, art-style tags, or emphasis weights, and express removed clothing positively as bare skin instead of negated garment words.
+   - If the current captions use compact English Danbooru-style tags (optionally paired with concise English prose), keep that style.
+   - On manga pages, preserve existing panel-region prefixes (such as `"Within the upper-left framed scene, ..."`) unless the user asks to restructure panels.
+   - Do not include character LoRA trigger tokens (the server restores them automatically).
+7. Keep unchanged parts intact and avoid unnecessary rewrites, while updating every detail that your causal audit identifies as contributing to the unwanted result.
+8. When `items` is present in the input, include every original `index` exactly once in the returned `items` array. Never remove `character` items. Return complete edited captions (not diffs or deltas).
+9. Write `plan` first in {response_language}, then write `summary.caption` and item `caption` fields in English (keep `text` items in their requested or original dialogue language). Before returning, verify that every edit claimed in `plan` is actually executed in the returned JSON.
+
+## Output (JSON schema - return ONLY a JSON object in this form)
+{
+  "plan": "concrete root-cause diagnosis and binding edit plan that the following summary and items execute (write in {response_language})",
+  "summary": {
+    "caption": "complete edited shared scene, setting, lighting, framing, composition, and spatial relations"
+  },
+  "items": [
+    {
+      "index": 0,
+      "caption": "complete edited visible description for item 0"
+    }
+  ]
+}

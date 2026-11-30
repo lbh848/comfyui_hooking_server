@@ -21,16 +21,18 @@ from app_paths import data_root
 API_PREFIX = "/api/setting/internal-lora"
 SHARED_PATHS = {
     "/api/internal-lora/config", "/api/internal-lora/status", "/api/internal-lora/preview",
+    "/api/internal-lora/export/options", "/api/internal-lora/export/prepare",
     "/api/instance_lora/auto_lora_prompt", "/api/instance_lora/auto_refine_enqueue",
     "/api/instance_lora/bot_test_setup_prompt", "/api/instance_lora/resolve_gender_tag",
     "/api/negative_presets", "/api/queue/status", "/api/queue/cancel",
     "/api/queue/cancel_all", "/api/queue/pause", "/api/queue/remove",
     "/api/llm/streams",
 }
+EXPORT_DOWNLOAD_RE = re.compile(r"/api/internal-lora/export/download/[A-Za-z0-9_-]{8,64}")
 
 
 def allowed_path(path: str) -> bool:
-    return path in SHARED_PATHS or bool(re.fullmatch(r"/api/llm/streams/[^/]+/control", path)) or path.startswith(("/api/lora/", "/api/bot_lora/", "/api/style_lora/")) or bool(re.fullmatch(
+    return path in SHARED_PATHS or bool(EXPORT_DOWNLOAD_RE.fullmatch(path)) or bool(re.fullmatch(r"/api/llm/streams/[^/]+/control", path)) or path.startswith(("/api/lora/", "/api/bot_lora/", "/api/style_lora/")) or bool(re.fullmatch(
         r"/api/asset_mode/characters/[^/]+/(gallery|outfits/[^/]+/expressions/[^/]+/images(?:/[^/]+)?)", path,
     ))
 
@@ -42,8 +44,18 @@ class InternalLoraRuntime:
         self.session: aiohttp.ClientSession | None = None
         self.lock = asyncio.Lock()
         self.url = ""
+        self.ready = False
         self.token = secrets.token_urlsafe(32)
         self.log_path = data_root(self.root) / "logs" / "internal-lora.log"
+
+    def is_ready(self) -> bool:
+        return (
+            self.ready
+            and self.session is not None
+            and not self.session.closed
+            and self.process is not None
+            and self.process.poll() is None
+        )
 
     async def reset_log(self, app: web.Application) -> None:
         # Discard output left by an earlier server session, including crashes.
@@ -55,7 +67,9 @@ class InternalLoraRuntime:
             self.log_path = self.log_path.with_name(f"internal-lora-{os.getpid()}-{secrets.token_hex(4)}.log")
 
     def stop(self) -> None:
+        self.ready = False
         if self.process is None:
+            self.url = ""
             return
         try:
             parent = psutil.Process(self.process.pid)
@@ -75,14 +89,10 @@ class InternalLoraRuntime:
         except psutil.NoSuchProcess:
             pass
         self.process = None
+        self.url = ""
 
     async def start(self) -> None:
-        if (
-            self.session is not None
-            and not self.session.closed
-            and self.process is not None
-            and self.process.poll() is None
-        ):
+        if self.is_ready():
             return
         async with self.lock:
             if self.session is None or self.session.closed:
@@ -91,8 +101,11 @@ class InternalLoraRuntime:
                     connector=connector,
                     timeout=aiohttp.ClientTimeout(total=300),
                 )
-            if self.process is not None and self.process.poll() is None:
+            if self.is_ready():
                 return
+            self.ready = False
+            if self.process is not None and self.process.poll() is None:
+                await asyncio.to_thread(self.stop)
             venv_python = self.root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             script = str(self.root / "internal_lora_runtime.py")
             if venv_python.is_file():
@@ -122,6 +135,7 @@ class InternalLoraRuntime:
                     try:
                         async with self.session.get(self.url + "/api/internal-lora/status", headers={"X-Internal-Lora": self.token}, timeout=aiohttp.ClientTimeout(total=1)) as response:
                             if response.status == 200:
+                                self.ready = True
                                 return
                     except (aiohttp.ClientError, asyncio.TimeoutError):
                         pass
@@ -151,7 +165,7 @@ class InternalLoraRuntime:
             raise web.HTTPMethodNotAllowed(request.method, ["GET"])
         if (request.method == "GET" and path == "/api/queue/status"
                 and request.query.get("monitor") == "1"
-                and (self.process is None or self.process.poll() is not None)):
+                and not self.is_ready()):
             # Sidebar monitoring must not launch an idle worker just to count jobs.
             return web.json_response(
                 {"items": [], "pending_count": 0, "processing": False},
@@ -166,7 +180,7 @@ class InternalLoraRuntime:
             if request.content_type:
                 headers["Content-Type"] = request.headers.get("Content-Type", "application/json")
             timeout = (aiohttp.ClientTimeout(total=None, sock_connect=30)
-                       if external or path in {"/api/bot_mode/character_cards/suggest_metadata",
+                       if external or path.startswith(("/api/bot_mode/export/", "/api/bot_mode/import/", "/api/internal-lora/export/")) or path in {"/api/bot_mode/character_cards/suggest_metadata",
                                                "/api/bot_mode/auto_batch", "/api/bot_lora/allocate",
                                                "/api/bot_mode/character_lore_auto_link",
                                                "/api/bot_mode/lore_npcs/analyze", "/api/bot_mode/lore_npcs/create",
@@ -234,12 +248,11 @@ class InternalLoraRuntime:
 
     async def llm_streams(self, stream_id: str = "", action: str = "", *, monitor: bool = False) -> dict:
         # Monitoring must not start a worker or restart one with stale stream IDs.
-        if self.process is None or self.process.poll() is not None:
+        if not self.is_ready():
             if stream_id:
                 raise ValueError("활성 스트림을 찾을 수 없습니다.")
             return {"streams": []}
-        if self.session is None:
-            raise RuntimeError("라이브 연결을 준비 중입니다.")
+        assert self.session is not None
         from urllib.parse import quote
         path = "/api/llm/streams"
         if stream_id:
@@ -265,11 +278,16 @@ def register_internal_lora(app: web.Application, project_root: Path, schema: str
     runtime = InternalLoraRuntime(project_root)
 
     async def gateway(request: web.Request) -> web.StreamResponse:
-        # Images cannot supply fetch headers; the loopback Host/Origin guard still applies.
-        image = request.method == "GET" and any(part in request.path for part in (
-            "/image/", "/images/", "/training_image/", "/test_image/", "/char_test_image/", "/char_image/", "/entry_image/", "/trained/preview/",
-        ))
-        if not image:
+        # Images and tokenized browser downloads cannot supply fetch headers;
+        # the loopback Host/Origin guard still applies.
+        download_path = "/api/" + request.match_info["path"]
+        direct_get = request.method == "GET" and (
+            any(part in request.path for part in (
+                "/image/", "/images/", "/training_image/", "/test_image/", "/char_test_image/", "/char_image/", "/entry_image/", "/trained/preview/",
+            ))
+            or bool(EXPORT_DOWNLOAD_RE.fullmatch(download_path))
+        )
+        if not direct_get:
             if request.headers.get("X-Comfy-Settings") != "1":
                 raise web.HTTPForbidden()
             if request.headers.get("X-Comfy-Settings-Schema") != schema:

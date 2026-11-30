@@ -6,13 +6,20 @@ import copy
 import hashlib
 import io
 import json
+import logging
 import math
 from pathlib import Path
 import random
 from modes.prompt_path_normalizer import _CONTROL_BLOCK_HEADER_RE
+import workflow_profiles
 
 from illustration_json import (
     DEFAULT_CLIP_DEVICE,
+    MOSS_DIPTYCH_DEFAULT_MEGAPIXELS,
+    MOSS_DIPTYCH_MAX_MEGAPIXELS,
+    MOSS_DIPTYCH_MIN_MEGAPIXELS,
+    _embed_moss_asset,
+    build_moss_reference,
     enabled_lora_list,
     illustration_fields,
     is_moss_document,
@@ -277,6 +284,22 @@ def build_asset_moss_document(document: dict, preset: dict) -> dict:
         hiresfix=hiresfix,
     )
     moss_doc = MossPromptBuilder.build(moss, controller)
+    doc_assets = document.get("assets") if isinstance(document.get("assets"), dict) else {}
+    reference = build_moss_reference(fields, None, doc_assets, moss_doc["moss"])
+    if reference:
+        moss_doc["workflow"]["reference"] = reference
+        for entry in reference.get("pictures") or []:
+            asset_id = entry.get("asset")
+            if isinstance(asset_id, str) and asset_id in doc_assets:
+                moss_doc.setdefault("assets", {})[asset_id] = copy.deepcopy(doc_assets[asset_id])
+        logging.info(
+            "[MOSS:REF] asset document mode=%s pictures=%s assets=%d mp=%s strength=%s model=%s loras=%d",
+            reference.get("mode"),
+            [(item["picture"], item["name"], item["kind"], str(item.get("asset") or "")[:12])
+             for item in reference["pictures"]],
+            len(moss_doc.get("assets") or {}), reference.get("megapixels"), reference.get("strength"),
+            settings.get("workflow.model", ""), len(merged_loras),
+        )
     bg_i2i = fields.get("BG_I2I")
     if isinstance(bg_i2i, dict):
         i2i_entry = {
@@ -371,7 +394,7 @@ def _embed_asset(document: dict, data: bytes, name: str) -> str:
     return digest
 
 
-def _embed_reference_images(document: dict, references: list, names: list) -> None:
+def _embed_reference_images(document: dict, references: list, names: list, *, moss: bool = False) -> None:
     """Use the illustration asset/face_asset/role contract for each asset character."""
     from PIL import Image, ImageOps
     settings = document["fields"]["SNAPREF"]
@@ -385,6 +408,8 @@ def _embed_reference_images(document: dict, references: list, names: list) -> No
         path = Path(images[0].get("local_path") or "")
         if not path.is_file():
             raise ValueError(f"{label} 파일을 찾을 수 없습니다. 이미지를 다시 선택하세요.")
+        if moss:
+            return _embed_moss_asset(document.setdefault("assets", {}), path)
         with Image.open(path) as source:
             rgba = ImageOps.exif_transpose(source).convert("RGBA")
             image = Image.new("RGBA", rgba.size, "white")
@@ -402,6 +427,18 @@ def _embed_reference_images(document: dict, references: list, names: list) -> No
         if name not in names or name in seen:
             raise ValueError("영역의 참조 이미지와 캐릭터 연결을 확인하세요.")
         seen.add(name)
+        if moss:
+            raw_ref_mode = reference.get("secondary_reference")
+            ref_mode = "face_only" if (raw_ref_mode == "face_only" or (not raw_ref_mode and mode == "face_only")) else "none"
+            face = embed(reference.get("face_images", []), "얼굴 이미지") if ref_mode == "face_only" else None
+            primary = face if face else embed(reference.get("images", []), "대표 이미지")
+            if not primary:
+                raise ValueError("Ref 이미지가 켜져 있지만 얼굴 이미지와 대표 이미지가 모두 없습니다." if ref_mode == "face_only" else "Ref 이미지가 켜져 있지만 대표 이미지가 없습니다.")
+            if face:
+                embedded.append({"CHAR": name, "asset": face, "face_asset": face, "ref": "face"})
+            else:
+                embedded.append({"CHAR": name, "asset": primary, "ref": "body"})
+            continue
         face = embed(reference.get("face_images", []), "얼굴 이미지") if mode in {"face_only", "face", "stage"} else None
         primary = face if mode == "face_only" and face else embed(reference.get("images", []), "대표 이미지")
         if not primary:
@@ -412,14 +449,18 @@ def _embed_reference_images(document: dict, references: list, names: list) -> No
             if secondary:
                 embedded.append({"CHAR": name, "asset": secondary, "role": "representative"})
     settings["references"] = embedded
+    if moss:
+        settings["primary_reference"] = "llm"
     settings.pop("dir", None)
 
 
-def prepare_asset_references(document: dict, job: dict) -> dict:
+def prepare_asset_references(document: dict, job: dict, *, moss: bool = False) -> dict:
     """Validate and snapshot selected images before preview or queue submission."""
     settings = document["fields"].setdefault("SNAPREF", {})
     if not isinstance(settings, dict):
         raise ValueError("참조 이미지 설정을 확인하세요.")
+    if moss and "moss_megapixels" not in settings and job.get("moss_ref_megapixels") is not None:
+        settings["moss_megapixels"] = job["moss_ref_megapixels"]
     choices = {"preprocess": REFERENCE_PREPROCESS_LABELS, "mode": {"char", "cs"},
                "secondary_reference": {"none", "face_only", "face", "representative", "stage"},
                "strength_scale": {"linear", "log"}}
@@ -428,17 +469,31 @@ def prepare_asset_references(document: dict, job: dict) -> dict:
         if not isinstance(settings.get(key, defaults[key]), str) or settings.get(key, defaults[key]) not in options:
             raise ValueError(f"참조 이미지 설정을 확인하세요: {key}")
     linear = settings.get("strength_scale") == "linear"
-    for key, default, low, high in (("strength", 1 if linear else 0, 0 if linear else -3, 2 if linear else 3),
-                                   ("fidelity", 1, 0, 1), ("megapixels", 1, .1, 4)):
+    numeric_checks = [
+        ("strength", 1 if linear else 0, 0 if linear else -3, 2 if linear else 3),
+        ("fidelity", 1, 0, 1),
+        ("megapixels", 1, .1, 4),
+    ]
+    if moss or "moss_megapixels" in settings:
+        numeric_checks.append((
+            "moss_megapixels",
+            MOSS_DIPTYCH_DEFAULT_MEGAPIXELS,
+            MOSS_DIPTYCH_MIN_MEGAPIXELS,
+            MOSS_DIPTYCH_MAX_MEGAPIXELS,
+        ))
+    for key, default, low, high in numeric_checks:
         value = settings.get(key, default)
         if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
             raise ValueError(f"참조 이미지 설정 범위를 확인하세요: {key}")
     enabled = bool(job.get("snapref_enabled", settings.get("enabled", False)))
+    if moss and not workflow_profiles.MOSS_REFERENCE_ENABLED:
+        enabled = False
     settings["enabled"] = enabled
     if not enabled or linear and settings.get("strength", 1) == 0:
         settings["references"] = []
         settings.pop("dir", None)
-        embed_style_ref_images(document)
+        if not moss:
+            embed_style_ref_images(document)
         return document
     multi = document["fields"].get("MULTI_CHAR", {})
     names = multi.get("char_name_list", []) if multi.get("enable") else document["fields"].get("CHAR_LIST", ["asset_mode"])
@@ -448,11 +503,12 @@ def prepare_asset_references(document: dict, job: dict) -> dict:
         "CHAR": names[0], "images": job.get("snapref_images", []),
         "face_images": job.get("snapref_face_images", []), "secondary_images": job.get("snapref_secondary_images", []),
     }]
-    _embed_reference_images(document, references, names)
+    _embed_reference_images(document, references, names, moss=moss)
     if not settings["references"]:
         raise ValueError("Ref 이미지가 켜져 있지만 참조 이미지가 없습니다.")
-    preprocess_reference_images(document)
-    embed_style_ref_images(document)
+    if not moss:
+        preprocess_reference_images(document)
+        embed_style_ref_images(document)
     return document
 
 

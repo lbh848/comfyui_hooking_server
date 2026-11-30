@@ -271,10 +271,13 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
   }
   async function action(path: string, image: AssetRecord, target = { character, outfit: combination?.outfit, expression: combination?.expression }) {
     if (busy || imageWriting.current) return;
-    imageWriting.current = true; setBusy(true); setError("");
+    imageWriting.current = true; setBusy(true); setError(""); setMessage("");
     try {
-      await assetRequest(`asset_mode/${path}`, { ...target, filename: image.filename });
-      if (path === "delete_image") { setPreview(null); setDeleting(null); }
+      const result = await assetRequest(`asset_mode/${path}`, { ...target, filename: image.filename });
+      if (path === "delete_image") {
+        setPreview(null); setDeleting(null);
+        if (result.folder_removed) setMessage("마지막 이미지를 삭제하여 빈 폴더도 함께 정리했습니다.");
+      }
       // Refresh in place so card actions preserve the gallery's scroll position.
       const updated = await assetRequest(`asset_mode/characters/${encodeURIComponent(target.character)}/outfits/${encodeURIComponent(target.outfit)}/expressions/${encodeURIComponent(target.expression)}/images`);
       images.setData(updated);

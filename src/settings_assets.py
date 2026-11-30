@@ -133,11 +133,31 @@ def register_asset_runtime(server) -> None:
         document = job.get("prompt_json")
         if not isinstance(document, dict) or not isinstance(document.get("fields"), dict) or not document["fields"]:
             raise ValueError("프롬프트 JSON의 fields를 확인하세요.")
+        def apply_regional_references(doc):
+            if not doc["fields"].get("MULTI_CHAR", {}).get("layout"):
+                return
+            references = job.get("regional_references", [])
+            names = doc["fields"]["MULTI_CHAR"].get("char_name_list")
+            if not isinstance(names, list):
+                raise ValueError("영역 이름을 확인하세요.")
+            if not isinstance(references, list) or any(not isinstance(ref, dict) or ref.get("CHAR") not in names for ref in references):
+                raise ValueError("영역별 참조 이미지를 다시 선택하세요.")
+            if len({ref["CHAR"] for ref in references}) != len(references):
+                raise ValueError("같은 영역의 참조 이미지가 중복되었습니다.")
+            job["regional_references"] = references
+            job["snapref_enabled"] = bool(references)
+            doc["fields"].setdefault("SNAPREF", {})["enabled"] = bool(references)
+
         document = asset_document(json.dumps(document, ensure_ascii=False, allow_nan=False))
         if profile == "moss":
             from modes.moss_prompt_builder import MossPromptBuilder
+            import workflow_profiles
+            apply_regional_references(document)
+            if workflow_profiles.MOSS_REFERENCE_ENABLED:
+                document = prepare_asset_references(document, job, moss=True)
             document = build_asset_moss_document(document, snapshot)
-            job["snapref_enabled"] = False
+            reference = document.get("workflow", {}).get("reference")
+            job["snapref_enabled"] = bool(isinstance(reference, dict) and reference.get("activate"))
             job["snapref_embedded"] = True
             job["prompt_json"] = document
             job["positive_prompt"] = MossPromptBuilder.dumps(document)
@@ -146,16 +166,7 @@ def register_asset_runtime(server) -> None:
             return snapshot
         document = apply_asset_preset(document, snapshot)
         document = prepare_asset_mask_document(document)
-        if document["fields"].get("MULTI_CHAR", {}).get("layout"):
-            references = job.get("regional_references", [])
-            names = document["fields"]["MULTI_CHAR"]["char_name_list"]
-            if not isinstance(references, list) or any(not isinstance(ref, dict) or ref.get("CHAR") not in names for ref in references):
-                raise ValueError("영역별 참조 이미지를 다시 선택하세요.")
-            if len({ref["CHAR"] for ref in references}) != len(references):
-                raise ValueError("같은 영역의 참조 이미지가 중복되었습니다.")
-            job["regional_references"] = references
-            job["snapref_enabled"] = bool(references)
-            document["fields"].setdefault("SNAPREF", {})["enabled"] = bool(references)
+        apply_regional_references(document)
         document = prepare_asset_references(document, job)
         job["snapref_enabled"] = document["fields"]["SNAPREF"]["enabled"]
         # The queued JSON owns the images; later edits/deletions cannot change this job.

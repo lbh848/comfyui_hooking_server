@@ -2057,6 +2057,9 @@ async def _notify_llm_stream_event(event: dict):
     await notify_frontend("lighbd_llm_stream", event)
 
 
+_notify_llm_stream_event.has_subscribers = lambda: has_frontend_ws_subscribers("lighbd_llm_stream")
+
+
 async def _record_manual_parallel_race(event: dict):
     """수동 병렬 재시도의 승자/폐기 시도를 LB 자세히 이력에 기록한다."""
     try:
@@ -2812,8 +2815,12 @@ def _capture_illustration_runtime_snapshot(
     toggles["moss_reference_names"] = []
     if (workflow_profiles.MOSS_REFERENCE_ENABLED
             and toggles["illustration_model_family"] == "moss" and bot):
-        draw = resolve_illust_settings(bot, "solo", "illustration")
-        if draw.get("snapref_enabled") and float(draw.get("snapref_strength", 1.0)) > 0:
+        draws = [resolve_illust_settings(bot, profile, "illustration") for profile in ("solo", "group")]
+        active_draw = next(
+            (d for d in draws if d.get("snapref_enabled") and float(d.get("snapref_strength", 1.0)) > 0),
+            None,
+        )
+        if active_draw is not None:
             toggles["moss_reference"] = True
             try:
                 from illustration_json import moss_reference_roster
@@ -2823,19 +2830,20 @@ def _capture_illustration_runtime_snapshot(
                 names = [str(entry.get("name") or "").strip() for entry in characters
                          if str(entry.get("name") or "").strip()]
                 face_dir = IllustPromptBuilder.build_face_id_dir(
-                    names, str(bot.get("name") or bot_name or ""), draw, characters=characters)
+                    names, str(bot.get("name") or bot_name or ""), active_draw, characters=characters)
                 roster = moss_reference_roster({
                     "CHAR_LIST": names,
                     # The drawing settings use snapref_* keys; the prompt
                     # document's SNAPREF block uses the short names.
                     "SNAPREF": {
-                        "enabled": draw.get("snapref_enabled", False),
-                        "strength": draw.get("snapref_strength", 1.0),
-                        "strength_scale": draw.get("snapref_strength_scale", "linear"),
-                        "secondary_reference": draw.get("snapref_secondary_reference", "none"),
+                        "enabled": active_draw.get("snapref_enabled", False),
+                        "strength": active_draw.get("snapref_strength", 1.0),
+                        "strength_scale": active_draw.get("snapref_strength_scale", "linear"),
+                        "secondary_reference": active_draw.get("snapref_secondary_reference", "none"),
+                        "primary_reference": active_draw.get("snapref_primary_reference", ""),
                     },
                     "FACE_ID_DIR": face_dir,
-                }, os.fspath(_reference_bot_dir))
+                }, os.fspath(_reference_bot_dir), limit=None)
                 toggles["moss_reference_names"] = [entry["name"] for entry in roster]
             except Exception as exc:
                 toggles["moss_reference_names"] = []
@@ -3619,10 +3627,17 @@ async def save_backup(
                     img.convert("RGB").save(webp_path, **save_kwargs)
         except Exception as e:
             print(f"[BACKUP] ✗ 이미지 로드 실패: {e}")
-            return None, ""
+            return None, "", None
 
         orig_size = len(image_bytes)
         webp_size = os.path.getsize(webp_path)
+        backup_webp_bytes = None
+        if webp_size < orig_size:
+            try:
+                with open(webp_path, "rb") as f:
+                    backup_webp_bytes = f.read()
+            except OSError:
+                backup_webp_bytes = None
         print(f"[BACKUP] 이미지 저장: {base_name}.webp ({orig_size:,}B → {webp_size:,}B)")
 
         # 후처리가 적용된 백업은 합성 전 원본(대사 없음)을 _raw/{base}.webp로 별도 보존한다.
@@ -3697,9 +3712,9 @@ async def save_backup(
             with open(os.path.join(backup_dir, f"{base_name}_submitted_prompt.json"), "w", encoding="utf-8") as f:
                 json.dump(submitted_prompt, f, ensure_ascii=False, separators=(",", ":"))
 
-        return image_size, saved_raw_ext
+        return image_size, saved_raw_ext, backup_webp_bytes
 
-    image_size, raw_saved_extension = await asyncio.to_thread(_write_backup_artifacts_sync)
+    image_size, raw_saved_extension, backup_webp_bytes = await asyncio.to_thread(_write_backup_artifacts_sync)
     if image_size is None:
         return None, image_bytes  # 합성(또는 원본) 이미지를 호출자에게 반환 (risu 전송 등)
 
@@ -3811,7 +3826,7 @@ async def save_backup(
             print(f"[BACKUP] llm_final_result 정규화 실패, 무시: {e}")
             traceback.print_exc()
 
-    flow_run_id = illustration_flow.record_backup(base_name)
+    flow_run_id = illustration_flow.record_backup(base_name, preview_image_bytes=backup_webp_bytes)
     if flow_run_id:
         info_to_save["illustration_flow_run_id"] = flow_run_id
     info_path = os.path.join(backup_dir, f"{base_name}_info.json")
@@ -4377,7 +4392,11 @@ async def fetch_real_image(
 # ─── 이미지 생성 공통 로직 ────────────────────────────────
 @illustration_flow.stage(
     "이미지 생성",
-    details=lambda: {"submitted_prompt": (CURRENT_ILLUSTRATION_WORKFLOW_SNAPSHOT.get() or {}).get("submitted_prompt")},
+    details=lambda: {
+        "submitted_prompt": illustration_flow._compact_submitted_prompt(
+            (CURRENT_ILLUSTRATION_WORKFLOW_SNAPSHOT.get() or {}).get("submitted_prompt")
+        )
+    },
     executor=lambda inputs: (
         "comfy"
         if str(inputs.get("provider") or "comfy").strip().lower() == "comfy"
@@ -4524,15 +4543,12 @@ async def generate_image_with_prompt(
                 for key in ("seed", "noise_seed"):
                     if key in inputs and not isinstance(inputs[key], list):
                         inputs[key] = int(seed)
-            from illustration_json import is_illustration_json_workflow
+            from illustration_json import is_illustration_json_workflow, write_document_seed
             if is_illustration_json_workflow(built):
                 for node in built.values():
                     if node.get("_meta", {}).get("title") == "긍정프롬프트":
                         payload = submitted_doc if isinstance(submitted_doc, dict) else json.loads(node["inputs"]["value"])
-                        if isinstance(payload.get("workflow"), dict):
-                            payload["workflow"]["seed"] = int(seed)
-                        else:
-                            payload["fields"]["SEED"] = int(seed)
+                        write_document_seed(payload, int(seed))
                         submitted_doc = payload
                         node["inputs"]["value"] = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             print(f"[MANGA:SEED] 최종 워크플로우 공통 시드 적용: {seed}")
@@ -14734,22 +14750,31 @@ def _extract_prompts_from_backup(filepath: str) -> tuple[str, str]:
 _SEED_BLOCK_RE = re.compile(r"(?m)^\[SEED\][ \t]*\r?\n(?P<value>[^\r\n]*)")
 
 
-def _next_regeneration_seed(previous_seed: int | str | None) -> int:
+def _next_regeneration_seed(*previous_seeds: int | str | None) -> int:
     """재생성에 쓸 시드를 뽑는다. 원본과 같은 값이 나오면 다시 뽑는다."""
-    try:
-        previous_value = int(previous_seed)
-    except (TypeError, ValueError):
-        previous_value = None
+    excluded = set()
+    for previous_seed in previous_seeds:
+        if previous_seed is None or isinstance(previous_seed, bool):
+            continue
+        try:
+            excluded.add(int(previous_seed))
+        except (TypeError, ValueError):
+            pass
     while True:
         seed = random.SystemRandom().randint(0, 2**32 - 1)
-        if seed != previous_value:
+        if seed not in excluded:
             return seed
 
 
-def _replace_regeneration_seed(positive: str) -> tuple[str, int]:
+def _replace_regeneration_seed(
+    positive: str,
+    *,
+    previous_seed: int | str | None = None,
+) -> tuple[str, int]:
     """재생성 프롬프트의 시드를 원본과 다른 새 값으로 바꾼다.
 
-    텍스트 V3 백업은 [SEED] 블록에, JSON v2 백업은 fields.SEED 에 시드를 보관한다.
+    텍스트 V3 백업은 [SEED] 블록에, JSON v2 백업은 fields.SEED 에,
+    MOSS 문서는 workflow.seed 에 시드를 보관한다.
     시드 위치를 찾지 못하면 프롬프트는 그대로 두고, 반환한 시드를 생성 호출에
     명시적으로 넘겨 워크플로우 기본값 대신 새 시드가 쓰이게 한다.
     """
@@ -14758,20 +14783,19 @@ def _replace_regeneration_seed(positive: str) -> tuple[str, int]:
             payload = json.loads(positive)
         except (TypeError, ValueError) as e:
             print(f"[REGEN:SEED] 긍정 프롬프트 JSON 해석 실패, 새 시드만 적용: {e}")
-            return positive, _next_regeneration_seed(None)
-        fields = payload.get("fields") if isinstance(payload, dict) else None
-        if not isinstance(fields, dict):
-            return positive, _next_regeneration_seed(None)
-        seed = _next_regeneration_seed(fields.get("SEED"))
-        fields["SEED"] = seed
+            return positive, _next_regeneration_seed(previous_seed)
+        from illustration_json import read_document_seed, write_document_seed
+        seed = _next_regeneration_seed(read_document_seed(payload), previous_seed)
+        if not write_document_seed(payload, seed):
+            return positive, seed
         return (
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             seed,
         )
     match = _SEED_BLOCK_RE.search(positive)
     if match is None:
-        return positive, _next_regeneration_seed(None)
-    seed = _next_regeneration_seed(match.group("value"))
+        return positive, _next_regeneration_seed(previous_seed)
+    seed = _next_regeneration_seed(match.group("value"), previous_seed)
     return (
         positive[:match.start("value")] + str(seed) + positive[match.end("value"):],
         seed,
@@ -16061,6 +16085,27 @@ def _v3_prompt_character_names(blocks: dict, multi_payload: object = None) -> li
     return names
 
 
+def _load_backup_moss_document(backup_name: str) -> dict | None:
+    """백업의 제출 프롬프트가 MOSS 문서이면 반환하고, 아니면 None을 반환한다."""
+    if not backup_name or ".." in backup_name or "/" in backup_name or "\\" in backup_name:
+        return None
+    submitted_path = find_backup_file(backup_name, "_submitted_prompt.json")
+    if not submitted_path or not os.path.isfile(submitted_path):
+        return None
+    try:
+        with open(submitted_path, "r", encoding="utf-8") as submitted_file:
+            submitted = json.load(submitted_file)
+    except Exception as exc:
+        print(
+            f"[LLM_EDIT:MOSS] 제출 프롬프트 읽기 실패: "
+            f"backup={backup_name!r}, path={submitted_path!r}, error={exc}"
+        )
+        traceback.print_exc()
+        return None
+    from illustration_json import is_moss_document
+    return submitted if is_moss_document(submitted) else None
+
+
 def _llm_edit_identity_capability(backup_name: str) -> dict:
     """백업 원본을 기준으로 편하게 수정의 캐릭터 교체 가능 여부를 판정한다.
 
@@ -16084,6 +16129,21 @@ def _llm_edit_identity_capability(backup_name: str) -> dict:
     ):
         print(f"[LLM_EDIT:CAPABILITY] 잘못된 백업 이름: {backup_name!r}")
         raise ValueError("Invalid name")
+
+    provider, _generation_params = _read_backup_generation(backup_name)
+    prompt_provider = _read_backup_prompt_provider(backup_name, provider)
+    if _load_backup_moss_document(backup_name) is not None:
+        result["provider"] = provider
+        result["prompt_provider"] = prompt_provider
+        result["format"] = "moss"
+        result["reason"] = (
+            "캐릭터·FACE·LoRA 교체는 V3 Comfy 백업에서만 지원합니다."
+        )
+        print(
+            f"[LLM_EDIT:CAPABILITY] MOSS 백업은 캐릭터 교체 미지원: "
+            f"backup={backup_name}, provider={provider}"
+        )
+        return result
 
     prompt_path_json = find_backup_file(backup_name, ".json")
     prompt_path_txt = find_backup_file(backup_name, ".txt")
@@ -16109,8 +16169,6 @@ def _llm_edit_identity_capability(backup_name: str) -> dict:
         traceback.print_exc()
         return result
 
-    provider, _generation_params = _read_backup_generation(backup_name)
-    prompt_provider = _read_backup_prompt_provider(backup_name, provider)
     fmt = llm_prompt_edit.detect_format(
         source_positive,
         provider=prompt_provider,
@@ -17001,6 +17059,127 @@ async def handle_api_backup_llm_trace(
         print(f"[BACKUP:LLM_TRACE] API 실패: {e}\n{tb}")
         return web.json_response(
             {"status": "error", "error": str(e)}, status=500
+        )
+
+
+async def handle_api_backup_report(request: web.Request) -> web.Response:
+    """GET/POST /api/backups/{name}/report - 삽화 백업 제보 미리보기 및 외부 제보 서버 전송."""
+    try:
+        name = str(request.match_info.get("name") or "").strip()
+        if not name or not re.match(r"^[A-Za-z0-9_\-]+$", name):
+            print(f"[BACKUP:REPORT] 잘못된 백업 이름 거부: name={name!r}")
+            return web.json_response(
+                {"error": "잘못된 백업 이름입니다."}, status=400
+            )
+
+        is_submit = request.method == "POST"
+        report_reason = ""
+        if is_submit:
+            try:
+                raw_body = await request.text()
+                payload = json.loads(raw_body) if raw_body.strip() else {}
+            except (ValueError, UnicodeDecodeError) as exc:
+                print(f"[BACKUP:REPORT] 요청 JSON 파싱 실패: name={name!r}, error={exc}")
+                return web.json_response({"error": "요청 형식이 올바르지 않습니다."}, status=400)
+            if not isinstance(payload, dict):
+                return web.json_response({"error": "요청 형식이 올바르지 않습니다."}, status=400)
+            raw_reason = payload.get("report_reason")
+            if raw_reason is not None and not isinstance(raw_reason, str):
+                return web.json_response({"error": "제보 사유 형식이 올바르지 않습니다."}, status=400)
+            report_reason = str(raw_reason or "")
+
+        info_path = find_backup_file(name, "_info.json")
+        if not info_path or not os.path.exists(info_path):
+            print(f"[BACKUP:REPORT] 백업 정보 파일 없음: name={name}")
+            return web.json_response(
+                {"error": f"백업 정보 파일이 없습니다: {name}"},
+                status=404,
+            )
+
+        def _prepare_report():
+            import illustration_report
+
+            with open(info_path, "r", encoding="utf-8") as fp:
+                info = json.load(fp)
+            if not isinstance(info, dict):
+                info = {}
+
+            final_positive, final_negative = "", ""
+            for ext in (".json", ".txt"):
+                prompt_path = find_backup_file(name, ext)
+                if prompt_path and os.path.exists(prompt_path):
+                    try:
+                        final_positive, final_negative = _extract_prompts_from_backup(prompt_path)
+                    except Exception as exc:
+                        print(f"[BACKUP:REPORT] 프롬프트 추출 실패: name={name}, error={exc}")
+                    break
+
+            fallback_chat = ""
+            chat_path = find_backup_file(name, "_chat.txt")
+            if chat_path and os.path.exists(chat_path):
+                try:
+                    with open(chat_path, "r", encoding="utf-8") as chat_fp:
+                        fallback_chat = chat_fp.read()
+                except Exception as exc:
+                    print(f"[BACKUP:REPORT] 채팅 백업 읽기 실패: name={name}, error={exc}")
+            elif final_positive:
+                _, fallback_chat = split_prompt_chat(final_positive)
+
+            _trace_ids, found_records, missing_ids = _load_llm_trace_records(
+                info.get("llm_trace") or [],
+                log_prefix="BACKUP:REPORT",
+                context=f"name={name}",
+                inspection_backup_name=name,
+            )
+            workshop = str(info.get("workshop") or "illustration")
+            raw_toggles = _illustration_raw_toggles_for_workshop(app_config, workshop=workshop)
+            return illustration_report.build_backup_report(
+                name,
+                info=info,
+                trace_records=found_records,
+                missing_trace_ids=missing_ids,
+                final_positive=final_positive,
+                final_negative=final_negative,
+                fallback_chat=fallback_chat,
+                report_reason=report_reason,
+                workshop=workshop,
+                toggles=raw_toggles,
+            )
+
+        built = await asyncio.to_thread(_prepare_report)
+        if not is_submit:
+            return web.json_response({
+                "name": built["name"],
+                "can_report": built["can_report"],
+                "reason_if_unavailable": built["reason_if_unavailable"],
+                "summary": built["summary"],
+            })
+
+        if not built["can_report"]:
+            return web.json_response(
+                {"error": built["reason_if_unavailable"] or "제보할 디테일 기록이 없습니다."},
+                status=400,
+            )
+
+        import illustration_report
+
+        status, result = await illustration_report.submit_backup_report(built["serialized_bytes"])
+        if status in (200, 201):
+            print(
+                f"[BACKUP:REPORT] 전송 완료: name={name}, status={result.get('status')}, "
+                f"report_id={result.get('report_id', '')}, bytes={built['payload_bytes']}"
+            )
+            return web.json_response({
+                **result,
+                "summary": built["summary"],
+            }, status=status)
+        return web.json_response(result, status=status)
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"[BACKUP:REPORT] API 실패: {exc}\n{tb}")
+        return web.json_response(
+            {"error": f"제보 처리 중 오류가 발생했습니다: {exc}"},
+            status=500,
         )
 
 
@@ -19912,8 +20091,15 @@ async def handle_api_regenerate(
             )
 
         # 재생성은 원본과 다른 결과를 만들도록 시드를 새로 뽑는다. 새 시드는
-        # 프롬프트에도 반영해 다음 백업이 실제 사용한 값을 보존하게 한다.
-        positive, regeneration_seed = _replace_regeneration_seed(positive)
+        # 프롬프트와 제출 JSON에도 함께 반영해 다음 백업이 실제 사용한 값을 보존하게 한다.
+        from illustration_json import read_document_seed, write_document_seed
+        previous_document_seed = read_document_seed(prompt_json) if prompt_json is not None else None
+        positive, regeneration_seed = _replace_regeneration_seed(
+            positive,
+            previous_seed=previous_document_seed,
+        )
+        if prompt_json is not None:
+            write_document_seed(prompt_json, regeneration_seed)
 
         print(f"[REGEN] 재생성 큐 등록: {backup_name}")
         print(f"[REGEN] 새 시드: {regeneration_seed}")
@@ -20192,6 +20378,12 @@ async def handle_api_reschedule_with_modified_prompt(
         edited_multi_char = body.get("illustration_multi_char")
         camera_control_requested = "camera_control" in body
         requested_camera_control = body.get("camera_control")
+        seed_mode = str(body.get("seed_mode") or "fixed").strip().lower()
+        if seed_mode not in ("fixed", "random"):
+            return web.json_response(
+                {"error": "seed_mode는 'fixed'(시드 고정) 또는 'random'(시드 변경)이어야 합니다."},
+                status=400,
+            )
 
         if ".." in backup_name or "/" in backup_name or "\\" in backup_name:
             return web.json_response({"error": "Invalid name"}, status=400)
@@ -20207,10 +20399,7 @@ async def handle_api_reschedule_with_modified_prompt(
             return web.json_response({"error": "프롬프트 파일 없음"}, status=404)
         source_positive, source_negative = _extract_prompts_from_backup(prompt_path)
         prompt_json = body.get("prompt_json")
-        from illustration_json import illustration_edit_prompts, is_moss_document
-        # MOSS documents carry their own layout and controller; the V3
-        # [MULTI_CHAR] block checks below do not apply to them.
-        moss_edit = is_moss_document(prompt_json)
+        from illustration_json import illustration_edit_prompts, is_moss_document, is_moss_prompt
         if prompt_json is not None:
             try:
                 modified_positive, modified_negative = illustration_edit_prompts(prompt_json, source_positive)
@@ -20218,6 +20407,9 @@ async def handle_api_reschedule_with_modified_prompt(
                 return web.json_response({"error": str(exc)}, status=400)
         effective_positive = modified_positive or source_positive
         effective_negative = modified_negative if "negative" in body or prompt_json is not None else source_negative
+        # MOSS documents carry their own layout and controller; the V3
+        # [MULTI_CHAR] block checks below do not apply to them.
+        moss_edit = is_moss_document(prompt_json) or is_moss_prompt(effective_positive)
 
         # 원본 백업의 bot_name 상속 (같은 봇 딱지)
         src_bot_name = _read_backup_bot_name(backup_name)
@@ -20377,14 +20569,37 @@ async def handle_api_reschedule_with_modified_prompt(
                 status=409,
             )
 
-        print(f"[RESCHEDULE_MOD] 수정 재생성 큐 등록: {backup_name}")
-        print(f"[RESCHEDULE_MOD] Modified positive: {effective_positive}")
+        regeneration_seed = None
+        if seed_mode == "random":
+            from illustration_json import read_document_seed, write_document_seed
+            previous_document_seed = (
+                read_document_seed(prompt_json) if isinstance(prompt_json, dict) else None
+            )
+            effective_positive, regeneration_seed = _replace_regeneration_seed(
+                effective_positive,
+                previous_seed=previous_document_seed,
+            )
+            if isinstance(prompt_json, dict):
+                prompt_json = copy.deepcopy(prompt_json)
+                write_document_seed(prompt_json, regeneration_seed)
+
+        print(
+            f"[RESCHEDULE_MOD] 수정 재생성 큐 등록: {backup_name} "
+            f"(seed_mode={seed_mode}"
+            + (f", seed={regeneration_seed}" if regeneration_seed is not None else "")
+            + ")"
+        )
+        if moss_edit:
+            print(f"[RESCHEDULE_MOD] Modified MOSS prompt (len={len(effective_positive)})")
+        else:
+            print(f"[RESCHEDULE_MOD] Modified positive: {effective_positive}")
         print(f"[RESCHEDULE_MOD] Modified negative: {effective_negative}")
 
         attempt_kwargs = {
             "backup_name": backup_name,
             "positive": effective_positive,
             "negative": effective_negative,
+            "seed": regeneration_seed,
             "bot_name": src_bot_name or "",
             "postprocess_settings": src_pp_settings,
             "speak_text": src_speak_text,
@@ -20397,7 +20612,12 @@ async def handle_api_reschedule_with_modified_prompt(
             "label": "수정재생성",
             "workshop": workshop,
             "source_conversion_info": source_conversion_info,
-            "illustration_prompt_json": prompt_json if isinstance(prompt_json, dict) and prompt_json.get("schema") == "soya.illustration.v2" else None,
+            "illustration_prompt_json": (
+                prompt_json
+                if isinstance(prompt_json, dict)
+                and (prompt_json.get("schema") == "soya.illustration.v2" or is_moss_document(prompt_json))
+                else None
+            ),
             "illustration_flow_run_id": str(body.get("illustration_flow_run_id") or ""),
             "illustration_flow_auto_open": _body is not None and body.get("illustration_flow_auto_open") is not False,
         }
@@ -20409,6 +20629,8 @@ async def handle_api_reschedule_with_modified_prompt(
                     "queued": True,
                     "request_id": request_id,
                     "job_id": str(getattr(item, "id", "") or ""),
+                    "seed_mode": seed_mode,
+                    **({"seed": regeneration_seed} if regeneration_seed is not None else {}),
                     "message": "수정 재생성 요청을 큐에 등록했습니다",
                 },
                 status=202,
@@ -20568,8 +20790,8 @@ async def handle_api_llm_edit_prompt(
             print(f"[LLM_EDIT] format mismatch (지원 불가) name={backup_name}")
             return web.json_response({
                 "error": "이 백업은 지원 형식이 아닙니다. "
-                         "편하게 수정은 삽화 빌드본(V3: ANIMA_CONTENT/SDXL 등) 또는 "
-                         "V1(ILXL/UPSCALE) 또는 챈섭 Comfy 프롬프트에서만 동작합니다."
+                         "편하게 수정은 삽화 빌드본(V3: ANIMA_CONTENT/SDXL 등), "
+                         "MOSS 레이아웃 문서, V1(ILXL/UPSCALE) 또는 챈섭 Comfy 프롬프트에서만 동작합니다."
             }, status=400)
 
         if camera_control is not None and (
@@ -20642,9 +20864,33 @@ async def handle_api_llm_edit_prompt(
         v1_char = ""
         v1_setup = ""
         v1_supplement = ""
-        bot_name = _read_backup_bot_name(backup_name) if fmt == "chansub" else ""
+        # MOSS 파이프라인 상태
+        moss_document = None
+        moss_allow_bbox_edit = False
+        edited_moss_document = None
+        edited_moss_layout = None
+        bot_name = _read_backup_bot_name(backup_name) if fmt in ("chansub", "moss") else ""
 
-        if fmt == "chansub":
+        if fmt == "moss":
+            from illustration_json import is_moss_document
+            try:
+                moss_document = (
+                    copy.deepcopy(prompt_json)
+                    if is_moss_document(prompt_json)
+                    else llm_prompt_edit.parse_moss_document(positive)
+                )
+            except ValueError as exc:
+                print(f"[LLM_EDIT:MOSS] MOSS 문서 파싱 실패 name={backup_name}: {exc}")
+                return web.json_response({"error": str(exc)}, status=400)
+            moss_allow_bbox_edit = bool(
+                allow_mask_edit and llm_prompt_edit._moss_original_items(moss_document)
+            )
+            print(
+                f"[LLM_EDIT:MOSS] 편집 준비 완료: name={backup_name}, "
+                f"bot={bot_name!r}, items={len(llm_prompt_edit._moss_original_items(moss_document))}, "
+                f"allow_bbox_edit={moss_allow_bbox_edit}"
+            )
+        elif fmt == "chansub":
             if not positive.strip():
                 print(f"[LLM_EDIT:CHANSUB] POSITIVE 비어 있음 name={backup_name}")
                 return web.json_response({"error": "챈섭 POSITIVE가 비어 있습니다."}, status=400)
@@ -20909,10 +21155,18 @@ async def handle_api_llm_edit_prompt(
         # 5) 백업 이미지 읽기 (없으면 텍스트 폴백)
         image_b64 = ""
         image_mime = "image/webp"
-        webp_path = find_backup_file(backup_name, ".webp")
+        backup_image_path = next(
+            (
+                candidate
+                for ext in (".webp", ".avif", ".png")
+                if (candidate := find_backup_file(backup_name, ext)) and os.path.isfile(candidate)
+            ),
+            "",
+        )
         try:
-            if os.path.isfile(webp_path):
-                with open(webp_path, "rb") as f:
+            if backup_image_path:
+                image_mime = mimetypes.guess_type(backup_image_path)[0] or "image/webp"
+                with open(backup_image_path, "rb") as f:
                     image_b64 = base64.b64encode(f.read()).decode("ascii")
         except Exception as e:
             print(f"[LLM_EDIT] 백업 이미지 읽기 실패 name={backup_name}: {e}")
@@ -20923,7 +21177,13 @@ async def handle_api_llm_edit_prompt(
             fallback_note = " (백업 이미지가 없어 프롬프트 텍스트만으로 분석했습니다)"
 
         # 6) LLM 호출 (외부 LLM 분기: edit_illustration_prompt task_key 라우팅)
-        if fmt == "chansub":
+        if fmt == "moss":
+            messages = llm_prompt_edit.build_moss_llm_messages(
+                direction,
+                moss_document,
+                allow_bbox_edit=moss_allow_bbox_edit,
+            )
+        elif fmt == "chansub":
             messages = llm_prompt_edit.build_chansub_llm_messages(
                 direction, positive, negative
             )
@@ -21036,6 +21296,12 @@ async def handle_api_llm_edit_prompt(
             parsed_result = llm_prompt_edit.parse_llm_json(result)
             if not parsed_result:
                 return False, "삽화 편집 JSON 파싱 실패"
+            if fmt == "moss":
+                return llm_prompt_edit.validate_moss_edit_result(
+                    parsed_result,
+                    moss_document,
+                    allow_bbox_edit=moss_allow_bbox_edit,
+                )
             if multi_char_edit_payload:
                 return llm_prompt_edit.validate_multi_char_edit_result(
                     parsed_result,
@@ -21221,7 +21487,10 @@ async def handle_api_llm_edit_prompt(
         # 8) 단어 기반 규칙 적용 (정상 빌드 server.py:1835-1837 과 동일)
         #    LLM 이 편집한 scene 필드에도 봇의 치환/제거 규칙을 동일하게 적용.
         #    V1 은 bot_name 복원을 하지 않으므로 apply_word_replacements 가 no-op 이다.
-        if fmt == "chansub":
+        mask_edit_error = ""
+        if fmt == "moss":
+            pass
+        elif fmt == "chansub":
             edited_positive = parsed.get("positive", "")
             edited_negative = parsed.get("negative", "")
             if isinstance(edited_positive, str) and isinstance(edited_negative, str):
@@ -21270,8 +21539,7 @@ async def handle_api_llm_edit_prompt(
                     traceback.print_exc()
                     return web.json_response({"error": str(exc)}, status=400)
 
-        mask_edit_error = ""
-        if allow_mask_edit and remapped_multi_char_snapshot:
+        if fmt != "moss" and allow_mask_edit and remapped_multi_char_snapshot:
             try:
                 input_names = list(multi_char_edit_payload["char_name_list"])
                 returned_regions = parsed.get("regions")
@@ -21340,11 +21608,56 @@ async def handle_api_llm_edit_prompt(
                     f"backup={backup_name}, regions={parsed.get('regions')!r}, error={exc}"
                 )
                 traceback.print_exc()
-        elif allow_mask_edit:
+        elif fmt != "moss" and allow_mask_edit:
             print(f"[LLM_EDIT:MULTI_CHAR] 활성 마스크가 없어 좌표 편집 생략: backup={backup_name}, format={fmt}")
 
         # 9) 재조립
-        if fmt == "chansub":
+        if fmt == "moss":
+            def _apply_moss_edit_word_rules(moss_layout: dict, char_count: int | None) -> dict:
+                if not bot_name:
+                    return moss_layout
+                rules = _load_word_rules_snapshot(bot_name)
+                if not rules:
+                    return moss_layout
+                filtered = _filter_word_rules_for_character_count(
+                    rules,
+                    char_count,
+                    context="MOSS 편하게 수정",
+                )
+                if not filtered:
+                    return moss_layout
+                updated_layout, applied = _apply_moss_prompt_word_rules(moss_layout, filtered)
+                if applied > 0:
+                    print(f"[LLM_EDIT:MOSS] 단어 기반 규칙 적용: bot={bot_name}, {applied}개 규칙")
+                return updated_layout
+
+            try:
+                edited_moss_document, scene, mask_edit_error, moss_layout_changed = (
+                    llm_prompt_edit.reassemble_moss(
+                        moss_document,
+                        parsed,
+                        allow_bbox_edit=moss_allow_bbox_edit,
+                        word_rules_fn=_apply_moss_edit_word_rules,
+                    )
+                )
+            except Exception as exc:
+                print(
+                    f"[LLM_EDIT:MOSS] MOSS 문서 재조립 실패: "
+                    f"backup={backup_name}, error={exc}"
+                )
+                traceback.print_exc()
+                return web.json_response({"error": str(exc)}, status=400)
+
+            from modes.moss_prompt_builder import MossPromptBuilder, preview_layout
+            reassembled = MossPromptBuilder.dumps(edited_moss_document)
+            reassembled_negative = str(
+                (edited_moss_document.get("workflow") or {}).get("negative")
+                or negative
+                or ""
+            )
+            if moss_allow_bbox_edit or moss_layout_changed:
+                edited_moss_layout = preview_layout(edited_moss_document)
+        elif fmt == "chansub":
             reassembled, reassembled_negative, scene = llm_prompt_edit.reassemble_chansub(
                 positive, negative, parsed
             )
@@ -21412,7 +21725,10 @@ async def handle_api_llm_edit_prompt(
                     return web.json_response({"error": str(exc)}, status=400)
         plan_text = (scene.get("plan", "") or "장면 태그를 수정했습니다.") + fallback_note
         if mask_edit_error:
-            plan_text += f"\n적용하지 못한 마스크 좌표는 해당 기존 영역을 유지했습니다: {mask_edit_error}"
+            if fmt == "moss":
+                plan_text += f"\n적용하지 못한 영역 좌표는 기존 영역을 유지했습니다: {mask_edit_error}"
+            else:
+                plan_text += f"\n적용하지 못한 마스크 좌표는 해당 기존 영역을 유지했습니다: {mask_edit_error}"
         if camera_control is not None:
             plan_text = (
                 f"구도 조정: {illustration_camera.camera_selection_summary(camera_control)}\n"
@@ -21425,7 +21741,11 @@ async def handle_api_llm_edit_prompt(
             "positive": reassembled,
             "negative": reassembled_negative,
         }
-        if prompt_json is not None:
+        if edited_moss_document is not None:
+            response_payload["prompt_json"] = edited_moss_document
+            if edited_moss_layout is not None:
+                response_payload["moss_layout"] = edited_moss_layout
+        elif prompt_json is not None:
             from illustration_json import merge_illustration_edit_document
             response_payload["prompt_json"] = merge_illustration_edit_document(
                 prompt_json, prompt_before_edit, (reassembled, reassembled_negative))
@@ -21572,11 +21892,19 @@ async def process_illustration_easy_edit_queue_item(item) -> dict:
         payload = json.loads(response.text)
         run = illustration_flow._run.get()
         mask_context = payload.get("illustration_multi_char")
+        moss_layout = payload.get("moss_layout")
         if run is not None and isinstance(mask_context, dict) and mask_context.get("enable"):
             node_id = illustration_flow.add_node(
                 run, "수정 마스크 결과", dependencies=illustration_flow._frontier.get(),
                 kind="stage", executor="process", layout_group="illustration_multi_char_mask",
                 status="completed", ended_at=time.time(), output=mask_context.get("layout"),
+            )
+            illustration_flow._frontier.set((node_id,))
+        elif run is not None and isinstance(moss_layout, dict) and moss_layout.get("regions"):
+            node_id = illustration_flow.add_node(
+                run, "수정 영역 결과", dependencies=illustration_flow._frontier.get(),
+                kind="stage", executor="process", layout_group="illustration_multi_char_mask",
+                status="completed", ended_at=time.time(), output=moss_layout,
             )
             illustration_flow._frontier.set((node_id,))
         return {
@@ -21617,6 +21945,7 @@ async def process_illustration_easy_edit_queue_item(item) -> dict:
         if not os.path.isfile(prompt_path):
             raise RuntimeError("편집할 원본 프롬프트 백업을 찾지 못했습니다")
         source_positive, source_negative = _extract_prompts_from_backup(prompt_path)
+        moss_document = _load_backup_moss_document(backup_name)
 
         edit_body = {
             "name": backup_name,
@@ -21625,34 +21954,37 @@ async def process_illustration_easy_edit_queue_item(item) -> dict:
             "direction": direction,
             "allow_mask_edit": True,
         }
-        identity_capability = _llm_edit_identity_capability(backup_name)
-        if identity_capability.get("enabled"):
-            current_characters = [
-                str(name or "").strip()
-                for name in (identity_capability.get("character_names") or [])
-                if str(name or "").strip()
-            ]
-            if not current_characters:
-                print(
-                    f"[ILLUST_CONTEXT:EDIT] 캐릭터 자동 선택 실패: "
-                    f"backup={backup_name}, capability={identity_capability}"
-                )
-                raise RuntimeError("편집할 캐릭터 슬롯을 자동 선택하지 못했습니다")
-            edit_body["characters"] = current_characters
-            current_profile_ids = identity_capability.get("visual_profile_ids") or {}
-            if current_profile_ids:
-                edit_body["visual_profile_ids"] = current_profile_ids
-            print(
-                f"[ILLUST_CONTEXT:EDIT] 백업 캐릭터 자동 선택: "
-                f"backup={backup_name}, characters={current_characters}, "
-                f"profiles={current_profile_ids}"
-            )
+        if moss_document is not None:
+            edit_body["prompt_json"] = moss_document
         else:
-            print(
-                f"[ILLUST_CONTEXT:EDIT] 캐릭터 자동 선택 미사용: "
-                f"backup={backup_name}, "
-                f"reason={identity_capability.get('reason') or '지원하지 않는 형식'}"
-            )
+            identity_capability = _llm_edit_identity_capability(backup_name)
+            if identity_capability.get("enabled"):
+                current_characters = [
+                    str(name or "").strip()
+                    for name in (identity_capability.get("character_names") or [])
+                    if str(name or "").strip()
+                ]
+                if not current_characters:
+                    print(
+                        f"[ILLUST_CONTEXT:EDIT] 캐릭터 자동 선택 실패: "
+                        f"backup={backup_name}, capability={identity_capability}"
+                    )
+                    raise RuntimeError("편집할 캐릭터 슬롯을 자동 선택하지 못했습니다")
+                edit_body["characters"] = current_characters
+                current_profile_ids = identity_capability.get("visual_profile_ids") or {}
+                if current_profile_ids:
+                    edit_body["visual_profile_ids"] = current_profile_ids
+                print(
+                    f"[ILLUST_CONTEXT:EDIT] 백업 캐릭터 자동 선택: "
+                    f"backup={backup_name}, characters={current_characters}, "
+                    f"profiles={current_profile_ids}"
+                )
+            else:
+                print(
+                    f"[ILLUST_CONTEXT:EDIT] 캐릭터 자동 선택 미사용: "
+                    f"backup={backup_name}, "
+                    f"reason={identity_capability.get('reason') or '지원하지 않는 형식'}"
+                )
 
         llm_registration = illustration_flow.register_active_llm_task()
         try:
@@ -21670,15 +22002,19 @@ async def process_illustration_easy_edit_queue_item(item) -> dict:
         if not modified_positive:
             raise RuntimeError("편하게 수정 결과의 긍정 프롬프트가 비어 있습니다")
 
+        regenerate_body = {
+            "name": backup_name,
+            "positive": modified_positive,
+            "negative": modified_negative,
+            "seed_mode": str(payload.get("seed_mode") or "fixed"),
+            "identity_edit": edited.get("identity_edit"),
+            "illustration_multi_char": edited.get("illustration_multi_char"),
+        }
+        if edited.get("prompt_json") is not None:
+            regenerate_body["prompt_json"] = edited["prompt_json"]
         regenerate_result = await handle_api_reschedule_with_modified_prompt(
             None,
-            _body={
-                "name": backup_name,
-                "positive": modified_positive,
-                "negative": modified_negative,
-                "identity_edit": edited.get("identity_edit"),
-                "illustration_multi_char": edited.get("illustration_multi_char"),
-            },
+            _body=regenerate_body,
             _return_queue_result=True,
         )
         if isinstance(regenerate_result, web.Response):
@@ -22410,6 +22746,7 @@ async def _run_illustration_auto_feedback_job(job_id: str, body: dict) -> None:
         current_name = source_name
         current_positive = str(body.get("positive") or "")
         current_negative = str(body.get("negative") or "")
+        current_prompt_json = copy.deepcopy(body.get("prompt_json"))
         current_identity = copy.deepcopy(body.get("previous_identity"))
         current_multi_char = copy.deepcopy(body.get("illustration_multi_char"))
         selected_characters = copy.deepcopy(body.get("characters"))
@@ -22450,6 +22787,8 @@ async def _run_illustration_auto_feedback_job(job_id: str, body: dict) -> None:
                 "direction": round_direction,
                 "allow_mask_edit": body.get("allow_mask_edit") is True,
             }
+            if current_prompt_json is not None:
+                edit_body["prompt_json"] = copy.deepcopy(current_prompt_json)
             if current_multi_char:
                 edit_body["illustration_multi_char"] = copy.deepcopy(current_multi_char)
             if selected_characters:
@@ -22504,6 +22843,8 @@ async def _run_illustration_auto_feedback_job(job_id: str, body: dict) -> None:
                 )
             current_identity = copy.deepcopy(edited.get("identity_edit") or current_identity)
             current_multi_char = copy.deepcopy(edited.get("illustration_multi_char") or current_multi_char)
+            if edited.get("prompt_json") is not None:
+                current_prompt_json = copy.deepcopy(edited["prompt_json"])
             if current_identity:
                 selected_characters = copy.deepcopy(current_identity.get("character_names") or selected_characters)
 
@@ -22525,6 +22866,8 @@ async def _run_illustration_auto_feedback_job(job_id: str, body: dict) -> None:
                 "illustration_multi_char": copy.deepcopy(current_multi_char),
                 "illustration_flow_auto_open": False,
             }
+            if current_prompt_json is not None:
+                regenerate_body["prompt_json"] = copy.deepcopy(current_prompt_json)
             if camera_control_present:
                 regenerate_body["camera_control"] = copy.deepcopy(camera_control)
             generated = await _run_auto_feedback_regeneration(
@@ -22729,6 +23072,10 @@ async def handle_api_illustration_auto_feedback_start(request: web.Request) -> w
             body["positive"] = source_positive
         if negative is None:
             body["negative"] = source_negative
+        if not body.get("question") and body.get("prompt_json") is None:
+            moss_document = _load_backup_moss_document(backup_name)
+            if moss_document is not None:
+                body["prompt_json"] = moss_document
         body["name"] = backup_name
         body["direction"] = direction
         body["max_rounds"] = max_rounds
@@ -22839,12 +23186,12 @@ async def handle_api_llm_edit_capability(request: web.Request) -> web.Response:
 
 
 async def handle_api_get_llm_edit_template(request: web.Request) -> web.Response:
-    """GET /api/llm_edit_prompt_template — LLM 보조 프롬프트 5종 슬롯 조회.
+    """GET /api/llm_edit_prompt_template — LLM 보조 프롬프트 7종 슬롯 조회.
 
     반환 data:
       use_custom: bool (단일 글로벌 스위치)
       response_language: en / ko (기본값 en)
-      templates: { system / system_chansub / user_v3 / user_v1 / user_chansub: {builtin, custom} }
+      templates: { system / system_chansub / system_moss / user_v3 / user_v1 / user_chansub / user_moss: {builtin, custom} }
     """
     try:
         customs, use_custom, response_language = llm_prompt_edit._load_llm_edit_custom()
@@ -22869,7 +23216,7 @@ async def handle_api_get_llm_edit_template(request: web.Request) -> web.Response
 
 
 async def handle_api_set_llm_edit_template(request: web.Request) -> web.Response:
-    """POST /api/llm_edit_prompt_template — LLM 보조 프롬프트 커스텀 5종 슬롯 저장.
+    """POST /api/llm_edit_prompt_template — LLM 보조 프롬프트 커스텀 7종 슬롯 저장.
 
     요청: {
         use_custom: bool,
@@ -22885,7 +23232,8 @@ async def handle_api_set_llm_edit_template(request: web.Request) -> web.Response
         customs = {}
         if "templates" in body:
             for slot in llm_prompt_edit.SLOTS:
-                customs[slot] = (raw.get(slot, "") or "")
+                if slot in raw:
+                    customs[slot] = (raw.get(slot, "") or "")
         response_language = body.get("response_language")
         llm_prompt_edit._save_llm_edit_custom(customs, use_custom, response_language)
         lens = {s: len(t) for s, t in customs.items()}
@@ -24557,7 +24905,7 @@ async def handle_api_restore_manual_draw(request: web.Request) -> web.Response:
                     # MOSS bbox layouts are the prompt itself, not a V3 mask
                     # assist. Compute one layout and hand it straight to the
                     # MOSS builder so no V3 mask stage is involved.
-                    if manual_moss and len(result_characters) > 1:
+                    if manual_moss and len(result_characters) >= 1:
                         moss_context = await _build_restore_manual_multi_char_context(result)
                         raw_body["illustration_moss_layout"] = copy.deepcopy(
                             moss_context.get("layout") or {}
@@ -25398,6 +25746,8 @@ app.router.add_get("/api/backups", handle_api_backups)
 app.router.add_get("/api/backups/filters", handle_api_backups_filters)
 app.router.add_get("/api/backups/{name}/llm_trace", handle_api_backup_llm_trace)
 app.router.add_post("/api/backups/{name}/llm_trace", handle_api_backup_llm_trace)
+app.router.add_get("/api/backups/{name}/report", handle_api_backup_report)
+app.router.add_post("/api/backups/{name}/report", handle_api_backup_report)
 app.router.add_get("/api/backup_image/{filename}", handle_api_backup_image)
 app.router.add_get("/api/backup_poster/{name}", handle_api_backup_poster)
 app.router.add_get("/api/backup_raw/{name}", handle_api_backup_raw)
@@ -28147,7 +28497,7 @@ async def handle_api_asset_mode_generate(request: web.Request) -> web.Response:
         asset_profile = workflow_profiles.normalize_asset_workflow_type(
             body.get("asset_workflow_type") or app_config.get("asset_workflow_type", workflow_profiles.ASSET_ILXL)
         )
-        snapref_enabled = bool(body.get("snapref_enabled", False) and workflow_profiles.asset_capabilities(asset_profile)["anima"])
+        snapref_enabled = bool(body.get("snapref_enabled", False) and workflow_profiles.asset_capabilities(asset_profile)["reference"])
         snapref_subfolder = ""
         if body.get("snapref_enabled", False) and not snapref_enabled:
             print(f"[ASSET] Ref 이미지 미지원 프로필: {asset_profile}; 참조 적용 생략")
@@ -33234,6 +33584,8 @@ app.router.add_get("/api/bot_mode/lore", bot_mode.handle_get_character_lore)
 app.router.add_post("/api/bot_mode/character_lore_auto_link", bot_mode.handle_auto_link_character_lore)
 app.router.add_get("/api/bot_mode/archive", bot_mode.handle_get_bot_archive)
 app.router.add_post("/api/bot_mode/archive", bot_mode.handle_upload_bot_archive)
+from bot_transfer import register_bot_transfer
+register_bot_transfer(app, bot_mode)
 app.router.add_post("/api/bot_mode/import_asset", bot_mode.handle_import_asset)
 app.router.add_post("/api/bot_mode/prompt", bot_mode.handle_update_prompt)
 app.router.add_post("/api/bot_mode/delete_image", bot_mode.handle_delete_image)

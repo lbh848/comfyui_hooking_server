@@ -8,6 +8,7 @@ import { flowStatusLabels as labels, useFlowPoll, useIllustrationFlowHistory } f
 import { illustrationRequest, query, useIllustrationAction, type IllustrationData } from "./illustration";
 import { imageMaskNode, layoutNodes, nodePreviewKind, type FlowNode, type IllustrationFlow } from "./illustrationFlowLayout";
 import { IllustrationMaskLegend, IllustrationMaskOverlay, IllustrationPreviewImage } from "./IllustrationMaskPreview";
+import { usePageVisible } from "./ModalWorkspace";
 import "./illust-flow.css";
 
 const colors: Record<string, string> = { waiting: "#7a8391", processing: "#3478c7", cancelling: "#b77a18", completed: "#318566", failed: "#cf5168", cancelled: "#aa7625", skipped: "#8e6bbe" };
@@ -20,12 +21,13 @@ const elapsed = (node: FlowNode) => node.started_at ? `${Math.max(0, (node.ended
 const stringify = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value ?? "", null, 2);
 
 function useFlowClock(running: boolean) {
+  const pageVisible = usePageVisible();
   const [, tick] = useState(0);
   useEffect(() => {
-    if (!running) return;
+    if (!running || !pageVisible) return;
     const timer = window.setInterval(() => tick(value => value + 1), 1000);
     return () => window.clearInterval(timer);
-  }, [running]);
+  }, [running, pageVisible]);
 }
 
 const FlowElapsed = memo(function FlowElapsed({ node }: { node: FlowNode }) {
@@ -45,13 +47,13 @@ type MaskResult = { layout?: IllustrationData; error?: string };
 type PreviewSizes = Record<string, { width: number; height: number }>;
 const maskResultKey = (runId: string, node: FlowNode) => `${runId}:${node.id}:${node.ended_at || node.response_ended_at || ""}`;
 
-function useFlowMaskResults(flow?: IllustrationFlow | null) {
+function useFlowMaskResults(flow?: IllustrationFlow | null, enabled = true) {
   const [results, setResults] = useState<Record<string, MaskResult>>({});
   const cache = useRef<{ runId?: string; results: Record<string, MaskResult> }>({ results: {} });
   const nodes = flow?.nodes.filter(node => nodePreviewKind(node) === "mask" && node.status === "completed") || [];
   const signature = JSON.stringify(nodes.map(node => [node.id, node.ended_at, node.response_ended_at]));
   useEffect(() => {
-    if (!flow) return;
+    if (!flow || !enabled) return;
     const controller = new AbortController();
     if (cache.current.runId !== flow.id) { cache.current = { runId: flow.id, results: {} }; setResults({}); }
     for (const node of nodes) {
@@ -69,7 +71,7 @@ function useFlowMaskResults(flow?: IllustrationFlow | null) {
       });
     }
     return () => controller.abort();
-  }, [flow?.id, signature]);
+  }, [flow?.id, signature, enabled]);
   return results;
 }
 
@@ -91,42 +93,49 @@ function FinalResultPreview({ result }: { result: IllustrationData }) {
   </section>;
 }
 
-function FlowNodePreview({ node, flow, masks, sizes, onSize, onOpen }: { node: FlowNode; flow: IllustrationFlow; masks: Record<string, MaskResult>; sizes: PreviewSizes; onSize: (path: string, width: number, height: number) => void; onOpen: (id: string) => void }) {
+const FlowNodePreview = memo(function FlowNodePreview({ node, flow, maskNode, maskResult, imageSize, maskChildSize, masks, sizes, onSize, onOpen }: {
+  node: FlowNode; flow: IllustrationFlow; maskNode?: FlowNode; maskResult?: MaskResult;
+  imageSize?: { width: number; height: number }; maskChildSize?: { width: number; height: number };
+  masks?: Record<string, MaskResult>; sizes?: PreviewSizes;
+  onSize: (path: string, width: number, height: number) => void; onOpen: (id: string) => void;
+}) {
   // MOSS has no generated mask to toggle; show its layout boxes immediately.
   const [showOverlay, setShowOverlay] = useState(() => !!node.moss_layout?.regions?.length);
-  if (node.kind === "reference") return <div className="illust-flow-preview"><strong>전처리 결과</strong>
-    {node.image_url ? <IllustrationPreviewImage thumbnail path={node.image_url} alt={`${node.label} 전처리 결과`} onOpen={() => onOpen(node.id)} /> : <span className="field-help">{node.error || "레퍼런스 전처리 중…"}</span>}
-  </div>;
+  if (node.kind === "reference") {
+    const heading = node.source_image_url ? "전처리 결과" : "레퍼런스 이미지";
+    return <div className="illust-flow-preview"><strong>{heading}</strong>
+      {node.image_url ? <IllustrationPreviewImage thumbnail path={node.image_url} alt={`${node.label} ${heading}`} onOpen={() => onOpen(node.id)} /> : <span className="field-help">{node.error || "레퍼런스 준비 중…"}</span>}
+    </div>;
+  }
   const kind = nodePreviewKind(node);
   if (kind === "mask") {
-    const result = masks[maskResultKey(flow.id, node)], layout = result?.layout;
-    const child = flow.nodes.find(candidate => candidate.kind === "image" && imageMaskNode(candidate, flow)?.id === node.id);
-    const size = child?.image_url && sizes[child.image_url];
+    const layout = maskResult?.layout;
     return <div className="illust-flow-preview"><strong>생성 영역</strong>{layout ? <>
-      <IllustrationMaskOverlay layout={layout} width={size?.width || layout.mask_width || 100} height={size?.height || layout.mask_height || 100} label={`${node.label} 영역 배치`} />
+      <IllustrationMaskOverlay layout={layout} width={maskChildSize?.width || layout.mask_width || 100} height={maskChildSize?.height || layout.mask_height || 100} label={`${node.label} 영역 배치`} />
       <IllustrationMaskLegend layout={layout} />
       <pre className="illust-flow-mask-text">{`구도: ${layout.composition_prompt || ""}\n배경: ${layout.background_prompt || ""}`}</pre>
-    </> : <span className="field-help">{result?.error || node.error || (node.status === "completed" ? "영역 결과 불러오는 중…" : "영역 생성 대기")}</span>}</div>;
+    </> : <span className="field-help">{maskResult?.error || node.error || (node.status === "completed" ? "영역 결과 불러오는 중…" : "영역 생성 대기")}</span>}</div>;
   }
   if (node.image_nodes?.length) return <div className="illust-flow-preview illust-flow-result-images">{node.image_nodes.map((id: string) => {
     const child = flow.nodes.find(candidate => candidate.id === id);
-    return child && <FlowNodePreview key={id} node={child} flow={flow} masks={masks} sizes={sizes} onSize={onSize} onOpen={onOpen} />;
+    if (!child) return null;
+    const childMask = child.task_key === "illustration_visual_selection" ? undefined : imageMaskNode(child, flow);
+    const childMaskResult = childMask && masks ? masks[maskResultKey(flow.id, childMask)] : undefined;
+    return <FlowNodePreview key={id} node={child} flow={flow} maskNode={childMask} maskResult={childMaskResult} imageSize={child.image_url && sizes ? sizes[child.image_url] : undefined} onSize={onSize} onOpen={onOpen} />;
   })}</div>;
-  const maskNode = node.task_key === "illustration_visual_selection" ? undefined : imageMaskNode(node, flow);
-  const result = maskNode && masks[maskResultKey(flow.id, maskNode)];
   // MOSS has no MULTI-CHAR-MASK node; its boxes come from the submitted layout.
   const mossLayout = node.moss_layout?.regions?.length ? node.moss_layout : null;
   // An explicitly empty mask_url records an intentional mask bypass.
   const recordedMask = Object.hasOwn(node, "mask_url");
-  const layout = mossLayout || (node.mask_url || !recordedMask ? result?.layout : null);
+  const layout = mossLayout || (node.mask_url || !recordedMask ? maskResult?.layout : null);
   const available = !!(node.mask_url || layout?.regions?.length || node.face_positions?.length);
   const toggle = !!(node.mask_url || (!recordedMask && maskNode) || mossLayout || node.face_positions?.length);
   return <div className="illust-flow-preview"><strong>{node.task_key === "illustration_visual_selection" ? "선택된 이미지" : "생성 이미지"}</strong>
-    {node.image_url ? <>{toggle && <div className="illust-mask-controls"><label title={result?.error || "인물 영역 마스크와 얼굴 위치·캐릭터 이름을 겹쳐 표시합니다."}><input type="checkbox" checked={showOverlay} disabled={!available || !sizes[node.image_url]} onChange={event => setShowOverlay(event.target.checked)} aria-label={`${node.label} MASK & 얼굴 보이기`} />MASK & 얼굴 보이기</label></div>}
+    {node.image_url ? <>{toggle && <div className="illust-mask-controls"><label title={maskResult?.error || "인물 영역 마스크와 얼굴 위치·캐릭터 이름을 겹쳐 표시합니다."}><input type="checkbox" checked={showOverlay} disabled={!available || !imageSize} onChange={event => setShowOverlay(event.target.checked)} aria-label={`${node.label} MASK & 얼굴 보이기`} />MASK & 얼굴 보이기</label></div>}
       <IllustrationPreviewImage thumbnail path={node.image_url} alt={`${node.label} 생성 결과`} maskPath={node.mask_url} layout={layout} faces={node.face_positions} showMask={showOverlay} showFaces={showOverlay} onOpen={() => onOpen(node.id)} onSize={(width, height) => onSize(node.image_url, width, height)} />
     </> : <span className="field-help">{node.error || "이미지 생성 대기"}</span>}
   </div>;
-}
+});
 
 function FlowTimeline({ flow }: { flow: IllustrationFlow }) {
   const origin = flow.created_at;
@@ -158,8 +167,9 @@ function FlowTimeline({ flow }: { flow: IllustrationFlow }) {
 }
 
 const FlowNodeDetails = memo(function FlowNodeDetails({ runId, nodeId, initialNode, onClose }: { runId: string; nodeId: string; initialNode: FlowNode; onClose: () => void }) {
+  const pageVisible = usePageVisible();
   const resource = useFlowPoll(`illustration_flow?${query({ run: runId, node: nodeId })}`, {
-    poll: live(initialNode.status), refreshKey: JSON.stringify(initialNode),
+    poll: pageVisible && live(initialNode.status), enabled: pageVisible, refreshKey: JSON.stringify(initialNode),
   });
   const node = (resource.data?.node || initialNode) as FlowNode;
   const fields = [
@@ -176,7 +186,7 @@ const FlowNodeDetails = memo(function FlowNodeDetails({ runId, nodeId, initialNo
       {node.final_result?.blocks?.length ? <FinalResultPreview result={node.final_result} /> : null}
       {(node.image_url || node.mask_url) && <div className="illust-flow-detail-images">
         {node.source_image_url && <div><h3>원본 레퍼런스</h3><IllustrationPreviewImage path={node.source_image_url} alt="원본 레퍼런스" /></div>}
-        {node.image_url && <div>{node.kind === "reference" && <h3>전처리 결과</h3>}<IllustrationPreviewImage path={node.image_url} alt={node.kind === "reference" ? "전처리 결과" : "생성 이미지"} layout={node.moss_layout} showMask={!!node.moss_layout?.regions?.length} /></div>}
+        {node.image_url && <div>{node.kind === "reference" && <h3>{node.source_image_url ? "전처리 결과" : "레퍼런스 이미지"}</h3>}<IllustrationPreviewImage path={node.image_url} alt={node.kind === "reference" ? (node.source_image_url ? "전처리 결과" : "레퍼런스 이미지") : "생성 이미지"} layout={node.moss_layout} showMask={!!node.moss_layout?.regions?.length} /></div>}
         {node.mask_url && <IllustrationPreviewImage path={node.mask_url} alt="생성 마스크" />}
       </div>}
       {node.submitted_prompt && <IllustrationPrompt value={node.submitted_prompt} />}
@@ -187,7 +197,8 @@ const FlowNodeDetails = memo(function FlowNodeDetails({ runId, nodeId, initialNo
 });
 
 const FlowGraph = memo(function FlowGraph({ flow, onOpen }: { flow: IllustrationFlow; onOpen: (id: string) => void }) {
-  const masks = useFlowMaskResults(flow);
+  const pageVisible = usePageVisible();
+  const masks = useFlowMaskResults(flow, pageVisible);
   const [sizes, setSizes] = useState<PreviewSizes>({});
   const [scale, setScale] = useState(.8);
   const viewport = useRef<HTMLDivElement>(null);
@@ -218,12 +229,19 @@ const FlowGraph = memo(function FlowGraph({ flow, onOpen }: { flow: Illustration
           {flow.nodes.map(node => {
             const position = layout.positions.get(node.id)!;
             const preview = nodePreviewKind(node);
+            const maskNode = preview === "image" && !node.image_nodes?.length && node.kind !== "reference" && node.task_key !== "illustration_visual_selection"
+              ? imageMaskNode(node, flow) : undefined;
+            const maskResult = preview === "mask"
+              ? masks[maskResultKey(flow.id, node)]
+              : maskNode ? masks[maskResultKey(flow.id, maskNode)] : undefined;
+            const maskChild = preview === "mask"
+              ? flow.nodes.find(candidate => candidate.kind === "image" && imageMaskNode(candidate, flow)?.id === node.id) : undefined;
             return <div className="illust-flow-node" key={`${flow.id}:${node.id}`} data-status={node.status} data-executor={executor(node)} style={{ left: position.x, top: position.y, height: preview ? 360 : 98, "--flow-state": colors[node.status] || colors.waiting } as CSSProperties}>
               <button className="illust-flow-node-heading" onClick={() => onOpen(node.id)} aria-label={`${node.label} · ${labels[node.status] || node.status} · 상세 보기`}>
               <strong title={node.label}>{node.label}</strong><span className="illust-flow-node-status">{labels[node.status] || node.status}{node.kind !== "reference" && <> · <FlowElapsed node={node} /></>}{node.attempt_count > 0 ? ` · ${node.attempt_count}회` : ""}</span>
               <span className="illust-flow-node-model" title={modelLabel(node)}>{executors[executor(node)] || executor(node)}{modelLabel(node) ? ` · ${modelLabel(node)}` : ""}</span>
               </button>
-              {preview && <FlowNodePreview node={node} flow={flow} masks={masks} sizes={sizes} onSize={onSize} onOpen={onOpen} />}
+              {preview && <FlowNodePreview node={node} flow={flow} maskNode={maskNode} maskResult={maskResult} imageSize={node.image_url ? sizes[node.image_url] : undefined} maskChildSize={maskChild?.image_url ? sizes[maskChild.image_url] : undefined} masks={node.image_nodes?.length ? masks : undefined} sizes={node.image_nodes?.length ? sizes : undefined} onSize={onSize} onOpen={onOpen} />}
               <i className="illust-flow-port" aria-hidden="true" />
             </div>;
           })}
@@ -233,13 +251,14 @@ const FlowGraph = memo(function FlowGraph({ flow, onOpen }: { flow: Illustration
 });
 
 export function IllustFlow({ scope = "illust" }: { scope?: "illust" | "emotion" }) {
+  const pageVisible = usePageVisible();
   const history = useIllustrationFlowHistory();
   const [runId, setRunId] = useState("");
   const currentRun = runId ? history.history.find(run => run.id === runId) : history.history[0];
   // The small history response already carries the revision of every run.
-  // Fetch the graph only when that run changes, including continuations of a completed run.
+  // Fetch and render the graph only while this flow view is actually visible.
   const resource = useFlowPoll(runId ? `illustration_flow?${query({ run: runId })}` : `illustration_flow?${query({ scope })}`, {
-    poll: false, enabled: !!history.data, refreshKey: currentRun ? `${currentRun.id}:${currentRun.revision}` : "",
+    poll: false, enabled: pageVisible && !!history.data, refreshKey: currentRun ? `${currentRun.id}:${currentRun.revision}` : "",
   });
   useEffect(() => {
     if (runId && history.data && !history.history.some(run => run.id === runId)) setRunId("");
@@ -269,7 +288,7 @@ export function IllustFlow({ scope = "illust" }: { scope?: "illust" | "emotion" 
     </div>
     {!resource.data && !resource.error && <p className="illust-body" role="status">삽화 흐름을 불러오는 중…</p>}
     {resource.data && !flow && <Empty title="아직 삽화 처리 기록이 없습니다">삽화를 생성하면 요청부터 이미지 생성까지의 흐름이 여기에 나타납니다.</Empty>}
-    {flow && <FlowGraph flow={flow} onOpen={setSelected} />}
-    {flow && selectedNode && <FlowNodeDetails key={`${flow.id}:${selectedNode.id}`} runId={flow.id} nodeId={selectedNode.id} initialNode={selectedNode} onClose={closeDetails} />}
+    {pageVisible && flow && <FlowGraph flow={flow} onOpen={setSelected} />}
+    {pageVisible && flow && selectedNode && <FlowNodeDetails key={`${flow.id}:${selectedNode.id}`} runId={flow.id} nodeId={selectedNode.id} initialNode={selectedNode} onClose={closeDetails} />}
   </Panel>;
 }

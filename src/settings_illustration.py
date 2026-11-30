@@ -45,6 +45,8 @@ WRITE_PATHS = {
     "bot_mode/lore_npcs/generate", "bot_mode/lore_npcs/register", "bot_mode/lore_npcs/classify_images",
     "bot_mode/character_lore_auto_link",
     "bot_mode/archive",
+    "bot_mode/export/preview", "bot_mode/export/prepare",
+    "bot_mode/import/inspect", "bot_mode/import/commit", "bot_mode/import/discard",
     "bot_mode/suggest_name_tag",
     "bot_mode/auto_batch",
     "bot_mode/regenerate_image", "bot_mode/regenerate_emotion_outfit", "bot_mode/regenerate_emotion_image",
@@ -74,7 +76,7 @@ WRITE_PATHS = {
     "illustration/background-presets", "illustration/background-bots", "illustration/background-cards",
     "llm_edit_prompt_template",
 }
-MEDIA_PATTERN = r"/api/(?:backup_(?:image|poster|raw)/[^/]+|bot_mode/image/[^/]+/[^/]+/[^/]+|bot_mode/emotion_image|bot_mode/archive|illustration/background-image|illustration/style-ref/image/[a-f0-9]{24}\.png)"
+MEDIA_PATTERN = r"/api/(?:backup_(?:image|poster|raw)/[^/]+|bot_mode/image/[^/]+/[^/]+/[^/]+|bot_mode/emotion_image|bot_mode/archive|bot_mode/export/download/[A-Za-z0-9_-]+|illustration/background-image|illustration/style-ref/image/[a-f0-9]{24}\.png)"
 
 
 def illustration_media_path(path: str) -> bool:
@@ -91,10 +93,10 @@ def allowed_illustration_path(path: str, method: str) -> bool:
         return method in {"GET", "HEAD", "POST", "DELETE"} and (name.rsplit("/", 1)[1] != "settings" or method != "DELETE")
     if method in {"GET", "HEAD"}:
         return name in READ_PATHS or illustration_media_path(path) or bool(
-            re.fullmatch(r"(?:backup_prompt/[^/]+|backups/[^/]+/llm_trace|illustration_auto_feedback/[A-Za-z0-9_-]+)", name)
+            re.fullmatch(r"(?:backup_prompt/[^/]+|backups/[^/]+/(?:llm_trace|report)|illustration_auto_feedback/[A-Za-z0-9_-]+)", name)
         )
     return method == "POST" and (name in WRITE_PATHS or bool(
-        re.fullmatch(r"(?:backup_delete/[^/]+|backups/[^/]+/llm_trace|illustration_auto_feedback/[A-Za-z0-9_-]+/cancel)", name)
+        re.fullmatch(r"(?:backup_delete/[^/]+|backups/[^/]+/(?:llm_trace|report)|illustration_auto_feedback/[A-Za-z0-9_-]+/cancel)", name)
     ))
 
 

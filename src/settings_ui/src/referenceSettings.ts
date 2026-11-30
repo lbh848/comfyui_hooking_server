@@ -12,19 +12,43 @@ export const referenceStageDeliveryOptions = [
   ...referenceDeliveryOptions.filter(([value]) => value !== "stage"),
   ["llm", "LLM이 결정"],
 ] as const;
+const mossReferenceDeliveryValues = new Set(["none", "face_only", "llm"]);
+export const mossReferenceDeliveryOptions = referenceStageDeliveryOptions.filter(
+  ([value]) => mossReferenceDeliveryValues.has(value),
+);
+const assetMossReferenceDeliveryValues = new Set(["none", "face_only"]);
+export const assetMossReferenceDeliveryOptions = referenceDeliveryOptions.filter(
+  ([value]) => assetMossReferenceDeliveryValues.has(value),
+);
+export const MOSS_REF_DEFAULT_MEGAPIXELS = 0.3;
+export const MOSS_REF_MIN_MEGAPIXELS = 0.2;
+export const MOSS_REF_MAX_MEGAPIXELS = 0.6;
 
 export function referenceStageDelivery(settings: AssetRecord, stage: "primary" | "detailer"): string {
   const legacy = settings.snapref_secondary_reference || "none";
   return settings[`snapref_${stage}_reference`] || (legacy === "stage" ? stage === "detailer" ? "face_only" : "none" : legacy);
 }
 
+export function mossReferenceDelivery(settings: AssetRecord): string {
+  const value = referenceStageDelivery(settings, "primary");
+  return mossReferenceDeliveryValues.has(value) ? value : "none";
+}
+
+export function assetMossReferenceDelivery(settings: AssetRecord): string {
+  const value = settings.snapref_secondary_reference || "none";
+  return assetMossReferenceDeliveryValues.has(value) ? value : "none";
+}
+
 export function assetReferenceSettings(slot: AssetRecord): AssetRecord {
   // Match the illustration migration from the old logarithmic strength slider.
   const strength = slot.snapref_strength ?? (slot.snapref_strength_scale === "linear" ? 1 : 0);
+  const rawMossMp = slot.moss_ref_megapixels;
+  const mossMp = typeof rawMossMp === "number" && Number.isFinite(rawMossMp) ? rawMossMp : MOSS_REF_DEFAULT_MEGAPIXELS;
   return {
     snapref_strength: slot.snapref_strength_scale === "linear" ? strength : Math.min(2, Math.exp(strength)),
     snapref_strength_scale: "linear", snapref_fidelity: slot.snapref_fidelity ?? 1,
     snapref_mode: slot.snapref_mode || "char", snapref_megapixels: slot.snapref_megapixels ?? 1,
+    moss_ref_megapixels: mossMp,
     snapref_preprocess: slot.snapref_preprocess || "none", snapref_secondary_reference: slot.snapref_secondary_reference || "none",
   };
 }

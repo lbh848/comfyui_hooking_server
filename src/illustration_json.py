@@ -421,7 +421,13 @@ def merge_illustration_edit_document(document: dict, before: tuple[str, str], af
     """Apply only scene-editor changes, retaining sampling and embedded assets."""
     if is_moss_document(document):
         # MOSS is edited directly as JSON; V3 block projection would drop the
-        # bbox layout and controller.
+        # bbox layout and controller. When the scene editor produced a revised
+        # MOSS JSON string, adopt it while retaining any embedded assets.
+        if after and after[0] != before[0] and is_moss_prompt(after[0]):
+            updated = json.loads(after[0])
+            if "assets" in document and "assets" not in updated:
+                updated["assets"] = copy.deepcopy(document["assets"])
+            return updated
         return copy.deepcopy(document)
     if document.get("schema") != SCHEMA:
         return illustration_edit_document(*after)
@@ -835,7 +841,48 @@ def is_moss_prompt(value) -> bool:
     return is_moss_document(value)
 
 
-MOSS_REFERENCE_MAX_PICTURES = 3
+def read_document_seed(document: dict):
+    """Read the seed from a MOSS document or a soya.illustration.v2 document."""
+    if not isinstance(document, dict):
+        return None
+    if is_moss_document(document):
+        return document["workflow"].get("seed")
+    fields = document.get("fields")
+    if isinstance(fields, dict):
+        return fields.get("SEED")
+    workflow = document.get("workflow")
+    if isinstance(workflow, dict):
+        return workflow.get("seed")
+    return None
+
+
+def write_document_seed(document: dict, seed: int) -> bool:
+    """Write the seed to a MOSS document or a soya.illustration.v2 document."""
+    if not isinstance(document, dict):
+        return False
+    seed_value = int(seed)
+    if is_moss_document(document):
+        document["workflow"]["seed"] = seed_value
+        return True
+    fields = document.get("fields")
+    if isinstance(fields, dict):
+        fields["SEED"] = seed_value
+        return True
+    workflow = document.get("workflow")
+    if isinstance(workflow, dict):
+        workflow["seed"] = seed_value
+        return True
+    return False
+
+
+MOSS_REFERENCE_MAX_PICTURES = 4
+MOSS_DIPTYCH_DEFAULT_MEGAPIXELS = 0.3
+MOSS_DIPTYCH_MIN_MEGAPIXELS = 0.2
+MOSS_DIPTYCH_MAX_MEGAPIXELS = 0.6
+MOSS_DIPTYCH_DEFAULT_SHIFT = 2.0
+MOSS_EMBED_MAX_SIDE = 1024
+MOSS_EMBED_COMPRESS_THRESHOLD = 120 * 1024
+_MOSS_ASSET_CACHE: dict[tuple[str, int, int], tuple[str, str, str, str]] = {}
 
 
 def _embed_asset(assets: dict, path: Path) -> str:
@@ -845,6 +892,63 @@ def _embed_asset(assets: dict, path: Path) -> str:
         "encoding": "base64", "name": path.name,
         "media_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
         "sha256": digest, "data": base64.b64encode(data).decode("ascii"),
+    })
+    return digest
+
+
+def _embed_moss_asset(assets: dict, path: Path) -> str:
+    """Embed a MOSS diptych reference image compactly (<=1024px WebP q90, cached by stat)."""
+    try:
+        st = path.stat()
+        cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = None
+    if cache_key is not None and cache_key in _MOSS_ASSET_CACHE:
+        digest, name, media_type, encoded = _MOSS_ASSET_CACHE[cache_key]
+        assets.setdefault(digest, {
+            "encoding": "base64", "name": name, "media_type": media_type,
+            "sha256": digest, "data": encoded,
+        })
+        return digest
+
+    raw = path.read_bytes()
+    data = raw
+    name = path.name
+    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    if len(raw) > MOSS_EMBED_COMPRESS_THRESHOLD:
+        try:
+            import io
+            from PIL import Image, ImageOps
+            with Image.open(io.BytesIO(raw)) as opened:
+                im = ImageOps.exif_transpose(opened)
+                if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                    rgba = im.convert("RGBA")
+                    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    im = Image.alpha_composite(bg, rgba).convert("RGB")
+                else:
+                    im = im.convert("RGB")
+                if max(im.size) > MOSS_EMBED_MAX_SIDE:
+                    im.thumbnail((MOSS_EMBED_MAX_SIDE, MOSS_EMBED_MAX_SIDE), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                im.save(buf, format="WEBP", quality=90, method=2)
+                compressed = buf.getvalue()
+                if compressed and len(compressed) < len(raw):
+                    data = compressed
+                    name = f"{path.stem}.webp"
+                    media_type = "image/webp"
+        except Exception:
+            # Non-image test payloads or unreadable metadata fall back to raw bytes.
+            pass
+
+    digest = hashlib.sha256(data).hexdigest()
+    encoded = base64.b64encode(data).decode("ascii")
+    if cache_key is not None:
+        if len(_MOSS_ASSET_CACHE) >= 64:
+            _MOSS_ASSET_CACHE.pop(next(iter(_MOSS_ASSET_CACHE)))
+        _MOSS_ASSET_CACHE[cache_key] = (digest, name, media_type, encoded)
+    assets.setdefault(digest, {
+        "encoding": "base64", "name": name, "media_type": media_type,
+        "sha256": digest, "data": encoded,
     })
     return digest
 
@@ -887,8 +991,8 @@ def _moss_character_paths(entry: dict, bot_root: Path | None) -> tuple[list[Path
     return images, face
 
 
-def moss_reference_roster(fields: dict, bot_dir) -> list[dict]:
-    """Characters that can supply a CharRef reference picture, in roster order."""
+def moss_reference_roster(fields: dict, bot_dir, *, limit: int | None = MOSS_REFERENCE_MAX_PICTURES) -> list[dict]:
+    """Characters that can supply a MOSS reference picture, in roster order."""
     settings = fields.get("SNAPREF") if isinstance(fields.get("SNAPREF"), dict) else {}
     if not settings.get("enabled"):
         return []
@@ -914,40 +1018,28 @@ def moss_reference_roster(fields: dict, bot_dir) -> list[dict]:
             continue
         images, face = _moss_character_paths(entry, bot_root)
         if images or face:
-            roster.append({"name": name, "entry": entry, "images": images, "face": face})
-        if len(roster) >= MOSS_REFERENCE_MAX_PICTURES:
+            ref = entry.get("ref") if entry.get("ref") in REFERENCE_REFS else None
+            roster.append({"name": name, "entry": entry, "images": images, "face": face, "ref": ref})
+        if limit is not None and len(roster) >= limit:
             break
     return roster
 
 
 def _moss_reference_pictures(fields: dict, bot_dir, assets: dict, layout: dict,
                              roster: list[dict]) -> list[dict]:
-    """Pick per-character pictures from the roster and embed their bytes."""
+    """Pick per-character pictures from the roster and embed their Base64 bytes."""
     settings = fields.get("SNAPREF") if isinstance(fields.get("SNAPREF"), dict) else {}
-    mode = str(settings.get("secondary_reference") or "none")
-    strength = float(settings.get("strength", 1.0))
     items = [item for item in (layout.get("items") or [])
              if isinstance(item, dict) and item.get("label") == "character"]
     layout_names = [_text(item.get("name")) for item in items if _text(item.get("name"))]
     order = _moss_reference_names(layout_names or [entry["name"] for entry in roster])
     by_name = {entry["name"].casefold(): entry for entry in roster}
-    multi = len(order) >= 2
 
     def choose(entry):
         images, face = entry.get("images") or [], entry.get("face")
+        mode = reference_stage_delivery(settings, "first", entry.get("ref"))
         if mode == "face_only":
             return [(face, "face")] if face else ([(images[0], "representative")] if images else [])
-        if mode == "face" and not multi:
-            chosen = []
-            if images:
-                chosen.append((images[0], "representative"))
-            if face and (not images or face != images[0]):
-                chosen.append((face, "face"))
-            return chosen
-        if mode == "representative":
-            if len(images) > 1:
-                return [(images[1], "second_representative")]
-            return [(images[0], "representative")] if images else ([(face, "face")] if face else [])
         return [(images[0], "representative")] if images else ([(face, "face")] if face else [])
 
     pictures = []
@@ -956,7 +1048,7 @@ def _moss_reference_pictures(fields: dict, bot_dir, assets: dict, layout: dict,
         if entry is None:
             continue
         for path, kind in choose(entry):
-            digest = _embed_asset(assets, path)
+            digest = _embed_moss_asset(assets, path)
             pictures.append({
                 "picture": len(pictures) + 1, "name": entry["name"],
                 "asset": digest, "source": digest, "kind": kind,
@@ -987,7 +1079,6 @@ def _moss_reference_from_existing(fields: dict, assets: dict, layout: dict) -> l
     references = [item for item in settings.get("references") or [] if isinstance(item, dict)]
     if not references:
         return []
-    mode = str(settings.get("secondary_reference") or "none")
     by_name = {}
     for item in references:
         name = _text(item.get("CHAR"))
@@ -1005,20 +1096,15 @@ def _moss_reference_from_existing(fields: dict, assets: dict, layout: dict) -> l
         entries = by_name.get(name.casefold(), [])
         if not entries:
             continue
-        chosen = []
         primary = entries[0].get("asset")
         face = entries[0].get("face_asset") or next(
             (entry.get("asset") for entry in entries[1:] if entry.get("role") == "face"), None)
+        ref = entries[0].get("ref") if entries[0].get("ref") in REFERENCE_REFS else None
+        mode = reference_stage_delivery(settings, "first", ref)
         if mode == "face_only" and face:
             chosen = [(face, "face")]
-        elif mode == "face":
-            chosen = [(primary, "representative")]
-            if face and face != primary:
-                chosen.append((face, "face"))
         else:
-            chosen = [(primary, "representative")]
-            if len(entries) > 1 and entries[1].get("role") == "representative":
-                chosen.append((entries[1].get("asset"), "second_representative"))
+            chosen = [(primary, "representative")] if primary else ([(face, "face")] if face else [])
         for asset, kind in chosen:
             if not asset or asset not in assets:
                 continue
@@ -1036,7 +1122,7 @@ def _moss_reference_from_existing(fields: dict, assets: dict, layout: dict) -> l
 
 
 def build_moss_reference(fields: dict, bot_dir, assets: dict, layout: dict) -> dict | None:
-    """Build the ``workflow.reference`` control object, or None when disabled."""
+    """Build the ``workflow.reference`` control object (diptych mode), or None when disabled."""
     if not workflow_profiles.MOSS_REFERENCE_ENABLED:
         return None
     settings = fields.get("SNAPREF") if isinstance(fields.get("SNAPREF"), dict) else {}
@@ -1047,17 +1133,28 @@ def build_moss_reference(fields: dict, bot_dir, assets: dict, layout: dict) -> d
         return None
     pictures = _moss_reference_from_existing(fields, assets, layout)
     if not pictures:
-        pictures = _moss_reference_pictures(fields, bot_dir, assets, layout, moss_reference_roster(fields, bot_dir))
+        pictures = _moss_reference_pictures(
+            fields, bot_dir, assets, layout, moss_reference_roster(fields, bot_dir, limit=None)
+        )
     if not pictures:
         return None
-    from modes.moss_prompt_builder import MOSS_CHARREF_LORA, MOSS_CHARREF_PROMPT_PREFIX
+    raw_mp = settings.get("moss_megapixels")
+    try:
+        megapixels = float(raw_mp) if raw_mp is not None else MOSS_DIPTYCH_DEFAULT_MEGAPIXELS
+    except (TypeError, ValueError):
+        megapixels = MOSS_DIPTYCH_DEFAULT_MEGAPIXELS
+    if not math.isfinite(megapixels) or megapixels <= 0:
+        megapixels = MOSS_DIPTYCH_DEFAULT_MEGAPIXELS
+    megapixels = round(max(MOSS_DIPTYCH_MIN_MEGAPIXELS, min(MOSS_DIPTYCH_MAX_MEGAPIXELS, megapixels)), 3)
     return {
         "activate": True,
+        "mode": "diptych",
         "pictures": pictures,
         "char": pictures[0]["name"],
         "strength": strength,
-        "lora": MOSS_CHARREF_LORA,
-        "prompt_prefix": MOSS_CHARREF_PROMPT_PREFIX,
+        "megapixels": megapixels,
+        "shift": MOSS_DIPTYCH_DEFAULT_SHIFT,
+        "side": "auto",
     }
 
 
@@ -1250,8 +1347,8 @@ def _moss_document(fields: dict, negative: str, layout, *, workflow_defaults: di
     )
     if not single_subject:
         lora_list = prune_dropped_character_loras(lora_list, moss, layout)
-    if reference:
-        # Existing MOSS style LoRAs stay first; CharRef is applied last.
+    if reference and reference.get("lora"):
+        # Legacy CharRef v2 path only; diptych mode needs no extra LoRA and preserves model/LoRA caches.
         lora_list = merge_lora_lists(lora_list, [{
             "lora_path": reference["lora"], "str": reference["strength"],
             "BASE": "anima", "trigger": "",
@@ -1303,10 +1400,12 @@ def _moss_document(fields: dict, negative: str, layout, *, workflow_defaults: di
         if assets:
             rebuilt["assets"] = assets
         logging.info(
-            "[MOSS:CHARREF] document pictures=%s assets=%d model=%s sampling=%s styles=%d",
+            "[MOSS:REF] document mode=%s pictures=%s assets=%d mp=%s strength=%s model=%s sampling=%s loras=%d",
+            reference.get("mode"),
             [(item["picture"], item["name"], item["kind"], str(item.get("asset") or "")[:12])
              for item in reference["pictures"]],
-            len(assets), model, sampling, max(0, len(lora_list) - 1),
+            len(assets), reference.get("megapixels"), reference.get("strength"),
+            model, sampling, len(lora_list),
         )
     return MossPromptBuilder.dumps(rebuilt)
 

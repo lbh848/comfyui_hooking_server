@@ -1,3 +1,4 @@
+import { sanitizeAssetFolderName, validateAssetFolderName } from "./assetFolderName";
 import { useCallback, useEffect, useRef, useState } from "react";
 import "../../frontend/static/asset_prompt.js";
 import {
@@ -129,38 +130,12 @@ export function joinBgTags(tags: string[] | undefined): string {
   return Array.isArray(tags) ? tags.join(", ") : "";
 }
 
-const WINDOWS_RESERVED_STEMS = new Set([
-  "CON", "PRN", "AUX", "NUL",
-  ...Array.from({ length: 9 }, (_, i) => `COM${i + 1}`),
-  ...Array.from({ length: 9 }, (_, i) => `LPT${i + 1}`),
-]);
-
 export function validateBgFolderName(value: string, label: string): string {
-  const clean = value.trim();
-  if (!clean) return `${label}을(를) 입력하세요.`;
-  if (clean.length > 80) return `${label}은(는) 80자 이하로 입력하세요.`;
-  const invalid = Array.from(new Set(Array.from(clean).filter(ch => !/[\p{L}\p{N} _.-]/u.test(ch))));
-  if (invalid.length) {
-    return `${label}에 사용할 수 없는 문자가 있습니다: ${invalid.join(", ")}. 한글·영문·숫자와 공백, _, -, .만 사용할 수 있습니다.`;
-  }
-  if (clean === "." || clean === ".." || clean.endsWith(".")) {
-    return `${label}은(는) 마침표로만 구성하거나 마침표로 끝낼 수 없습니다.`;
-  }
-  if (WINDOWS_RESERVED_STEMS.has(clean.split(".")[0].toUpperCase())) {
-    return `${label}에 Windows 예약 이름 '${clean}'을(를) 사용할 수 없습니다.`;
-  }
-  return "";
+  return validateAssetFolderName(value, label);
 }
 
 export function sanitizeBgFolderName(value: string): string {
-  const cleaned = value
-    .replace(/[^\p{L}\p{N} _.-]+/gu, " ")
-    .replace(/\s+/g, " ")
-    .replace(/^[. ]+|[. ]+$/g, "")
-    .slice(0, 80)
-    .replace(/[. ]+$/g, "");
-  if (!cleaned || validateBgFolderName(cleaned, "이름")) return "";
-  return cleaned;
+  return sanitizeAssetFolderName(value);
 }
 
 export function emptyBgThemeData(): BgThemeData {

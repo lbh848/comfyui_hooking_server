@@ -6,6 +6,7 @@ import { TagTextarea } from "./TagTextarea";
 import { IllustrationFeedback, IllustrationLoading } from "./IllustBackups";
 import { query, useIllustrationAction, type IllustrationData } from "./illustration";
 import { useBotApi } from "./BotApiScope";
+import { usePageVisible } from "./ModalWorkspace";
 import { isFinishedQueueItem } from "./workQueue";
 import { IllustPreparationFaceCrop } from "./IllustPreparationFaceCrop";
 import "./illust-data-preparation.css";
@@ -16,20 +17,36 @@ const statusLabels: Record<string, string> = { pending: "대기", running: "진�
 
 export function useDataPreparationRefresh(onChanged: (requery?: boolean) => void) {
   const runningBots = useRef(new Set<string>());
+  const pageVisible = usePageVisible();
+  const pageVisibleRef = useRef(pageVisible);
+  pageVisibleRef.current = pageVisible;
+  const staleWhileHidden = useRef(false);
   useEffect(() => {
     let preparationRunning = false;
     let refreshPending = false;
     let timer: number | undefined;
     // Completion is published before queue status. Defer the screen refresh until
     // that status is received, including runs opened in another page or tab.
-    const refresh = () => {
+    // Ignore backup-only notifications and defer hidden-page refreshes so normal
+    // illustration flows do not trigger hundreds of background bot_mode/images requests.
+    const refresh = (event?: Event) => {
+      const detail = event instanceof CustomEvent ? event.detail : null;
+      if (detail?.source === "backup") return;
+      if (!pageVisibleRef.current) {
+        staleWhileHidden.current = true;
+        return;
+      }
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
+        if (!pageVisibleRef.current) {
+          staleWhileHidden.current = true;
+          return;
+        }
         const requery = !preparationRunning && !runningBots.current.size;
         // An open preparation dialog already refreshes at its stage boundary.
         refreshPending = !requery && !runningBots.current.size;
         onChanged(requery);
-      }, 0);
+      }, 250);
     };
     const receiveStatus = (event: Event) => {
       const items: IllustrationData[] = (event as CustomEvent<IllustrationData>).detail.items || [];
@@ -44,6 +61,12 @@ export function useDataPreparationRefresh(onChanged: (requery?: boolean) => void
       window.removeEventListener("illustration-queue-status", receiveStatus);
     };
   }, [onChanged]);
+  useEffect(() => {
+    if (pageVisible && staleWhileHidden.current && !runningBots.current.size) {
+      staleWhileHidden.current = false;
+      onChanged(true);
+    }
+  }, [pageVisible, onChanged]);
   return useCallback((botName: string, running: boolean) => {
     if (running) runningBots.current.add(botName);
     else runningBots.current.delete(botName);

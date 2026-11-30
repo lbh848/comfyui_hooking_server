@@ -1333,6 +1333,7 @@ class IllustPromptBuilder:
             "model": "snapref_v2a_pre2.safetensors",
             "mode": settings.get("snapref_mode", "char"),
             "megapixels": settings.get("snapref_megapixels", 1.0),
+            "moss_megapixels": settings.get("moss_ref_megapixels", 0.3),
         }, ensure_ascii=False)
 
         # HRF

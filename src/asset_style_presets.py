@@ -192,9 +192,13 @@ def register_style_preset_runtime(server):
     store = AssetStylePresets(server.CONFIG_FILE)
 
     async def style_presets(request):
+        import workflow_profiles
         try:
             result = store.change(await request.json()) if request.method == "POST" else store.catalog()
-            return web.json_response({**result, "reference_modes_version": 1}, headers={"Cache-Control": "no-store"})
+            return web.json_response(
+                {**result, "reference_modes_version": 1, "moss_reference_supported": workflow_profiles.MOSS_REFERENCE_ENABLED},
+                headers={"Cache-Control": "no-store"},
+            )
         except (ValueError, TypeError, OSError) as exc:
             return web.json_response({"error": str(exc)}, status=409 if isinstance(exc, StylePresetConflict) else 400)
 

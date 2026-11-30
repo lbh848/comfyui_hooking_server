@@ -23,7 +23,7 @@ from app_paths import SOURCE_DIR
 from settings_store import SettingsStore, SettingsConflict, SettingsDocument, ValidationError
 from settings_resources import ResourceDeleteBlockedError, ResourceMoveBlockedError, ResourceLibrary
 from settings_workflows import WorkflowGroups, WorkflowGroupMoveBlocked, delete_local_workflow, effective_workflow_groups, validate_workflow_group_move, workflow_catalog, workflow_selection
-from llm_settings import LLM_SP_SLOTS, import_llm_settings, migrate_document
+from llm_settings import LLM_SP, LLM_SP_SLOTS, import_llm_settings, migrate_document
 from emotion_preset_groups import EmotionPresetGroups
 
 SETTINGS_HOST = "127.0.0.1"
@@ -304,8 +304,9 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
         if document is None or request.headers.get("If-Match") != revision:
             return web.json_response({"error": "설정을 저장하고 다시 불러온 뒤 테스트하세요."}, status=409, headers=headers)
         slot = next(slot for slot in document["draft"]["llms"] if slot["id"] == test.target)
-        if slot["id"] in LLM_SP_SLOTS and len(test.images) > 1:
-            return web.json_response({"error": "LLM_SP에는 이미지를 최대 1장까지 추가할 수 있습니다."}, status=400, headers=headers)
+        sp_max_images = int(LLM_SP.get("max_images", 10))
+        if slot["id"] in LLM_SP_SLOTS and len(test.images) > sp_max_images:
+            return web.json_response({"error": f"LLM_SP에는 이미지를 최대 {sp_max_images}장까지 추가할 수 있습니다."}, status=400, headers=headers)
         if slot["id"] not in LLM_SP_SLOTS and (not slot["providerId"] or not slot["model"].strip()):
             return web.json_response({"error": "프로바이더와 모델명을 설정한 뒤 테스트하세요."}, status=400, headers=headers)
         if llm_tests is None:
@@ -545,8 +546,12 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                     return web.json_response({"error": " · ".join(blockers)}, status=409, headers=headers)
                 result = await receive_upload(request, resource_library, resource_lock)
             return web.json_response(result, status=201, headers=headers)
-        except FileExistsError:
-            return web.json_response({"error": "같은 이름의 파일 또는 미리보기·메타데이터가 이미 있습니다. 다른 하위 폴더를 지정하세요."}, status=409, headers=headers)
+        except FileExistsError as exc:
+            return web.json_response(
+                {"error": str(exc) or "같은 이름의 파일 또는 미리보기·메타데이터가 이미 있습니다. 다른 하위 폴더를 지정하세요."},
+                status=409,
+                headers=headers,
+            )
         except (ValueError, AssertionError) as exc:
             message = str(exc) if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError) else "파일 전송이 완료되지 않았습니다. 다시 업로드하세요."
             return web.json_response({"error": message}, status=400, headers=headers)

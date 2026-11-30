@@ -10,11 +10,12 @@ type EditorProps = {
   onChange: (patch: AssetRecord) => void; reloadTags: () => void; inventory: Resources; disabled: boolean;
 };
 
-type SettingField = { key: string; label: string; capability?: "anima" | "ilxl" | "faceLora" | "stylePrimary"; appliedOnly?: boolean };
+type SettingField = { key: string; label: string; capability?: "anima" | "ilxl" | "faceLora" | "stylePrimary" | "reference"; appliedOnly?: boolean };
 
 function fieldAvailable(capability: SettingField["capability"], capabilities: AssetCapabilities): boolean {
   if (!capability) return true;
   if (capability === "stylePrimary") return assetPresetFieldVisible("anima", capabilities);
+  if (capability === "reference") return capabilities.anima || capabilities.mossReference;
   return capabilities[capability];
 }
 
@@ -24,7 +25,7 @@ function settingFields(section: AssetSettingsSection): SettingField[] {
       key, label, capability: model === "anima" ? "stylePrimary" as const : model || undefined,
     })),
     ...(section === "style" ? [{ key: "generation", label: "생성 옵션", appliedOnly: true }, { key: "style_lora", label: "스타일 LoRA", appliedOnly: true }] : [
-      { key: "natural_language", label: "자연어" }, { key: "references", label: "참조 이미지", capability: "anima" as const, appliedOnly: true },
+      { key: "natural_language", label: "자연어" }, { key: "references", label: "참조 이미지", capability: "reference" as const, appliedOnly: true },
       { key: "lora", label: "캐릭터 LoRA", appliedOnly: true }, { key: "face_lora", label: "Face LoRA", capability: "faceLora" as const, appliedOnly: true },
     ]),
   ];

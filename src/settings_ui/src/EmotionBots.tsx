@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronRight, Copy, Images, LockKeyhole, LockKeyholeOpen, Pencil, Plus, RefreshCw, Shirt, Star, Trash2 } from "lucide-react";
 import { Badge, Empty, Modal, Panel } from "./components";
 import { AssetFolderButton, AssetFolderDeleteButton } from "./AssetFolderButton";
@@ -181,15 +181,27 @@ export function EmotionBots({ botSelected, addedBot, onBotSelected, onCatalogCha
     setCardRevision(value => value + 1); onCatalogChange();
   }, [resource.reload, characterResource.reload, profileResource.reload, outfitResource.reload, emotionResource.reload, patchStatus.reload, onCatalogChange]);
   const pageVisible = usePageVisible();
+  const pageVisibleRef = useRef(pageVisible);
+  pageVisibleRef.current = pageVisible;
+  const staleStoreWhileHidden = useRef(false);
   const onPreparationRunningChange = useDataPreparationRefresh(refreshCharacterStatus);
   useEffect(() => {
-    const refresh = () => refreshCharacterStatus();
+    const refresh = () => {
+      if (!pageVisibleRef.current) { staleStoreWhileHidden.current = true; return; }
+      refreshCharacterStatus();
+    };
     // 프로필 복장 이미지 생성처럼 백업으로 저장되는 작업이 끝나면 폴더/카드 목록을 갱신한다.
     window.addEventListener("emotion-store-changed", refresh);
     return () => {
       window.removeEventListener("emotion-store-changed", refresh);
     };
   }, [refreshCharacterStatus]);
+  useEffect(() => {
+    if (pageVisible && staleStoreWhileHidden.current) {
+      staleStoreWhileHidden.current = false;
+      refreshCharacterStatus();
+    }
+  }, [pageVisible, refreshCharacterStatus]);
   useEffect(() => {
     if (!pageVisible) return;
     const refresh = () => { if (!document.hidden) refreshCharacterStatus(); };

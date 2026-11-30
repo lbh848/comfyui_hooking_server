@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { Empty, Panel } from "./components";
 import { useAssetResource } from "./asset";
+import { applyAssetChainRangeSelection } from "./assetBatch";
 
 export function AssetExportCharacters({ active, names, selectedCharacters, busy, onChange, onRefresh }: {
   active: boolean; names: string[]; selectedCharacters: string[]; busy: boolean;
@@ -10,11 +11,22 @@ export function AssetExportCharacters({ active, names, selectedCharacters, busy,
   const tags = useAssetResource(active ? "asset_mode/tags" : null);
   const [groupFilter, setGroupFilter] = useState("all");
   const [search, setSearch] = useState("");
+  const [anchor, setAnchor] = useState<string | null>(null);
+  const shiftPressedRef = useRef(false);
   const groupFor = (name: string): string => tags.data?.characters?.[name]?.group || "";
   const groups = [...new Set(names.map(groupFor).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ko"));
   const visible = names.filter(name => (groupFilter === "all" || groupFor(name) === (groupFilter === "ungrouped" ? "" : groupFilter.slice(6)))
     && name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
   const hiddenCount = selectedCharacters.filter(name => !visible.includes(name)).length;
+  function toggleCharacter(name: string, nextChecked: boolean, shiftKey: boolean) {
+    const result = applyAssetChainRangeSelection(new Set(selectedCharacters), visible, name, anchor, nextChecked, shiftKey);
+    setAnchor(result.anchor);
+    const ordered = names.filter(value => result.selected.has(value));
+    for (const value of result.selected) {
+      if (!names.includes(value)) ordered.push(value);
+    }
+    onChange(ordered);
+  }
   return <Panel title="내보낼 캐릭터" aside={<span className="badge">{selectedCharacters.length}명 선택</span>}>
     <div className="asset-export-body">
       <div className="asset-export-toolbar">
@@ -30,10 +42,29 @@ export function AssetExportCharacters({ active, names, selectedCharacters, busy,
       {tags.error && <p className="settings-feedback error" role="alert">{tags.error}</p>}
       <div className="asset-actions"><button className="button" disabled={busy || !visible.length} onClick={() => onChange([...new Set([...selectedCharacters, ...visible])])}>현재 목록 전체 선택</button>
         <button className="button" disabled={busy || !selectedCharacters.length} onClick={() => onChange([])}>전체 해제</button>
+        {!!visible.length && <span className="field-help asset-export-range-hint"><kbd>Shift</kbd><span>+ 클릭으로 범위 선택·해제</span></span>}
         {!!hiddenCount && <span className="field-help">다른 그룹·검색 결과에서 선택한 {hiddenCount}명 포함</span>}
       </div>
-      {!!visible.length && <div className="asset-export-selection">{visible.map(name => <label className="asset-export-option" key={name}>
-        <input type="checkbox" aria-label={`${name} 내보내기 선택`} checked={selectedCharacters.includes(name)} disabled={busy} onChange={event => onChange(event.target.checked ? [...selectedCharacters, name] : selectedCharacters.filter(value => value !== name))} />
+      {!!visible.length && <div className="asset-export-selection">{visible.map(name => <label
+        className="asset-export-option"
+        key={name}
+        onMouseDown={event => {
+          shiftPressedRef.current = event.shiftKey;
+          if (event.shiftKey) event.preventDefault();
+        }}
+      >
+        <input
+          type="checkbox"
+          aria-label={`${name} 내보내기 선택`}
+          checked={selectedCharacters.includes(name)}
+          disabled={busy}
+          onKeyDown={event => { shiftPressedRef.current = event.shiftKey; }}
+          onChange={event => {
+            const shift = shiftPressedRef.current;
+            shiftPressedRef.current = false;
+            toggleCharacter(name, event.target.checked, shift);
+          }}
+        />
         <span className="asset-export-character-label"><strong>{name}</strong><small>{tags.data ? groupFor(name) || "미지정" : "그룹 불러오는 중…"}</small></span>
       </label>)}</div>}
       {!!names.length && !visible.length && <Empty title="검색 결과가 없습니다">다른 그룹을 선택하거나 검색어를 변경하세요.</Empty>}

@@ -22,9 +22,9 @@ from aiohttp import web
 
 from app_paths import data_root
 from asset_character_presets import AssetCharacterPresets
+from asset_folder_names import validate_asset_character_name
 from asset_preset_scope import without_local_reference_images
 from configuration import settings_lock
-from lora_paths import validate_lora_storage_name
 from preset_catalog import load_builtin_presets
 from preset_locations import PRESET_LOCATIONS
 
@@ -403,8 +403,12 @@ def _validate_asset_character_payload(presets: dict, infos: dict, project_root: 
     if not characters or len({name.casefold() for name in characters}) != len(characters):
         raise PatchImportError("패치의 캐릭터 목록을 확인하세요.")
     for name, value in characters.items():
-        if error := validate_lora_storage_name(name, "캐릭터 이름"):
-            raise PatchImportError(error)
+        try:
+            clean_name = validate_asset_character_name(name, "캐릭터 이름")
+        except ValueError as exc:
+            raise PatchImportError(str(exc)) from exc
+        if clean_name != name:
+            raise PatchImportError(f"캐릭터 이름 앞뒤 공백을 제거하세요: {name!r}")
         if not isinstance(value, dict):
             raise PatchImportError(f"캐릭터 프리셋 형식이 잘못되었습니다: {name}")
     for category in PRESET_CATEGORIES:
