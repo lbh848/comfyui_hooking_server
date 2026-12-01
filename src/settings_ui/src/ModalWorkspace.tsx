@@ -32,6 +32,10 @@ export function ModalWorkspace({ children }: { children: ReactNode }) {
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
 }
 
+export function useOptionalModalWorkspace() {
+  return useContext(WorkspaceContext);
+}
+
 export function useModalWorkspace() {
   const workspace = useContext(WorkspaceContext);
   if (!workspace) throw new Error("ModalWorkspace is required.");

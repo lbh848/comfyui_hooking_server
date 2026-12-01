@@ -91,11 +91,19 @@ export function useExportNameMappingAutosave<TMapping>({
     onReview: () => callbacksRef.current.onReview(name),
   })));
 
+  const firstErrorTarget = Object.entries(autosaveErrors)
+    .find(([name]) => isExportMappingDirty(drafts[name]))?.[0] || "";
+  const firstValidationTarget = Object.keys(saveValidationErrors)[0] || "";
+  const issueTarget = firstErrorTarget || firstValidationTarget;
+
   useIllustrationSaveReport({
+    label: issueTarget ? `${issueTarget} · ${labelSuffix}` : labelSuffix,
+    kind: "save",
     busy: autosaving,
     dirty: dirtyDraftEntries.length > 0,
     error: autosaveErrorMessage,
     invalid: firstSaveValidationError,
+    onReview: issueTarget ? () => callbacksRef.current.onReview(issueTarget) : undefined,
   });
 
   async function flushAutosave(forceRetry = false) {

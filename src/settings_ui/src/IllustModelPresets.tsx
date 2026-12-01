@@ -60,7 +60,12 @@ export function IllustModelPresets() {
       next = `${active.name} (복사)`; let index = 2;
       while (data!.presets.some((item: IllustrationData) => item.name === next)) next = `${active.name} (복사 ${index++})`;
     }
+    action.clearError();
     setName(next); setDialog(operation);
+  }
+  function closeDialog() {
+    action.clearError();
+    setDialog(null);
   }
   return <div className="illust-stack">
     <Panel title="그림 모델 프리셋" aside={<button className="button" disabled={disabled} onClick={resource.reload}><RefreshCw size={14} />프리셋 새로고침</button>}><div className="illust-body illust-form">
@@ -90,7 +95,7 @@ export function IllustModelPresets() {
       ? <fieldset className="illust-form" disabled={action.busy || !resource.data}>
       <IllustWorkflow key={`${data.active_id}:${active.scope}:${generation}`} preset={data} readOnly={locked} builtinUnlockToken={builtinUnlockToken} onPresetChange={commit} onPendingChange={setPending} reloadPresets={resource.reload} workflowSyncVersion={workflowSyncVersion} onWorkflowSaved={reportWorkflowSaved} />
     </fieldset> : <Empty title="그림 모델 프리셋을 만들어 주세요">프리셋 추가를 누른 뒤 사용할 그림 모델과 세부 설정을 지정하세요.</Empty>}
-    {dialog && <Modal title={dialog === "unlock" ? "배포 풀기" : dialog === "duplicate" ? "그림 모델 프리셋 복제" : dialog === "create" ? "그림 모델 프리셋 추가" : dialog === "rename" ? "프리셋 이름 변경" : "그림 모델 프리셋 삭제"} onClose={() => setDialog(null)} closeDisabled={action.busy} backgroundable={false}>
+    {dialog && <Modal title={dialog === "unlock" ? "배포 풀기" : dialog === "duplicate" ? "그림 모델 프리셋 복제" : dialog === "create" ? "그림 모델 프리셋 추가" : dialog === "rename" ? "프리셋 이름 변경" : "그림 모델 프리셋 삭제"} onClose={closeDialog} closeDisabled={action.busy} backgroundable={false}>
       <form className="illust-form" onSubmit={event => { event.preventDefault(); void change(dialog, dialog === "unlock" ? { confirmed: true } : dialog === "delete" ? {} : { name: name.trim() }); }}>
         {dialog === "unlock" ? <>
           <p>배포 프리셋을 직접 편집할 수 있도록 잠금을 해제합니다.</p>
@@ -101,7 +106,7 @@ export function IllustModelPresets() {
           <label className="field">프리셋 이름<input required maxLength={80} value={name} disabled={action.busy} onChange={event => setName(event.target.value)} /></label>
         </>}
         <IllustrationFeedback error={action.error} />
-        <div className="illust-actions"><button type="button" className="button" disabled={action.busy} onClick={() => setDialog(null)}>취소</button><button className={`button ${dialog === "delete" ? "danger" : "primary"}`} disabled={action.busy || (!["delete", "unlock"].includes(dialog) && !name.trim())}>{dialog === "unlock" ? "배포 풀기" : dialog === "delete" ? "프리셋 삭제" : dialog === "duplicate" ? "복제 만들기" : dialog === "create" ? "프리셋 만들기" : "이름 저장"}</button></div>
+        <div className="illust-actions"><button type="button" className="button" disabled={action.busy} onClick={closeDialog}>취소</button><button className={`button ${dialog === "delete" ? "danger" : "primary"}`} disabled={action.busy || (!["delete", "unlock"].includes(dialog) && !name.trim())}>{dialog === "unlock" ? "배포 풀기" : dialog === "delete" ? "프리셋 삭제" : dialog === "duplicate" ? "복제 만들기" : dialog === "create" ? "프리셋 만들기" : "이름 저장"}</button></div>
       </form>
     </Modal>}
   </div>;

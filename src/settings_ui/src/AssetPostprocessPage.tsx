@@ -181,6 +181,8 @@ export function AssetPostprocessPage<T extends WorkspacePostprocessSettings>({
   }] : []);
 
   useIllustrationSaveReport({
+    label: workspace === "asset" ? "에셋 후처리" : "배경 에셋 후처리",
+    kind: "save",
     busy: postprocess.saving,
     dirty,
     error: postprocess.saveError,

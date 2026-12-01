@@ -166,21 +166,25 @@ export function IllustWorkflow({ preset, readOnly, builtinUnlockToken, onPresetC
         && (selected ? moss : isMossWorkflow(current))
         ? "moss" : value;
       return <div key={`${value}:${current}`} hidden={!selected}>
-        {current && visible && <WorkflowEditor presetId={preset.active_id} readOnly={readOnly} builtinUnlockToken={builtinUnlockToken} profile={value} modelKey={modelKey} path={current} inventory={inventory} onPendingChange={onEditorPending} workflowSyncVersion={workflowSyncVersion} onWorkflowSaved={onWorkflowSaved} />}
+        {current && visible && <WorkflowEditor active={selected} presetId={preset.active_id} readOnly={readOnly} builtinUnlockToken={builtinUnlockToken} profile={value} modelKey={modelKey} path={current} inventory={inventory} onPendingChange={onEditorPending} workflowSyncVersion={workflowSyncVersion} onWorkflowSaved={onWorkflowSaved} />}
       </div>;
     })}
   </div>;
 }
 
-function WorkflowEditor({ presetId, profile, modelKey, path, inventory, onPendingChange, readOnly, builtinUnlockToken, workflowSyncVersion = 0, onWorkflowSaved }: { presetId: string; profile: string; modelKey: string; path: string; inventory: Resources; onPendingChange: (profile: string, pending: boolean) => void; readOnly: boolean; builtinUnlockToken: string; workflowSyncVersion?: number; onWorkflowSaved?: (savedAt: string | null, revision: string) => void }) {
+function WorkflowEditor({ active, presetId, profile, modelKey, path, inventory, onPendingChange, readOnly, builtinUnlockToken, workflowSyncVersion = 0, onWorkflowSaved }: { active: boolean; presetId: string; profile: string; modelKey: string; path: string; inventory: Resources; onPendingChange: (profile: string, pending: boolean) => void; readOnly: boolean; builtinUnlockToken: string; workflowSyncVersion?: number; onWorkflowSaved?: (savedAt: string | null, revision: string) => void }) {
   const scope = useModelSettingsScope();
   const request = useModelSettingsRequest();
-  const resource = useModelSettingsResource(path ? `workflow?profile=${enc(profile)}&preset_id=${enc(presetId)}` : null);
+  const [opened, setOpened] = useState(active);
+  useEffect(() => { if (active) setOpened(true); }, [active]);
+  const resource = useModelSettingsResource(opened && path ? `workflow?profile=${enc(profile)}&preset_id=${enc(presetId)}` : null);
   const [text, setText] = useState(""); const [baseline, setBaseline] = useState(""); const [revision, setRevision] = useState("");
   const [section, setSection] = useState("models");
   const [savedAt, setSavedAt] = useState<string | null>(null);
   const lastSyncVersionRef = useRef(workflowSyncVersion);
-  useIllustrationSaveReport({ savedAt, error: resource.error });
+  const name = scope.labels[modelKey] || modelKey;
+  const editorLabel = `${name} · ${(resource.data?.path || path).split(/[\\/]/).pop()}`;
+  useIllustrationSaveReport({ label: editorLabel, kind: "load", savedAt, error: active ? resource.error : "" });
   const form = useRef<HTMLFormElement>(null);
   const sampling = useModelSettingsResource(section === "sampling" ? "sampling-options" : null, true);
   const accept = (data: IllustrationData) => { setText(pretty(data.fields)); setBaseline(pretty(data.fields)); setRevision(data.revision); setSavedAt(data.saved_at); };
@@ -196,8 +200,7 @@ function WorkflowEditor({ presetId, profile, modelKey, path, inventory, onPendin
     if (loraSet) throw new Error(`${loraSetLabels[loraSet[0]]?.label || loraSet[0]}의 list에는 JSON 객체를 입력하세요.`);
     fields = parsed;
   } catch (e) { error = (e as Error).message; } }
-  const name = scope.labels[modelKey] || modelKey;
-  const autosave = useWorkflowAutosave({ label: `${name} · ${(resource.data?.path || path).split(/[\\/]/).pop()}`, value: text, dirty, validation: readOnly ? "배포 프리셋은 읽기 전용입니다." : error, form, save: async () => {
+  const autosave = useWorkflowAutosave({ label: editorLabel, value: text, dirty, validation: readOnly ? "배포 프리셋은 읽기 전용입니다." : error, form, save: async () => {
     const snapshot = text;
     const result = await request(`${scope.prefix}/workflow`, { preset_id: presetId, profile, path: resource.data!.path, revision, fields, builtin_unlock_token: builtinUnlockToken });
     const stored = pretty(result.fields);
@@ -208,10 +211,10 @@ function WorkflowEditor({ presetId, profile, modelKey, path, inventory, onPendin
     setText(current => current === snapshot ? stored : current);
   } });
   useEffect(() => {
-    if (workflowSyncVersion === lastSyncVersionRef.current || dirty || autosave.busy || !path) return;
+    if (!opened || workflowSyncVersion === lastSyncVersionRef.current || dirty || autosave.busy || !path) return;
     lastSyncVersionRef.current = workflowSyncVersion;
     resource.reload();
-  }, [workflowSyncVersion, dirty, autosave.busy, path, resource.reload]);
+  }, [opened, workflowSyncVersion, dirty, autosave.busy, path, resource.reload]);
   useEffect(() => {
     onPendingChange(profile, dirty || autosave.busy);
     return () => onPendingChange(profile, false);

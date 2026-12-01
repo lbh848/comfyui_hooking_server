@@ -65,6 +65,6 @@ export function useWorkflowAutosave({ label, page, modalTitle, value, dirty, sav
   const status = error ? "자동 저장 실패" : busy ? "저장 중…" : dirty ? inputError ? "입력 확인 필요" : "저장 대기 중…" : "자동 저장됨";
   useUnsavedChanges({ label, page, modalTitle, dirty, busy, error, validation: inputError || validation,
     detail: paused ? "자동 저장이 일시 중지되어 있습니다. 해당 화면에서 확인하세요." : "변경 사항이 자동 저장되기를 기다리고 있습니다." });
-  useIllustrationSaveReport({ busy, dirty, error, invalid: inputError });
+  useIllustrationSaveReport({ label, page, modalTitle, kind: "save", busy, dirty, error, invalid: inputError });
   return { busy, error, inputError, status, retry: flush };
 }

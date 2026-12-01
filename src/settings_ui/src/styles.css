@@ -510,6 +510,7 @@ button:hover {
   display: flex;
   align-items: center;
   gap: 19px;
+  min-width: 0;
 }
 .global-search {
   display: flex;
@@ -831,6 +832,8 @@ h1 {
   display: flex;
   gap: 6px;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
 }
 .status-separator {
   color: #d0bec9;

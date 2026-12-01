@@ -205,7 +205,13 @@ function useModelSelectionState() {
   }, [action.clear, rawResource.reload]);
   const resource = useMemo(() => ({ ...rawResource, reload }), [rawResource.data, rawResource.error, reload]);
 
-  useIllustrationSaveReport({ busy: action.busy, error: action.error || resource.error, savedAt: data?.saved_at });
+  useIllustrationSaveReport({
+    label: "그림 모델 프리셋",
+    kind: action.error ? "save" : resource.error ? "load" : "save",
+    busy: action.busy,
+    error: action.error || resource.error,
+    savedAt: data?.saved_at,
+  });
   const disabled = pending || action.busy || !resource.data;
 
   const refreshOnConflict = useCallback(async () => {
