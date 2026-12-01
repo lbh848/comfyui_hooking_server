@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from asset_style_presets import AssetStylePresets, StylePresetConflict
+from asset_style_presets import AssetStylePresets, LEGACY_STYLE_KEYS, StylePresetConflict
 from preset_locations import PRESET_LOCATIONS
 
 BG_STYLE_DEFAULT_WIDTH = 1280
@@ -21,7 +21,7 @@ BG_STYLE_RAW_KEYS = {
     for prefix in ("", "anima_") for kind in ("artist", "quality", "negative")
 }
 BG_STYLE_BOOLEAN_KEYS = {
-    "hrf_anima", "hrf_sdxl", "hrf_moss", "hrf_restore_size", "style_lora_enabled",
+    "hrf_anima", "hrf_sdxl", "hrf_moss", "hrf_restore_size",
 }
 BG_STYLE_NUMBER_RANGES = {
     "img_w": (64, 8192), "img_h": (64, 8192),
@@ -30,17 +30,21 @@ BG_STYLE_NUMBER_RANGES = {
 BG_STYLE_STRING_KEYS = BG_STYLE_TAG_KEYS | {"asset_model_preset_id", "asset_workflow_type"}
 BG_STYLE_KEYS = (
     BG_STYLE_STRING_KEYS | BG_STYLE_RAW_KEYS | BG_STYLE_BOOLEAN_KEYS
-    | BG_STYLE_NUMBER_RANGES.keys() | {"style_lora_list"}
+    | BG_STYLE_NUMBER_RANGES.keys()
 )
 
 
 def validate_bg_style_settings(settings):
     if not isinstance(settings, dict) or set(settings) != {"defaults", "values"}:
         raise ValueError("배경 그림체 기본값과 적용값을 확인하세요.")
-    for slot in settings.values():
-        if not isinstance(slot, dict) or set(slot) - BG_STYLE_KEYS:
+    cleaned = {}
+    for section, slot in settings.items():
+        if not isinstance(slot, dict):
             raise ValueError("배경 그림체 설정에 포함할 수 없는 항목이 있습니다.")
-        for key, value in slot.items():
+        filtered = {key: value for key, value in slot.items() if key not in LEGACY_STYLE_KEYS}
+        if set(filtered) - BG_STYLE_KEYS:
+            raise ValueError("배경 그림체 설정에 포함할 수 없는 항목이 있습니다.")
+        for key, value in filtered.items():
             valid = True
             if key in BG_STYLE_STRING_KEYS:
                 valid = isinstance(value, str)
@@ -52,14 +56,13 @@ def validate_bg_style_settings(settings):
                 low, high = BG_STYLE_NUMBER_RANGES[key]
                 valid = (type(value) in (int, float) and math.isfinite(value) and low <= value <= high
                          and (key == "hrf_size" or value == int(value)))
-            elif key == "style_lora_list":
-                valid = isinstance(value, list) and all(isinstance(item, dict) for item in value)
             if not valid:
                 raise ValueError(f"배경 그림체 설정 값을 확인하세요: {key}")
-        if "asset_workflow_type" in slot and slot["asset_workflow_type"] not in {"anima_only", "anima_ilxl", "moss"}:
+        if "asset_workflow_type" in filtered and filtered["asset_workflow_type"] not in {"anima_only", "anima_ilxl", "moss"}:
             raise ValueError("ANIMA, ANIMA+ILXL 또는 MOSS 그림 모델을 선택하세요.")
-    json.dumps(settings, allow_nan=False)
-    return copy.deepcopy(settings)
+        cleaned[section] = filtered
+    json.dumps(cleaned, allow_nan=False)
+    return copy.deepcopy(cleaned)
 
 
 def extract_bg_style_from_asset_style(

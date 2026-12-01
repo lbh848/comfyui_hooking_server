@@ -7,7 +7,6 @@ export const assetStyleLabels: Record<string, string> = {
   hrf_anima: "ANIMA 고해상도 보정", hrf_sdxl: "ILXL 고해상도 보정", hrf_moss: "MOSS 고해상도 보정", hrf_size: "확대 배율", hrf_restore_size: "원본 크기 복원",
   anima_fd_enabled: "ANIMA 얼굴 보정", anima_hd_enabled: "ANIMA 손 보정", anima_ed_enabled: "ANIMA 눈 보정",
   sdxl_fd_enabled: "ILXL 얼굴 보정", sdxl_hd_enabled: "ILXL 손 보정", sdxl_ed_enabled: "ILXL 눈 보정",
-  style_lora_enabled: "스타일 LoRA 사용", style_lora_list: "스타일 LoRA",
 };
 
 // Include defaults and inactive options: switching a saved style replaces both.
@@ -74,7 +73,6 @@ export function compareAssetStyleGeneration(defaults: AssetRecord, slot: AssetRe
     if (key === "seed" && !capabilities.seed) continue;
     if ((key === "hrf_size" || key === "hrf_restore_size") && ![baseline, current].some(value =>
       capabilities.anima && value.hrf_anima || capabilities.ilxl && value.hrf_sdxl || capabilities.moss && value.hrf_moss)) continue;
-    if (key === "style_lora_list" && !baseline.style_lora_enabled && !current.style_lora_enabled) continue;
     const value = (source: AssetRecord) => {
       if (key.startsWith("hrf_") && key !== "hrf_size" || key.endsWith("_enabled")) return !!source[key];
       return source[key];

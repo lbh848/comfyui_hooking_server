@@ -69,14 +69,16 @@ test('new selections retain strength, base and full paths for common and charact
   assert.equal(incompatibleLora(style[1], 'v3'), false);
 });
 
-test('character, face and style selections reach asset generation without duplicate path prefixes', async () => {
+test('character and face selections reach asset generation without duplicate path prefixes', async () => {
   const selected = { ...selectedLora(style[0], true), source: 'external' }; // AssetForm's existing library adapter.
   const slot = newAssetSlot({ character: 'Alice', asset_style_preset_id: 'style', lora_enabled: true, face_lora_enabled: true, style_lora_enabled: true,
     lora_list: [selected], face_lora_list: [selected], style_lora_list: [selected] });
   const request = await buildAssetRequest(slot, {}, { active_id: 'model', presets: [{ id: 'model', config: { asset_workflow_type: 'anima_only' } }] }, { presets: [{ id: 'style' }] });
   const parsed = request.prompt_json;
-  for (const field of ['LORA_DATA', 'FACE_LORA_DATA', 'STYLE_LORA_DATA']) {
+  for (const field of ['LORA_DATA', 'FACE_LORA_DATA']) {
     assert.equal(parsed.fields[field].list[0].lora_path, style[0].path);
     assert.equal(parsed.fields[field].list[0].str, 0.5);
   }
+  assert.equal(parsed.fields.STYLE_LORA_ACTIVATE, false);
+  assert.deepEqual(parsed.fields.STYLE_LORA_DATA, { list: [] });
 });

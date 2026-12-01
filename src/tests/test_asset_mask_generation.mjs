@@ -11,8 +11,7 @@ const settings = { active_id: 'model', presets: [{ id: 'model', config: { asset_
 const styles = { presets: [{ id: 'style' }] };
 function fixture() {
   const base = { asset_model_preset_id: 'model', asset_style_preset_id: 'style', asset_workflow_type: 'anima_only', img_w: 704, img_h: 1024,
-    raw_anima_artist_tags: ['watercolor'], raw_anima_quality_tags: ['masterpiece'], raw_anima_negative_tags: ['blurry'], raw_background_tags: ['garden'],
-    style_lora_enabled: true, style_lora_list: [{ lora_path: 'style.safetensors', trigger: 'style trigger', BASE: 'anima', strength: .7 }] };
+    raw_anima_artist_tags: ['watercolor'], raw_anima_quality_tags: ['masterpiece'], raw_anima_negative_tags: ['blurry'], raw_background_tags: ['garden'] };
   const left = { ...base, character: 'Alice', raw_appearance_tags: ['1girl, blue eyes'], raw_outfit_tags: ['blue dress'],
     natural_language: 'holding a book', lora_enabled: true, lora_list: [{ lora_path: 'alice.safetensors', trigger: 'alice trigger', BASE: 'anima', strength: 1 }],
     face_lora_enabled: true, face_lora_list: [{ lora_path: 'face.safetensors', BASE: 'anima', strength: 1 }], face_tags: 'blue eyes' };
@@ -43,7 +42,7 @@ test('character tags and LoRAs remain local while style/background stay shared',
   assert.equal(multi.background_prompt, 'garden');
   assert.match(fields.ANIMA_CONTENT, /garden/);
   assert.doesNotMatch(fields.ANIMA_CONTENT, /bedroom/);
-  assert.deepEqual(multi.char_trigger_list, [['bob trigger', 'style trigger'], ['alice trigger', 'style trigger']]);
+  assert.deepEqual(multi.char_trigger_list, [['bob trigger'], ['alice trigger']]);
   assert.deepEqual(fields.LORA_DATA.list.map(item => item.CHAR), ['right', 'left']);
   assert.equal(fields.FACE_LORA_DATA.list[0].CHAR, 'left');
   assert.equal(fields.CHAR_FACE_TAG_INFORM.list[1].CHAR, 'left');

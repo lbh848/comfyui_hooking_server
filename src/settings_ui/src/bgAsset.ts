@@ -304,7 +304,6 @@ export function copyBgAssetSettings(slot: AssetRecord, section: BgAssetSettingsS
 const bgAssetStyleValueKeys = [
   "img_w", "img_h", "seed",
   "hrf_anima", "hrf_sdxl", "hrf_moss", "hrf_size", "hrf_restore_size",
-  "style_lora_enabled", "style_lora_list",
 ];
 
 export function copyBgAssetStyleSettings(defaults: AssetRecord, slot: AssetRecord) {
@@ -468,6 +467,8 @@ export function newBgAssetSlot(value: AssetRecord = {}): AssetRecord {
   delete cleaned.sdxl_fd_enabled;
   delete cleaned.sdxl_hd_enabled;
   delete cleaned.sdxl_ed_enabled;
+  delete cleaned.style_lora_enabled;
+  delete cleaned.style_lora_list;
   return {
     theme: "",
     place: "",
@@ -485,8 +486,6 @@ export function newBgAssetSlot(value: AssetRecord = {}): AssetRecord {
     hrf_moss: false,
     hrf_size: 2,
     hrf_restore_size: true,
-    style_lora_enabled: false,
-    style_lora_list: [],
     ...cleaned,
     time: cleaned.time ?? cleaned.atmosphere ?? "",
     asset_workflow_type: cleaned.asset_workflow_type === "moss" ? "moss" : "anima_only",
@@ -576,6 +575,8 @@ export async function buildBgAssetRequest(
     natural_language_preset: "",
     lora_enabled: themeData.lora_enabled,
     lora_list: themeData.lora_list,
+    style_lora_enabled: false,
+    style_lora_list: [],
     mask_area_limit_enabled: false,
     snapref_enabled: false,
     snapref_images: [],

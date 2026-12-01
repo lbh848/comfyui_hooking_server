@@ -16,9 +16,6 @@ export function BgAssetStyleSelectionDialog({ presets, models, disabled }: {
     if (key === "asset_workflow_type") return assetWorkflowTypes[value as keyof typeof assetWorkflowTypes] || displayBgStyleValue(value);
     if (key === "img_w" || key === "img_h") return `${displayBgStyleValue(value)} px`;
     if (key === "seed" && value === -1) return "랜덤 (-1)";
-    if (key === "style_lora_list" && Array.isArray(value) && value.length) return value.map((item: AssetRecord, index) =>
-      `${index + 1}. ${item.lora_path || "LoRA"}\n계열: ${item.BASE === "sdxl" ? "ILXL / SDXL" : item.BASE === "moss" ? "MOSS" : item.BASE ? String(item.BASE).toUpperCase() : "ANIMA"} · 강도: ${item.strength ?? item.str ?? 1}\n트리거: ${item.trigger || "없음"}`
-    ).join("\n\n");
     return displayBgStyleValue(value);
   }
   return <Modal title={restoring ? "배경 그림체 저장값 복원" : "배경 그림체 프리셋 변경"} className="asset-style-switch-modal"

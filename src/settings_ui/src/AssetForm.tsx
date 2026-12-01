@@ -66,6 +66,15 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
           scope: tags.preset_scopes?.[category]?.[slot[key]] || "local" });
       }}><Save size={13} />프리셋으로 저장</button>;
   }
+  function presetSendActions(category: string, label: string, onSend: () => void) {
+    return <div className="asset-send-actions">
+      <PresetManagementLink category={category} className="button secondary asset-preset-manage-link" ariaLabel={`${label} 프리셋 관리`} title={`${label} 프리셋 이름 변경·삭제·숨김은 프리셋 관리에서 할 수 있습니다.`}>
+        <Settings2 size={14} aria-hidden="true" />프리셋 관리
+      </PresetManagementLink>
+      {onApplyDefaults && <button type="button" className="button asset-send-button" aria-label={`${label} 원본 태그 적용값으로 보내기`}
+        onClick={onSend}><span>원본 태그 적용값으로 보내기</span><ArrowRight size={15} aria-hidden="true" /></button>}
+    </div>;
+  }
   function presetFields(group: AssetSettingsSection) {
     const fields = assetPresetFields.filter(([key, , , , model, fieldSection]) => shows(key) && fieldSection === group && assetPresetFieldVisible(model, capabilities));
     if (!fields.length) return null;
@@ -86,13 +95,7 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
       return <div className="asset-preset-field" key={key}>
         {mode === "inline" ? <div className="asset-inline-preset-selection">{select}{saveButton}</div> : mode !== "values" && select}
         {mode === "presets" ? <p className="asset-preset-preview">{text || "태그 없음"}</p> : showTagEditors && (mode === "combined" ? <details><summary>태그 편집</summary>{editor}</details> : editor)}
-        {mode === "presets" && onApplyDefaults && <div className="asset-send-actions">
-          <PresetManagementLink category={category} className="button secondary asset-preset-manage-link" ariaLabel={`${label} 프리셋 관리`} title={`${label} 프리셋 이름 변경·삭제·숨김은 프리셋 관리에서 할 수 있습니다.`}>
-            <Settings2 size={14} aria-hidden="true" />프리셋 관리
-          </PresetManagementLink>
-          <button type="button" className="button asset-send-button" aria-label={`${label} 원본 태그 적용값으로 보내기`}
-            onClick={() => onApplyDefaults({ [key]: slot[key] || "", [raw]: structuredClone(value) })}><span>원본 태그 적용값으로 보내기</span><ArrowRight size={15} aria-hidden="true" /></button>
-        </div>}
+        {mode === "presets" && onApplyDefaults && presetSendActions(category, label, () => onApplyDefaults({ [key]: slot[key] || "", [raw]: structuredClone(value) }))}
       </div>;
     })}</div>;
   }
@@ -117,18 +120,14 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
     }
     return <div className="asset-preset-field">
       {mode !== "values" && select}
-      {textarea}
+      {mode === "presets" ? <p className="asset-preset-preview">{text || "자연어 없음"}</p> : textarea}
       {mode !== "presets" && <div className="asset-actions"><span className="field-help">{slot.natural_language_preset || "직접 입력"}{changed ? " · 수정됨" : ""}</span>{saveButton}</div>}
-      {mode === "presets" && <div className="asset-send-actions">
-        <PresetManagementLink category="natural_language_presets" className="button secondary asset-preset-manage-link" ariaLabel="자연어 프리셋 관리" title="자연어 프리셋 이름 변경·삭제·숨김은 프리셋 관리에서 할 수 있습니다.">
-          <Settings2 size={14} aria-hidden="true" />프리셋 관리
-        </PresetManagementLink>
-      </div>}
+      {mode === "presets" && presetSendActions("natural_language_presets", "자연어", () => onApplyDefaults?.({ natural_language_preset: slot.natural_language_preset || "", natural_language: text }))}
     </div>;
   }
-  function loras(prefixes: string[]) {
+  function loras(prefixes: ("lora" | "face_lora")[]) {
     return prefixes.map(prefix => <div className="asset-options" key={prefix}>
-      {toggle(`${prefix}_enabled`, prefix === "lora" ? "캐릭터 LoRA" : prefix === "face_lora" ? "Face LoRA" : "스타일 LoRA")}
+      {toggle(`${prefix}_enabled`, prefix === "lora" ? "캐릭터 LoRA" : "Face LoRA")}
       {slot[`${prefix}_enabled`] && <IllustLoras context="asset" profile={capabilities.type === "moss" ? "moss" : capabilities.type === "anima_only" ? "v3_anima" : capabilities.type === "ilxl" ? "ilxl" : "v3"} character inventory={inventory} value={slot[`${prefix}_list`] || []}
         onChange={value => onChange({ [`${prefix}_list`]: value.map(item => item.source === "library" ? { ...item, source: "external" } : item) })} />}
     </div>);
@@ -213,7 +212,6 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
         {(capabilities.anima && slot.hrf_anima || capabilities.ilxl && slot.hrf_sdxl || capabilities.moss && slot.hrf_moss) && <div className="asset-fields">{number("hrf_size", "확대 배율", 1, 8, 0.1)}{toggle("hrf_restore_size", "원본 크기 복원")}</div>}
         <div className="asset-fields">{[...(capabilities.anima ? ["anima"] : []), ...(capabilities.ilxl ? ["sdxl"] : [])].map(prefix => <div className="asset-options" key={prefix}><strong>{prefix === "anima" ? "ANIMA" : "ILXL"} 디테일러</strong>{toggle(`${prefix}_fd_enabled`, "얼굴 보정")}{toggle(`${prefix}_hd_enabled`, "손 보정")}{toggle(`${prefix}_ed_enabled`, "눈 보정")}</div>)}</div>
       </details>}
-      {shows("style_lora") && <details open><summary>스타일 LoRA</summary>{loras(["style_lora"])}</details>}
     </>}
     {section !== "style" && <>
       {!section && <h3 className="asset-section-heading">캐릭터 설정</h3>}

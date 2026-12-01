@@ -4,8 +4,6 @@ import { Modal } from "./components";
 import { TagTextarea } from "./TagTextarea";
 import { SearchableSelect } from "./SearchableSelect";
 import { normalizePresetName, presetRequest, type PresetCatalog } from "./presets";
-import { IllustLoras } from "./IllustLoras";
-import type { Resources } from "./useResources";
 import {
   assetCapabilities,
   assetModelPreset,
@@ -20,11 +18,11 @@ import { AssetGroupedOptions, AssetScopeControls, type AssetScopeAction } from "
 import { PresetManagementLink } from "./PresetManagementLink";
 
 export function BgAssetForm({
-  slot, tags, onChange, reloadTags, inventory, disabled = false, mode = "combined",
+  slot, tags, onChange, reloadTags, disabled = false, mode = "combined",
   defaults, onApplyDefaults, field,
 }: {
   slot: AssetRecord; tags: AssetRecord; onChange: (patch: AssetRecord) => void; reloadTags: () => void;
-  inventory: Resources; disabled?: boolean;
+  disabled?: boolean;
   section?: "style"; mode?: "values" | "presets" | "combined" | "inline";
   defaults?: AssetRecord; field?: string;
   onApplyDefaults?: (patch: AssetRecord) => void;
@@ -220,17 +218,6 @@ export function BgAssetForm({
           {toggle("hrf_restore_size", "원본 크기로 복원")}
         </div>
       )}
-    </div>}
-    {mode !== "presets" && shows("style_lora") && <div className="asset-options">
-      {toggle("style_lora_enabled", "스타일 LoRA 사용")}
-      {slot.style_lora_enabled && <IllustLoras
-        context="asset"
-        profile={capabilities.type === "moss" ? "moss" : capabilities.type === "anima_only" ? "v3_anima" : capabilities.type === "ilxl" ? "ilxl" : "v3"}
-        character
-        inventory={inventory}
-        value={slot.style_lora_list || []}
-        onChange={value => onChange({ style_lora_list: value.map(item => item.source === "library" ? { ...item, source: "external" } : item) })}
-      />}
     </div>}
     {error && !dialog && <p className="settings-feedback error" role="alert">{error}</p>}
     {dialog && <Modal title={`${dialog.label} 프리셋으로 저장`} backgroundable={false} closeDisabled={busy} onClose={() => { if (!busy) { setDialog(null); setPendingOverwrite(null); } }}>

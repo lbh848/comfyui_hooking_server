@@ -14,7 +14,6 @@ import {
 } from "./bgAsset";
 import { useIllustrationModelSelection } from "./IllustrationModelSelection";
 import { AssetGalleryKeyboardTools } from "./AssetGalleryKeyboardTools";
-import type { Resources } from "./useResources";
 import type { useBgAssetThemeSettings } from "./useBgAssetThemeSettings";
 
 type BgInlineField = { key: string; label: string; section: "theme" | "style" };
@@ -29,11 +28,11 @@ const bgThemeInlineFields: BgInlineField[] = [
 ];
 
 export function BgAssetGenerationTags({
-  slot, defaults, tags, reloadTags, inventory, onStyleChange, themeSettings,
+  slot, defaults, tags, reloadTags, onStyleChange, themeSettings,
   disabled, styleDisabled, styleLocked, keyboardEnabled, onKeyboardChange, extraTools,
 }: {
   slot: AssetRecord; defaults: AssetRecord; tags: AssetRecord;
-  reloadTags: () => void; inventory: Resources;
+  reloadTags: () => void;
   onStyleChange: (patch: AssetRecord) => void;
   themeSettings: ReturnType<typeof useBgAssetThemeSettings>;
   disabled: boolean; styleDisabled: boolean; styleLocked: boolean;
@@ -182,7 +181,6 @@ export function BgAssetGenerationTags({
           defaults={defaults}
           tags={tags}
           reloadTags={reloadTags}
-          inventory={inventory}
           onChange={onStyleChange}
           key={field.key}
           field={field.key}

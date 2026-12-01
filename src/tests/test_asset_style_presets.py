@@ -1,4 +1,5 @@
 """Style presets preserve both columns and reject stale or invalid writes."""
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -16,13 +17,11 @@ def settings_fixture():
     return {
         "defaults": {"asset_model_preset_id": "model-a", "asset_workflow_type": "anima_only",
                      "background_preset": "garden", "raw_background_tags": ["garden"],
-                     "anima_artist_preset": "水彩", "raw_anima_artist_tags": ["watercolor"], "img_w": 704,
-                     "style_lora_enabled": False, "style_lora_list": []},
+                     "anima_artist_preset": "水彩", "raw_anima_artist_tags": ["watercolor"], "img_w": 704},
         "values": {"asset_model_preset_id": "model-b", "asset_workflow_type": "anima_ilxl",
                    "background_preset": "garden", "raw_background_tags": ["night garden", "moonlight"],
                    "anima_artist_preset": "水彩", "raw_anima_artist_tags": ["watercolor", "soft light"],
-                   "img_w": 832, "img_h": 1216, "seed": -1, "hrf_anima": True, "hrf_size": 1.5,
-                   "style_lora_enabled": True, "style_lora_list": [{"name": "style.safetensors", "strength": 0.65}]},
+                   "img_w": 832, "img_h": 1216, "seed": -1, "hrf_anima": True, "hrf_size": 1.5},
     }
 
 
@@ -97,13 +96,29 @@ class AssetStylePresetTests(unittest.TestCase):
         before = self.store.path.read_bytes()
         for key, value in (("character", "must not be stored"), ("snapref_images", []), ("raw_anima_artist_tags", "bad"),
                            ("background_preset", []), ("raw_background_tags", "bad"),
-                           ("style_lora_list", ["bad"]), ("img_w", 0), ("seed", 1.5), ("hrf_size", float("nan")),
+                           ("img_w", 0), ("seed", 1.5), ("hrf_size", float("nan")),
                            ("hrf_anima", "true"), ("asset_workflow_type", "unsupported")):
             settings = settings_fixture()
             settings["values"][key] = value
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.change("save", id=identity, settings=settings)
         self.assertEqual(before, self.store.path.read_bytes())
+
+    def test_legacy_style_lora_keys_are_stripped_on_read_and_write(self):
+        legacy = settings_fixture()
+        legacy["defaults"]["style_lora_enabled"] = False
+        legacy["defaults"]["style_lora_list"] = []
+        legacy["values"]["style_lora_enabled"] = True
+        legacy["values"]["style_lora_list"] = [{"name": "legacy.safetensors", "strength": 0.65}]
+        self.store.path.write_text(json.dumps({
+            "version": 1,
+            "presets": [{"id": "legacy-style", "name": "구버전 그림체", "settings": legacy}],
+        }), encoding="utf-8")
+        loaded = self.store.catalog()["presets"][0]
+        self.assertEqual(loaded["settings"], settings_fixture())
+        self.change("save", id="legacy-style", settings=legacy)
+        persisted = json.loads(self.store.path.read_text(encoding="utf-8"))["presets"][0]
+        self.assertEqual(persisted["settings"], settings_fixture())
 
     def test_corrupt_file_and_failed_writes_preserve_data(self):
         self.create()

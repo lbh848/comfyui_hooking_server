@@ -9,18 +9,17 @@ import { AssetGroupedOptions } from "./AssetScopeControls";
 import { SearchableSelect } from "./SearchableSelect";
 import type { AssetRecord } from "./bgAsset";
 import { useIllustrationModelSelection } from "./IllustrationModelSelection";
-import type { Resources } from "./useResources";
 import type { useBgAssetThemeSettings } from "./useBgAssetThemeSettings";
 import type { useBgAssetStylePresets } from "./useBgAssetStylePresets";
 
 export function BgAssetPresetSettings({
-  slot, defaults, tags, onChange, onDefaultsChange, reloadTags, inventory, disabled,
+  slot, defaults, tags, onChange, onDefaultsChange, reloadTags, disabled,
   themeSettings, stylePresets, makerOpen, onMakerToggle, targetBusy, targetError, onTargetSelect,
   generation, generationError, makerVisible, onWorkQueue,
 }: {
   slot: AssetRecord; defaults: AssetRecord; tags: AssetRecord;
   onChange: (patch: AssetRecord) => void; onDefaultsChange: (patch: AssetRecord) => void;
-  reloadTags: () => void; inventory: Resources; disabled: boolean;
+  reloadTags: () => void; disabled: boolean;
   themeSettings: ReturnType<typeof useBgAssetThemeSettings>;
   stylePresets: ReturnType<typeof useBgAssetStylePresets>;
   makerOpen: boolean; onMakerToggle: () => void;
@@ -29,7 +28,7 @@ export function BgAssetPresetSettings({
 }) {
   const modelSelection = useIllustrationModelSelection();
   const editorProps = {
-    tags, reloadTags, inventory, slot, defaults, onChange,
+    tags, reloadTags, slot, defaults, onChange,
     disabled: disabled || stylePresets.busy || stylePresets.locked && !makerOpen,
   };
   const themeItems = Object.keys(tags.themes || {}).map(name => ({

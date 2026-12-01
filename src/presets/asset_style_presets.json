@@ -148,8 +148,7 @@
             "y": 0.09765625,
             "width": 0.8442857142857142,
             "height": 0.90234375
-          },
-          "style_lora_list": []
+          }
         }
       }
     },
@@ -376,8 +375,7 @@
           "hrf_anima": false,
           "hrf_sdxl": true,
           "hrf_size": 1.5,
-          "hrf_restore_size": true,
-          "style_lora_list": []
+          "hrf_restore_size": true
         }
       }
     },
@@ -526,8 +524,7 @@
             "y": 0.1044921875,
             "width": 0.797142857142857,
             "height": 0.8955078125
-          },
-          "style_lora_list": []
+          }
         }
       }
     },
@@ -593,8 +590,7 @@
           "img_w": 704,
           "img_h": 1024,
           "seed": -1,
-          "mask_area_limit_enabled": false,
-          "style_lora_list": []
+          "mask_area_limit_enabled": false
         }
       }
     },
@@ -665,8 +661,7 @@
             "y": 0,
             "width": 0.8101145038167938,
             "height": 1
-          },
-          "style_lora_list": []
+          }
         }
       }
     }

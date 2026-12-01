@@ -12,11 +12,10 @@ import {
   type AssetRecord,
 } from "./bgAsset";
 import { useIllustrationModelSelection } from "./IllustrationModelSelection";
-import type { Resources } from "./useResources";
 
 type EditorProps = {
   slot: AssetRecord; defaults: AssetRecord; tags: AssetRecord;
-  onChange: (patch: AssetRecord) => void; reloadTags: () => void; inventory: Resources; disabled: boolean;
+  onChange: (patch: AssetRecord) => void; reloadTags: () => void; disabled: boolean;
 };
 
 type SettingField = { key: string; label: string; capability?: "anima" | "ilxl" | "stylePrimary"; appliedOnly?: boolean };
@@ -33,7 +32,6 @@ function styleSettingFields(): SettingField[] {
       key, label, capability: model === "anima" ? "stylePrimary" as const : model || undefined,
     })),
     { key: "generation", label: "생성 옵션", appliedOnly: true },
-    { key: "style_lora", label: "스타일 LoRA", appliedOnly: true },
   ];
 }
 

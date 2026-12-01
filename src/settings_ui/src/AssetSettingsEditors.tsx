@@ -24,7 +24,7 @@ function settingFields(section: AssetSettingsSection): SettingField[] {
     ...assetPresetFields.filter(field => field[5] === section).map(([key, label, , , model]) => ({
       key, label, capability: model === "anima" ? "stylePrimary" as const : model || undefined,
     })),
-    ...(section === "style" ? [{ key: "generation", label: "생성 옵션", appliedOnly: true }, { key: "style_lora", label: "스타일 LoRA", appliedOnly: true }] : [
+    ...(section === "style" ? [{ key: "generation", label: "생성 옵션", appliedOnly: true }] : [
       { key: "natural_language", label: "자연어" }, { key: "references", label: "참조 이미지", capability: "reference" as const, appliedOnly: true },
       { key: "lora", label: "캐릭터 LoRA", appliedOnly: true }, { key: "face_lora", label: "Face LoRA", capability: "faceLora" as const, appliedOnly: true },
     ]),

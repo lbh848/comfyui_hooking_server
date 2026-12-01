@@ -6,7 +6,6 @@ import { AssetBatchSettings } from "./AssetBatchSettings";
 import { AssetGroupedOptions } from "./AssetScopeControls";
 import { SearchableSelect } from "./SearchableSelect";
 import {
-  copyAssetStyleSettings,
   getAssetPresetValues,
   loadAssetCharacterSettings,
   type AssetRecord,
@@ -14,9 +13,12 @@ import {
 } from "./asset";
 import {
   applyAssetChainRangeSelection,
+  assetBatchPatchFromCurrentSlot,
   assetBatchSettingsValues,
   assetBatchSlot,
+  buildAssetBatchSlotPatch,
   excludeAssetBatchSection,
+  normalizeAssetBatchLoadedSection,
   updateAssetBatchPatch,
 } from "./assetBatch";
 import type { Resources } from "./useResources";
@@ -95,7 +97,10 @@ export function AssetBatchBulkModal({
 
   const bulkValues = assetBatchSlot(assetBatchSettingsValues(bulk), modelSelection);
   const styleBulkValues = assetBatchSlot(assetBatchSettingsValues(styleBulk), modelSelection);
-  const hasStyleChanges = Object.keys(styleBulk).length > 0;
+  const singleSlotPatch = buildAssetBatchSlotPatch(bulk, { keepExpression: bulkKeepExpression });
+  const hasSingleChanges = Object.keys(singleSlotPatch).length > 0;
+  const multiStylePatch = buildAssetBatchSlotPatch(styleBulk, { section: "style" });
+  const hasStyleChanges = Object.keys(multiStylePatch).length > 0;
   const outfitsMap = getAssetPresetValues(tags, "outfits");
   const outfitNames = useMemo(
     () => Object.keys(outfitsMap).sort((a, b) => a.localeCompare(b, "ko", { numeric: true })),
@@ -190,14 +195,10 @@ export function AssetBatchBulkModal({
   }
 
   function handleApplySingle() {
-    const patch = { ...bulkValues };
-    if (bulkKeepExpression) {
-      delete patch.expression;
-      delete patch.raw_expression_tags;
-    }
-    const explicitCharacter = typeof bulk.character === "string" && !!bulk.character.trim();
+    if (!hasSingleChanges) return;
+    const explicitCharacter = typeof singleSlotPatch.character === "string" && !!singleSlotPatch.character.trim();
     onApply({
-      slotPatch: patch,
+      slotPatch: singleSlotPatch,
       activeOnly: bulkActiveOnly,
       batchCharacters: explicitCharacter ? [] : undefined,
       summary: bulkActiveOnly
@@ -208,16 +209,7 @@ export function AssetBatchBulkModal({
 
   function handleApplyMulti() {
     if (!multiReady) return;
-    const slotPatch: AssetRecord = {};
-    if (hasStyleChanges) {
-      const styleValues = copyAssetStyleSettings({}, styleBulkValues).values;
-      for (const [key, value] of Object.entries(styleValues)) {
-        if (styleBulk[key] !== undefined) slotPatch[key] = value;
-      }
-      if (styleBulk.asset_style_preset_id !== undefined) {
-        slotPatch.asset_style_preset_id = styleBulk.asset_style_preset_id;
-      }
-    }
+    const slotPatch: AssetRecord = { ...multiStylePatch };
     if (outfitMode === "common_preset" && commonOutfit) {
       slotPatch.outfit = commonOutfit;
       slotPatch.raw_outfit_tags = structuredClone(outfitsMap[commonOutfit] || []);
@@ -225,7 +217,10 @@ export function AssetBatchBulkModal({
 
     if (selectedCharacters.length === 1) {
       const singleName = selectedCharacters[0];
-      const charValues = loadAssetCharacterSettings(singleName, tags).values;
+      const charValues = normalizeAssetBatchLoadedSection("character", {
+        ...loadAssetCharacterSettings(singleName, tags).values,
+        character: singleName,
+      });
       if (multiKeepExpression) {
         delete charValues.expression;
         delete charValues.raw_expression_tags;
@@ -281,7 +276,7 @@ export function AssetBatchBulkModal({
         stylePresets={stylePresets}
         disabled={busy || styleBusy || characterBusy}
         onExclude={section => setBulk(previous => excludeAssetBatchSection(previous, section))}
-        onLoad={(section, id) => onLoadPreset(section, id, patch => setBulk(previous => updateAssetBatchPatch(previous, patch)))}
+        onLoad={(section, id) => onLoadPreset(section, id, patch => setBulk(previous => updateAssetBatchPatch(previous, normalizeAssetBatchLoadedSection(section, patch))))}
       />
       <label className="asset-check">
         <input type="checkbox" checked={bulkKeepExpression} disabled={busy} onChange={event => setBulkKeepExpression(event.target.checked)} />
@@ -294,14 +289,14 @@ export function AssetBatchBulkModal({
           활성 슬롯에만 적용 ({activeChainsCount}개 · 비활성 {inactiveChainsCount}개 유지)
         </label>
       )}
-      <button type="button" className="button" disabled={busy} onClick={() => { const { _id, ...settings } = currentSlot; setBulk(structuredClone(settings)); }}>
+      <button type="button" className="button" disabled={busy} onClick={() => setBulk(assetBatchPatchFromCurrentSlot(currentSlot))}>
         현재 적용값 불러오기
       </button>
       <AssetBatchSettings {...formProps} slot={bulkValues} batchPatch={bulk} onChange={patch => setBulk(previous => updateAssetBatchPatch(previous, patch))} />
       {error && <p className="settings-feedback error" role="alert">{error}</p>}
       <div className="asset-actions asset-bulk-footer">
         <button type="button" className="button" disabled={busy} onClick={onClose}>취소</button>
-        <button type="button" className="button primary" disabled={busy || !targetSlotCount} onClick={handleApplySingle}>
+        <button type="button" className="button primary" disabled={busy || !targetSlotCount || !hasSingleChanges} onClick={handleApplySingle}>
           {bulkActiveOnly ? `활성 슬롯 ${activeChainsCount}개에 적용` : "전체 슬롯에 적용"}
         </button>
       </div>
@@ -481,7 +476,7 @@ export function AssetBatchBulkModal({
           disabled={busy || styleBusy}
           hideCharacter
           onExclude={section => setStyleBulk(previous => excludeAssetBatchSection(previous, section))}
-          onLoad={(section, id) => onLoadPreset(section, id, patch => setStyleBulk(previous => updateAssetBatchPatch(previous, patch)))}
+          onLoad={(section, id) => onLoadPreset(section, id, patch => setStyleBulk(previous => updateAssetBatchPatch(previous, normalizeAssetBatchLoadedSection(section, patch))))}
         />
         <AssetBatchSettings
           {...formProps}

@@ -24,8 +24,6 @@ export const bgAssetStyleLabels: Record<string, string> = {
   hrf_moss: "MOSS 고해상도 보정",
   hrf_size: "확대 배율",
   hrf_restore_size: "원본 크기 복원",
-  style_lora_enabled: "스타일 LoRA 사용",
-  style_lora_list: "스타일 LoRA",
 };
 
 export function displayBgStyleValue(value: unknown): string {
@@ -89,7 +87,6 @@ export function compareBgAssetStyleGeneration(
     if (key === "seed" && !capabilities.seed) continue;
     if ((key === "hrf_size" || key === "hrf_restore_size") && ![baseline, current].some(value =>
       capabilities.anima && value.hrf_anima || capabilities.ilxl && value.hrf_sdxl || capabilities.moss && value.hrf_moss)) continue;
-    if (key === "style_lora_list" && !baseline.style_lora_enabled && !current.style_lora_enabled) continue;
     const value = (source: AssetRecord) => {
       if (key.startsWith("hrf_") && key !== "hrf_size" || key.endsWith("_enabled")) return !!source[key];
       return source[key];

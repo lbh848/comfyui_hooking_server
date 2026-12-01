@@ -182,13 +182,20 @@ export function updateAssetBatchPatch(previous: AssetRecord, changes: AssetRecor
   return Object.fromEntries(Object.entries({ ...previous, ...changes }).filter(([, value]) => value !== undefined));
 }
 
+const ASSET_BATCH_BOOLEAN_KEYS = [
+  "snapref_enabled", "hrf_anima", "hrf_sdxl", "hrf_moss", "hrf_restore_size", "mask_area_limit_enabled",
+  "anima_fd_enabled", "anima_hd_enabled", "anima_ed_enabled", "sdxl_fd_enabled", "sdxl_hd_enabled", "sdxl_ed_enabled",
+  "lora_enabled", "face_lora_enabled",
+] as const;
+
+const ASSET_BATCH_BOOLEAN_KEY_SET = new Set<string>(ASSET_BATCH_BOOLEAN_KEYS);
+const ASSET_BATCH_EXCLUDED_SLOT_KEYS = new Set<string>(["_id", "disabled", "asset_model_preset_id", "asset_workflow_type"]);
+
 export function assetBatchSettingsValues(patch: AssetRecord): AssetRecord {
   const values = { ...newAssetSlot(), ...patch };
-  // The displayed form values are also the values copied by Apply to all slots.
-  // An unchecked checkbox must overwrite a previously loaded true value.
-  for (const key of ["snapref_enabled", "hrf_anima", "hrf_sdxl", "hrf_moss", "hrf_restore_size",
-    "anima_fd_enabled", "anima_hd_enabled", "anima_ed_enabled", "sdxl_fd_enabled", "sdxl_hd_enabled", "sdxl_ed_enabled",
-    "lora_enabled", "face_lora_enabled", "style_lora_enabled"]) values[key] = !!values[key];
+  // Display values for the bulk editor form; applying to slots uses buildAssetBatchSlotPatch
+  // so untouched defaults never overwrite existing slot settings.
+  for (const key of ASSET_BATCH_BOOLEAN_KEYS) values[key] = !!values[key];
   delete values._id;
   delete values.disabled;
   // Preset selectors retain their explicit skip behavior and slot identities.
@@ -196,6 +203,59 @@ export function assetBatchSettingsValues(patch: AssetRecord): AssetRecord {
     if (patch[key] === undefined) delete values[key];
   }
   return values;
+}
+
+export function normalizeAssetBatchLoadedSection(section: AssetSettingsSection, loaded: AssetRecord): AssetRecord {
+  const sectionKeys = section === "character"
+    ? Object.keys(copyAssetCharacterSettings({}, {}).values)
+    : Object.keys(copyAssetStyleSettings({}, {}).values);
+  const defaults = assetBatchSettingsValues(loaded);
+  const result: AssetRecord = {};
+  for (const key of sectionKeys) {
+    if (loaded[key] !== undefined) {
+      result[key] = ASSET_BATCH_BOOLEAN_KEY_SET.has(key) ? !!loaded[key] : structuredClone(loaded[key]);
+    } else if (defaults[key] !== undefined) {
+      result[key] = structuredClone(defaults[key]);
+    } else if (key.startsWith("raw_")) {
+      result[key] = [];
+    } else {
+      result[key] = "";
+    }
+  }
+  const identityKey = section === "character" ? "character" : "asset_style_preset_id";
+  if (typeof loaded[identityKey] === "string" && loaded[identityKey].trim()) {
+    result[identityKey] = loaded[identityKey];
+  }
+  return result;
+}
+
+export function assetBatchPatchFromCurrentSlot(currentSlot: AssetRecord): AssetRecord {
+  return {
+    ...normalizeAssetBatchLoadedSection("style", currentSlot),
+    ...normalizeAssetBatchLoadedSection("character", currentSlot),
+  };
+}
+
+export function buildAssetBatchSlotPatch(
+  patch: AssetRecord,
+  options?: { keepExpression?: boolean; section?: AssetSettingsSection },
+): AssetRecord {
+  const allowedKeys = options?.section === "style"
+    ? new Set([...Object.keys(copyAssetStyleSettings({}, {}).values), "asset_style_preset_id"])
+    : options?.section === "character"
+      ? new Set([...Object.keys(copyAssetCharacterSettings({}, {}).values), "character"])
+      : null;
+  const result: AssetRecord = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined || ASSET_BATCH_EXCLUDED_SLOT_KEYS.has(key)) continue;
+    if (allowedKeys && !allowedKeys.has(key)) continue;
+    result[key] = ASSET_BATCH_BOOLEAN_KEY_SET.has(key) ? !!value : structuredClone(value);
+  }
+  if (options?.keepExpression) {
+    delete result.expression;
+    delete result.raw_expression_tags;
+  }
+  return result;
 }
 
 export function excludeAssetBatchSection(patch: AssetRecord, section: AssetSettingsSection): AssetRecord {

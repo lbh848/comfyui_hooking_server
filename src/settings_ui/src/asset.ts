@@ -53,7 +53,7 @@ export function copyAssetSettings(slot: AssetRecord, section: AssetSettingsSecti
 // Model selection is shared by the workroom and batches, never stored in a style.
 const assetStyleValueKeys = ["img_w", "img_h", "seed", "hrf_anima", "hrf_sdxl", "hrf_moss", "hrf_size", "hrf_restore_size",
   "mask_area_limit_enabled", "mask_box",
-  "anima_fd_enabled", "anima_hd_enabled", "anima_ed_enabled", "sdxl_fd_enabled", "sdxl_hd_enabled", "sdxl_ed_enabled", "style_lora_enabled", "style_lora_list"];
+  "anima_fd_enabled", "anima_hd_enabled", "anima_ed_enabled", "sdxl_fd_enabled", "sdxl_hd_enabled", "sdxl_ed_enabled"];
 export function copyAssetStyleSettings(defaults: AssetRecord, slot: AssetRecord) {
   return { defaults: copyAssetSettings(defaults, "style"), values: {
     ...copyAssetSettings(slot, "style"), ...structuredClone(Object.fromEntries(assetStyleValueKeys.map(key => [key, slot[key]]))),
@@ -205,6 +205,8 @@ export function newAssetSlot(value: AssetRecord = {}): AssetRecord {
   delete value.mask_height_percent;
   delete value.composition_preset;
   delete value.raw_composition_tags;
+  delete value.style_lora_enabled;
+  delete value.style_lora_list;
   if (value.disabled !== true) delete value.disabled;
   ComfyAssetPrompt.migrateBatchChainFields(value);
   return {
@@ -212,7 +214,7 @@ export function newAssetSlot(value: AssetRecord = {}): AssetRecord {
     img_w: 700, img_h: 1024, seed: -1, hrf_size: 2, hrf_restore_size: true,
     mask_area_limit_enabled: false,
     face_crop_top: 2.5, face_crop_bottom: 1, snapref_strength: 0, snapref_mode: "char", snapref_megapixels: 1,
-    ref_strength: 0.55, style_ref_strength: 0.55, lora_list: [], face_lora_list: [], style_lora_list: [],
+    ref_strength: 0.55, style_ref_strength: 0.55, lora_list: [], face_lora_list: [],
     ref_images: [], style_ref_images: [], snapref_images: [], snapref_face_images: [], snapref_secondary_images: [], ...value,
     asset_workflow_type: value.asset_workflow_type === "anima_ilxl" || value.asset_workflow_type === "anima"
       ? "anima_ilxl" : value.asset_workflow_type === "moss" ? "moss" : "anima_only",
@@ -257,7 +259,7 @@ function prepareAssetSlot(slot: AssetRecord, tags: AssetRecord, selection: Asset
   if (capabilities.mossReference && slot.snapref_enabled && !styles.moss_reference_supported)
     throw new Error("MOSS 참조 이미지를 사용하려면 프로그램을 재시작한 뒤 다시 시도하세요.");
   const snaprefEnabled = referenceSupported && !!slot.snapref_enabled;
-  const resolved: AssetRecord = { ...slot, composition_preset: "", raw_composition_tags: [], ref_enabled: false, style_ref_enabled: false, pose_enabled: false, hrf_control_net: false, snapref_enabled: snaprefEnabled };
+  const resolved: AssetRecord = { ...slot, composition_preset: "", raw_composition_tags: [], style_lora_enabled: false, style_lora_list: [], ref_enabled: false, style_ref_enabled: false, pose_enabled: false, hrf_control_net: false, snapref_enabled: snaprefEnabled };
   const referencing = resolved.snapref_enabled && slot.snapref_strength > 0;
   const delivery = capabilities.mossReference ? assetMossReferenceDelivery(slot) : slot.snapref_secondary_reference;
   if (referencing && !slot.snapref_images?.length && !(delivery === "face_only" && slot.snapref_face_images?.length))

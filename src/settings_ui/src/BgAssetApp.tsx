@@ -544,7 +544,6 @@ function BgAssetAppContent() {
             defaults={draft.defaults}
             tags={tags.data}
             reloadTags={tags.reload}
-            inventory={inventory}
             onStyleChange={patch => changeStyleSlot(patch, false)}
             themeSettings={themeSettings}
             keyboardEnabled={galleryKeyboardEnabled}
@@ -587,7 +586,6 @@ function BgAssetAppContent() {
           <BgAssetPresetSettings
             tags={tags.data}
             reloadTags={tags.reload}
-            inventory={inventory}
             disabled={busy || targetBusy}
             slot={draft.slot}
             defaults={draft.defaults}

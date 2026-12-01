@@ -23,7 +23,7 @@ STYLE_RAW_KEYS = {"raw_background_tags"} | {
     for prefix in ("", "anima_") for kind in ("artist", "quality", "negative")
 }
 STYLE_BOOLEAN_KEYS = {
-    "hrf_anima", "hrf_sdxl", "hrf_moss", "hrf_restore_size", "style_lora_enabled", "mask_area_limit_enabled",
+    "hrf_anima", "hrf_sdxl", "hrf_moss", "hrf_restore_size", "mask_area_limit_enabled",
     *(f"{model}_{part}_enabled" for model in ("anima", "sdxl") for part in ("fd", "hd", "ed")),
 }
 STYLE_NUMBER_RANGES = {
@@ -31,7 +31,8 @@ STYLE_NUMBER_RANGES = {
     "mask_width_percent": (1, 100), "mask_height_percent": (1, 100),
 }
 STYLE_STRING_KEYS = STYLE_TAG_KEYS | {"asset_model_preset_id", "asset_workflow_type"}
-STYLE_KEYS = STYLE_STRING_KEYS | STYLE_RAW_KEYS | STYLE_BOOLEAN_KEYS | STYLE_NUMBER_RANGES.keys() | {"style_lora_list", "mask_box"}
+STYLE_KEYS = STYLE_STRING_KEYS | STYLE_RAW_KEYS | STYLE_BOOLEAN_KEYS | STYLE_NUMBER_RANGES.keys() | {"mask_box"}
+LEGACY_STYLE_KEYS = {"style_lora_enabled", "style_lora_list"}
 
 
 class StylePresetConflict(ValueError):
@@ -41,10 +42,14 @@ class StylePresetConflict(ValueError):
 def validate_style_settings(settings):
     if not isinstance(settings, dict) or set(settings) != {"defaults", "values"}:
         raise ValueError("그림체 기본값과 적용값을 확인하세요.")
-    for slot in settings.values():
-        if not isinstance(slot, dict) or set(slot) - STYLE_KEYS:
+    cleaned = {}
+    for section, slot in settings.items():
+        if not isinstance(slot, dict):
             raise ValueError("그림체 설정에 포함할 수 없는 항목이 있습니다.")
-        for key, value in slot.items():
+        filtered = {key: value for key, value in slot.items() if key not in LEGACY_STYLE_KEYS}
+        if set(filtered) - STYLE_KEYS:
+            raise ValueError("그림체 설정에 포함할 수 없는 항목이 있습니다.")
+        for key, value in filtered.items():
             valid = True
             if key in STYLE_STRING_KEYS:
                 valid = isinstance(value, str)
@@ -56,8 +61,6 @@ def validate_style_settings(settings):
                 low, high = STYLE_NUMBER_RANGES[key]
                 valid = (type(value) in (int, float) and math.isfinite(value) and low <= value <= high
                          and (key == "hrf_size" or value == int(value)))
-            elif key == "style_lora_list":
-                valid = isinstance(value, list) and all(isinstance(item, dict) for item in value)
             elif key == "mask_box":
                 valid = (isinstance(value, dict) and set(value) == {"x", "y", "width", "height"}
                          and all(type(n) in (int, float) and 0 <= n <= 1 for n in value.values())
@@ -65,10 +68,11 @@ def validate_style_settings(settings):
                          and value["x"] + value["width"] <= 1 + 1e-9 and value["y"] + value["height"] <= 1 + 1e-9)
             if not valid:
                 raise ValueError(f"그림체 설정 값을 확인하세요: {key}")
-        if "asset_workflow_type" in slot and slot["asset_workflow_type"] not in {"anima_only", "anima_ilxl", "moss"}:
+        if "asset_workflow_type" in filtered and filtered["asset_workflow_type"] not in {"anima_only", "anima_ilxl", "moss"}:
             raise ValueError("ANIMA, ANIMA+ILXL 또는 MOSS 그림 모델을 선택하세요.")
-    json.dumps(settings, allow_nan=False)
-    return copy.deepcopy(settings)
+        cleaned[section] = filtered
+    json.dumps(cleaned, allow_nan=False)
+    return copy.deepcopy(cleaned)
 
 
 class AssetStylePresets:
@@ -98,7 +102,7 @@ class AssetStylePresets:
                 raise ValueError("같은 이름의 그림체 프리셋이 있습니다.")
             identities.add(preset["id"])
             names.add(name.casefold())
-            self._validate(preset.get("settings"))
+            preset["settings"] = self._validate(preset.get("settings"))
         return document
 
     def read(self):

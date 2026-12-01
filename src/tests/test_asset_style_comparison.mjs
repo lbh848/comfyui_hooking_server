@@ -122,7 +122,7 @@ test('empty and omitted tag values do not create edits', () => {
   assert.deepEqual(differences(value), []);
 });
 
-test('restoring a LoRA edit retains the complete preset list for both model types', () => {
+test('legacy style LoRA fields on saved presets or slots are ignored in comparison and restore', () => {
   const value = fixture();
   const loras = [
     { lora_path: 'anima.safetensors', BASE: 'anima', strength: 0.5 },
@@ -131,14 +131,12 @@ test('restoring a LoRA edit retains the complete preset list for both model type
   Object.assign(value.preset.settings.values, { style_lora_enabled: true, style_lora_list: loras });
   Object.assign(value.slot, { style_lora_enabled: true, style_lora_list: [{ ...loras[0], strength: 0.7 }, loras[1]] });
   const rows = compare(value.defaults, value.slot, value.preset, tags, selection);
-  const patch = restore(rows);
-  assert.deepEqual(patch, { style_lora_list: loras });
-  assert.notEqual(patch.style_lora_list, loras);
-  value.slot = { ...value.slot, ...patch };
-  assert.deepEqual(differences(value), []);
+  assert.deepEqual(rows.filter(row => row.changed), []);
+  assert.deepEqual(restore(rows), {});
+  assert.ok(!rows.some(row => row.key === 'style_lora_enabled' || row.key === 'style_lora_list'));
 });
 
-test('saved-style comparison covers preset choices, defaults, inactive options and LoRAs', () => {
+test('saved-style comparison covers preset choices, defaults and inactive options while ignoring legacy style LoRAs', () => {
   const saved = fixture();
   const edited = structuredClone(saved);
   edited.defaults.anima_artist_preset = 'watercolor';
@@ -148,7 +146,7 @@ test('saved-style comparison covers preset choices, defaults, inactive options a
   const rows = compareAssetStyleSettings(saved, edited, tags);
   assert.deepEqual(rows.map(row => `${row.section}.${row.key}`), [
     'defaults.anima_artist_preset', 'defaults.raw_anima_artist_tags', 'values.raw_anima_artist_tags',
-    'values.img_w', 'values.sdxl_fd_enabled', 'values.style_lora_list',
+    'values.img_w', 'values.sdxl_fd_enabled',
   ]);
   assert.deepEqual(rows.find(row => row.key === 'img_w'), { section: 'values', key: 'img_w', before: 700, after: 1024 });
 });

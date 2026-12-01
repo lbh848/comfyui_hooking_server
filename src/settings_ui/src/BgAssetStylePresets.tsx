@@ -97,7 +97,7 @@ export function BgAssetStylePresets({ presets, disabled }: {
     </Modal>}
     {dialog === "import" && <Modal title="에셋 그림체에서 가져오기" backgroundable={false} closeDisabled={presets.busy} onClose={() => { if (!presets.busy) setDialog(null); }}>
       <form className="asset-form" onSubmit={event => { event.preventDefault(); void submitImport(); }}>
-        <p className="field-help">Comfy 공방 에셋의 그림체 프리셋에서 아티스트·품질·부정·스타일 LoRA·고해상도 보정 설정을 가져옵니다. 캐릭터 전용 항목(배경 태그·마스크 영역 제한·얼굴/손/눈 보정)은 자동으로 제외됩니다.</p>
+        <p className="field-help">Comfy 공방 에셋의 그림체 프리셋에서 아티스트·품질·부정·고해상도 보정 설정을 가져옵니다. 캐릭터 전용 항목(배경 태그·마스크 영역 제한·얼굴/손/눈 보정)은 자동으로 제외됩니다.</p>
         {loadingAssetStyles ? <p role="status">에셋 그림체 목록을 불러오는 중…</p> : <>
           <label className="field">가져올 에셋 그림체
             <SearchableSelect aria-label="가져올 에셋 그림체" value={sourceStyleId} disabled={presets.busy || !assetStyles.length} onChange={event => {

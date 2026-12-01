@@ -136,6 +136,106 @@
           }
         }
       }
+    },
+    {
+      "id": "99bf081f453b4b5c9e05be43eb4b27f6",
+      "name": "공방-배경 고속 애니마 (스케치스타일)",
+      "config": {
+        "asset_workflow_type": "anima_only",
+        "asset_workflow_source_paths": {
+          "anima_only": "data/comfy/user/default/workflows/배포_공방_배경_ANIMA_V1.json",
+          "moss": "data/comfy/user/default/workflows/배포_공방_배경_MOSS_8STEP_V1.json"
+        }
+      },
+      "workflows": {
+        "anima_only": {
+          "fields": {
+            "workflow.sequential_offload": false,
+            "STYLE_REF": {
+              "enabled": false,
+              "strength": 1,
+              "fidelity": 1,
+              "megapixels": 1,
+              "apply_to_refiners": true,
+              "images": []
+            },
+            "ANIMA_DIFFUSION_MODEL": "waiANIMAInt8Mxfp8_waiANIMAV10Mxfp8.safetensors",
+            "workflow.clip": "qwen_3_06b_base.safetensors",
+            "workflow.clip_device": "gpu",
+            "ANIMA_FIRST_SAMPLER": {
+              "steps": 12,
+              "cfg": 1.3,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "sampler_mode": "SpectrumKSamplerModGuidance",
+              "spd_scale": 0.5,
+              "spd_sigma": 0.7,
+              "sage_attention": true
+            },
+            "ANIMA_HIRESFIX": {
+              "steps": 8,
+              "cfg": 1.3,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "denoise": 0.2
+            },
+            "STYLE_LORA_DATA": {
+              "list": [
+                {
+                  "lora_path": "quietframe_v2-step00001000.safetensors",
+                  "str": 0.8,
+                  "BASE": "anima",
+                  "trigger": "quietframe"
+                },
+                {
+                  "lora_path": "matsuda_hikari.safetensors",
+                  "str": 0.7,
+                  "BASE": "anima",
+                  "trigger": "(((@matsuda hikari, @gogalking):2.0), matsuda-hikari, vector trace, sketch, sketch lines), ((watercolor pencil (medium), oekaki):1.2)"
+                },
+                {
+                  "lora_path": "flat0521_anima_lora_comfy.safetensors",
+                  "str": 0.5,
+                  "BASE": "anima",
+                  "trigger": ""
+                },
+                {
+                  "lora_path": "Turbo-ANIMA-v4.safetensors",
+                  "str": 1,
+                  "BASE": "anima",
+                  "trigger": ""
+                }
+              ]
+            }
+          }
+        },
+        "moss": {
+          "fields": {
+            "workflow.sequential_offload": false,
+            "workflow.model": "moss_image_sft_8stepdmd_int8_convrot.safetensors",
+            "workflow.clip": "qwen3.5_9b_w4a8_gptq.safetensors",
+            "workflow.clip_device": "gpu",
+            "workflow.vae": "flux2-vae_small.safetensors",
+            "workflow.sampling": {
+              "steps": 10,
+              "cfg": 1.5,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 1
+            },
+            "workflow.hiresfix.sampling": {
+              "steps": 8,
+              "cfg": 1.5,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 0.25
+            },
+            "STYLE_LORA_DATA": {
+              "list": []
+            }
+          }
+        }
+      }
     }
   ]
 }
