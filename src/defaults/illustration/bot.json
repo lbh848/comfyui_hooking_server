@@ -204,17 +204,7 @@
               "image_name_tag": "",
               "gender_tag": "1girl",
               "absolute_tags": "",
-              "loras": [
-                {
-                  "source": "library",
-                  "lora_path": "SOYA_CHAR_LORA/SOYA_BOT_LORA/test2/Lora/moss_test/Yuki/_visual_profiles/card_915961d86f43/20261113-133740/52b2142f-step00000200.safetensors",
-                  "strength": 0.85,
-                  "BASE": "moss",
-                  "trigger": "@Yuki",
-                  "name": "Yuki · 카드 2",
-                  "preview_url": "/api/setting/internal-lora/bot_lora/trained/preview/test2/moss_test/Yuki/20261113-133740/52b2142f-step00000200-1.jpg?visual_card_id=card_915961d86f43"
-                }
-              ]
+              "loras": []
             }
           ],
           "rep_images": [

@@ -36,7 +36,8 @@ from .updater import (
     fetch_hooking_commit, update_hooking_server,
 )
 from .workflow_library import (
-    sync_managed_workflows_from_pack, workflow_pack_needs_sync,
+    installed_workflow_model_ids, sync_managed_workflows_from_pack,
+    workflow_pack_needs_sync,
 )
 
 
@@ -105,12 +106,19 @@ class WorkshopUpdates:
             comfy_root=self.service.comfy_root,
         )
 
-    def _missing_default_models(self, manifest: InstallManifest) -> list[dict] | None:
+    def _missing_update_models(self, manifest: InstallManifest) -> list[dict] | None:
         comfy_root = self.service.comfy_root
         if not (comfy_root / "main.py").is_file() or not uv_python_path(comfy_root / ".venv").is_file():
             return None
-        default_ids = default_install_model_ids(manifest.models)
-        return missing_models(models=[model for model in manifest.models if model["id"] in default_ids], comfy_root=comfy_root)
+        required_ids = set(default_install_model_ids(manifest.models))
+        required_ids.update(
+            installed_workflow_model_ids(
+                comfy_root=comfy_root,
+                library_root=self.service.workflow_library_root,
+                manifest=manifest,
+            )
+        )
+        return missing_models(models=[model for model in manifest.models if model["id"] in required_ids], comfy_root=comfy_root)
 
     def status(self) -> dict:
         current = self._head(self.root)
@@ -120,7 +128,7 @@ class WorkshopUpdates:
         if target and current:
             ahead, behind = map(int, self._git(self.root, "rev-list", "--left-right", "--count", f"{current}...{target}").split())
         manifest = load_install_manifest(self.service.manifest.source_path)
-        missing = self._missing_default_models(manifest)
+        missing = self._missing_update_models(manifest)
         desired = checked.get("comfy", manifest.comfy)
         nodes = []
         for name in SOYA_NODE_NAMES:
@@ -182,7 +190,7 @@ class WorkshopUpdates:
         return self.status()
 
     def start_missing_models(self, civitai_key: str) -> dict:
-        missing = self._missing_default_models(load_install_manifest(self.service.manifest.source_path))
+        missing = self._missing_update_models(load_install_manifest(self.service.manifest.source_path))
         if missing is None:
             raise ValueError("내장 ComfyUI를 먼저 설치하세요.")
         if not missing:
@@ -376,15 +384,18 @@ class WorkshopUpdates:
                 if self._update_runtime(action) is None:
                     return None  # The installer recorded the failure and its rollback result.
         self._check_cancelled()
-        if state["missing_models"]:
+        downloaded_models = False
+        if installed:
             manifest = load_install_manifest(self.service.manifest.source_path)
-            models = self._missing_default_models(manifest)
+            models = self._missing_update_models(manifest)
             if models is None:
                 raise ValueError("누락 모델을 설치할 내장 ComfyUI를 찾을 수 없습니다.")
-            self.service._install_missing_models(models, civitai_key)
-        if not installed:
+            if models:
+                self.service._install_missing_models(models, civitai_key)
+                downloaded_models = True
+        else:
             self.service._log("내장 ComfyUI가 설치되지 않아 런타임과 모델 업데이트를 건너뜁니다.")
-        changed = bool(change_application or change_nodes or change_comfy or state["missing_models"])
+        changed = bool(change_application or change_nodes or change_comfy or downloaded_models)
         return {"message": "순차적 업데이트를 완료했습니다." if changed else "업데이트할 항목이 없습니다.",
                 "changed": changed}
 

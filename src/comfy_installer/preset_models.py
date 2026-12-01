@@ -4,7 +4,12 @@ from __future__ import annotations
 import json
 from pathlib import Path, PurePosixPath
 
-from asset_model_presets import ASSET_WORKFLOW_PATHS, AssetModelPresets
+from asset_model_presets import (
+    ASSET_WORKFLOW_PATHS,
+    BG_ASSET_WORKFLOW_PATHS,
+    AssetModelPresets,
+    BgAssetModelPresets,
+)
 from illustration_json import enabled_lora_list, workflow_json_defaults
 from illustration_model_presets import IllustrationModelPresets
 from preset_locations import PRESET_LOCATIONS
@@ -40,8 +45,12 @@ def distribution_preset_models(manifest: InstallManifest, items: list[dict], *, 
             return model_paths.get(path, set())
         return set().union(*(model_paths.get(folder + path, set()) for folder in folders))
 
-    for key, store in (("illustration_model", IllustrationModelPresets),
-                       ("emotion_model", IllustrationModelPresets), ("asset_model", AssetModelPresets)):
+    for key, store, configured_paths in (
+        ("illustration_model", IllustrationModelPresets, None),
+        ("emotion_model", IllustrationModelPresets, None),
+        ("asset_model", AssetModelPresets, ASSET_WORKFLOW_PATHS),
+        ("bg_asset_model", BgAssetModelPresets, BG_ASSET_WORKFLOW_PATHS),
+    ):
         path = PRESET_LOCATIONS[key].builtin_path(source)
         documents = [json.loads(path.read_text(encoding="utf-8-sig"))] if path.is_file() else []
         local = PRESET_LOCATIONS[key].local_path(source)
@@ -55,7 +64,7 @@ def distribution_preset_models(manifest: InstallManifest, items: list[dict], *, 
             workflow = str(config.get(store.paths_key, {}).get(profile, ""))
             if workflow.startswith("@configured:"):
                 configured = workflow.removeprefix("@configured:")
-                binding = (ASSET_WORKFLOW_PATHS.get(configured, "") if store is AssetModelPresets
+                binding = (configured_paths.get(configured, "") if configured_paths is not None
                            else f"illustration_workflow_source_paths.{configured}")
                 matches = [by_binding[binding]] if binding in by_binding else []
             else:

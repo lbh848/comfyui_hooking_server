@@ -545,11 +545,27 @@
     },
     {
       "auth": "civitai",
+      "id": "quietframe-v2-step1000",
+      "relative_path": "models/loras/quietframe_v2-step00001000.safetensors",
+      "sha256": "cd21a552210f1afebb5e43a53de43cedd23e8024e2aadef69dc7a0256d5f7fc1",
+      "size": 91875624,
+      "url": "https://civitai.com/api/download/models/3443444?fileId=3341972"
+    },
+    {
+      "auth": "civitai",
       "id": "nova-anime-am-v4.0",
       "relative_path": "models/diffusion_models/novaAnimeAM_v40.safetensors",
       "sha256": "6235640723b9d126fa8f4317ee5405105815e9df30cd12ec7c4c2de331c476ad",
       "size": 4182350184,
       "url": "https://civitai.com/api/download/models/3201770?fileId=3083049"
+    },
+    {
+      "id": "snapref-v2a-pre2",
+      "license": "CircleStone Labs Non-Commercial License",
+      "relative_path": "models/loras/snapref_v2a_pre2.safetensors",
+      "sha256": "1c9794ac626551654aa0bf08028e70a451eda4229878a7ea00490b4cc72edaa8",
+      "size": 381821960,
+      "url": "https://huggingface.co/0ppxnhximxr/snapref-v2a-pre2/resolve/1367c06e53526561624c928f244e9a480f05d67d/snapref_v2a_pre2.safetensors"
     },
     {
       "id": "snapref-v2s-pre1",
@@ -674,7 +690,7 @@
       "relative_path": "models/loras/moss_image_charref_v2.safetensors",
       "sha256": "1a77e98228242d7ca79dd01df737d751f211f2ae676f16cce664987dbf0bac05",
       "size": 148697656,
-      "url": "https://huggingface.co/7err4/MOSS-Image-CharRef/resolve/main/moss_image_charref_v2.safetensors"
+      "url": "https://huggingface.co/7err4/MOSS-Image-CharRef/resolve/70db7d88c478bff21c86a3709673d17655f6e162/moss_image_charref_v2.safetensors"
     },
     {
       "id": "moss-i2i-swap-text-v4",
@@ -682,7 +698,7 @@
       "relative_path": "models/loras/moss_i2i_swap_text_v4.safetensors",
       "sha256": "bba08929d69901b093eca012d81eb7818d4c365cb2236bd0ecc49552b2e98b6f",
       "size": 149410626,
-      "url": "https://huggingface.co/sorryhyun/MOSS-I2I-LORAs/resolve/main/swap_text/moss_i2i_swap_text_v4.safetensors"
+      "url": "https://huggingface.co/sorryhyun/MOSS-I2I-LORAs/resolve/619d1aa6bbc225204889ae188fbd74483d0ab827/swap_text/moss_i2i_swap_text_v4.safetensors"
     },
     {
       "id": "qwen35-9b-int8",

@@ -159,17 +159,7 @@
           "lora_enabled": false,
           "lora_list": [],
           "face_lora_enabled": false,
-          "face_lora_list": [
-            {
-              "source": "external",
-              "lora_path": "SOYA_CHAR_LORA/SOYA_ASSET_LORA/__projects__/Lora/Lune/20261107-062539/9c3e2d02-step00000150.safetensors",
-              "strength": 0.8,
-              "BASE": "anima",
-              "trigger": "@Lune",
-              "name": "Lune · 20261107-062539 · 9c3e2d02-step00000150.safetensors",
-              "preview_url": "/api/setting/internal-lora/lora/trained/preview/__projects__/Lune/20261107-062539/9c3e2d02-step00000150-1.jpg"
-            }
-          ],
+          "face_lora_list": [],
           "face_crop_top": 2.5,
           "face_crop_bottom": 1,
           "face_lora_upscale_size": "512"

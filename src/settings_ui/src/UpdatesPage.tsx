@@ -117,7 +117,7 @@ export function UpdatesPage({ onUpdating, onUpdated }: { onUpdating: (running: b
       <Panel title="순차적 업데이트">
         <div className="panel-body form-stack">
           <div className="updates-action-row">
-            <p>새 커밋을 확인하고 공방과 내장 워크플로우, Soya 커스텀 노드, Comfy 순서로 업데이트한 뒤 누락된 기본 모델을 받습니다.</p>
+            <p>새 커밋을 확인하고 공방과 내장 워크플로우, Soya 커스텀 노드, Comfy 순서로 업데이트한 뒤 누락된 기본·설치 워크플로우 모델을 받습니다.</p>
             <button type="button" className="button primary" disabled={!available} onClick={() => void act("sequential")}>
               <ArrowDownToLine size={15} />{actionLabel("sequential", "순차적 업데이트")}
             </button>
@@ -174,11 +174,11 @@ export function UpdatesPage({ onUpdating, onUpdated }: { onUpdating: (running: b
       <div className="panel-body form-stack">
         <div className="updates-action-row">
           <div>
-            <p>현재 공방의 초기 설치 기본 모델 중 빠진 파일을 받습니다.</p>
+            <p>현재 공방의 기본 모델과 설치된 배포 워크플로우·프리셋의 필수 모델 중 빠진 파일을 받습니다.</p>
             <p className="field-help" role="status">
               {missingModels == null ? (status ? "내장 ComfyUI를 먼저 설치하세요." : "모델 확인 중…")
                 : missingModels.length ? `누락 ${missingModels.length}개 · ${bytes(missingModels.reduce((total, model) => total + model.size, 0))}`
-                : "누락된 기본 모델이 없습니다."}
+                : "누락된 모델이 없습니다."}
             </p>
           </div>
           <button className="button primary" disabled={!available || !missingModels?.length} onClick={() => void act("missing-models")}>

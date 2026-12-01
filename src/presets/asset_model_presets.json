@@ -365,7 +365,7 @@
             "workflow.clip": "qwen_3_06b_base_int8.safetensors",
             "workflow.clip_device": "gpu",
             "workflow.sequential_offload": true,
-            "ILXL_CHECKPOINT": "rinAnim8drawIllustrious_v31.safetensors",
+            "ILXL_CHECKPOINT": "featherFall_v50f.fp16.safetensors",
             "STYLE_LORA_DATA": {
               "list": []
             }
@@ -456,7 +456,7 @@
             "workflow.clip": "qwen_3_06b_base.safetensors",
             "workflow.clip_device": "gpu",
             "workflow.sequential_offload": false,
-            "ILXL_CHECKPOINT": "rinAnim8drawIllustrious_v31.safetensors",
+            "ILXL_CHECKPOINT": "featherFall_v50f.fp16.safetensors",
             "STYLE_LORA_DATA": {
               "list": []
             }
@@ -865,7 +865,7 @@
             "workflow.clip": "qwen_3_06b_base.safetensors",
             "workflow.clip_device": "gpu",
             "ANIMA_DIFFUSION_MODEL": "anima_baseV10.safetensors",
-            "ILXL_CHECKPOINT": "rinAnim8drawIllustrious_v31.safetensors",
+            "ILXL_CHECKPOINT": "featherFall_v50f.fp16.safetensors",
             "STYLE_LORA_DATA": {
               "list": []
             }

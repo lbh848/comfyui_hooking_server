@@ -119,6 +119,7 @@ from .workflow_library import (
     latest_release_version,
     basic_workflow_item_ids,
     managed_workflow_paths,
+    mark_managed_workflows_cleaned,
     release_install_manifest,
     resolve_distribution_selection,
     selection_requirements,
@@ -1791,6 +1792,8 @@ class ComfyInstallerService:
             if revision != plan["revision"]:
                 raise InstallerServiceError("모델 또는 공유 상태가 변경되었습니다. 정리 목록을 다시 확인하세요.")
             result = cleanup.delete(plan)
+            if result.get("deletedCount"):
+                mark_managed_workflows_cleaned(self.comfy_root, selected_item_ids)
             return result
 
     def start_workflow_models(self, *, release_version: str, selected_item_ids: list[str], civitai_key: str = "") -> dict:

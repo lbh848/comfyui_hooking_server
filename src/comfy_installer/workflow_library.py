@@ -659,7 +659,12 @@ def unpack_to_library(
         raise WorkflowLibraryError(f"워크플로우 팩 풀기 실패: {exc}") from exc
 
 
-def _load_release(library_root: Path, release_version: str) -> tuple[Path, dict]:
+def _load_release(
+    library_root: Path,
+    release_version: str,
+    *,
+    manifest: InstallManifest | None = None,
+) -> tuple[Path, dict]:
     if not _RELEASE_RE.fullmatch(release_version):
         raise WorkflowLibraryError(
             f"워크플로우 배포 버전 형식이 잘못되었습니다: {release_version!r}"
@@ -677,7 +682,7 @@ def _load_release(library_root: Path, release_version: str) -> tuple[Path, dict]
         raise WorkflowLibraryError(
             f"워크플로우 팩 폴더와 상태 버전이 다릅니다: {root}"
         )
-    return root, _resolve_model_metadata(state, load_install_manifest(), workflow_root=root)
+    return root, _resolve_model_metadata(state, manifest or load_install_manifest(), workflow_root=root)
 
 
 def _resolve_model_metadata(state: dict, manifest: InstallManifest, *, workflow_root: Path | None = None) -> dict:
@@ -1210,10 +1215,17 @@ def install_managed_workflows(
         bindings.update({key: str(destination) for key in item_bindings})
         payload = source.read_bytes()
         planned.append((destination, payload))
+        previous_entry = previous_files.get(source.name, {})
+        models_cleaned = (
+            bool(previous_entry.get("models_cleaned"))
+            if allow_missing_models and isinstance(previous_entry, dict)
+            else False
+        )
         state["files"][source.name] = {
             "item_id": item_id, "release_version": release_version,
             "sha256": _sha256_bytes(payload), "bindings": item_bindings,
             "allow_missing_models": allow_missing_models,
+            "models_cleaned": models_cleaned,
         }
     state_path.parent.mkdir(parents=True, exist_ok=True)
     def backup_replaced_workflow(path: Path) -> None:
@@ -1607,9 +1619,86 @@ def selection_requirements(
     }
 
 
+def mark_managed_workflows_cleaned(
+    comfy_root: str | os.PathLike[str],
+    item_ids: Iterable[str],
+) -> None:
+    """Remember workflows whose exclusive models the user explicitly cleaned up."""
+    targets = {str(item_id) for item_id in item_ids if item_id}
+    if not targets:
+        return
+    comfy = Path(comfy_root).resolve()
+    state_path = comfy / ".installer-state" / "managed-workflows.json"
+    if not state_path.is_file() or state_path.is_symlink():
+        return
+    if not state_path.resolve().is_relative_to(comfy):
+        raise WorkflowLibraryError("관리 워크플로우 상태 경로가 올바르지 않습니다.")
+    state = _read_json_object(state_path, "관리 워크플로우 상태")
+    files = state.get("files")
+    if not isinstance(files, dict):
+        return
+    changed = False
+    for entry in files.values():
+        if isinstance(entry, dict) and entry.get("item_id") in targets and not entry.get("models_cleaned"):
+            entry["models_cleaned"] = True
+            changed = True
+    if changed:
+        _write_json_new(state_path, state)
+
+
+def installed_workflow_model_ids(
+    *,
+    comfy_root: str | os.PathLike[str],
+    library_root: str | os.PathLike[str],
+    manifest: InstallManifest | None = None,
+) -> frozenset[str]:
+    """Return required model IDs for installed distribution workflows not cleaned by the user."""
+    comfy = Path(comfy_root).resolve()
+    library = library_status(comfy, library_root, manifest=manifest)
+    releases = [
+        release for release in library.get("releases", [])
+        if isinstance(release.get("release_version"), str)
+        and _RELEASE_RE.fullmatch(release["release_version"])
+    ]
+    if not releases:
+        return frozenset()
+    latest = max(releases, key=lambda release: int(release["release_version"][1:]))
+    installed_hashes = {
+        str(entry["sha256"])
+        for entry in library.get("workflow_files", [])
+        if isinstance(entry, dict) and entry.get("sha256")
+    }
+    if not installed_hashes:
+        return frozenset()
+    cleaned_ids: set[str] = set()
+    state_path = comfy / ".installer-state" / "managed-workflows.json"
+    if state_path.is_file() and not state_path.is_symlink():
+        try:
+            managed = _read_json_object(state_path, "관리 워크플로우 상태")
+            for entry in (managed.get("files", {}) if isinstance(managed, dict) else {}).values():
+                if isinstance(entry, dict) and entry.get("models_cleaned") and isinstance(entry.get("item_id"), str):
+                    cleaned_ids.add(entry["item_id"])
+        except WorkflowLibraryError:
+            pass
+    model_ids: set[str] = set()
+    for item in latest.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("sha256") or "") not in installed_hashes:
+            continue
+        if str(item.get("id") or "") in cleaned_ids:
+            continue
+        for model_id in item.get("model_ids", []):
+            if isinstance(model_id, str) and model_id:
+                model_ids.add(model_id)
+    return frozenset(model_ids)
+
+
 def library_status(
     comfy_root: str | os.PathLike[str],
     library_root: str | os.PathLike[str],
+    *,
+    manifest: InstallManifest | None = None,
 ) -> dict:
     comfy = Path(comfy_root).resolve()
     distributed_root = (
@@ -1625,7 +1714,7 @@ def library_status(
             if not child.is_dir() or not state_path.is_file():
                 continue
             try:
-                _, state = _load_release(Path(library_root).resolve(), child.name)
+                _, state = _load_release(Path(library_root).resolve(), child.name, manifest=manifest)
                 public_state = {
                     key: value
                     for key, value in state.items()
