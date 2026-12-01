@@ -12719,11 +12719,12 @@ async def handle_api_lighbd_prompts(request: web.Request) -> web.Response:
                 {"status": "error", "error": "body must be object"},
                 status=400,
             )
+        allowed_prompt_keys = illustration_context_pipeline.prompt_files_for("illustration")
         normalized = {}
         ignored = []
         for key, value in body.items():
             current_key = legacy_aliases.get(key, key)
-            if current_key not in illustration_context_pipeline.PROMPT_FILES:
+            if current_key not in allowed_prompt_keys:
                 ignored.append(key)
                 continue
             if not isinstance(value, str):

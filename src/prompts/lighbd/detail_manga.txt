@@ -211,9 +211,11 @@ Each panel contains:
 - visibleNames: the exact supplied character names visible in this panel, including any crossing body; use [] for an independent headless detail or junction panel with no visible face/head.
 - instruction: the shot's visible composition and focal action in English.
 - interactions: an optional array emitted BEFORE `actors` whenever two or more visible actors share physical contact, stacking, straddling, embrace, restraint or occlusion; each entry has `action` (concise English act/pose), `mode` (`"directed"` or `"mutual"`), `source` (acting/upper/foreground actor name), `target` (receiving/lower/occluded actor name), `spatial` (value from `panel.interaction_spatial`), `contact` (exact visible contact surface), and `occludes` (which foreground part hides which background part). Omit or use [] for solo or non-contact panels.
-- actors: an array of objects with name, bbox and a complete subject-local English instruction for each ordinary visible body; use [] for an independent headless detail or junction panel.
+- actors: an array of objects with name, bbox and a complete subject-local English instruction for each ordinary visible character body; keep `"actors": []` when a panel depicts no ordinary character or is an independent headless detail/junction panel, and populate an object here for every character visibly depicted in the panel (unless owned by cross_panel_actors) rather than describing that character only in panel.instruction.
 - dialogue: an array of objects with speaker, text, bbox, balloon and tail; only text uses the requested dialogue language. Use [] for a silent panel.
 - objects: an optional array of objects with bbox and English instruction for spatially important props.
+
+Panel JSON key shape: `{"panelId":"...","bbox":[y0,x0,y1,x1],"attachedTo":[],"shape":"...","camera_distance":"...","camera_angle":"...","focus":"...","visibleNames":[...],"instruction":"...","interactions":[],"actors":[{"name":"...","bbox":[y0,x0,y1,x1],"instruction":"..."}],"dialogue":[],"objects":[]}` (use `"actors":[]` when the panel has no ordinary actor).
 
 Each cross_panel_actors entry contains name, spansPanels, relation, bbox and a complete English instruction. spansPanels lists at least two existing panelIds, with the home panel first; relation comes from the closed vocabulary. Its bbox encloses the continuous visible body.
 

@@ -2,6 +2,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
+
+
+_UNDECODED_BASE64_VALUE_RE = re.compile(r"^base64:[A-Za-z0-9+/=_-]{4,}", re.IGNORECASE)
+
+
+def is_undecoded_base64_value(raw: object) -> bool:
+    """Return True when a string still carries an undecoded `base64:` payload."""
+    if not isinstance(raw, str):
+        return False
+    return bool(_UNDECODED_BASE64_VALUE_RE.match(raw.strip()))
 
 
 _NORMAL_FINISH_REASONS = {

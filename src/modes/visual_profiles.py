@@ -803,11 +803,30 @@ def _selection_guide_without_profile_labels(
     profiles: list[dict],
     guide: str,
 ) -> str:
-    """Mask registered labels while preserving authored semantic criteria."""
-    replacements: list[tuple[str, str]] = []
+    """Mask profile-specific labels while preserving character names and authored criteria."""
+    character_key = _clean_text(character_name).casefold()
+    per_profile: list[tuple[str, list[str]]] = []
+    variant_counts: dict[str, int] = {}
     for profile in profiles:
         placeholder = _clean_text(profile.get("id"))
-        for label in _profile_label_variants(character_name, profile):
+        variants = list(_profile_label_variants(character_name, profile))
+        seen_local = {item.casefold() for item in variants}
+        label = _clean_text(profile.get("label"))
+        if label and label.casefold() not in seen_local:
+            variants.append(label)
+            seen_local.add(label.casefold())
+        for folded in seen_local:
+            variant_counts[folded] = variant_counts.get(folded, 0) + 1
+        per_profile.append((placeholder, variants))
+
+    replacements: list[tuple[str, str]] = []
+    for placeholder, variants in per_profile:
+        for label in variants:
+            folded = label.casefold()
+            # Never mask the character's own name or character-level identity aliases
+            # shared across multiple profiles; those name the person, not a profile state.
+            if folded == character_key or variant_counts.get(folded, 0) > 1:
+                continue
             replacements.append((label, placeholder))
 
     masked = guide

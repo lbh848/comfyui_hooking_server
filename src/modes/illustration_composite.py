@@ -166,10 +166,13 @@ def declared_backgrounds(value):
                 entries.append({"id": background_id, "positive": entry})
     elif isinstance(value, list):
         entries = [entry for entry in value if isinstance(entry, dict)]
+    from llm_failure_details import is_undecoded_base64_value
     backgrounds = {}
     for entry in entries:
         background_id = _prompt_text(entry.get("id") or entry.get("name"))
         positive = _prompt_text(entry.get("positive") or entry.get("prompt") or entry.get("scene"))
+        if is_undecoded_base64_value(background_id) or is_undecoded_base64_value(positive):
+            continue
         if background_id and positive:
             backgrounds[background_id] = positive
     return backgrounds
@@ -242,8 +245,11 @@ def parse_scene(item, scene, *, default_canvas=None, backgrounds=None):
         background = {"positive": background}
     if not isinstance(background, dict):
         raise ValueError("DETAIL-COMPOSITE: 배경 프롬프트가 없습니다")
+    from llm_failure_details import is_undecoded_base64_value
     background_positive = _prompt_text(
         background.get("positive") or background.get("prompt") or background.get("scene"))
+    if is_undecoded_base64_value(background_positive):
+        raise ValueError("DETAIL-COMPOSITE: 배경 프롬프트가 Base64 복호화되지 않았습니다")
     if not background_positive:
         raise ValueError("DETAIL-COMPOSITE: 배경 프롬프트가 없습니다")
     characters = item.get("characters")
@@ -263,6 +269,8 @@ def parse_scene(item, scene, *, default_canvas=None, backgrounds=None):
             continue
         name = _character_name(character.get("name"))
         positive = _prompt_text(character.get("positive") or character.get("prompt"))
+        if is_undecoded_base64_value(name) or is_undecoded_base64_value(positive):
+            raise ValueError(f"DETAIL-COMPOSITE: 캐릭터 프롬프트가 Base64 복호화되지 않았습니다 (index={index})")
         if not name:
             print(f"[ILLUST_COMPOSITE] 이름 없는 캐릭터 제외: slot={slot}, index={index}")
             continue

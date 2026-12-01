@@ -163,6 +163,12 @@ PROMPT_FILES = {
     "visual_selection": "visual_selection.txt",
 }
 
+EMOTION_ONLY_PROMPT_KEYS = frozenset({
+    "emotion_resolve",
+    "emotion_asset",
+    "background_card",
+})
+
 # 삽화 출력 모드. UI의 단일 드롭박스 원천이며 merged_toggles가 아래 두 불린으로
 # 전개해 server.py 기존 분기 로직이 그대로 동작하게 한다.
 #   illustration    -> 일반 삽화(OUTFIT/CALL2/CALL3 + Comfy)만
@@ -796,6 +802,16 @@ def prompts_dir_for(workshop: str | None = None) -> str:
     return PROMPTS_DIR_EMOTION if normalize_workshop(workshop) == "emotion" else PROMPTS_DIR
 
 
+def prompt_files_for(workshop: str | None = None) -> dict[str, str]:
+    if normalize_workshop(workshop) == "emotion":
+        return dict(PROMPT_FILES)
+    return {
+        key: filename
+        for key, filename in PROMPT_FILES.items()
+        if key not in EMOTION_ONLY_PROMPT_KEYS
+    }
+
+
 def _seed_shared_prompt_files() -> None:
     """공용 지침 폴더에서 빠진 파일만 배포본으로 채운다.
 
@@ -805,7 +821,7 @@ def _seed_shared_prompt_files() -> None:
     """
     os.makedirs(PROMPTS_DIR, exist_ok=True)
     seeded = []
-    for filename in PROMPT_FILES.values():
+    for filename in prompt_files_for("illustration").values():
         target = os.path.join(PROMPTS_DIR, filename)
         if os.path.isfile(target):
             continue
@@ -857,7 +873,7 @@ def _seed_emotion_prompt_files() -> None:
     """
     os.makedirs(PROMPTS_DIR_EMOTION, exist_ok=True)
     seeded = []
-    for filename in PROMPT_FILES.values():
+    for filename in prompt_files_for("emotion").values():
         target = os.path.join(PROMPTS_DIR_EMOTION, filename)
         if os.path.isfile(target):
             continue
@@ -976,7 +992,7 @@ def load_prompt_files(workshop: str | None = None) -> dict:
             _upgrade_emotion_prompt_files()
     directory = prompts_dir_for(normalized)
     result = {}
-    for key, filename in PROMPT_FILES.items():
+    for key, filename in prompt_files_for(normalized).items():
         path = os.path.join(directory, filename)
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -1004,7 +1020,7 @@ def save_prompt_files(values: dict, workshop: str | None = None) -> list[str]:
     stamp = time.strftime("%Y%m%d_%H%M%S")
     prefix = "lighbd_emotion" if normalized == "emotion" else "lighbd"
     saved = []
-    for key, filename in PROMPT_FILES.items():
+    for key, filename in prompt_files_for(normalized).items():
         if key not in values:
             continue
         path = os.path.join(directory, filename)
@@ -7296,6 +7312,7 @@ _CALL_TASK_KEYS = {
     "PLANNER-MANGA": "illustration_call2_plan",
     "DETAIL-MANGA": "illustration_call2",
     "DETAIL-COMPOSITE": "illustration_call2",
+    "DETAIL-MOSS": "illustration_call2",
     "ORIGINAL-ASSET": "illustration_original_asset",
     "ORIGINAL-ASSET-RECOVERY": "illustration_original_asset_recovery",
     "OUTFIT": "illustration_call1",
@@ -7333,6 +7350,7 @@ _CALL_QUEUE_SUBTASK_GROUPS = {
     "PLANNER-MANGA": ("manga_plan", "대사 및 컷신 계획자"),
     "DETAIL-MANGA": ("manga_detail", "DETAIL-MANGA 페이지 묘사"),
     "DETAIL-COMPOSITE": ("composite_detail", "DETAIL 합성 삽화"),
+    "DETAIL-MOSS": ("call2_detail", "DETAIL 장면 묘사"),
     "ORIGINAL-ASSET": ("original_asset", "원본 에셋 선택"),
     "ORIGINAL-ASSET-RECOVERY": (
         "original_asset_recovery",
@@ -7385,7 +7403,7 @@ async def _call_pipeline_llm(
     """
     started = time.time()
     task_key = _CALL_TASK_KEYS.get(call_name)
-    if task_key is None and call_name.partition(" ")[0] in ("MANGA-CHARACTER-RESOLVE", "PLANNER-MANGA", "DETAIL-MANGA", "DETAIL-COMPOSITE"):
+    if task_key is None and call_name.partition(" ")[0] in ("MANGA-CHARACTER-RESOLVE", "PLANNER-MANGA", "DETAIL-MANGA", "DETAIL-COMPOSITE", "DETAIL-MOSS"):
         task_key = _CALL_TASK_KEYS[call_name.partition(" ")[0]]
     if task_key is None and call_name.startswith(("OUTFIT ", "CALL1 ")):
         task_key = _CALL_TASK_KEYS["OUTFIT"]
@@ -7627,7 +7645,7 @@ async def _call_pipeline_llm(
             "parent_execution_id": parent_execution_id,
         })
         base64_response_mode_token = None
-        if call_name.startswith(("CALL2-DETAIL", "DETAIL-MANGA", "DETAIL-COMPOSITE")):
+        if call_name.startswith(("CALL2-DETAIL", "DETAIL-MANGA", "DETAIL-COMPOSITE", "DETAIL-MOSS")):
             # The validator retains healthy scenes and narrows this list before
             # the next routed attempt. Other callers keep immutable requests.
             call_kwargs["retry_messages"] = messages

@@ -52,6 +52,9 @@ def _prompt_text(value: object, field: str, *, required: bool) -> str:
             "stage": "MULTI-CHAR-MASK", "reason": reason, "input": deepcopy(value)}])
         return json.dumps(value, ensure_ascii=False)
     prompt = value.strip()
+    from llm_failure_details import is_undecoded_base64_value
+    if is_undecoded_base64_value(prompt):
+        raise ValueError(f"{field} 값이 Base64 복호화되지 않았습니다")
     if required and not prompt:
         raise ValueError(f"{field} 값이 비어 있습니다")
     return prompt
@@ -118,6 +121,9 @@ def validate_multi_char_layout(
         if not isinstance(raw, dict):
             raise ValueError(f"regions[{source_index}]가 object가 아닙니다")
         raw_name = str(raw.get("name") or "").strip()
+        from llm_failure_details import is_undecoded_base64_value
+        if is_undecoded_base64_value(raw_name):
+            raise ValueError(f"regions[{source_index}].name 값이 Base64 복호화되지 않았습니다")
         key = _normalized_name(raw_name)
         if key not in normalized_to_original:
             raise ValueError(f"예상하지 않은 캐릭터 이름입니다: {raw_name!r}")

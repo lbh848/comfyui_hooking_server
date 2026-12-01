@@ -24,6 +24,7 @@ from modes.illustration_prompt_assembly import prompt_join, variable
 from modes import illustration_prompt_builders as prompt_builders
 from modes import illustration_composite
 from illustration_reference_assets import REFERENCE_REFS
+from llm_failure_details import is_undecoded_base64_value
 from modes.moss_prompt_builder import MANGA_META, clamp_centered_bbox
 from modes.moss_prompt_contract import is_moss_natural_detail, select_detail_prompt_key
 from modes.visual_profiles import profile_by_id, resolve_visual_base
@@ -1844,6 +1845,8 @@ def _parse_detail_scene(item: dict, scene: dict, *, mask_inline: bool = False,
             if item.get(field) is not None:
                 _fail("CALL2-DETAIL", f"문자열이 아닌 {field}", item, warning=True)
             item[field] = "" if item.get(field) is None else json.dumps(item[field], ensure_ascii=False)
+        elif is_undecoded_base64_value(item[field]):
+            _fail("CALL2-DETAIL", f"{field} 값이 Base64 복호화되지 않았습니다", item)
     if type(item["slot"]) is not int or item["slot"] != scene["slot"]:
         _fail("CALL2-DETAIL", "PLAN과 다른 slot", {"expected": scene["slot"], "actual": item["slot"]})
     if not item["camera"].strip() or not item["scene"].strip():
@@ -1896,6 +1899,8 @@ def _parse_detail_scene(item: dict, scene: dict, *, mask_inline: bool = False,
             if not isinstance(character[field], str):
                 _fail("CALL2-DETAIL", f"문자열이 아닌 캐릭터 {field} index={index}", character, warning=True)
                 character[field] = "" if character[field] is None else json.dumps(character[field], ensure_ascii=False)
+            elif is_undecoded_base64_value(character[field]):
+                _fail("CALL2-DETAIL", f"캐릭터 {field} 값이 Base64 복호화되지 않았습니다 (index={index})", character)
         # The compatibility parser above can recover names from JSON strings
         # or object keys after the initial identity normalization.
         original_name = character["name"]

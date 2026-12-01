@@ -18,7 +18,7 @@ import stat
 import threading
 import time
 import traceback
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 import uuid
 import zipfile
 import zlib
@@ -26,11 +26,13 @@ import zlib
 from aiohttp import web
 
 from app_paths import SOURCE_DIR, data_root
+from comfy_installer.model_metadata import complete_model_metadata
 from comfy_installer.model_previews import PREVIEW_EXTENSIONS, preview_path
 from configuration import config_path, read_config
 from illustration_bot_distribution import bot_distribution
-from lora_paths import MANAGED_LORA_ROOT, resolve_lora_load_paths
+from lora_paths import MANAGED_LORA_ROOT, resolve_lora_load_paths, validate_lora_storage_name
 from modes.illust_prompt_builder import IllustPromptBuilder
+from modes.lora_name_validation import validate_lora_project_name
 from modes.visual_profiles import (
     PROFILE_ASSET_FOLDER,
     effective_character_cards,
@@ -42,15 +44,17 @@ from runtime_temp import runtime_temp_root
 from settings_resources import ResourceLibrary
 
 bot_mode_module = import_module("modes.bot_mode")
+bot_lora_mode_module = import_module("modes.bot_lora_mode")
 
 
 BOT_EXPORT_FORMAT = "soya-illustration-bot"
 BOT_EXPORT_VERSION = 1
-IMPORTED_LORA_PROJECT = "_imported"
+FALLBACK_IMPORTED_LORA_PROJECT = "imported"
 IMPORTED_LORA_SESSION = "v1"
 MAX_IMPORT_ZIP_SIZE_GB = 20
 MAX_IMPORT_ZIP_SIZE = MAX_IMPORT_ZIP_SIZE_GB * 1024 * 1024 * 1024
 MAX_MANIFEST_JSON_BYTES = 64 * 1024 * 1024
+MAX_LORA_SIDECAR_BYTES = 8 * 1024 * 1024
 STAGING_TTL_SECONDS = 30 * 60
 STREAM_CHUNK_SIZE = 1024 * 1024
 
@@ -187,6 +191,161 @@ def _find_lora_preview(lora_file: Path, entry: dict, read_root: Path) -> Path | 
     return None
 
 
+def _find_lora_sidecar(
+    lora_file: Path,
+    suffix: str,
+    read_root: Path,
+    *,
+    max_bytes: int = MAX_LORA_SIDECAR_BYTES,
+) -> tuple[Path | None, str, int]:
+    candidate = lora_file.with_suffix(suffix)
+    try:
+        if (
+            not candidate.is_file()
+            or _is_link_or_junction(candidate)
+            or not candidate.resolve().is_relative_to(read_root.resolve())
+        ):
+            return None, "", 0
+        size = candidate.stat().st_size
+        if size <= 0 or size > max_bytes:
+            return None, "", 0
+        safe_name = _safe_relative_posix(candidate.name, single_segment=True).as_posix()
+        return candidate.resolve(), safe_name, size
+    except (ValueError, OSError):
+        return None, "", 0
+
+
+def _parse_bot_lora_path(original_path: str) -> dict | None:
+    """Extract (project, character, visual_card_id, session) from a managed bot LoRA path."""
+    parts = PurePosixPath(original_path).parts
+    if (
+        len(parts) < 8
+        or parts[0].casefold() != MANAGED_LORA_ROOT.casefold()
+        or parts[1].casefold() != "soya_bot_lora"
+        or parts[3].casefold() != "lora"
+    ):
+        return None
+
+    project = parts[4]
+    char_name = parts[5]
+    if parts[6] == PROFILE_ASSET_FOLDER:
+        if len(parts) < 10:
+            return None
+        visual_card_id = parts[7]
+        session = parts[8]
+    else:
+        visual_card_id = ""
+        session = parts[6]
+
+    if project.casefold() == "_imported" or validate_lora_project_name(project):
+        return None
+    if session.casefold() == "logs" or validate_lora_storage_name(session, "세션 이름"):
+        return None
+    if visual_card_id and validate_lora_storage_name(visual_card_id, "카드 ID"):
+        return None
+    return {
+        "source_bot": parts[2],
+        "project": project,
+        "character": char_name,
+        "visual_card_id": visual_card_id,
+        "session": session,
+    }
+
+
+def _normalize_project_profile(raw_base: str) -> str:
+    return "moss" if str(raw_base or "").strip().lower() == "moss" else "anima"
+
+
+def _external_base_model_label(raw_base: str) -> str:
+    return {
+        "moss": "MOSS",
+        "sdxl": "SDXL",
+        "ilxl": "SDXL",
+        "anima": "ANIMA",
+    }.get(str(raw_base or "").strip().lower(), "")
+
+
+def _build_bot_trained_preview_urls(
+    bot_name: str,
+    project_name: str,
+    char_name: str,
+    session_name: str,
+    preview_filename: str,
+    visual_card_id: str,
+) -> tuple[str, str]:
+    suffix = (
+        f"bot_lora/trained/preview/"
+        f"{quote(bot_name, safe='')}/{quote(project_name, safe='')}/"
+        f"{quote(char_name, safe='')}/{quote(session_name, safe='')}/"
+        f"{quote(preview_filename, safe='')}"
+        f"?{urlencode({'visual_card_id': visual_card_id})}"
+    )
+    return f"/api/{suffix}", f"/api/setting/internal-lora/{suffix}"
+
+
+def _resolve_external_lora_dest(
+    loras_root: Path,
+    original_path: str,
+    target_bot_name: str,
+    planned_paths_cf: set[str],
+) -> tuple[Path, str]:
+    """Choose a non-colliding local path inside loras_root (outside SOYA_CHAR_LORA and links)."""
+    rel = _safe_relative_posix(original_path)
+    if rel.parts[0].casefold() == MANAGED_LORA_ROOT.casefold():
+        raise ValueError(f"외부 LoRA가 내부 관리 폴더 경로를 사용할 수 없습니다: {original_path}")
+
+    resolved_root = loras_root.resolve()
+    dest_parent = loras_root
+    if len(rel.parts) > 1:
+        candidate_parent = loras_root
+        safe_parent = True
+        for segment in rel.parts[:-1]:
+            candidate_parent = candidate_parent / segment
+            if candidate_parent.exists() or _is_link_or_junction(candidate_parent):
+                if (
+                    _is_link_or_junction(candidate_parent)
+                    or not candidate_parent.is_dir()
+                    or not candidate_parent.resolve().is_relative_to(resolved_root)
+                ):
+                    safe_parent = False
+                    break
+        if safe_parent:
+            dest_parent = candidate_parent
+
+    existing_names_cf: set[str] = set()
+    if dest_parent.is_dir():
+        try:
+            existing_names_cf = {entry.name.casefold() for entry in dest_parent.iterdir()}
+        except OSError:
+            existing_names_cf = set()
+
+    stem = Path(rel.name).stem
+    suffix = Path(rel.name).suffix
+    parent_rel = dest_parent.relative_to(loras_root).as_posix() if dest_parent != loras_root else ""
+
+    def candidate_rel_posix(filename: str) -> str:
+        return f"{parent_rel}/{filename}" if parent_rel else filename
+
+    chosen_name = rel.name
+    attempt = 0
+    while (
+        chosen_name.casefold() in existing_names_cf
+        or candidate_rel_posix(chosen_name).casefold() in planned_paths_cf
+    ):
+        attempt += 1
+        chosen_name = (
+            f"{stem}_{target_bot_name}{suffix}"
+            if attempt == 1
+            else f"{stem}_{target_bot_name}_{attempt}{suffix}"
+        )
+
+    dest_file = dest_parent / chosen_name
+    _ensure_inside(loras_root, dest_file)
+    final_rel = candidate_rel_posix(chosen_name)
+    planned_paths_cf.add(final_rel.casefold())
+    return dest_file, final_rel
+
+
 @dataclass
 class PlannedCharacterFile:
     character_name: str
@@ -211,6 +370,17 @@ class PlannedLoraFile:
     preview_path: Path | None = None
     preview_filename: str = ""
     preview_size: int = 0
+    checkpoint_json_path: Path | None = None
+    checkpoint_json_filename: str = ""
+    checkpoint_json_size: int = 0
+    config_path: Path | None = None
+    config_filename: str = ""
+    config_size: int = 0
+    metadata_path: Path | None = None
+    metadata_filename: str = ""
+    metadata_size: int = 0
+    base: str = ""
+    trigger: str = ""
 
     @property
     def archive_path(self) -> str:
@@ -219,6 +389,28 @@ class PlannedLoraFile:
     @property
     def preview_archive_path(self) -> str:
         return f"loras/{self.lora_id}/{self.preview_filename}" if self.preview_filename else ""
+
+    @property
+    def checkpoint_json_archive_path(self) -> str:
+        return f"loras/{self.lora_id}/{self.checkpoint_json_filename}" if self.checkpoint_json_filename else ""
+
+    @property
+    def config_archive_path(self) -> str:
+        return f"loras/{self.lora_id}/{self.config_filename}" if self.config_filename else ""
+
+    @property
+    def metadata_archive_path(self) -> str:
+        return f"loras/{self.lora_id}/{self.metadata_filename}" if self.metadata_filename else ""
+
+    @property
+    def total_bytes(self) -> int:
+        return (
+            self.size
+            + self.preview_size
+            + self.checkpoint_json_size
+            + self.config_size
+            + self.metadata_size
+        )
 
 
 @dataclass
@@ -521,6 +713,26 @@ def build_bot_export_plan(
                         preview_name = ""
                         preview_size = 0
                 is_internal = canonical_path.lower().startswith(f"{MANAGED_LORA_ROOT.lower()}/")
+                ckpt_json_path = None
+                ckpt_json_name = ""
+                ckpt_json_size = 0
+                cfg_path = None
+                cfg_name = ""
+                cfg_size = 0
+                meta_path = None
+                meta_name = ""
+                meta_size = 0
+                if is_internal:
+                    ckpt_json_path, ckpt_json_name, ckpt_json_size = _find_lora_sidecar(
+                        candidate, ".json", read_root
+                    )
+                    cfg_path, cfg_name, cfg_size = _find_lora_sidecar(
+                        candidate, ".toml", read_root
+                    )
+                else:
+                    meta_path, meta_name, meta_size = _find_lora_sidecar(
+                        candidate, ".metadata.json", read_root
+                    )
                 planned_loras_by_key[key] = PlannedLoraFile(
                     lora_id=lora_id,
                     original_lora_path=canonical_path,
@@ -531,6 +743,17 @@ def build_bot_export_plan(
                     preview_path=preview.resolve() if preview is not None else None,
                     preview_filename=preview_name,
                     preview_size=preview_size,
+                    checkpoint_json_path=ckpt_json_path,
+                    checkpoint_json_filename=ckpt_json_name,
+                    checkpoint_json_size=ckpt_json_size,
+                    config_path=cfg_path,
+                    config_filename=cfg_name,
+                    config_size=cfg_size,
+                    metadata_path=meta_path,
+                    metadata_filename=meta_name,
+                    metadata_size=meta_size,
+                    base=str(entry.get("BASE") or "").strip().lower(),
+                    trigger=str(entry.get("trigger") or "").strip(),
                 )
 
             normalized_entry = deepcopy(entry)
@@ -625,7 +848,7 @@ def build_bot_export_plan(
         image_count = sum(1 for item in all_character_files if item.is_image)
         image_bytes = sum(item.size for item in all_character_files if item.is_image)
         char_file_bytes = sum(item.size for item in all_character_files)
-        lora_bytes = sum(item.size + item.preview_size for item in lora_files)
+        lora_bytes = sum(item.total_bytes for item in lora_files)
 
         return BotExportPlan(
             bot_name=bot_name,
@@ -696,7 +919,19 @@ def write_bot_export_zip(plan: BotExportPlan, destination: Path) -> dict:
                 if lora.preview_path is not None and lora.preview_filename:
                     write_file(lora.preview_archive_path, lora.preview_path)
                     preview_archive = lora.preview_archive_path
-                lora_manifest_entries.append({
+                checkpoint_json_archive = ""
+                if lora.checkpoint_json_path is not None and lora.checkpoint_json_filename:
+                    write_file(lora.checkpoint_json_archive_path, lora.checkpoint_json_path)
+                    checkpoint_json_archive = lora.checkpoint_json_archive_path
+                config_archive = ""
+                if lora.config_path is not None and lora.config_filename:
+                    write_file(lora.config_archive_path, lora.config_path)
+                    config_archive = lora.config_archive_path
+                metadata_archive = ""
+                if lora.metadata_path is not None and lora.metadata_filename:
+                    write_file(lora.metadata_archive_path, lora.metadata_path)
+                    metadata_archive = lora.metadata_archive_path
+                manifest_entry = {
                     "id": lora.lora_id,
                     "original_lora_path": lora.original_lora_path,
                     "filename": lora.filename,
@@ -706,7 +941,21 @@ def write_bot_export_zip(plan: BotExportPlan, destination: Path) -> dict:
                     "size": written_size,
                     "sha256": sha256,
                     "is_internal": lora.is_internal,
-                })
+                }
+                if checkpoint_json_archive:
+                    manifest_entry["checkpoint_json_filename"] = lora.checkpoint_json_filename
+                    manifest_entry["checkpoint_json_archive_path"] = checkpoint_json_archive
+                if config_archive:
+                    manifest_entry["config_filename"] = lora.config_filename
+                    manifest_entry["config_archive_path"] = config_archive
+                if metadata_archive:
+                    manifest_entry["metadata_filename"] = lora.metadata_filename
+                    manifest_entry["metadata_archive_path"] = metadata_archive
+                if lora.base:
+                    manifest_entry["base"] = lora.base
+                if lora.trigger:
+                    manifest_entry["trigger"] = lora.trigger
+                lora_manifest_entries.append(manifest_entry)
 
             write_json("bot.json", plan.bot_payload)
             write_json("lb_extra.json", plan.lb_extra)
@@ -738,7 +987,14 @@ def write_bot_export_zip(plan: BotExportPlan, destination: Path) -> dict:
         raise
 
 
-def _occupied_bot_names() -> set[str]:
+def _rmdir_if_empty(folder: Path) -> None:
+    try:
+        folder.rmdir()
+    except OSError:
+        pass
+
+
+def _occupied_bot_names(project_root: Path = SOURCE_DIR) -> set[str]:
     bot_distribution.sync()
     data = bot_mode_module._load_bot_data()
     occupied = {
@@ -761,6 +1017,23 @@ def _occupied_bot_names() -> set[str]:
         for entry in bot_dir.iterdir():
             if not entry.name.startswith("."):
                 occupied.add(entry.name.casefold())
+    try:
+        manage_data = bot_lora_mode_module._load_bot_lora_manage()
+        occupied.update(
+            str(name).casefold()
+            for name in (manage_data.get("bot_loras") or {}).keys()
+            if name
+        )
+    except Exception:
+        pass
+    try:
+        bot_lora_root = _bot_lora_root(project_root)
+        if bot_lora_root.is_dir():
+            for entry in bot_lora_root.iterdir():
+                if not entry.name.startswith("."):
+                    occupied.add(entry.name.casefold())
+    except OSError:
+        pass
     return occupied
 
 
@@ -828,7 +1101,7 @@ def _validate_archive_entries(archive: zipfile.ZipFile) -> dict[str, zipfile.Zip
     return entries
 
 
-def inspect_bot_import_zip(zip_path: Path) -> dict:
+def inspect_bot_import_zip(zip_path: Path, *, project_root: Path = SOURCE_DIR) -> dict:
     """Validate an uploaded bot export ZIP and summarize its contents."""
     token = bot_mode_module.set_bot_scope("illust")
     try:
@@ -893,11 +1166,17 @@ def inspect_bot_import_zip(zip_path: Path) -> dict:
                     continue
                 lora_count += 1
                 lora_bytes += entries[arc_path].file_size
-                preview_arc = str(entry.get("preview_archive_path") or "").strip()
-                if preview_arc:
-                    safe_prev = _safe_relative_posix(preview_arc).as_posix()
-                    if safe_prev in entries:
-                        lora_bytes += entries[safe_prev].file_size
+                for sidecar_key in (
+                    "preview_archive_path",
+                    "checkpoint_json_archive_path",
+                    "config_archive_path",
+                    "metadata_archive_path",
+                ):
+                    sidecar_arc = str(entry.get(sidecar_key) or "").strip()
+                    if sidecar_arc:
+                        safe_sidecar = _safe_relative_posix(sidecar_arc).as_posix()
+                        if safe_sidecar in entries:
+                            lora_bytes += entries[safe_sidecar].file_size
 
             image_count = 0
             image_bytes = 0
@@ -915,7 +1194,7 @@ def inspect_bot_import_zip(zip_path: Path) -> dict:
                     image_count += 1
                     image_bytes += info.file_size
 
-            occupied = _occupied_bot_names()
+            occupied = _occupied_bot_names(project_root)
             suggested_name, source_available = _suggest_bot_name(source_bot_name, occupied)
             options = manifest.get("options") if isinstance(manifest.get("options"), dict) else {}
             prompt_preset = (
@@ -1028,7 +1307,7 @@ def commit_bot_import(
 
     token = bot_mode_module.set_bot_scope("illust")
     try:
-        occupied = _occupied_bot_names()
+        occupied = _occupied_bot_names(project_root)
         if target_name.casefold() in occupied:
             raise ValueError(f"이미 존재하는 봇 이름입니다: {target_name}")
 
@@ -1040,7 +1319,9 @@ def commit_bot_import(
 
         loras_root = _loras_root(project_root)
         bot_lora_root = _bot_lora_root(project_root)
-        final_lora_dir = bot_lora_root / target_name / "Lora" / IMPORTED_LORA_PROJECT
+        final_bot_lora_dir = _ensure_inside(bot_lora_root, bot_lora_root / target_name)
+        if final_bot_lora_dir.exists():
+            raise ValueError(f"이미 존재하는 봇 LoRA 폴더입니다: {target_name}")
 
         if not zip_path.is_file():
             raise ValueError("업로드된 ZIP 파일을 찾을 수 없습니다.")
@@ -1097,95 +1378,7 @@ def commit_bot_import(
                 if destination.suffix.lower() in bot_mode_module.IMAGE_EXTENSIONS:
                     extracted_image_count += 1
 
-            # Restore bundled LoRA files (reuse identical external LoRAs, isolate others per target bot).
-            restored_lora_map: dict[str, tuple[str, str]] = {}
-            staged_lora_dir: Path | None = None
-            restored_lora_count = 0
-            reused_lora_count = 0
-            manifest_loras = manifest.get("loras") or []
-            if not isinstance(manifest_loras, list):
-                raise ValueError("LoRA 목록 형식을 확인하세요.")
-
-            for index, lora_meta in enumerate(manifest_loras, start=1):
-                if not isinstance(lora_meta, dict):
-                    continue
-                original_path_raw = str(lora_meta.get("original_lora_path") or "").strip()
-                if not original_path_raw:
-                    continue
-                original_path = _safe_relative_posix(original_path_raw).as_posix()
-                key = original_path.casefold()
-                arc_path = _safe_relative_posix(str(lora_meta.get("archive_path") or "")).as_posix()
-                filename = _safe_relative_posix(str(lora_meta.get("filename") or ""), single_segment=True).as_posix()
-                if Path(filename).suffix.lower() not in LORA_FILE_EXTENSIONS:
-                    raise ValueError(f"지원하지 않는 LoRA 파일 형식입니다: {filename}")
-                if arc_path not in entries:
-                    warnings.append(f"누락된 LoRA 파일을 건너뛰었습니다: {filename}")
-                    continue
-
-                expected_sha = str(lora_meta.get("sha256") or "").strip().lower()
-                is_internal = bool(lora_meta.get("is_internal", original_path.lower().startswith(f"{MANAGED_LORA_ROOT.lower()}/")))
-
-                # Reuse an already-installed external library LoRA when content matches exactly.
-                reused = False
-                if not is_internal and expected_sha:
-                    existing_file = loras_root / PurePosixPath(original_path)
-                    try:
-                        if (
-                            existing_file.is_file()
-                            and not _is_link_or_junction(existing_file)
-                            and existing_file.resolve().is_relative_to(loras_root.resolve())
-                            and _sha256_file(existing_file) == expected_sha
-                        ):
-                            restored_lora_map[key] = (original_path, "")
-                            reused_lora_count += 1
-                            reused = True
-                    except OSError:
-                        reused = False
-
-                if reused:
-                    continue
-
-                raw_lora_id = str(lora_meta.get("id") or f"lora_{index:03d}")
-                lora_id = _safe_relative_posix(raw_lora_id, single_segment=True).as_posix()
-                if bot_mode_module.validate_bot_storage_name(lora_id, "LoRA ID"):
-                    lora_id = f"lora_{index:03d}"
-
-                if staged_lora_dir is None:
-                    bot_lora_root.mkdir(parents=True, exist_ok=True)
-                    staged_lora_dir = bot_lora_root / f".bot-import-lora-{uuid.uuid4().hex}"
-                    staged_lora_dir.mkdir(parents=True, exist_ok=False)
-                    cleanup_stack.callback(shutil.rmtree, staged_lora_dir, True)
-
-                session_stage = staged_lora_dir / lora_id / IMPORTED_LORA_SESSION
-                lora_dest = _ensure_inside(staged_lora_dir, session_stage / filename)
-                _extract_zip_entry(archive, entries[arc_path], lora_dest)
-
-                final_lora_file = final_lora_dir / lora_id / IMPORTED_LORA_SESSION / filename
-                try:
-                    restored_rel = final_lora_file.resolve().relative_to(loras_root.resolve()).as_posix()
-                except ValueError:
-                    restored_rel = f"{MANAGED_LORA_ROOT}/SOYA_BOT_LORA/{target_name}/Lora/{IMPORTED_LORA_PROJECT}/{lora_id}/{IMPORTED_LORA_SESSION}/{filename}"
-
-                restored_preview = ""
-                preview_arc = str(lora_meta.get("preview_archive_path") or "").strip()
-                preview_filename = str(lora_meta.get("preview_filename") or "").strip()
-                if preview_arc and preview_filename:
-                    safe_prev_arc = _safe_relative_posix(preview_arc).as_posix()
-                    safe_prev_name = _safe_relative_posix(preview_filename, single_segment=True).as_posix()
-                    if safe_prev_arc in entries and Path(safe_prev_name).suffix.lower() in PREVIEW_EXTENSIONS:
-                        prev_dest = _ensure_inside(staged_lora_dir, session_stage / safe_prev_name)
-                        _extract_zip_entry(archive, entries[safe_prev_arc], prev_dest)
-                        restored_preview = (
-                            "/api/setting/internal-lora/bot_lora/trained/preview/"
-                            f"{quote(target_name, safe='')}/{quote(IMPORTED_LORA_PROJECT, safe='')}/"
-                            f"{quote(lora_id, safe='')}/{quote(IMPORTED_LORA_SESSION, safe='')}/"
-                            f"{quote(safe_prev_name, safe='')}"
-                        )
-
-                restored_lora_map[key] = (restored_rel, restored_preview)
-                restored_lora_count += 1
-
-            # Optional word replacements & portable lb_extra.
+            # Optional word replacements & portable lb_extra (read before LoRA mapping so card IDs match).
             if "word_replacements.json" in entries:
                 raw_word_rules = _read_zip_json(archive, "word_replacements.json")
                 if isinstance(raw_word_rules, dict):
@@ -1207,6 +1400,365 @@ def commit_bot_import(
                 for item in imported_lb_extra
                 if item.get("name")
             }
+
+            # Index normalized character cards and which cards reference each bundled LoRA.
+            bot_cards_by_char: dict[str, list[dict]] = {}
+            char_card_lookup: dict[tuple[str, str], dict] = {}
+            lora_usages: dict[str, list[dict]] = {}
+            for raw_char in bot_doc["characters"]:
+                cname = str(raw_char.get("name") or "")
+                cards, _ = effective_character_cards(deepcopy(raw_char), extra_by_name.get(cname.casefold()))
+                indexed_cards: list[dict] = []
+                for card_index, card in enumerate(cards, start=1):
+                    raw_card_id = str(card.get("id") or "").strip()
+                    card_id = "" if (raw_card_id and validate_lora_storage_name(raw_card_id, "카드 ID")) else raw_card_id
+                    card_info = {
+                        "char_name": cname,
+                        "card_id": card_id,
+                        "label": str(card.get("label") or f"카드 {card_index}"),
+                        "visual_card_index": card_index,
+                    }
+                    indexed_cards.append(card_info)
+                    if card_id:
+                        char_card_lookup[(cname.casefold(), card_id.casefold())] = card_info
+                    for lora_key in ACTIVE_CARD_LORA_KEYS:
+                        raw_list = card.get(lora_key)
+                        if not isinstance(raw_list, list):
+                            continue
+                        for item in raw_list:
+                            if not isinstance(item, dict):
+                                continue
+                            try:
+                                canonical = _normalize_lora_relative_path(item)
+                            except ValueError:
+                                continue
+                            if not canonical:
+                                continue
+                            lora_usages.setdefault(canonical.casefold(), []).append({
+                                **card_info,
+                                "base": str(item.get("BASE") or "").strip().lower(),
+                                "trigger": str(item.get("trigger") or "").strip(),
+                                "name": str(item.get("name") or "").strip(),
+                            })
+                bot_cards_by_char[cname] = indexed_cards
+
+            # Restore bundled LoRA files:
+            # - External LoRAs reuse identical local files or restore into loras_root.
+            # - Internal LoRAs restore as regular bot LoRA projects under target_name.
+            restored_lora_map: dict[str, tuple[str, str]] = {}
+            staged_lora_dir: Path | None = None
+            staged_ext_dir: Path | None = None
+            planned_external_writes: list[tuple[Path, Path, bool]] = []
+            planned_external_paths_cf: set[str] = set()
+            imported_manage_projects: dict[str, dict] = {}
+            project_profiles: dict[str, str] = {}
+            occupied_slots: set[tuple[str, str, str]] = set()
+            restored_lora_count = 0
+            reused_lora_count = 0
+            manifest_loras = manifest.get("loras") or []
+            if not isinstance(manifest_loras, list):
+                raise ValueError("LoRA 목록 형식을 확인하세요.")
+
+            for index, lora_meta in enumerate(manifest_loras, start=1):
+                if not isinstance(lora_meta, dict):
+                    continue
+                original_path_raw = str(lora_meta.get("original_lora_path") or "").strip()
+                if not original_path_raw:
+                    continue
+                original_path = _safe_relative_posix(original_path_raw).as_posix()
+                key = original_path.casefold()
+                if key in restored_lora_map:
+                    continue
+                arc_path = _safe_relative_posix(str(lora_meta.get("archive_path") or "")).as_posix()
+                filename = _safe_relative_posix(str(lora_meta.get("filename") or ""), single_segment=True).as_posix()
+                if Path(filename).suffix.lower() not in LORA_FILE_EXTENSIONS:
+                    raise ValueError(f"지원하지 않는 LoRA 파일 형식입니다: {filename}")
+                if arc_path not in entries:
+                    warnings.append(f"누락된 LoRA 파일을 건너뛰었습니다: {filename}")
+                    continue
+
+                expected_sha = str(lora_meta.get("sha256") or "").strip().lower()
+                is_internal = (
+                    original_path.lower().startswith(f"{MANAGED_LORA_ROOT.lower()}/")
+                    or bool(lora_meta.get("is_internal", False))
+                )
+                usages = lora_usages.get(key) or []
+                lora_base = (
+                    str(lora_meta.get("base") or "").strip().lower()
+                    or next((item["base"] for item in usages if item["base"]), "")
+                )
+                lora_trigger = (
+                    str(lora_meta.get("trigger") or "").strip()
+                    or next((item["trigger"] for item in usages if item["trigger"]), "")
+                )
+
+                if not is_internal:
+                    # Reuse an already-installed external library LoRA when content matches exactly.
+                    reused = False
+                    if expected_sha:
+                        existing_file = loras_root / PurePosixPath(original_path)
+                        try:
+                            if (
+                                existing_file.is_file()
+                                and not _is_link_or_junction(existing_file)
+                                and existing_file.resolve().is_relative_to(loras_root.resolve())
+                                and _sha256_file(existing_file) == expected_sha
+                            ):
+                                restored_lora_map[key] = (original_path, "")
+                                reused_lora_count += 1
+                                reused = True
+                        except OSError:
+                            reused = False
+                    if reused:
+                        continue
+
+                    loras_root.mkdir(parents=True, exist_ok=True)
+                    ext_dest, ext_rel_posix = _resolve_external_lora_dest(
+                        loras_root, original_path, target_name, planned_external_paths_cf
+                    )
+                    if staged_ext_dir is None:
+                        staged_ext_dir = loras_root / f".bot-import-ext-{uuid.uuid4().hex}"
+                        staged_ext_dir.mkdir(parents=True, exist_ok=False)
+                        cleanup_stack.callback(shutil.rmtree, staged_ext_dir, True)
+
+                    staged_ext_lora = staged_ext_dir / f"{index:03d}_{ext_dest.name}"
+                    _extract_zip_entry(archive, entries[arc_path], staged_ext_lora)
+                    planned_external_writes.append((staged_ext_lora, ext_dest, True))
+
+                    ext_preview_dest: Path | None = None
+                    preview_arc = str(lora_meta.get("preview_archive_path") or "").strip()
+                    preview_filename = str(lora_meta.get("preview_filename") or "").strip()
+                    if preview_arc and preview_filename:
+                        safe_prev_arc = _safe_relative_posix(preview_arc).as_posix()
+                        safe_prev_name = _safe_relative_posix(preview_filename, single_segment=True).as_posix()
+                        prev_ext = Path(safe_prev_name).suffix.lower()
+                        if safe_prev_arc in entries and prev_ext in PREVIEW_EXTENSIONS:
+                            candidate_prev = ext_dest.with_suffix(f".preview{prev_ext}")
+                            _ensure_inside(loras_root, candidate_prev)
+                            staged_ext_prev = staged_ext_dir / f"{index:03d}_{candidate_prev.name}"
+                            _extract_zip_entry(archive, entries[safe_prev_arc], staged_ext_prev)
+                            planned_external_writes.append((staged_ext_prev, candidate_prev, False))
+                            ext_preview_dest = candidate_prev
+
+                    raw_ext_meta: dict = {}
+                    meta_arc = str(lora_meta.get("metadata_archive_path") or "").strip()
+                    if meta_arc:
+                        safe_meta_arc = _safe_relative_posix(meta_arc).as_posix()
+                        if safe_meta_arc in entries and entries[safe_meta_arc].file_size <= MAX_LORA_SIDECAR_BYTES:
+                            loaded_meta = _read_zip_json(archive, safe_meta_arc)
+                            if isinstance(loaded_meta, dict):
+                                raw_ext_meta = loaded_meta
+                    if not raw_ext_meta.get("base_model") and not raw_ext_meta.get("baseModel"):
+                        base_label = _external_base_model_label(lora_base)
+                        if base_label:
+                            raw_ext_meta["base_model"] = base_label
+                    if not raw_ext_meta.get("trainedWords") and not raw_ext_meta.get("trigger") and lora_trigger:
+                        words = [word.strip() for word in lora_trigger.split(",") if word.strip()]
+                        if words:
+                            raw_ext_meta["trainedWords"] = words
+                    if expected_sha:
+                        raw_ext_meta.setdefault("sha256", expected_sha)
+                    if raw_ext_meta:
+                        ext_meta_dest = ext_dest.with_suffix(".metadata.json")
+                        _ensure_inside(loras_root, ext_meta_dest)
+                        completed_meta = complete_model_metadata(
+                            ext_dest,
+                            raw_ext_meta,
+                            source=staged_ext_lora,
+                            preview=ext_preview_dest,
+                        )
+                        staged_ext_meta = staged_ext_dir / f"{index:03d}_{ext_meta_dest.name}"
+                        staged_ext_meta.write_text(
+                            json.dumps(completed_meta, ensure_ascii=False, indent=2),
+                            encoding="utf-8",
+                        )
+                        planned_external_writes.append((staged_ext_meta, ext_meta_dest, False))
+
+                    restored_lora_map[key] = (ext_rel_posix, "")
+                    restored_lora_count += 1
+                    continue
+
+                # Internal LoRA -> restore into regular bot LoRA project layout under target_name.
+                parsed = _parse_bot_lora_path(original_path)
+                target_unit: dict | None = None
+                if parsed is not None:
+                    parsed_char_cf = parsed["character"].casefold()
+                    parsed_card_cf = parsed["visual_card_id"].casefold()
+                    if parsed_card_cf and (parsed_char_cf, parsed_card_cf) in char_card_lookup:
+                        target_unit = char_card_lookup[(parsed_char_cf, parsed_card_cf)]
+                    elif parsed_char_cf in characters_by_cf:
+                        canonical_char = characters_by_cf[parsed_char_cf]
+                        target_unit = next(
+                            (item for item in usages if item["char_name"].casefold() == parsed_char_cf),
+                            None,
+                        )
+                        if target_unit is None:
+                            char_cards = bot_cards_by_char.get(canonical_char) or []
+                            target_unit = char_cards[0] if char_cards else {
+                                "char_name": canonical_char,
+                                "card_id": "",
+                                "label": "카드 1",
+                                "visual_card_index": 1,
+                            }
+                if target_unit is None:
+                    if not usages:
+                        continue
+                    target_unit = usages[0]
+
+                resolved_char = target_unit["char_name"]
+                resolved_card_id = target_unit["card_id"]
+                resolved_label = target_unit["label"]
+                resolved_card_index = target_unit["visual_card_index"]
+                base_project = parsed["project"] if parsed is not None else FALLBACK_IMPORTED_LORA_PROJECT
+                session_name = parsed["session"] if parsed is not None else IMPORTED_LORA_SESSION
+                lora_profile = _normalize_project_profile(lora_base)
+                resolved_trigger = lora_trigger or f"@{resolved_char}"
+
+                # Keep one profile per project and one restored LoRA per (project, character, card)
+                # so every imported LoRA is visible in the picker and remote sync catalog.
+                final_project = base_project
+                if (
+                    final_project.casefold() in project_profiles
+                    and project_profiles[final_project.casefold()] != lora_profile
+                ):
+                    final_project = f"{base_project}_{lora_profile}"
+                suffix = 2
+                while (
+                    (final_project.casefold(), resolved_char.casefold(), resolved_card_id.casefold()) in occupied_slots
+                    or (
+                        final_project.casefold() in project_profiles
+                        and project_profiles[final_project.casefold()] != lora_profile
+                    )
+                ):
+                    final_project = f"{base_project}_{suffix}"
+                    suffix += 1
+                project_profiles[final_project.casefold()] = lora_profile
+                occupied_slots.add((final_project.casefold(), resolved_char.casefold(), resolved_card_id.casefold()))
+
+                if staged_lora_dir is None:
+                    bot_lora_root.mkdir(parents=True, exist_ok=True)
+                    staged_lora_dir = bot_lora_root / f".bot-import-lora-{uuid.uuid4().hex}"
+                    staged_lora_dir.mkdir(parents=True, exist_ok=False)
+                    cleanup_stack.callback(shutil.rmtree, staged_lora_dir, True)
+
+                rel_unit_dir = Path("Lora") / final_project / resolved_char
+                if resolved_card_id:
+                    rel_unit_dir = rel_unit_dir / PROFILE_ASSET_FOLDER / resolved_card_id
+                session_stage = staged_lora_dir / rel_unit_dir / session_name
+                lora_dest = _ensure_inside(staged_lora_dir, session_stage / filename)
+                _extract_zip_entry(archive, entries[arc_path], lora_dest)
+
+                (staged_bot_dir / "Lora" / final_project).mkdir(parents=True, exist_ok=True)
+
+                final_lora_file = final_bot_lora_dir / rel_unit_dir / session_name / filename
+                try:
+                    restored_rel = final_lora_file.resolve().relative_to(loras_root.resolve()).as_posix()
+                except ValueError:
+                    rel_posix = (rel_unit_dir / session_name / filename).as_posix()
+                    restored_rel = f"{MANAGED_LORA_ROOT}/SOYA_BOT_LORA/{target_name}/{rel_posix}"
+
+                manage_preview = ""
+                card_preview = ""
+                extracted_preview_name = ""
+                preview_arc = str(lora_meta.get("preview_archive_path") or "").strip()
+                preview_filename = str(lora_meta.get("preview_filename") or "").strip()
+                if preview_arc and preview_filename:
+                    safe_prev_arc = _safe_relative_posix(preview_arc).as_posix()
+                    safe_prev_name = _safe_relative_posix(preview_filename, single_segment=True).as_posix()
+                    if safe_prev_arc in entries and Path(safe_prev_name).suffix.lower() in PREVIEW_EXTENSIONS:
+                        prev_dest = _ensure_inside(staged_lora_dir, session_stage / safe_prev_name)
+                        _extract_zip_entry(archive, entries[safe_prev_arc], prev_dest)
+                        extracted_preview_name = safe_prev_name
+                        manage_preview, card_preview = _build_bot_trained_preview_urls(
+                            target_name,
+                            final_project,
+                            resolved_char,
+                            session_name,
+                            safe_prev_name,
+                            resolved_card_id,
+                        )
+
+                ckpt_stem = Path(filename).stem
+                extracted_config_name = ""
+                config_arc = str(lora_meta.get("config_archive_path") or "").strip()
+                if config_arc:
+                    safe_cfg_arc = _safe_relative_posix(config_arc).as_posix()
+                    if safe_cfg_arc in entries and entries[safe_cfg_arc].file_size <= MAX_LORA_SIDECAR_BYTES:
+                        cfg_name = f"{ckpt_stem}.toml"
+                        cfg_dest = _ensure_inside(staged_lora_dir, session_stage / cfg_name)
+                        _extract_zip_entry(archive, entries[safe_cfg_arc], cfg_dest)
+                        extracted_config_name = cfg_name
+
+                ckpt_json_payload: dict | None = None
+                ckpt_json_arc = str(lora_meta.get("checkpoint_json_archive_path") or "").strip()
+                if ckpt_json_arc:
+                    safe_json_arc = _safe_relative_posix(ckpt_json_arc).as_posix()
+                    if safe_json_arc in entries and entries[safe_json_arc].file_size <= MAX_LORA_SIDECAR_BYTES:
+                        loaded_ckpt = _read_zip_json(archive, safe_json_arc)
+                        if isinstance(loaded_ckpt, dict):
+                            ckpt_json_payload = dict(loaded_ckpt)
+                            ckpt_json_payload["previews"] = (
+                                [extracted_preview_name] if extracted_preview_name else []
+                            )
+                            if extracted_config_name:
+                                ckpt_json_payload["config_file"] = extracted_config_name
+                            else:
+                                ckpt_json_payload.pop("config_file", None)
+                            if not (
+                                isinstance(ckpt_json_payload.get("request"), dict)
+                                and type(ckpt_json_payload.get("steps")) is int
+                            ):
+                                ckpt_json_payload["lora_file"] = filename
+                if ckpt_json_payload is None and (extracted_preview_name or extracted_config_name):
+                    ckpt_json_payload = {
+                        "lora_file": filename,
+                        "previews": [extracted_preview_name] if extracted_preview_name else [],
+                    }
+                    if extracted_config_name:
+                        ckpt_json_payload["config_file"] = extracted_config_name
+                if ckpt_json_payload is not None:
+                    ckpt_json_dest = _ensure_inside(staged_lora_dir, session_stage / f"{ckpt_stem}.json")
+                    ckpt_json_dest.write_text(
+                        json.dumps(ckpt_json_payload, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+
+                project_entry = imported_manage_projects.setdefault(
+                    final_project,
+                    {
+                        "training_config": {
+                            "profile": lora_profile,
+                            "lora_save_path": f"SOYA_BOT_LORA/{target_name}/Lora/{final_project}",
+                        },
+                        "characters": {},
+                    },
+                )
+                char_entry = project_entry["characters"].setdefault(
+                    resolved_char,
+                    {
+                        "trigger": resolved_trigger,
+                        "profiles": {},
+                    },
+                )
+                rep_payload = json.dumps(
+                    {
+                        "safetensors": filename,
+                        "preview": manage_preview,
+                    },
+                    ensure_ascii=False,
+                )
+                char_entry["profiles"][resolved_card_id] = {
+                    "label": resolved_label,
+                    "visual_card_index": resolved_card_index,
+                    "skip_training": True,
+                    "session_representatives": {
+                        session_name: rep_payload,
+                    },
+                    "session_priority": [session_name],
+                }
+
+                restored_lora_map[key] = (restored_rel, card_preview)
+                restored_lora_count += 1
 
             # Rebuild clean bot record with remapped LoRAs and verified images.
             imported_bot = {
@@ -1306,19 +1858,46 @@ def commit_bot_import(
             preset_info = manifest.get("system_prompt_preset") if isinstance(manifest.get("system_prompt_preset"), dict) else {}
             _apply_imported_system_prompt(imported_bot, preset_info, bot_data, target_name)
 
-            # Publish directories and bot.json with rollback if anything fails.
+            # Publish files, directories, bot_lora_manage.json, and bot.json with full rollback.
             with ExitStack() as rollback:
+                for staged_ext_file, ext_dest, required in planned_external_writes:
+                    if ext_dest.exists() or _is_link_or_junction(ext_dest):
+                        if required:
+                            raise ValueError(f"대상 외부 LoRA 파일이 이미 존재합니다: {ext_dest.name}")
+                        continue
+                    missing_parents: list[Path] = []
+                    parent = ext_dest.parent
+                    while parent != loras_root and not parent.exists():
+                        missing_parents.append(parent)
+                        parent = parent.parent
+                    for folder in reversed(missing_parents):
+                        folder.mkdir(exist_ok=True)
+                        rollback.callback(_rmdir_if_empty, folder)
+                    os.replace(staged_ext_file, ext_dest)
+                    rollback.callback(ext_dest.unlink, missing_ok=True)
+
                 if staged_lora_dir is not None:
-                    if final_lora_dir.exists():
-                        raise ValueError(f"대상 LoRA 폴더가 이미 존재합니다: {final_lora_dir}")
-                    final_lora_dir.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(staged_lora_dir, final_lora_dir)
-                    rollback.callback(shutil.rmtree, final_lora_dir, True)
+                    if final_bot_lora_dir.exists():
+                        raise ValueError(f"대상 LoRA 폴더가 이미 존재합니다: {final_bot_lora_dir}")
+                    final_bot_lora_dir.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(staged_lora_dir, final_bot_lora_dir)
+                    rollback.callback(shutil.rmtree, final_bot_lora_dir, True)
                     staged_lora_dir = None
 
                 os.replace(staged_bot_dir, final_bot_dir)
                 rollback.callback(shutil.rmtree, final_bot_dir, True)
                 staged_bot_dir = None
+
+                if imported_manage_projects:
+                    manage_data = bot_lora_mode_module._load_bot_lora_manage()
+                    previous_manage_data = deepcopy(manage_data)
+                    bot_loras = manage_data.setdefault("bot_loras", {})
+                    if any(str(name).casefold() == target_name.casefold() for name in bot_loras):
+                        raise ValueError(f"이미 존재하는 봇 LoRA 관리 항목입니다: {target_name}")
+                    bot_loras[target_name] = imported_manage_projects
+                    if not bot_lora_mode_module._save_bot_lora_manage(manage_data):
+                        raise OSError("봇 LoRA 관리 파일 저장에 실패했습니다.")
+                    rollback.callback(bot_lora_mode_module._save_bot_lora_manage, previous_manage_data)
 
                 bot_data.setdefault("bots", []).append(imported_bot)
                 bot_mode_module._save_bot_data(bot_data)
@@ -1337,6 +1916,7 @@ def commit_bot_import(
                     "restored_lora_count": restored_lora_count,
                     "reused_lora_count": reused_lora_count,
                     "dropped_lora_count": dropped_lora_count,
+                    "imported_lora_projects": sorted(imported_manage_projects.keys()),
                 },
                 "warnings": warnings,
             }
@@ -1568,7 +2148,7 @@ def register_bot_transfer(app: web.Application, bot_mode_instance, project_root:
             if size == 0:
                 raise ValueError("선택한 ZIP 파일이 비어 있습니다.")
 
-            inspected = await asyncio.to_thread(inspect_bot_import_zip, temp_path)
+            inspected = await asyncio.to_thread(inspect_bot_import_zip, temp_path, project_root=project_root)
             manager.register_import(import_id, temp_path)
             registered = True
             return web.json_response(

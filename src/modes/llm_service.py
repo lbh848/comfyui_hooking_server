@@ -13,7 +13,7 @@ customprompt/ 폴더의 스크립트에서 callLLM 함수를 import하여 사용
 
 from app_paths import config_root, data_root
 from llm_token_usage import approx_tokens as _approx_tokens, output_token_stats
-from llm_failure_details import format_llm_failure
+from llm_failure_details import format_llm_failure, is_undecoded_base64_value
 from llm_settings import LLM_SP, LLM_SP_SLOTS, SLOT_DEFAULTS, fixed_sp_slot, RuntimeSettingsReader, SLOT_COUNT, SLOT_IDS, SLOT_SUFFIXES, UNCONFIGURED_SERVICE, runtime_config
 
 import asyncio
@@ -1103,7 +1103,19 @@ def _decode_gemini_whole_base64_response(raw_text: str) -> str:
     return decoded
 
 
-_ILLUSTRATION_PROSE_BASE64_FIELDS = frozenset({"instruction", "caption"})
+_ILLUSTRATION_PROSE_BASE64_FIELDS = frozenset({
+    "instruction",
+    "caption",
+    "character_prompt",
+    "background_prompt",
+    "composition_prompt",
+    "positive",
+    "prompt",
+    "camera",
+    "scene",
+    "supplement",
+    "position",
+})
 _EMPTY_SCENE_ENVELOPE_RE = re.compile(
     r'^(?:<lb[-_]xnai[^>]*>\s*)?\{\s*"scenes"\s*:\s*\[\s*\]\s*\}(?:\s*</lb[-_]xnai>)?$',
     re.IGNORECASE,
@@ -1329,32 +1341,44 @@ def _repair_base64_prose_gap(left_text: str, gap: str, right_text: str) -> tuple
 
 
 def _recover_corrupt_base64_prose(payload: str) -> str | None:
-    """Recover natural-language prose when a Base64 value has a localized word slip or typo.
+    """Recover natural-language prose or prompt text when a Base64 value has a localized slip or typo.
 
-    Only call on free-text prose fields after strict decoding fails. Rejects
+    Only call on free-text prose/prompt fields after strict decoding fails. Rejects
     short, binary, or heavily damaged payloads instead of fabricating text.
     """
-    raw = str(payload or "").strip()
+    raw = re.sub(r"[\r\n]+", "", str(payload or "")).strip()
     if len(raw) < 24:
         return None
     runs = _find_clean_base64_runs(raw)
     if not runs or len(runs) > 4:
         return None
     covered = sum(end - start for start, end, _ in runs)
-    if covered / len(raw) < 0.70:
+    coverage_ratio = covered / len(raw)
+    if coverage_ratio < 0.70:
         return None
     pieces: list[str] = []
+    prefix_dropped = False
     if runs[0][0] > 0:
         if runs[0][0] > 16:
             return None
         prefix_fix = _repair_base64_prose_gap("", raw[:runs[0][0]], runs[0][2])
         if prefix_fix is None:
-            return None
-        if prefix_fix[1] != "\x00DROP":
+            if coverage_ratio >= 0.85:
+                prefix_fix = (10, "\x00DROP")
+            else:
+                return None
+        if prefix_fix[1] == "\x00DROP":
+            prefix_dropped = True
+        else:
             pieces.append(prefix_fix[1])
     for index, (start, end, text) in enumerate(runs):
         if index == 0:
-            pieces.append(text)
+            first_text = text
+            if prefix_dropped:
+                first_text = re.sub(r"^[A-Za-z0-9_'-]+", "", first_text)
+                first_text = re.sub(r"^:\d+(?:\.\d+)?\)", "", first_text)
+                first_text = first_text.lstrip(" ,;:-")
+            pieces.append(first_text)
             continue
         prev_start, prev_end, prev_text = runs[index - 1]
         best_join = None
@@ -1386,8 +1410,12 @@ def _recover_corrupt_base64_prose(payload: str) -> str | None:
         if back:
             pieces[-1] = adj_prev
         if replacement == "\x00DROP":
-            pieces[-1] = re.sub(r"[A-Za-z0-9'-]+$", "", pieces[-1])
-            right_clean = re.sub(r"^[A-Za-z0-9'-]+", "", adj_next)
+            left_clean = re.sub(r"[A-Za-z0-9_'-]+$", "", pieces[-1])
+            right_clean = re.sub(r"^[A-Za-z0-9_'-]+", "", adj_next)
+            if re.match(r"^:\d+(?:\.\d+)?\)", right_clean):
+                right_clean = re.sub(r"^:\d+(?:\.\d+)?\)", "", right_clean)
+                left_clean = re.sub(r"\(\s*$", "", left_clean)
+            pieces[-1] = left_clean
             pieces.append(" " + right_clean)
         else:
             pieces.append(replacement)
@@ -1398,11 +1426,20 @@ def _recover_corrupt_base64_prose(payload: str) -> str | None:
             return None
         tail_fix = _repair_base64_prose_gap(pieces[-1], tail, "")
         if tail_fix is None:
-            return None
-        if tail_fix[1] != "\x00DROP":
+            if coverage_ratio >= 0.85:
+                tail_fix = (10, "\x00DROP")
+            else:
+                return None
+        if tail_fix[1] == "\x00DROP":
+            left_clean = re.sub(r"[A-Za-z0-9_'-]+$", "", pieces[-1])
+            left_clean = re.sub(r"\(\s*$", "", left_clean)
+            pieces[-1] = left_clean.rstrip(" ,;:-")
+        else:
             pieces.append(tail_fix[1])
     recovered = re.sub(r" {2,}", " ", "".join(pieces)).strip()
     recovered = re.sub(r" ([.,;:])", r"\1", recovered)
+    recovered = re.sub(r",\s*,+", ",", recovered)
+    recovered = recovered.strip(" ,")
     return recovered if any(char.isalnum() for char in recovered) else None
 
 
@@ -2071,6 +2108,76 @@ def _decode_structured_base64_values(raw_text: str, *, partial: bool = False) ->
     return raw[:start] + json.dumps(restored, ensure_ascii=False) + trailing
 
 
+def _decode_base64_utf8_segment(segment: str) -> str:
+    compact = "".join(segment.split())
+    if not compact:
+        return ""
+    # Padding and transport whitespace contain no payload bits. Normalize
+    # only those; invalid characters, missing data and invalid UTF-8 still
+    # reach the existing failure logger and routing retry policy.
+    if re.fullmatch(r"[A-Za-z0-9+/]*=*", compact):
+        body = compact.rstrip("=")
+        normalized = body + "=" * (-len(body) % 4)
+        if normalized != compact:
+            print(f"[LLM_GEMINI_BASE64] 패딩 복구: chars={len(compact)}, padding={len(compact) - len(body)}->{len(normalized) - len(body)}")
+        compact = normalized
+    return base64.b64decode(compact, validate=True).decode("utf-8")
+
+
+def _decode_base64_utf8_payload(source: str) -> str:
+    """Decode one UTF-8 Base64 payload, tolerating padding, URL-safe, or concatenated blocks."""
+    try:
+        return _decode_base64_utf8_segment(source)
+    except (ValueError, UnicodeDecodeError) as original_error:
+        compact = "".join(source.split())
+        if (
+            ("-" in compact or "_" in compact)
+            and "+" not in compact
+            and "/" not in compact
+            and re.fullmatch(r"[A-Za-z0-9_-]*=*", compact)
+        ):
+            try:
+                decoded = _decode_base64_utf8_segment(
+                    compact.replace("-", "+").replace("_", "/")
+                )
+            except (ValueError, UnicodeDecodeError):
+                decoded = None
+            if decoded and all(ch in "\n\r\t" or ord(ch) >= 32 for ch in decoded):
+                print(
+                    f"[LLM_GEMINI_BASE64] URL-safe Base64 복구: "
+                    f"chars={len(compact)}, decoded_chars={len(decoded)}"
+                )
+                return decoded
+
+        segments = None
+        if "base64:" in source:
+            parts = [part.strip() for part in re.split(r"base64:", source) if part.strip()]
+            if parts:
+                segments = parts
+        elif "=" in compact.rstrip("="):
+            parts = re.findall(r"[A-Za-z0-9+/]+={1,2}|[A-Za-z0-9+/]+$", compact)
+            if len(parts) > 1 and "".join(parts) == compact:
+                if all(
+                    (part.endswith("==") and len(part[:-2]) % 4 == 2)
+                    or (part.endswith("=") and not part.endswith("==") and len(part[:-1]) % 4 == 3)
+                    or (not part.endswith("=") and len(part) % 4 in (0, 2, 3))
+                    for part in parts
+                ):
+                    segments = parts
+        if segments:
+            try:
+                decoded = "".join(_decode_base64_utf8_segment(part) for part in segments)
+            except (ValueError, UnicodeDecodeError):
+                decoded = None
+            if decoded is not None and all(ch in "\n\r\t" or ord(ch) >= 32 for ch in decoded):
+                print(
+                    f"[LLM_GEMINI_BASE64] 분할 Base64 블록 복구: "
+                    f"segments={len(segments)}, decoded_chars={len(decoded)}"
+                )
+                return decoded
+        raise original_error
+
+
 def _decode_gemini_scene_document(payload: str, *, scene_slot: str | None = None) -> str:
     """Restore an explicit transported value or a complete scene document."""
     source = _strip_base64_fence(payload)
@@ -2080,17 +2187,7 @@ def _decode_gemini_scene_document(payload: str, *, scene_slot: str | None = None
     else:
         source = source[7:]
     if decoded is None:
-        compact = "".join(source.split())
-        # Padding and transport whitespace contain no payload bits. Normalize
-        # only those; invalid characters, missing data and invalid UTF-8 still
-        # reach the existing failure logger and routing retry policy.
-        if re.fullmatch(r"[A-Za-z0-9+/]*=*", compact):
-            body = compact.rstrip("=")
-            normalized = body + "=" * (-len(body) % 4)
-            if normalized != compact:
-                print(f"[LLM_GEMINI_BASE64] 패딩 복구: chars={len(compact)}, padding={len(compact) - len(body)}->{len(normalized) - len(body)}")
-            compact = normalized
-        decoded = base64.b64decode(compact, validate=True).decode("utf-8")
+        decoded = _decode_base64_utf8_payload(source)
     if scene_slot is not None and scene_slot != "-1":
         from modes.illustration_context_pipeline import _json_object_from_text
         document = _json_object_from_text(decoded, array_key="scenes")
@@ -2179,12 +2276,18 @@ def _decode_gemini_scene_base64_response(raw_text: str) -> str:
 
     if not decoded_documents:
         print(
-            "[LLM_GEMINI_BASE64] 복구 가능한 삽화 장면 블록 없음, 원문 보존: "
+            "[LLM_GEMINI_BASE64] 복구 가능한 삽화 장면 블록 없음, 실패 처리: "
             f"slot={_normalize_llm_slot(_llm_slot_ctx.get())}, "
             f"frames={len(frames)}, open={open_count}, closed={close_count}, "
+            f"failed_slots={failed_slots}, incomplete={incomplete_count}, "
             f"raw={raw[:1000]!r}"
         )
-        return raw
+        # Keep the complete wire response in the routed failure record, but
+        # never let undecoded `base64:` scene envelopes pass a string validator.
+        return (
+            "[LLM 실패] Base64 장면 블록 복호화 실패 "
+            f"(failed_slots={failed_slots}, incomplete={incomplete_count}); raw={raw!r}"
+        )
 
     decoded = "\n\n".join(decoded_documents)
     _llm_log(

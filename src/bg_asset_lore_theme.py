@@ -11,6 +11,7 @@ from uuid import UUID
 from aiohttp import web
 
 from bg_asset_presets import _WINDOWS_RESERVED_STEMS, _validate_folder_segment
+from llm_failure_details import is_undecoded_base64_value as _is_undecoded_base64_value
 from modes.character_lore import lore_entry_batches, normalize_character_lore
 
 BG_LORE_THEME_GENERATION_TASK = "bg_lore_theme_generation"
@@ -21,11 +22,6 @@ _MAX_TAG_CHARS = 300
 _MAX_NATURAL_LANGUAGE_CHARS = 4000
 _MAX_DESCRIPTION_CHARS = 500
 _ANCHOR_NUM_RE = re.compile(r"^[Cc]?0*(\d+)$")
-_UNDECODED_BASE64_VALUE_RE = re.compile(r"^base64:[A-Za-z0-9+/=\s]{8,}$")
-
-
-def _is_undecoded_base64_value(raw: object) -> bool:
-    return isinstance(raw, str) and bool(_UNDECODED_BASE64_VALUE_RE.fullmatch(raw.strip()))
 
 
 def _sanitize_folder_name(raw: object, fallback: str = "") -> str:

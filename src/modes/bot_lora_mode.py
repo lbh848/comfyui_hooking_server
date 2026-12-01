@@ -943,6 +943,36 @@ def list_projects(bot_name: str) -> list:
                     quote(part, safe="") for part in (bot_name, pname, char_name, filename)
                 ) + "?" + urlencode({"visual_card_id": visual_card_id})
                 break
+        if not preview_url:
+            for _char_name, visual_card_id, unit_cfg in _iter_project_units(pinfo):
+                session_reps = unit_cfg.get("session_representatives")
+                if not isinstance(session_reps, dict) or not session_reps:
+                    continue
+                ordered_sessions = list(unit_cfg.get("session_priority") or []) + sorted(
+                    (s for s in session_reps.keys() if s not in (unit_cfg.get("session_priority") or [])),
+                    reverse=True,
+                )
+                for sname in ordered_sessions:
+                    raw_rep = session_reps.get(sname)
+                    if not raw_rep:
+                        continue
+                    try:
+                        rep_data = json.loads(raw_rep) if isinstance(raw_rep, str) else raw_rep
+                    except Exception:
+                        continue
+                    candidate = str((rep_data or {}).get("preview") or "").strip() if isinstance(rep_data, dict) else ""
+                    if candidate:
+                        if (
+                            visual_card_id
+                            and "/api/bot_lora/trained/preview/" in candidate
+                            and "visual_card_id=" not in candidate
+                        ):
+                            sep = "&" if "?" in candidate else "?"
+                            candidate += f"{sep}{urlencode({'visual_card_id': visual_card_id})}"
+                        preview_url = candidate
+                        break
+                if preview_url:
+                    break
         projects.append({
             "name": pname,
             "character_count": char_count,
