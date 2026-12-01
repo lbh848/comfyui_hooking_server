@@ -8,7 +8,7 @@ import {
   groupBgGalleryByPlace,
   type BgAssetPlaceSummary,
 } from "./BgAssetGalleryGroups";
-import type { AssetGallerySortOrder } from "./AssetGalleryGroups";
+import { formatNonRepresentativeResult, summarizeNonRepresentativeImages, type AssetGallerySortOrder } from "./AssetGalleryGroups";
 import { bgAssetMedia, bgAssetOutputLabels, bgAssetRequest, useBgAssetResource, type AssetRecord } from "./bgAsset";
 import { withAssetPostprocessMedia, type PostprocessPreviewBannerState } from "./assetPostprocess";
 import type { BgAssetGalleryCombination } from "./bgAssetGallerySelection";
@@ -82,6 +82,7 @@ export function BgAssetGallery({
   const previewDuration = generationDuration(preview);
   const [deleting, setDeleting] = useState<DeleteTarget | null>(null);
   const [deletingFolder, setDeletingFolder] = useState<FolderDeleteTarget | null>(null);
+  const [cleanupOpen, setCleanupOpen] = useState(false);
   const folderWriting = useRef(false);
   const [message, setMessage] = useState("");
   const themeScrollArea = useRef<HTMLDivElement>(null);
@@ -200,6 +201,15 @@ export function BgAssetGallery({
 
   const visibleImages: AssetRecord[] = (images.data?.images || []).filter((item: AssetRecord) => item.filename.includes(imageSearch));
   const representative: AssetRecord | undefined = images.data?.images?.find((image: AssetRecord) => image.is_representative);
+  const nonRepSummary = useMemo(
+    () => (theme
+      ? summarizeNonRepresentativeImages(
+        place && atmosphere ? (images.data?.images || []) : place ? placeItems : (gallery.data?.gallery || []),
+        place && atmosphere ? "images" : "folders",
+      )
+      : { deletableCount: 0, folderCount: 0, skippedNoRepCount: 0, hasRepresentative: false }),
+    [theme, place, atmosphere, images.data?.images, placeItems, gallery.data?.gallery],
+  );
   visibleImages.sort((left, right) => {
     const byName = left.filename.localeCompare(right.filename, "ko", { numeric: true });
     if (sortOrder === "name-asc") return byName;
@@ -363,6 +373,35 @@ export function BgAssetGallery({
     finally { imageWriting.current = false; setBusy(false); }
   }
 
+  async function deleteNonRepresentative() {
+    if (!theme || busy || imageWriting.current || onPick) return;
+    const targetTheme = theme;
+    const targetPlace = place;
+    const targetAtmosphere = place ? atmosphere : "";
+    imageWriting.current = true; setBusy(true); setError(""); setMessage("");
+    try {
+      const result = await bgAssetRequest("delete_non_representative", {
+        theme: targetTheme,
+        place: targetPlace,
+        atmosphere: targetAtmosphere,
+      });
+      setCleanupOpen(false);
+      setPreview(current => (current && !current.is_representative ? null : current));
+      setMessage(formatNonRepresentativeResult(result, !!(targetPlace && targetAtmosphere)));
+      const [updatedGallery, updatedThemes, updatedImages] = await Promise.all([
+        bgAssetRequest(`themes/${encodeURIComponent(targetTheme)}/gallery`),
+        bgAssetRequest("themes"),
+        targetPlace && targetAtmosphere
+          ? bgAssetRequest(`themes/${encodeURIComponent(targetTheme)}/places/${encodeURIComponent(targetPlace)}/atmospheres/${encodeURIComponent(targetAtmosphere)}/images`)
+          : Promise.resolve(null),
+      ]);
+      gallery.setData(updatedGallery);
+      themes.setData(updatedThemes);
+      if (updatedImages) images.setData(updatedImages);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { imageWriting.current = false; setBusy(false); }
+  }
+
   const activeScrollArea = atmosphere
     ? imageScrollArea
     : place
@@ -372,7 +411,7 @@ export function BgAssetGallery({
         : themeScrollArea;
 
   useAssetGalleryKeyboard({
-    enabled: keyboardEnabled && !onPick,
+    enabled: keyboardEnabled && !onPick && !deletingFolder && !cleanupOpen,
     busy,
     level: JSON.stringify([theme, place, atmosphere]),
     area: activeScrollArea,
@@ -422,6 +461,21 @@ export function BgAssetGallery({
   return <>
     {controls && <section className="panel asset-generation-toolbar" aria-label="배경 생성 도구">{controls}{navigation}</section>}
     <Panel className={`asset-gallery-panel${internalScroll ? " asset-gallery-scroll-panel" : ""}${scrollable ? " asset-gallery-bounded" : ""}${className ? ` ${className}` : ""}`} title={onPick ? "배경 갤러리" : "생성된 배경 에셋"} aside={<div className="asset-gallery-header-actions">
+      {!onPick && theme && <button
+        type="button"
+        className="button secondary asset-gallery-cleanup-button"
+        disabled={busy || nonRepSummary.deletableCount === 0}
+        title={nonRepSummary.deletableCount > 0
+          ? (place && atmosphere
+            ? `이 폴더의 대표 이미지를 제외한 ${nonRepSummary.deletableCount}장을 일괄 삭제합니다.`
+            : place
+              ? `“${place}”에서 대표 이미지가 설정된 폴더의 비대표 이미지 ${nonRepSummary.deletableCount}장을 일괄 삭제합니다.`
+              : `“${theme}”에서 대표 이미지가 설정된 폴더의 비대표 이미지 ${nonRepSummary.deletableCount}장을 일괄 삭제합니다.`)
+          : (nonRepSummary.skippedNoRepCount > 0
+            ? "대표 이미지가 설정된 폴더에서만 대표 외 이미지를 일괄 삭제할 수 있습니다."
+            : "삭제할 대표 외 이미지가 없습니다.")}
+        onClick={() => { setError(""); setMessage(""); setCleanupOpen(true); }}
+      ><Trash2 size={14} />대표 외 삭제{nonRepSummary.deletableCount > 0 && ` (${nonRepSummary.deletableCount})`}</button>}
       {!onPick && postprocess?.active && <button type="button" className="button asset-gallery-postprocess-toggle" aria-pressed={postprocessPreview} title={postprocess.summary || "후처리 실시간 적용 보기"} onClick={() => setPostprocessPreview(value => !value)}><WandSparkles size={14} />후처리 미리보기</button>}
       <select className="asset-gallery-sort" aria-label="배경 정렬 방식" title="배경 정렬 방식" value={!theme && groupView ? "groups" : sortOrder} disabled={busy} onChange={event => {
         if (event.target.value === "groups") setGroupView(true);
@@ -531,6 +585,32 @@ export function BgAssetGallery({
         </div>
         {error && <p className="settings-feedback error" role="alert">{error}</p>}
         <div className="modal-actions" ref={deleteActions}><button type="button" className="button secondary" autoFocus disabled={busy} onClick={() => setDeleting(null)}>취소</button><button type="button" className="button danger" disabled={busy} onClick={() => void action("delete_image", deleting.image, { theme: deleting.theme, place: deleting.place, atmosphere: deleting.atmosphere })}><Trash2 size={15} />{busy ? "삭제 중…" : "삭제"}</button></div>
+      </Modal>}
+      {cleanupOpen && theme && <Modal title="대표 외 이미지 일괄 삭제" className="asset-delete-modal" backgroundable={false} closeDisabled={busy} onClose={() => setCleanupOpen(false)}>
+        <div className="asset-delete-target">
+          {place && atmosphere && representative && <img src={imageUrl(representative)} alt="유지되는 대표 이미지" />}
+          <div>
+            <p className="asset-delete-question">
+              {place && atmosphere
+                ? `대표 이미지를 제외한 ${nonRepSummary.deletableCount}장을 일괄 삭제할까요?`
+                : `“${place || theme}”의 대표 외 이미지 ${nonRepSummary.deletableCount}장을 일괄 삭제할까요?`}
+            </p>
+            <p className="asset-delete-filename">
+              {theme}{place && <> / {place}</>}{place && atmosphere && <> / {atmosphere}</>}
+            </p>
+            <p className="field-help">
+              {place && atmosphere
+                ? <>대표 이미지(<strong>{representative?.filename}</strong>)만 남기고 나머지 이미지와 관련 파일을 모두 삭제합니다.</>
+                : <>대표 이미지가 설정된 {nonRepSummary.folderCount}개 폴더에서 대표 외 이미지를 삭제합니다.{nonRepSummary.skippedNoRepCount > 0 && ` 대표 이미지가 없는 ${nonRepSummary.skippedNoRepCount}개 폴더는 건너뜁니다.`}</>}
+              {" "}삭제 후에는 되돌릴 수 없습니다.
+            </p>
+          </div>
+        </div>
+        {error && <p className="settings-feedback error" role="alert">{error}</p>}
+        <div className="modal-actions">
+          <button type="button" className="button secondary" autoFocus disabled={busy} onClick={() => setCleanupOpen(false)}>취소</button>
+          <button type="button" className="button danger" disabled={busy || nonRepSummary.deletableCount === 0} onClick={() => void deleteNonRepresentative()}><Trash2 size={15} />{busy ? "삭제 중…" : `${nonRepSummary.deletableCount}장 삭제`}</button>
+        </div>
       </Modal>}
     </Panel>
   </>;

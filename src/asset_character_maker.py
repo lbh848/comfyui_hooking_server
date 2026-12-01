@@ -739,14 +739,18 @@ def register_character_maker_runtime(server, prepare_generation=None):
                                     "length, collar, bodice color panels, sleeves/gloves, hip ornaments, "
                                     "skirt shape/pattern, overskirt length, legwear, footwear height, "
                                     "held prop hand/length/shaft color/finial, leaked background) and "
-                                    "produce a corrected prompt that fixes every mismatch."
+                                    "produce a corrected prompt that fixes every mismatch. "
+                                    "Include a concise summary of the key fixes in assistant_message "
+                                    "(in Korean when the user's request is in Korean)."
                                 )
                             else:
                                 pass2_message = (
                                     f"Deep self-review pass (2/2) for the user's request: {orig_msg}\n"
                                     "Inspect GENERATED_CURRENT against the user's request and current "
                                     "fields. Identify any missing, drifted, or contradictory details "
-                                    "and produce an improved prompt."
+                                    "and produce an improved prompt. "
+                                    "Include a concise summary of the key fixes in assistant_message "
+                                    "(in Korean when the user's request is in Korean)."
                                 )
                             pass2_history = [
                                 *history,

@@ -22,6 +22,7 @@ WRITE_PATHS = {
     "asset/presets", "asset/style-presets", "asset/character-presets", "asset/workflow", "asset/style-ref/upload", "asset/style-ref/import", "asset/preview",
     "asset/config", "asset/enqueue", "asset_mode/tags", "asset_mode/upload_reference",
     "asset_mode/compute_ref_hash", "asset_mode/set_representative", "asset_mode/delete_image", "asset_mode/delete_combination",
+    "asset_mode/delete_non_representative",
     "asset_mode/qwen_edit/enqueue", "asset_mode/qwen_edit/translate",
     "asset_mode/qwen_edit/composite_items", "asset_mode/qwen_edit/composite_items/background_remove",
     "asset_mode/name_mapping", "asset_mode/name_mapping/validate", "asset_mode/name_mapping/llm",

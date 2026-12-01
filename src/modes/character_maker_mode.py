@@ -267,8 +267,69 @@ def _normalize_lora_list(value: Any) -> list[dict[str, Any]]:
     return normalized
 
 
+DEFAULT_ASSISTANT_MESSAGE = "요청하신 내용을 반영해 캐릭터 프롬프트를 수정했습니다."
+DEEP_PASS2_DEFAULT_ASSISTANT_MESSAGE = "2차 자동 디테일 보정 결과를 반영했습니다."
+ASSISTANT_MESSAGE_ALIAS_KEYS = (
+    "message",
+    "summary",
+    "explanation",
+    "response",
+    "reply",
+    "comment",
+    "change_summary",
+    "changes",
+    "notes",
+)
+
+
+def _coerce_assistant_message_value(value: Any) -> tuple[str, str]:
+    """Normalize string, list, or dict values into a non-empty assistant message."""
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return (cleaned[:4000], "") if cleaned else ("", "")
+    if isinstance(value, list):
+        parts = [item.strip() for item in value if isinstance(item, str) and item.strip()]
+        if parts:
+            return ("\n".join(parts)[:4000], "list_coerced")
+        return "", ""
+    if isinstance(value, dict):
+        parts: list[str] = []
+        for entry in value.values():
+            if isinstance(entry, str) and entry.strip():
+                parts.append(entry.strip())
+            elif isinstance(entry, list):
+                parts.extend(item.strip() for item in entry if isinstance(item, str) and item.strip())
+        if parts:
+            return ("\n".join(parts)[:4000], "dict_coerced")
+        return "", ""
+    return "", ""
+
+
+def _extract_assistant_message(
+    parsed: dict[str, Any], *, default_message: str = DEFAULT_ASSISTANT_MESSAGE
+) -> tuple[str, str]:
+    """Extract assistant_message with alias/type coercion and safe fallback for valid payloads."""
+    text, note = _coerce_assistant_message_value(parsed.get("assistant_message"))
+    if text:
+        return text, note
+    for alias in ASSISTANT_MESSAGE_ALIAS_KEYS:
+        if alias not in parsed:
+            continue
+        alias_text, alias_note = _coerce_assistant_message_value(parsed.get(alias))
+        if alias_text:
+            suffix = f":{alias_note}" if alias_note else ""
+            return alias_text, f"alias:{alias}{suffix}"
+    fallback = default_message.strip() if isinstance(default_message, str) else ""
+    if fallback:
+        return fallback[:4000], "default_fallback"
+    return "", ""
+
+
 def _parse_llm_payload(
-    raw: str, *, require_queries: bool
+    raw: str,
+    *,
+    require_queries: bool,
+    default_assistant_message: str = DEFAULT_ASSISTANT_MESSAGE,
 ) -> tuple[dict[str, Any] | None, str]:
     """LLM 응답을 검증·정규화한다.
 
@@ -285,9 +346,6 @@ def _parse_llm_payload(
         return None, f"LLM 응답을 JSON으로 파싱하지 못했습니다: {type(exc).__name__}: {exc}"
     if not isinstance(parsed, dict):
         return None, "LLM 응답이 JSON 객체가 아닙니다."
-    assistant_message = parsed.get("assistant_message")
-    if not isinstance(assistant_message, str) or not assistant_message.strip():
-        return None, "assistant_message(문자열)가 없거나 비어 있습니다."
     fields = parsed.get("fields")
     if not isinstance(fields, dict):
         return None, "fields(객체)가 없습니다."
@@ -378,8 +436,16 @@ def _parse_llm_payload(
     if isinstance(natural_language, str):
         natural_language = _strip_unbalanced_edge_quotes(natural_language)[:MAX_NATURAL_LANGUAGE_LENGTH]
 
+    assistant_message, message_note = _extract_assistant_message(
+        parsed, default_message=default_assistant_message
+    )
+    if not assistant_message:
+        return None, "assistant_message(문자열)가 없거나 비어 있습니다."
+    if message_note:
+        print(f"[CHARACTER_MAKER] assistant_message 보정: source={message_note}")
+
     return {
-        "assistant_message": assistant_message.strip()[:4000],
+        "assistant_message": assistant_message,
         "fields": normalized_fields,
         "rag_queries": rag_queries,
         "natural_language": natural_language,
@@ -558,7 +624,11 @@ def _parse_moss_forensic_audit(raw: str) -> tuple[dict[str, Any] | None, str]:
     return normalized, ""
 
 
-def _parse_moss_sectioned_synthesis(raw: str) -> tuple[dict[str, Any] | None, str]:
+def _parse_moss_sectioned_synthesis(
+    raw: str,
+    *,
+    default_assistant_message: str = DEFAULT_ASSISTANT_MESSAGE,
+) -> tuple[dict[str, Any] | None, str]:
     """Validate Stage-2 sectioned MOSS synthesis and assemble standard maker payload."""
     try:
         parsed = llm_prompt_edit.parse_llm_json(raw)
@@ -573,11 +643,11 @@ def _parse_moss_sectioned_synthesis(raw: str) -> tuple[dict[str, Any] | None, st
         and "appearance_sections" not in parsed
         and "outfit_sections" not in parsed
     ):
-        return _parse_llm_payload(raw, require_queries=False)
-
-    assistant_message = parsed.get("assistant_message")
-    if not isinstance(assistant_message, str) or not assistant_message.strip():
-        return None, "assistant_message(문자열)가 없거나 비어 있습니다."
+        return _parse_llm_payload(
+            raw,
+            require_queries=False,
+            default_assistant_message=default_assistant_message,
+        )
 
     app_sec = parsed.get("appearance_sections")
     outfit_sec = parsed.get("outfit_sections")
@@ -642,8 +712,16 @@ def _parse_moss_sectioned_synthesis(raw: str) -> tuple[dict[str, Any] | None, st
     if isinstance(natural_language, str):
         natural_language = _strip_unbalanced_edge_quotes(natural_language)[:MAX_NATURAL_LANGUAGE_LENGTH]
 
+    assistant_message, message_note = _extract_assistant_message(
+        parsed, default_message=default_assistant_message
+    )
+    if not assistant_message:
+        return None, "assistant_message(문자열)가 없거나 비어 있습니다."
+    if message_note:
+        print(f"[CHARACTER_MAKER] MOSS 2단계 assistant_message 보정: source={message_note}")
+
     return {
-        "assistant_message": assistant_message.strip()[:4000],
+        "assistant_message": assistant_message,
         "fields": normalized_fields,
         "rag_queries": {field: [] for field in EDITABLE_FIELDS},
         "natural_language": natural_language,
@@ -2118,8 +2196,8 @@ class CharacterMakerService:
                 "anonymous partial limb and contact point. "
                 "10. Output JSON: return one JSON object with "
                 + ("visual_audit (first, in English), " if has_attached_images else "")
-                + "fields, natural_language, rag_queries, and assistant_message. "
-                "Write assistant_message in the user's language (Korean when the user writes in "
+                + "assistant_message (required non-empty string), fields, natural_language, and rag_queries. "
+                "Write assistant_message in the user's language (Korean when the user's request is in "
                 "Korean); write visual_audit, fields, and natural_language in English only. "
                 "fields has exactly appearance/outfit/expression/composition string arrays (one "
                 "coherent prose string per field, or [official_danbooru_tag, prose] for appearance; "
@@ -2165,7 +2243,7 @@ class CharacterMakerService:
                 + "natural_language is optional neutral descriptive text inserted into the image "
                 "prompt; it may be empty. "
                 + model_guidance
-                + "Return one JSON object with assistant_message, fields, rag_queries, and optionally "
+                + "Return one JSON object with assistant_message (required non-empty string; Korean when the user's request is in Korean), fields, rag_queries, and optionally "
                 "natural_language. "
                 "fields must contain exactly appearance/outfit/expression/composition string arrays. "
                 "natural_language is a TOP-LEVEL key (sibling of fields and rag_queries), NEVER a key "
@@ -2292,12 +2370,17 @@ class CharacterMakerService:
         *,
         require_queries: bool,
         call_label: str = "캐릭터 메이커",
+        default_assistant_message: str = DEFAULT_ASSISTANT_MESSAGE,
     ) -> dict[str, Any]:
         return await self._call_structured_llm(
             task_key,
             messages,
             images,
-            parser=lambda raw: _parse_llm_payload(raw, require_queries=require_queries),
+            parser=lambda raw: _parse_llm_payload(
+                raw,
+                require_queries=require_queries,
+                default_assistant_message=default_assistant_message,
+            ),
             call_label=call_label,
         )
 
@@ -2569,9 +2652,9 @@ class CharacterMakerService:
             "ZERO emotion/pose/smile.\n"
             "6. English-only in all prompt fields (zero Korean outside assistant_message). No "
             "Danbooru tags (1girl, solo), underscores, weights, or quality/artist triggers.\n"
-            "Return ONE JSON object with exact keys: assistant_message (Korean if user_feedback is "
-            "Korean), official_character_tag, appearance_sections, outfit_sections, expression, "
-            "composition, natural_language, rag_queries."
+            "Return ONE JSON object with exact keys: assistant_message (required non-empty string; "
+            "Korean if the user's request is in Korean), official_character_tag, appearance_sections, "
+            "outfit_sections, expression, composition, natural_language, rag_queries."
         )
         payload: dict[str, Any] = {
             "user_feedback": feedback,
@@ -3052,6 +3135,11 @@ class CharacterMakerService:
 
         images = vision_images or None
         pass_tag = f"{deep_pass}차" if resolved_depth == "deep" else ""
+        fallback_assistant_message = (
+            DEEP_PASS2_DEFAULT_ASSISTANT_MESSAGE
+            if resolved_depth == "deep" and deep_pass >= 2
+            else DEFAULT_ASSISTANT_MESSAGE
+        )
         if resolved_depth == "deep" and resolved_family == "moss" and images:
             _notify_progress(
                 "1차 정밀 시각 분석 중…" if deep_pass == 1 else "원본 대조·2차 디테일 분석 중…"
@@ -3081,7 +3169,9 @@ class CharacterMakerService:
                 "character_maker_feedback" if synth_images else "character_maker_draft",
                 synth_messages,
                 synth_images,
-                parser=_parse_moss_sectioned_synthesis,
+                parser=lambda raw: _parse_moss_sectioned_synthesis(
+                    raw, default_assistant_message=fallback_assistant_message
+                ),
                 call_label=f"에셋 캐릭터 메이커 · MOSS 깊게 {pass_tag}(프롬프트 합성)",
             )
 
@@ -3099,6 +3189,7 @@ class CharacterMakerService:
             "character_maker_feedback" if images else "character_maker_draft",
             messages, images, require_queries=False,
             call_label=f"에셋 캐릭터 메이커 · {mode_tag}{depth_tag}",
+            default_assistant_message=fallback_assistant_message,
         )
 
     async def revise(self, session_id: str, payload: Any) -> dict[str, Any]:

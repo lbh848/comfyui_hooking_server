@@ -77,6 +77,30 @@ def inferred_profile(name):
     return "sdxl" if "ilxl" in name or "sdxl" in name else "moss" if "moss" in name else "anima"
 
 
+def _clean_tag_list(value) -> list[str]:
+    if isinstance(value, list):
+        return [tag.strip() for tag in value if isinstance(tag, str) and tag.strip()]
+    if isinstance(value, str):
+        stripped = value.strip()
+        return [stripped] if stripped else []
+    return []
+
+
+def _lookup_preset_entry(catalog: dict, name: str) -> tuple[str, object]:
+    if not isinstance(catalog, dict) or not isinstance(name, str):
+        return "", None
+    key = name.strip()
+    if not key:
+        return "", None
+    if key in catalog:
+        return key, catalog[key]
+    folded = key.casefold()
+    for candidate, value in catalog.items():
+        if isinstance(candidate, str) and candidate.casefold() == folded:
+            return candidate, value
+    return "", None
+
+
 @dataclass
 class Resource:
     kind: str
@@ -182,6 +206,7 @@ class ProjectMigration:
         self.original = {}
         for kind, (file, key) in CATALOGS.items():
             self.original[kind] = read_document(contained(self.source, self.original_catalog / f"{file}.json"))
+        self.original_hidden_tags = read_document(contained(self.source, self.original_catalog / "hidden_tags.json"))
         self.load_resources()
         self.imported_loras = {(i.kind, i.key): i.target for i in self.resources.values()
                                if i.kind.endswith("_lora") and i.imported}
@@ -258,7 +283,7 @@ class ProjectMigration:
             name = bot["name"]
             rows.append(Resource("bot", (name,), name, project_name(name, "bot"), bot,
                                  detail=f"캐릭터 {len(bot.get('characters', []))}명"))
-        hidden = read_document(contained(self.source, self.original_catalog / "hidden_tags.json"))
+        hidden = self.original_hidden_tags
         characters = {**hidden.get("characters", {}), **self.original["asset"].get("characters", {})}
         asset_dir = contained(self.source, self.source / "asset")
         names = set(characters)
@@ -354,7 +379,7 @@ class ProjectMigration:
             elif item.kind == "bot":
                 meta = self.bot(item, trees[0], notes)
             else:
-                meta = {"appearance": "", "outfit": "", "expression": "", "group": meta.get("group", "")}
+                meta = self.asset_character(item, trees[0], notes)
             if item.kind.endswith("_lora") and not any(t.staged for t in trees[1:]):
                 notes.append("학습 결과 폴더 없음")
             if item.kind != "bot_lora":
@@ -363,6 +388,201 @@ class ProjectMigration:
             if item.kind.endswith("_lora"):
                 self.imported_loras[item.kind, item.key] = item.target
         return "가져옴" + (" · " + ", ".join(notes) if notes else "")
+
+    def _original_asset_preset_catalog(self, category: str) -> dict:
+        hidden_entries = self.original_hidden_tags.get(category)
+        active_entries = self.original["asset"].get(category)
+        merged = {}
+        if isinstance(hidden_entries, dict):
+            merged.update(hidden_entries)
+        if isinstance(active_entries, dict):
+            merged.update(active_entries)
+        return merged
+
+    def _latest_asset_prompt_presets(self, char_dir: Path) -> dict[str, str]:
+        """Find the latest non-video prompt metadata for V5 characters with blank preset refs."""
+        if not char_dir.is_dir() or char_dir.is_symlink() or char_dir.is_junction():
+            return {}
+        candidates: list[tuple[float, Path]] = []
+        for outfit_dir in folders(char_dir):
+            if outfit_dir.name.casefold() in {"lora", "_automatch_defaults"}:
+                continue
+            for expr_dir in folders(outfit_dir):
+                try:
+                    with os.scandir(expr_dir) as entries:
+                        for entry in entries:
+                            if not entry.name.endswith("_prompt.json") or not entry.is_file(follow_symlinks=False):
+                                continue
+                            try:
+                                mtime = entry.stat(follow_symlinks=False).st_mtime
+                            except OSError:
+                                mtime = 0.0
+                            candidates.append((mtime, Path(entry.path)))
+                except OSError:
+                    continue
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        for _, prompt_path in candidates[:200]:
+            try:
+                data = json.loads(prompt_path.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict) or data.get("is_video_animation"):
+                continue
+            found = {
+                key: str(data.get(key) or "").strip()
+                for key in ("appearance", "outfit", "expression")
+            }
+            if any(found.values()):
+                return found
+        return {}
+
+    def asset_character(self, item, tree, notes) -> dict:
+        """Migrate V5 character appearance/outfit/expression/negative tags into V6 applied values."""
+        source_char = item.meta if isinstance(item.meta, dict) else {}
+        orig_name = item.key[0]
+        group = source_char.get("group", "") if isinstance(source_char.get("group"), str) else ""
+
+        appearances = self._original_asset_preset_catalog("appearances")
+        outfits = self._original_asset_preset_catalog("outfits")
+        expressions = self._original_asset_preset_catalog("expressions")
+        char_negatives = self._original_asset_preset_catalog("character_negative_presets")
+        natural_languages = self._original_asset_preset_catalog("natural_language_presets")
+
+        src_settings = source_char.get("settings") if isinstance(source_char.get("settings"), dict) else {}
+        src_values = src_settings.get("values") if isinstance(src_settings.get("values"), dict) else {}
+
+        appearance_name = str(src_values.get("appearance") or source_char.get("appearance") or "").strip()
+        outfit_name = str(src_values.get("outfit") or source_char.get("outfit") or "").strip()
+        expression_name = str(src_values.get("expression") or source_char.get("expression") or "").strip()
+        char_neg_name = str(
+            src_values.get("character_negative_preset") or source_char.get("character_negative_preset") or ""
+        ).strip()
+        nl_name = str(
+            src_values.get("natural_language_preset") or source_char.get("natural_language_preset") or ""
+        ).strip()
+
+        raw_appearance_tags = _clean_tag_list(src_values.get("raw_appearance_tags"))
+        raw_outfit_tags = _clean_tag_list(src_values.get("raw_outfit_tags"))
+        raw_expression_tags = _clean_tag_list(src_values.get("raw_expression_tags"))
+        raw_character_negative_tags = _clean_tag_list(
+            src_values.get("raw_character_negative_tags")
+            or source_char.get("raw_character_negative_tags")
+            or source_char.get("character_negative")
+        )
+        natural_language = str(
+            src_values.get("natural_language") or source_char.get("natural_language") or ""
+        ).strip()
+
+        need_prompt_fallback = (
+            (not appearance_name and not raw_appearance_tags)
+            or (not outfit_name and not raw_outfit_tags)
+            or (not expression_name and not raw_expression_tags)
+        )
+        if need_prompt_fallback:
+            prompt_presets = self._latest_asset_prompt_presets(tree.source)
+            if not appearance_name and not raw_appearance_tags and prompt_presets.get("appearance"):
+                matched, _ = _lookup_preset_entry(appearances, prompt_presets["appearance"])
+                if matched:
+                    appearance_name = matched
+            if not outfit_name and not raw_outfit_tags and prompt_presets.get("outfit"):
+                matched, _ = _lookup_preset_entry(outfits, prompt_presets["outfit"])
+                if matched:
+                    outfit_name = matched
+            if not expression_name and not raw_expression_tags and prompt_presets.get("expression"):
+                matched, _ = _lookup_preset_entry(expressions, prompt_presets["expression"])
+                if matched:
+                    expression_name = matched
+
+        if not appearance_name and not raw_appearance_tags:
+            matched, _ = _lookup_preset_entry(appearances, orig_name)
+            if matched:
+                appearance_name = matched
+        if not outfit_name and not raw_outfit_tags:
+            matched, _ = _lookup_preset_entry(outfits, orig_name)
+            if matched:
+                outfit_name = matched
+
+        if not raw_appearance_tags and appearance_name:
+            matched, val = _lookup_preset_entry(appearances, appearance_name)
+            if matched:
+                appearance_name = matched
+                raw_appearance_tags = _clean_tag_list(val)
+        if not raw_outfit_tags and outfit_name:
+            matched, val = _lookup_preset_entry(outfits, outfit_name)
+            if matched:
+                outfit_name = matched
+                raw_outfit_tags = _clean_tag_list(val)
+        if not raw_expression_tags and expression_name:
+            matched, val = _lookup_preset_entry(expressions, expression_name)
+            if matched:
+                expression_name = matched
+                raw_expression_tags = _clean_tag_list(val)
+
+        if not raw_character_negative_tags:
+            neg_candidates = [char_neg_name] if char_neg_name else []
+            for base in dict.fromkeys(b for b in (orig_name, appearance_name) if b):
+                neg_candidates.extend((base, f"{base}-negative", f"{base}_negative", f"{base} negative"))
+            for candidate in neg_candidates:
+                matched, val = _lookup_preset_entry(char_negatives, candidate)
+                if matched:
+                    tags = _clean_tag_list(val)
+                    if tags:
+                        char_neg_name = matched
+                        raw_character_negative_tags = tags
+                        break
+
+        if not natural_language and nl_name:
+            matched, val = _lookup_preset_entry(natural_languages, nl_name)
+            if matched and isinstance(val, str) and val.strip():
+                nl_name = matched
+                natural_language = val.strip()
+
+        migrated_labels = [
+            label
+            for label, present in (
+                ("외모", bool(raw_appearance_tags)),
+                ("복장", bool(raw_outfit_tags)),
+                ("표정", bool(raw_expression_tags)),
+                ("부정", bool(raw_character_negative_tags)),
+                ("자연어", bool(natural_language)),
+            )
+            if present
+        ]
+        if not migrated_labels:
+            return {"appearance": "", "outfit": "", "expression": "", "group": group}
+
+        defaults = {
+            "appearance": "",
+            "raw_appearance_tags": [],
+            "outfit": "",
+            "raw_outfit_tags": [],
+            "expression": "",
+            "raw_expression_tags": [],
+            "character_negative_preset": "",
+            "raw_character_negative_tags": [],
+            "natural_language_preset": "",
+            "natural_language": "",
+        }
+        values = {
+            "appearance": appearance_name if raw_appearance_tags else "",
+            "raw_appearance_tags": raw_appearance_tags,
+            "outfit": outfit_name if raw_outfit_tags else "",
+            "raw_outfit_tags": raw_outfit_tags,
+            "expression": expression_name if raw_expression_tags else "",
+            "raw_expression_tags": raw_expression_tags,
+            "character_negative_preset": char_neg_name if raw_character_negative_tags else "",
+            "raw_character_negative_tags": raw_character_negative_tags,
+            "natural_language_preset": nl_name if natural_language else "",
+            "natural_language": natural_language,
+        }
+        notes.append("적용값 이관: " + "·".join(migrated_labels))
+        return {
+            "appearance": values["appearance"],
+            "outfit": values["outfit"],
+            "expression": values["expression"],
+            "group": group,
+            "settings": {"defaults": defaults, "values": values},
+        }
 
     def asset_lora(self, item, meta, trees):
         owner = lora_mode.LORA_PROJECT_OWNER

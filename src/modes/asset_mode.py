@@ -3612,6 +3612,128 @@ class AssetMode:
         )
         return {"success": True, "folder_removed": folder_removed}
 
+    def _read_valid_representative(self, expr_dir: Path | str) -> str:
+        """Return the representative filename only when its file exists in expr_dir."""
+        rep_path = os.path.join(str(expr_dir), "_representative.json")
+        if not os.path.isfile(rep_path):
+            return ""
+        try:
+            with open(rep_path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            rep_file = data.get("filename", "") if isinstance(data, dict) else ""
+        except Exception:
+            return ""
+        if (
+            isinstance(rep_file, str)
+            and rep_file
+            and os.path.basename(rep_file) == rep_file
+            and self._is_asset_media_file(str(expr_dir), rep_file)
+        ):
+            return rep_file
+        return ""
+
+    def delete_non_representative_images(
+        self,
+        character: str,
+        outfit: str = "",
+        expression: str = "",
+    ) -> dict:
+        """Delete non-representative media files in folders that have a valid representative."""
+        if not isinstance(character, str) or not character.strip():
+            return {"success": False, "error": "삭제할 대상을 선택하세요."}
+        outfit = outfit.strip() if isinstance(outfit, str) else ""
+        expression = expression.strip() if isinstance(expression, str) else ""
+        if expression and not outfit:
+            return {"success": False, "error": "삭제할 폴더 경로를 확인하세요."}
+        if outfit in ("Lora", AUTOMATCH_DEFAULT_OUTFIT_DIR):
+            return {"success": False, "error": "정리할 수 없는 시스템 폴더입니다."}
+
+        single_combination = bool(outfit and expression)
+        targets: list[tuple[str, str, Path]] = []
+        try:
+            if single_combination:
+                expr_dir = self._asset_delete_path(character, outfit, expression)
+                if not expr_dir.is_dir():
+                    return {"success": False, "error": "존재하지 않는 폴더입니다."}
+                targets.append((outfit, expression, expr_dir))
+            elif outfit:
+                outfit_dir = self._asset_delete_path(character, outfit)
+                if not outfit_dir.is_dir():
+                    return {"success": False, "error": "존재하지 않는 폴더입니다."}
+                for entry in sorted(outfit_dir.iterdir(), key=lambda p: p.name):
+                    if not entry.is_dir() or entry.is_symlink() or entry.is_junction():
+                        continue
+                    targets.append((outfit, entry.name, self._asset_delete_path(character, outfit, entry.name)))
+            else:
+                char_dir = self._asset_delete_path(character)
+                if not char_dir.is_dir():
+                    return {"success": False, "error": "존재하지 않는 폴더입니다."}
+                for outfit_entry in sorted(char_dir.iterdir(), key=lambda p: p.name):
+                    if (
+                        not outfit_entry.is_dir()
+                        or outfit_entry.is_symlink()
+                        or outfit_entry.is_junction()
+                        or outfit_entry.name in ("Lora", AUTOMATCH_DEFAULT_OUTFIT_DIR)
+                    ):
+                        continue
+                    for expr_entry in sorted(outfit_entry.iterdir(), key=lambda p: p.name):
+                        if not expr_entry.is_dir() or expr_entry.is_symlink() or expr_entry.is_junction():
+                            continue
+                        targets.append((
+                            outfit_entry.name,
+                            expr_entry.name,
+                            self._asset_delete_path(character, outfit_entry.name, expr_entry.name),
+                        ))
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
+
+        deleted_count = 0
+        cleaned_folders = 0
+        skipped_no_representative = 0
+        kept_representatives = 0
+
+        for target_outfit, target_expression, expr_dir in targets:
+            if not expr_dir.is_dir() or not self._has_asset_media(str(expr_dir)):
+                continue
+            rep_file = self._read_valid_representative(expr_dir)
+            if not rep_file:
+                if single_combination:
+                    return {
+                        "success": False,
+                        "error": "대표 이미지가 설정된 폴더에서만 대표 외 이미지를 삭제할 수 있습니다.",
+                    }
+                skipped_no_representative += 1
+                continue
+
+            kept_representatives += 1
+            folder_deleted = 0
+            for fname in sorted(os.listdir(expr_dir)):
+                if fname == rep_file or not self._is_asset_media_file(str(expr_dir), fname):
+                    continue
+                res = self.delete_image(character, target_outfit, target_expression, fname)
+                if res.get("success"):
+                    deleted_count += 1
+                    folder_deleted += 1
+            if folder_deleted > 0:
+                cleaned_folders += 1
+
+        self._log("non_representative_deleted", {
+            "character": character,
+            "outfit": outfit,
+            "expression": expression,
+            "deleted_count": deleted_count,
+            "cleaned_folders": cleaned_folders,
+            "skipped_no_representative": skipped_no_representative,
+            "kept_representatives": kept_representatives,
+        })
+        return {
+            "success": True,
+            "deleted_count": deleted_count,
+            "cleaned_folders": cleaned_folders,
+            "skipped_no_representative": skipped_no_representative,
+            "kept_representatives": kept_representatives,
+        }
+
     def upload_image(self, character: str, outfit: str, expression: str,
                      filename: str, image_data: bytes) -> dict:
         """외부 이미지를 에셋 폴더에 저장."""

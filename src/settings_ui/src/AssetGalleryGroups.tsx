@@ -12,6 +12,58 @@ const folderLabel = (item: Folder) => `${item.outfit} / ${item.expression}`;
 
 export type AssetGallerySortOrder = "newest" | "oldest" | "name-asc" | "name-desc";
 
+export type NonRepresentativeSummary = {
+  deletableCount: number;
+  folderCount: number;
+  skippedNoRepCount: number;
+  hasRepresentative: boolean;
+};
+
+export function summarizeNonRepresentativeImages(
+  items: AssetRecord[],
+  mode: "images" | "folders",
+): NonRepresentativeSummary {
+  if (mode === "images") {
+    const hasRepresentative = items.some(item => !!item.is_representative);
+    const deletableCount = hasRepresentative ? items.filter(item => !item.is_representative).length : 0;
+    return {
+      deletableCount,
+      folderCount: deletableCount > 0 ? 1 : 0,
+      skippedNoRepCount: !hasRepresentative && items.length > 0 ? 1 : 0,
+      hasRepresentative,
+    };
+  }
+  let deletableCount = 0;
+  let folderCount = 0;
+  let skippedNoRepCount = 0;
+  let hasRepresentative = false;
+  for (const item of items) {
+    const count = Number(item.image_count ?? item.count ?? 0);
+    if (count <= 0) continue;
+    const validRep = Boolean(item.representative && item.local_path);
+    if (!validRep) {
+      skippedNoRepCount += 1;
+      continue;
+    }
+    hasRepresentative = true;
+    if (count > 1) {
+      deletableCount += count - 1;
+      folderCount += 1;
+    }
+  }
+  return { deletableCount, folderCount, skippedNoRepCount, hasRepresentative };
+}
+
+export function formatNonRepresentativeResult(result: AssetRecord, singleFolder: boolean): string {
+  const deleted = Number(result.deleted_count || 0);
+  const cleanedFolders = Number(result.cleaned_folders || 0);
+  const skipped = Number(result.skipped_no_representative || 0);
+  const skippedNote = !singleFolder && skipped > 0 ? ` (대표 미설정 폴더 ${skipped}개 제외)` : "";
+  if (deleted <= 0) return `삭제할 대표 외 이미지가 없습니다.${skippedNote}`;
+  if (singleFolder) return `대표 이미지를 제외한 ${deleted}장을 삭제했습니다.`;
+  return `${cleanedFolders}개 폴더에서 대표 외 이미지 ${deleted}장을 삭제했습니다.${skippedNote}`;
+}
+
 export function sortGalleryItems<T>(items: T[], order: AssetGallerySortOrder, label: (item: T) => string, time: (item: T) => number): T[] {
   const byName = (left: T, right: T) => label(left).localeCompare(label(right), "ko", { numeric: true });
   return [...items].sort((left, right) => {

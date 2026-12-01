@@ -102,7 +102,7 @@ export function MigrationPage() {
           return <details key={kind} className="migration-group">
             <summary>{categories[kind]} <small>{rows.length}개{count > 0 && ` · ${count}개 선택`}</small></summary>
             {rows.length ? <>
-              {kind === "asset" && <p>캐릭터의 이미지와 그룹을 가져옵니다. 프리셋은 제외합니다.</p>}
+              {kind === "asset" && <p>캐릭터의 이미지와 그룹을 가져오며, 외모·복장·표정·부정 태그는 캐릭터 적용값으로 이관합니다. 공용 프리셋 목록에는 추가하지 않습니다.</p>}
               {kind === "bot" && <p>캐릭터 카드, 이미지, 봇 지시문을 가져옵니다. 카드의 LoRA는 현재 공방에서 파일을 찾을 수 있을 때 연결합니다.</p>}
               {kind === "bot_lora" && <p>봇 단위로 가져옵니다. 가져온 프로젝트는 ‘연결 끊김’으로 표시됩니다.</p>}
               <label className="migration-check"><input type="checkbox" disabled={busy || !ready.length}

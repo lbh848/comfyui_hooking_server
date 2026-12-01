@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { ChevronRight, Clock3, Download, FolderOpen, Pencil, RefreshCw, Star, Trash2, UserRound, WandSparkles } from "lucide-react";
 import { Empty, Modal, Panel } from "./components";
 import { AssetImageEdit } from "./AssetImageEdit";
-import { AssetCharacterFolders, AssetOutfitFolders, type AssetGallerySortOrder } from "./AssetGalleryGroups";
+import { AssetCharacterFolders, AssetOutfitFolders, formatNonRepresentativeResult, summarizeNonRepresentativeImages, type AssetGallerySortOrder } from "./AssetGalleryGroups";
 import { IllustrationMaskOverlay } from "./IllustrationMaskPreview";
 import { assetMedia, assetOutputLabels, assetRequest, useAssetResource, type AssetRecord } from "./asset";
 import { withAssetPostprocessMedia, type PostprocessPreviewBannerState } from "./assetPostprocess";
@@ -79,6 +79,7 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
   const previewDuration = generationDuration(preview);
   const [deleting, setDeleting] = useState<DeleteTarget | null>(null);
   const [deletingFolder, setDeletingFolder] = useState<FolderDeleteTarget | null>(null);
+  const [cleanupOpen, setCleanupOpen] = useState(false);
   const folderWriting = useRef(false);
   const [editing, setEditing] = useState<DeleteTarget | null>(null);
   const [message, setMessage] = useState("");
@@ -179,6 +180,15 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
   const groupNames = [...new Set(names.map(groupFor).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ko"));
   const visibleImages: AssetRecord[] = (images.data?.images || []).filter((item: AssetRecord) => item.filename.includes(search));
   const representative: AssetRecord | undefined = images.data?.images?.find((image: AssetRecord) => image.is_representative);
+  const nonRepSummary = useMemo(
+    () => (character
+      ? summarizeNonRepresentativeImages(
+        combination ? (images.data?.images || []) : (gallery.data?.gallery || []),
+        combination ? "images" : "folders",
+      )
+      : { deletableCount: 0, folderCount: 0, skippedNoRepCount: 0, hasRepresentative: false }),
+    [character, combination, images.data?.images, gallery.data?.gallery],
+  );
   visibleImages.sort((left, right) => {
     const byName = left.filename.localeCompare(right.filename, "ko", { numeric: true });
     if (sortOrder === "name-asc") return byName;
@@ -290,8 +300,35 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
     }
     catch (cause) { setError(String(cause)); } finally { imageWriting.current = false; setBusy(false); }
   }
+  async function deleteNonRepresentative() {
+    if (!character || busy || imageWriting.current || onPick) return;
+    const targetCharacter = character;
+    const targetCombination = combination;
+    imageWriting.current = true; setBusy(true); setError(""); setMessage("");
+    try {
+      const result = await assetRequest("asset_mode/delete_non_representative", {
+        character: targetCharacter,
+        outfit: targetCombination?.outfit || "",
+        expression: targetCombination?.expression || "",
+      });
+      setCleanupOpen(false);
+      setPreview(current => (current && !current.is_representative ? null : current));
+      setMessage(formatNonRepresentativeResult(result, !!targetCombination));
+      const [updatedGallery, updatedCharacters, updatedImages] = await Promise.all([
+        assetRequest(`asset_mode/characters/${encodeURIComponent(targetCharacter)}/gallery`),
+        assetRequest("asset_mode/characters"),
+        targetCombination
+          ? assetRequest(`asset_mode/characters/${encodeURIComponent(targetCharacter)}/outfits/${encodeURIComponent(targetCombination.outfit)}/expressions/${encodeURIComponent(targetCombination.expression)}/images`)
+          : Promise.resolve(null),
+      ]);
+      gallery.setData(updatedGallery);
+      characters.setData(updatedCharacters);
+      if (updatedImages) images.setData(updatedImages);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { imageWriting.current = false; setBusy(false); }
+  }
   useAssetGalleryKeyboard({
-    enabled: keyboardEnabled && !onPick, busy, level: selectionKey({ character, ...combination }),
+    enabled: keyboardEnabled && !onPick && !deletingFolder && !cleanupOpen, busy, level: selectionKey({ character, ...combination }),
     area: combination ? imageScrollArea : scrollArea, previewArea, deleteActions, previewKey: preview?.filename || null, deleting: !!deleting,
     onBack: character ? () => { void browse(combination ? character : ""); } : null,
     onClosePreview: () => setPreview(null), onCloseDelete: () => setDeleting(null),
@@ -324,6 +361,19 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
   return <>
     {controls && <section className="panel asset-generation-toolbar" aria-label="에셋 생성 도구">{controls}{navigation}</section>}
     <Panel className={`asset-gallery-panel${internalScroll ? " asset-gallery-scroll-panel" : ""}${scrollable ? " asset-gallery-bounded" : ""}${className ? ` ${className}` : ""}`} title={onPick ? "에셋 갤러리" : "생성된 에셋"} aside={<div className="asset-gallery-header-actions">
+      {!onPick && character && <button
+        type="button"
+        className="button secondary asset-gallery-cleanup-button"
+        disabled={busy || nonRepSummary.deletableCount === 0}
+        title={nonRepSummary.deletableCount > 0
+          ? (combination
+            ? `이 폴더의 대표 이미지를 제외한 ${nonRepSummary.deletableCount}장을 일괄 삭제합니다.`
+            : `“${character}”에서 대표 이미지가 설정된 폴더의 비대표 이미지 ${nonRepSummary.deletableCount}장을 일괄 삭제합니다.`)
+          : (nonRepSummary.skippedNoRepCount > 0
+            ? "대표 이미지가 설정된 폴더에서만 대표 외 이미지를 일괄 삭제할 수 있습니다."
+            : "삭제할 대표 외 이미지가 없습니다.")}
+        onClick={() => { setError(""); setMessage(""); setCleanupOpen(true); }}
+      ><Trash2 size={14} />대표 외 삭제{nonRepSummary.deletableCount > 0 && ` (${nonRepSummary.deletableCount})`}</button>}
       {!onPick && postprocess?.active && <button type="button" className="button asset-gallery-postprocess-toggle" aria-pressed={postprocessPreview} title={postprocess.summary || "후처리 실시간 적용 보기"} onClick={() => setPostprocessPreview(value => !value)}><WandSparkles size={14} />후처리 미리보기</button>}
       <select className="asset-gallery-sort" aria-label="에셋 정렬 방식" title="에셋 정렬 방식" value={!character && groupView ? "groups" : sortOrder} disabled={busy} onChange={event => {
         if (event.target.value === "groups") setGroupView(true);
@@ -406,6 +456,32 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
         </div>
         {error && <p className="settings-feedback error" role="alert">{error}</p>}
         <div className="modal-actions" ref={deleteActions}><button type="button" className="button secondary" autoFocus disabled={busy} onClick={() => setDeleting(null)}>취소</button><button type="button" className="button danger" disabled={busy} onClick={() => void action("delete_image", deleting.image, { character: deleting.character, outfit: deleting.outfit, expression: deleting.expression })}><Trash2 size={15} />{busy ? "삭제 중…" : "삭제"}</button></div>
+      </Modal>}
+      {cleanupOpen && character && <Modal title="대표 외 이미지 일괄 삭제" className="asset-delete-modal" backgroundable={false} closeDisabled={busy} onClose={() => setCleanupOpen(false)}>
+        <div className="asset-delete-target">
+          {combination && representative && <img src={imageUrl(representative)} alt="유지되는 대표 이미지" />}
+          <div>
+            <p className="asset-delete-question">
+              {combination
+                ? `대표 이미지를 제외한 ${nonRepSummary.deletableCount}장을 일괄 삭제할까요?`
+                : `“${character}”의 대표 외 이미지 ${nonRepSummary.deletableCount}장을 일괄 삭제할까요?`}
+            </p>
+            <p className="asset-delete-filename">
+              {character}{combination && <> / {combination.outfit} / {combination.expression}</>}
+            </p>
+            <p className="field-help">
+              {combination
+                ? <>대표 이미지(<strong>{representative?.filename}</strong>)만 남기고 나머지 이미지와 관련 파일을 모두 삭제합니다.</>
+                : <>대표 이미지가 설정된 {nonRepSummary.folderCount}개 폴더에서 대표 외 이미지를 삭제합니다.{nonRepSummary.skippedNoRepCount > 0 && ` 대표 이미지가 없는 ${nonRepSummary.skippedNoRepCount}개 폴더는 건너뜁니다.`}</>}
+              {" "}삭제 후에는 되돌릴 수 없습니다.
+            </p>
+          </div>
+        </div>
+        {error && <p className="settings-feedback error" role="alert">{error}</p>}
+        <div className="modal-actions">
+          <button type="button" className="button secondary" autoFocus disabled={busy} onClick={() => setCleanupOpen(false)}>취소</button>
+          <button type="button" className="button danger" disabled={busy || nonRepSummary.deletableCount === 0} onClick={() => void deleteNonRepresentative()}><Trash2 size={15} />{busy ? "삭제 중…" : `${nonRepSummary.deletableCount}장 삭제`}</button>
+        </div>
       </Modal>}
   </Panel>
   {editing && <AssetImageEdit target={editing} onClose={() => setEditing(null)} onQueued={() => { setEditing(null); setMessage("EDIT 작업을 작업 큐에 추가했습니다."); }} />}

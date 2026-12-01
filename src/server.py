@@ -29520,6 +29520,21 @@ async def handle_api_asset_mode_delete_image(request: web.Request) -> web.Respon
     except Exception as e:
         return web.json_response({"success": False, "error": str(e)}, status=500)
 
+
+async def handle_api_asset_mode_delete_non_representative(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return web.json_response({"success": False, "error": "요청 형식을 확인하세요."}, status=400)
+        result = asset_mode.delete_non_representative_images(
+            body.get("character", ""),
+            body.get("outfit", ""),
+            body.get("expression", ""),
+        )
+        return web.json_response(result, status=200 if result.get("success") else 400)
+    except Exception as e:
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
 async def handle_api_asset_mode_upload_reference(request: web.Request) -> web.Response:
     """FACE-IPAdapter 이미지를 에셋 폴더에 저장하고 파일명+로컬경로 반환 (다중 파일 지원)."""
     try:
@@ -33540,6 +33555,7 @@ app.router.add_get("/api/asset_mode/characters/{character}/outfits/{outfit}/expr
 app.router.add_get("/api/asset_mode/characters/{character}/outfits/{outfit}/expressions/{expression}/images/{filename}/llm_trace", handle_api_asset_mode_llm_trace)
 app.router.add_post("/api/asset_mode/delete_combination", handle_api_asset_mode_delete_combination)
 app.router.add_post("/api/asset_mode/delete_image", handle_api_asset_mode_delete_image)
+app.router.add_post("/api/asset_mode/delete_non_representative", handle_api_asset_mode_delete_non_representative)
 app.router.add_post("/api/asset_mode/upload_image", handle_api_asset_mode_upload_image)
 app.router.add_post("/api/asset_mode/upload_reference", handle_api_asset_mode_upload_reference)
 app.router.add_post("/api/asset_mode/compute_ref_hash", handle_api_compute_ref_hash)

@@ -37,7 +37,7 @@ WRITE_PATHS = {
     "model/presets", "model/workflow", "model/style-ref/upload", "model/style-ref/import",
     "upload_reference",
     "preview", "enqueue",
-    "set_representative", "delete_image", "delete_combination", "delete_place",
+    "set_representative", "delete_image", "delete_combination", "delete_place", "delete_non_representative",
     "name_mapping", "name_mapping/validate", "name_mapping/llm",
     "export", "export/validate",
 }
@@ -508,6 +508,20 @@ def register_bg_asset_runtime(server) -> None:
             return web.json_response(result, status=200 if result.get("success") else 400, headers={"Cache-Control": "no-store"})
         except (ValueError, TypeError, OSError) as exc:
             return web.json_response({"success": False, "error": str(exc)}, status=400)
+
+    async def delete_non_representative(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                return web.json_response({"success": False, "error": "요청 형식을 확인하세요."}, status=400, headers={"Cache-Control": "no-store"})
+            result = bg_mode.delete_non_representative_images(
+                body.get("theme", ""),
+                body.get("place", ""),
+                body.get("atmosphere", ""),
+            )
+            return web.json_response(result, status=200 if result.get("success") else 400, headers={"Cache-Control": "no-store"})
+        except (ValueError, TypeError, OSError) as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=400, headers={"Cache-Control": "no-store"})
 
     async def preview(request: web.Request) -> web.Response:
         try:
@@ -1014,6 +1028,7 @@ def register_bg_asset_runtime(server) -> None:
     server.app.router.add_post("/api/bg-asset/delete_image", delete_image)
     server.app.router.add_post("/api/bg-asset/delete_combination", delete_combination)
     server.app.router.add_post("/api/bg-asset/delete_place", delete_place)
+    server.app.router.add_post("/api/bg-asset/delete_non_representative", delete_non_representative)
     server.app.router.add_post("/api/bg-asset/preview", preview)
     server.app.router.add_post("/api/bg-asset/enqueue", enqueue)
     server.app.router.add_get("/api/bg-asset/base-link/{batch_id}", base_link_status)
