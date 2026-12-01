@@ -1,7 +1,8 @@
 import { useRef, useState, type PointerEvent } from "react";
 import { boxBetween, type MaskBox } from "./assetMaskRequest";
 
-export const maskRegionColors = ["#df5570", "#46a66d", "#5e83d4"];
+export const maskRegionColors = ["#df5570", "#46a66d", "#5e83d4", "#d9822b", "#8b5cf6", "#14919b", "#c2417b", "#65a30d"];
+export const maskRegionColor = (index: number) => maskRegionColors[index % maskRegionColors.length];
 type Region = { id: string; box: MaskBox | null; label?: string };
 
 export function AssetMaskCanvas({ width, height, regions, selected, disabled, label, onDraw }: {
@@ -52,10 +53,11 @@ export function AssetMaskCanvas({ width, height, regions, selected, disabled, la
     <rect width={width} height={height} fill="var(--panel, #fffdfb)" />
     {regions.map((region, index) => {
       const box = preview?.id === region.id ? preview.box : region.box;
+      const color = maskRegionColor(index);
       return box && <g key={region.id} pointerEvents="none">
         <rect x={box.x * width} y={box.y * height} width={box.width * width} height={box.height * height}
-          fill={maskRegionColors[index]} fillOpacity={.22} stroke={maskRegionColors[index]} strokeWidth={index === selected ? 3 : 1.5} vectorEffect="non-scaling-stroke" />
-        {region.label && <text x={box.x * width + 8} y={box.y * height + 28} fontSize={Math.max(width / 30, 16)} fill={maskRegionColors[index]}>{region.label}</text>}
+          fill={color} fillOpacity={.22} stroke={color} strokeWidth={index === selected ? 3 : 1.5} vectorEffect="non-scaling-stroke" />
+        {region.label && <text x={box.x * width + 8} y={box.y * height + 28} fontSize={Math.max(width / 30, 16)} fill={color}>{region.label}</text>}
       </g>;
     })}
   </svg>;

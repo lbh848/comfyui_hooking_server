@@ -652,7 +652,7 @@ def merged_toggles(value: dict | None, *, for_generation: bool = False) -> dict:
             except (TypeError, ValueError):
                 print(f"[ILLUST_CONTEXT] {_ck} 값 무효({_raw!r}), call1_context_turns로 폴백")
                 out[_ck] = out["call1_context_turns"]
-        out["character_limit"] = max(1, min(3, int(out["character_limit"])))
+        out["character_limit"] = max(1, int(out["character_limit"]))
         out["scene_mode"] = "auto" if str(out.get("scene_mode")) == "auto" else "manual"
         out["output_count_min"] = max(1, min(30, int(out["output_count_min"])))
         out["output_count_max"] = max(1, min(30, int(out["output_count_max"])))
@@ -749,9 +749,10 @@ def merged_toggles(value: dict | None, *, for_generation: bool = False) -> dict:
         # own DETAIL geometry and always assemble before any image postprocess.
         out["visual_correction_enabled"] = False
         out["keyvis_in_detail_enabled"] = True
-    for key, maximum in (("manga_output_count_min", 30), ("manga_output_count_max", 30), ("manga_character_limit", 3)):
+    for key, maximum in (("manga_output_count_min", 30), ("manga_output_count_max", 30), ("manga_character_limit", None)):
         try:
-            out[key] = max(1, min(maximum, int(out[key])))
+            parsed = max(1, int(out[key]))
+            out[key] = min(maximum, parsed) if maximum is not None else parsed
         except (TypeError, ValueError, OverflowError) as e:
             print(f"[ILLUST_CONTEXT:MANGA] 설정값 보정 실패: key={key}, value={out[key]!r}, error={e}")
             traceback.print_exc()
@@ -764,6 +765,11 @@ def merged_toggles(value: dict | None, *, for_generation: bool = False) -> dict:
         out[key] = str(out.get(key) or "")
     # Saved/UI settings retain both sets. Runtime consumers use the active set
     # through the existing selection fields without changing the stored values.
+    if for_generation and out["illustration_model_family"] != "moss":
+        # Non-MOSS workflows use RGB 3-channel regional masks (maximum 3 characters).
+        out["character_limit"] = max(
+            1, min(len(multi_char_mask.MASK_CHANNELS), int(out["character_limit"]))
+        )
     if for_generation and output_mode in ("manga", "manga_both"):
         if out["illustration_model_family"] != "moss":
             raise ValueError("만화 삽화는 MOSS 그림 모델에서만 사용할 수 있습니다.")
@@ -6451,8 +6457,11 @@ async def _run_call2_keyvis(
             "선택된 프로필과 현재 문맥에 명시된 canonical 이름만 사용하도록 요청"
         )
     roster_text = json.dumps(allowed, ensure_ascii=False)
+    keyvis_limit = max(1, int(toggles.get("character_limit", 3)))
+    if toggles.get("illustration_model_family") != "moss":
+        keyvis_limit = min(len(multi_char_mask.MASK_CHANNELS), keyvis_limit)
     messages.append(prompt_builders.keyvis_task_message(
-        max(1, min(3, int(toggles.get("character_limit", 3)))), roster_text, allowed,
+        keyvis_limit, roster_text, allowed,
         mask_inline=mask_inline))
     try:
         print(
@@ -10958,6 +10967,8 @@ def _parse_multi_char_layout_response(
     text: str,
     expected_names: list[str],
     source_characters: list[dict] | None = None,
+    *,
+    max_characters: int | None = len(multi_char_mask.MASK_CHANNELS),
 ) -> dict:
     source = str(text or "").strip()
     if not source:
@@ -11026,6 +11037,7 @@ def _parse_multi_char_layout_response(
         expected_names,
         require_prompt_separation=True,
         require_character_prompt=True,
+        max_characters=max_characters,
     )
 
 
@@ -11038,8 +11050,10 @@ async def calculate_multi_char_layouts(
     canvas_sizes: dict | None = None,
     single_char_mask_enabled: bool = True,
     mask_inline: bool = False,
+    allow_unlimited_characters: bool = False,
 ) -> None:
-    """1~3인 descriptor의 영역과 배경/캐릭터 프롬프트를 병렬 계산한다."""
+    """1인 이상 descriptor의 영역과 배경/캐릭터 프롬프트를 병렬 계산한다."""
+    max_characters = None if allow_unlimited_characters else len(multi_char_mask.MASK_CHANNELS)
     targets = []
     for descriptor in descriptors:
         characters = [
@@ -11047,9 +11061,9 @@ async def calculate_multi_char_layouts(
             for character in (descriptor.get("characters") or [])
             if isinstance(character, dict) and str(character.get("name") or "").strip()
         ]
-        if len(characters) > len(multi_char_mask.MASK_CHANNELS):
+        if max_characters is not None and len(characters) > max_characters:
             descriptor["multi_char_layout_error"] = (
-                f"Regional RGB 마스크는 최대 {len(multi_char_mask.MASK_CHANNELS)}명까지 지원합니다: "
+                f"Regional RGB 마스크는 최대 {max_characters}명까지 지원합니다: "
                 f"actual={len(characters)}"
             )
             print(
@@ -11105,6 +11119,7 @@ async def calculate_multi_char_layouts(
                     descriptor.get("multi_char_layout"),
                     [character["name"] for character in characters],
                     require_prompt_separation=True,
+                    max_characters=max_characters,
                 )
                 descriptor["multi_char_layout"] = layout
                 descriptor.pop("multi_char_layout_error", None)
@@ -11169,6 +11184,7 @@ async def calculate_multi_char_layouts(
                     result,
                     expected_names,
                     characters,
+                    max_characters=max_characters,
                 )
                 return True, ""
             except Exception as exc:
@@ -11212,6 +11228,7 @@ async def calculate_multi_char_layouts(
                 result,
                 expected_names,
                 characters,
+                max_characters=max_characters,
             )
             by_name = {
                 str(character.get("name") or "").strip().casefold(): character

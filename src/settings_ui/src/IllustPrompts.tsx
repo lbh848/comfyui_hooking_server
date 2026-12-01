@@ -42,7 +42,7 @@ const choices: Record<string, [string, string][]> = {
   illustration_output_mode: [["illustration", "일반 삽화"], ["original_asset", "원본 에셋"], ["both", "일반 삽화 + 원본 에셋"], ["manga", "만화 삽화"], ["manga_both", "만화 삽화 + 원본 에셋"]],
   moss_detail_prompt_mode: [["tags", "태그 방식 (기존)"], ["natural", "자연어 방식"]],
   scene_mode: [["manual", "지정 범위 적용"], ["auto", "범위 안에서 자동 선택"]], manga_scene_mode: [["manual", "지정 범위 적용"], ["auto", "범위 안에서 자동 선택"]],
-  character_limit: [["1", "1"], ["2", "2"], ["3", "3"]], manga_character_limit: [["1", "1"], ["2", "2"], ["3", "3"]],
+  character_limit: [["1", "1"], ["2", "2"], ["3", "3"]],
   call3_prompt_mode: [["speak", "대사"], ["manga", "말풍선"], ["subtitle", "자막"]],
   compat_character_prompt: [["separate", "캐릭터별 분리"], ["combined", "통합"]],
   speak_language: [["한국어", "한국어"], ["영어", "영어"], ["일어", "일어"], ["중어", "중어"]],
@@ -216,9 +216,9 @@ const fieldHelp: Record<string, string> = {
   call2_parallel_slow_retry_tps_threshold: "추정 초당 토큰 생성 속도가 이 값보다 낮으면 재시도 조건을 만족합니다.",
 };
 type ToggleOption = [string, string, boolean?];
-function ToggleField({ name, value, numeric, disabled, onChange, options: optionOverride, help: helpOverride, label: labelOverride }: { name: string; value: any; numeric: boolean; disabled: boolean; onChange: (value: any, immediate?: boolean) => void; options?: ToggleOption[]; help?: string; label?: string }) {
+function ToggleField({ name, value, numeric, disabled, onChange, options: optionOverride, help: helpOverride, label: labelOverride }: { name: string; value: any; numeric: boolean; disabled: boolean; onChange: (value: any, immediate?: boolean) => void; options?: ToggleOption[] | null; help?: string; label?: string }) {
   const label = labelOverride || labels[name] || name;
-  const options = optionOverride || choices[name] || (name.endsWith("condition_operator") ? [["and", "모두 만족"], ["or", "하나 이상 만족"]] : null);
+  const options = optionOverride !== undefined ? optionOverride : (choices[name] || (name.endsWith("condition_operator") ? [["and", "모두 만족"], ["or", "하나 이상 만족"]] : null));
   const strategy = ["local_llm_load_after_generation", "image_model_load_at_detail"].includes(name);
   const helpText = helpOverride ?? fieldHelp[name];
   const help = helpText && <small className="field-help">{strategy && <>토글 설명<br /></>}<span style={strategy ? { whiteSpace: "pre-line" } : undefined}>{helpText}</span>{name === "image_model_load_at_detail" && <><br /><span className="illust-strategy-warning">주의: DETAIL을 로컬 LLM으로 처리 중이라면 사용하지 마세요</span></>}</small>;
@@ -230,7 +230,7 @@ function ToggleField({ name, value, numeric, disabled, onChange, options: option
         {!options.some(([key]) => key === String(value)) && <option value={String(value)}>{String(value)}</option>}{options.map(([key, text, optionDisabled]) => <option key={key} value={key} disabled={optionDisabled}>{text}</option>)}
       </select> : typeof value === "boolean" ? <span className="illust-generation-switch">
         <input id={`generation-${name}`} name={name} aria-label={label} disabled={disabled} type="checkbox" role="switch" checked={value} onChange={event => onChange(event.target.checked, true)} /><span aria-hidden="true" className="illust-generation-switch-track" /><span className="illust-generation-state" aria-hidden="true">{value ? "ON" : "OFF"}</span>
-      </span> : numeric ? <input id={`generation-${name}`} name={name} aria-label={label} disabled={disabled} required type="number" min={name === "npc_lifetime" ? 1 : 0} max={name.includes("character_limit") ? 3 : undefined} step={name.includes("percent") || name.includes("tps") ? "any" : 1} value={value} onChange={event => onChange(event.target.value === "" ? "" : Number(event.target.value))} />
+      </span> : numeric ? <input id={`generation-${name}`} name={name} aria-label={label} disabled={disabled} required type="number" min={name === "npc_lifetime" || name.includes("character_limit") ? 1 : 0} step={name.includes("percent") || name.includes("tps") ? "any" : 1} value={value} onChange={event => onChange(event.target.value === "" ? "" : Number(event.target.value))} />
       : stacked ? <textarea id={`generation-${name}`} name={name} aria-label={label} disabled={disabled} rows={5} value={value ?? ""} onChange={event => onChange(event.target.value)} />
       : <input id={`generation-${name}`} name={name} aria-label={label} disabled={disabled} value={value ?? ""} onChange={event => onChange(event.target.value)} />}
     </div>
@@ -401,13 +401,15 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
     const rawValue = name === "postprocess_enabled" ? config!.postprocess_enabled
       : name === "moss_detail_prompt_mode" ? (effectiveToggles[name] || "tags")
       : ["local_llm_load_after_generation", "image_model_load_at_detail", "nsfw_asset_generation_enabled", "overthinking_prevention_enabled", "npc_generation_deferred", "manga_disable_bubbles"].includes(name) ? effectiveToggles[name] ?? false : effectiveToggles[name];
+    const animaCappedCharLimit = name === "character_limit" && !mossModel && Number(rawValue) > 3;
     // Preserve the saved master switch so leaving manga releases this override.
     const value = postprocessLocked || planLocked && name === "call2_plan_enabled" || name === "moss_dialogue_repair_enabled" || maskLocked && ["single_char_mask_enabled", "single_char_mask_skip_enabled"].includes(name) ? false
-      : emotionOutputMode && rawValue === "composite_both" ? "composite" : rawValue;
+      : emotionOutputMode && rawValue === "composite_both" ? "composite"
+      : animaCappedCharLimit ? 3 : rawValue;
     return <ToggleField key={name} name={name} value={value} numeric={typeof savedToggles?.[name] === "number"} disabled={disabled}
       label={emotionAssetCount ? emotionAssetLabels[name] : undefined}
-      options={emotionOutputMode ? emotionOutputChoices : name === "illustration_output_mode" ? outputModeOptions : undefined}
-      help={postprocessLocked ? "말풍선 끄기가 켜진 만화 삽화에서는 POST PROCESS를 사용하지 않습니다. 일반 삽화로 전환하면 잠금이 해제됩니다." : planLocked && name === "call2_plan_enabled" ? "만화 삽화에서는 DETAIL-MANGA가 컷 구성과 대사를 직접 작성하므로 PLAN을 사용하지 않습니다." : maskLocked && name === "single_char_mask_enabled" ? "MOSS는 DETAIL-MOSS가 만든 bbox 객체 레이아웃을 그대로 사용하므로 영역 마스크를 쓰지 않습니다." : emotionOutputMode ? "감정 삽화 모드는 캐릭터의 복장과 감정 이미지를 생성합니다. 배경 합성 모드는 만들어진 캐릭터를 불러와 배경에 합성합니다." : emotionAssetCount ? emotionAssetHelp[name] : undefined}
+      options={emotionOutputMode ? emotionOutputChoices : name === "illustration_output_mode" ? outputModeOptions : name === "character_limit" && mossModel ? null : undefined}
+      help={postprocessLocked ? "말풍선 끄기가 켜진 만화 삽화에서는 POST PROCESS를 사용하지 않습니다. 일반 삽화로 전환하면 잠금이 해제됩니다." : planLocked && name === "call2_plan_enabled" ? "만화 삽화에서는 DETAIL-MANGA가 컷 구성과 대사를 직접 작성하므로 PLAN을 사용하지 않습니다." : maskLocked && name === "single_char_mask_enabled" ? "MOSS는 DETAIL-MOSS가 만든 bbox 객체 레이아웃을 그대로 사용하므로 영역 마스크를 쓰지 않습니다." : animaCappedCharLimit ? `ANIMA에서는 최대 3명까지 적용됩니다. (저장된 MOSS 설정값: ${rawValue}명)` : emotionOutputMode ? "감정 삽화 모드는 캐릭터의 복장과 감정 이미지를 생성합니다. 배경 합성 모드는 만들어진 캐릭터를 불러와 배경에 합성합니다." : emotionAssetCount ? emotionAssetHelp[name] : undefined}
       onChange={(value, immediate) => {
         setSaveDelay(immediate ? 0 : 600);
         if (name === "postprocess_enabled") setConfig(current => ({ ...current, postprocess_enabled: value }));

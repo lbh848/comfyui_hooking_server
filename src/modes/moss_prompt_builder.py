@@ -127,7 +127,7 @@ def preview_layout(document) -> dict | None:
         label = _text(item.get("label")) or "character"
         regions.append({
             "name": _text(item.get("name")) or f"{label} {index + 1}",
-            "channel": "RGB"[index % 3],
+            "channel": "RGB"[index] if index < 3 else f"R{index + 1}",
             "x": round(left / width, 6),
             "y": round(top / height, 6),
             "width": round((right - left) / width, 6),

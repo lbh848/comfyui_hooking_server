@@ -311,7 +311,10 @@ globalThis.ComfyAssetPrompt = (() => {
         }
 
         async function buildAssetMaskPromptData(slots, assetTags, layout) {
-            if (!Array.isArray(slots) || slots.length < 1 || slots.length > 3 || layout.regions?.length !== slots.length) throw new Error('영역과 캐릭터를 1~3개 지정하세요.');
+            const requestedCapabilities = getAssetWorkflowCapabilities(slots?.[0]?.asset_workflow_type);
+            if (!Array.isArray(slots) || slots.length < 1 || (!requestedCapabilities.moss && slots.length > 3) || layout.regions?.length !== slots.length) {
+                throw new Error(requestedCapabilities.moss ? '영역과 캐릭터를 1개 이상 지정하세요.' : '영역과 캐릭터를 1~3개 지정하세요.');
+            }
             const composition = layout.composition_prompt?.trim() || '';
             const documents = await Promise.all(slots.map(slot => buildAssetPromptData(slot, assetTags, async () => ({}))));
             if (documents.some(value => !value?.document)) throw new Error('마스크 기반 생성은 ANIMA, ANIMA+ILXL 또는 MOSS 모델을 사용하세요.');

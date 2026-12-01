@@ -66,6 +66,7 @@ def validate_multi_char_layout(
     *,
     require_prompt_separation: bool = False,
     require_character_prompt: bool | None = None,
+    max_characters: int | None = len(MASK_CHANNELS),
 ) -> dict:
     """LLM 레이아웃과 선택적 2-pass 프롬프트를 검증해 왼쪽→오른쪽으로 정규화한다."""
     from illustration_reference_assets import REFERENCE_REFS
@@ -73,8 +74,10 @@ def validate_multi_char_layout(
     if require_character_prompt is None:
         require_character_prompt = require_prompt_separation
     names = [str(name or "").strip() for name in expected_names]
-    if not 1 <= len(names) <= len(MASK_CHANNELS):
-        raise ValueError(f"영역 캐릭터 수는 1~{len(MASK_CHANNELS)}명이어야 합니다: {len(names)}")
+    if len(names) < 1 or (max_characters is not None and len(names) > max_characters):
+        if max_characters is None:
+            raise ValueError(f"영역 캐릭터 수는 1명 이상이어야 합니다: {len(names)}")
+        raise ValueError(f"영역 캐릭터 수는 1~{max_characters}명이어야 합니다: {len(names)}")
     if any(not name for name in names):
         raise ValueError(f"캐릭터 이름이 비어 있습니다: {names!r}")
 
@@ -221,7 +224,7 @@ def validate_multi_char_layout(
     regions = []
     for index, region in enumerate(validated):
         normalized = {key: value for key, value in region.items() if not key.startswith("_")}
-        normalized["channel"] = MASK_CHANNELS[index]
+        normalized["channel"] = MASK_CHANNELS[index] if index < len(MASK_CHANNELS) else f"R{index + 1}"
         regions.append(normalized)
     normalized_layout = {
         "mask_width": int(layout.get("mask_width") or DEFAULT_MASK_SIZE),

@@ -1,4 +1,4 @@
-import { buildRegionalAssetRequest, copyAssetCharacterSettings, type AssetRecord } from "./asset";
+import { assetCapabilities, assetModelPreset, buildRegionalAssetRequest, copyAssetCharacterSettings, type AssetRecord } from "./asset";
 import { assetReferenceSettings } from "./referenceSettings";
 
 export type MaskBox = { x: number; y: number; width: number; height: number };
@@ -18,7 +18,11 @@ export function assetMaskPlacements(regions: MaskRegion[], tags: AssetRecord): s
 
 export async function buildAssetMaskRequest(base: AssetRecord, regions: MaskRegion[], composition: string,
   tags: AssetRecord, settings: AssetRecord, styles: AssetRecord) {
-  if (!regions.length || regions.length > 3) throw new Error("캐릭터 영역은 1~3개까지 사용할 수 있습니다.");
+  const preset = assetModelPreset(base, settings);
+  const moss = assetCapabilities(preset?.config?.asset_workflow_type || base.asset_workflow_type).moss;
+  if (!regions.length || (!moss && regions.length > 3)) {
+    throw new Error(moss ? "캐릭터 영역을 1개 이상 추가하세요." : "캐릭터 영역은 1~3개까지 사용할 수 있습니다.");
+  }
   if (regions.some(region => !region.box || region.box.width <= 0 || region.box.height <= 0)) throw new Error("각 캐릭터의 사각형 영역을 그려주세요.");
   const slots: AssetRecord[] = regions.map(region => ({ ...base, ...copyAssetCharacterSettings({}, region.slot).values,
     ...assetReferenceSettings(region.slot),

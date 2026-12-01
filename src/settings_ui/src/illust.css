@@ -922,6 +922,9 @@ fieldset.illust-form:not(.illust-body) { padding: 0; }
 .illust-manual-options input:focus-visible + span { outline: 2px solid var(--rose-dark); outline-offset: 3px; }
 .illust-manual-options input:disabled + span { opacity: .5; cursor: not-allowed; }
 .illust-manual-options label:hover input:not(:disabled) + span { border-color: var(--rose); }
+.illust-manual-count-input { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.illust-manual-count-input input { width: 64px; min-height: 36px; padding: 6px 8px; border: 1px solid var(--control-border); border-radius: 7px; background: var(--panel); color: var(--ink); font: inherit; text-align: center; }
+.illust-manual-count-input input:focus-visible { outline: 2px solid var(--rose-dark); outline-offset: 2px; border-color: var(--rose); }
 .illust-manual-characters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
 .illust-manual-characters[data-count="1"] { grid-template-columns: minmax(0, 1fr); }
 .illust-manual-characters[data-count="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }

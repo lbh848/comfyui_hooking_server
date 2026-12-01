@@ -5,11 +5,11 @@ import { AssetForm } from "./AssetForm";
 import { AssetGroupedOptions } from "./AssetScopeControls";
 import { assetRequest, loadAssetCharacterSettings, type AssetRecord } from "./asset";
 import { assetMaskPlacements, buildAssetMaskRequest, type MaskRegion } from "./assetMaskRequest";
-import { AssetMaskCanvas, maskRegionColors } from "./AssetMaskCanvas";
+import { AssetMaskCanvas, maskRegionColor } from "./AssetMaskCanvas";
 import type { Resources } from "./useResources";
 
-export function AssetMaskGeneration({ slot, tags, count, inventory, reloadTags, onClose, onQueued }: {
-  slot: AssetRecord; tags: AssetRecord; count: number; inventory: Resources; reloadTags: () => void;
+export function AssetMaskGeneration({ slot, tags, count, inventory, moss = false, reloadTags, onClose, onQueued }: {
+  slot: AssetRecord; tags: AssetRecord; count: number; inventory: Resources; moss?: boolean; reloadTags: () => void;
   onClose: () => void; onQueued: (count: number) => void;
 }) {
   const [regions, setRegions] = useState<MaskRegion[]>(() => [{ id: crypto.randomUUID(), slot: structuredClone(slot), box: null }]);
@@ -22,7 +22,7 @@ export function AssetMaskGeneration({ slot, tags, count, inventory, reloadTags, 
   const [preview, setPreview] = useState<AssetRecord | null>(null);
   const submitting = useRef(false);
   const current = regions[selected];
-  const regionStyle = { "--region-color": maskRegionColors[selected] } as CSSProperties;
+  const regionStyle = { "--region-color": maskRegionColor(selected) } as CSSProperties;
   const width = Number(slot.img_w), height = Number(slot.img_h);
   const validSize = Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;
   function update(id: string, patch: Partial<MaskRegion>) {
@@ -54,9 +54,9 @@ export function AssetMaskGeneration({ slot, tags, count, inventory, reloadTags, 
         <section className="asset-region-group asset-region-local" aria-label="캐릭터와 영역">
           <header className="asset-region-group-heading"><h3>1. 캐릭터와 영역</h3><span className="asset-region-scope">마스크별</span></header>
           <div className="asset-region-group-body">
-            <p className="field-help">편집할 영역과 캐릭터를 선택한 뒤, 캔버스에 사각형을 그리세요. 최대 3명까지 배치할 수 있습니다.</p>
-            <div className="asset-actions asset-region-selector" role="group" aria-label="캐릭터 영역 선택">{regions.map((region, index) => <button type="button" key={region.id} className="button" style={{ "--region-color": maskRegionColors[index] } as CSSProperties} title={`영역 ${index + 1} · ${region.slot.character || "캐릭터 미선택"}`} aria-pressed={index === selected} disabled={busy} onClick={() => setSelected(index)}><i aria-hidden="true" /><span>{index + 1}. {region.slot.character || "캐릭터 선택"}</span></button>)}
-              <button type="button" className="button" disabled={busy || regions.length === 3} onClick={() => { setRegions(previous => [...previous, { id: crypto.randomUUID(), slot: { ...structuredClone(slot), ...loadAssetCharacterSettings("", tags).values, character: "" }, box: null }]); setSelected(regions.length); setPreview(null); }}><Plus size={14} />영역 추가</button>
+            <p className="field-help">{moss ? "편집할 영역과 캐릭터를 선택한 뒤, 캔버스에 사각형을 그리세요. MOSS에서는 인원 제한 없이 영역을 추가할 수 있습니다." : "편집할 영역과 캐릭터를 선택한 뒤, 캔버스에 사각형을 그리세요. 최대 3명까지 배치할 수 있습니다."}</p>
+            <div className="asset-actions asset-region-selector" role="group" aria-label="캐릭터 영역 선택">{regions.map((region, index) => <button type="button" key={region.id} className="button" style={{ "--region-color": maskRegionColor(index) } as CSSProperties} title={`영역 ${index + 1} · ${region.slot.character || "캐릭터 미선택"}`} aria-pressed={index === selected} disabled={busy} onClick={() => setSelected(index)}><i aria-hidden="true" /><span>{index + 1}. {region.slot.character || "캐릭터 선택"}</span></button>)}
+              <button type="button" className="button" disabled={busy || (!moss && regions.length >= 3)} onClick={() => { setRegions(previous => [...previous, { id: crypto.randomUUID(), slot: { ...structuredClone(slot), ...loadAssetCharacterSettings("", tags).values, character: "" }, box: null }]); setSelected(regions.length); setPreview(null); }}><Plus size={14} />영역 추가</button>
             </div>
             <label className="field">영역 {selected + 1} 캐릭터<select disabled={busy} value={current.slot.character || ""} onChange={event => update(current.id, { slot: { ...current.slot, ...loadAssetCharacterSettings(event.target.value, tags).values, character: event.target.value } })}><option value="">캐릭터 선택</option><AssetGroupedOptions items={Object.keys(tags.characters || {}).map(name => ({ id: name, name, scope: tags.preset_scopes?.characters?.[name] }))} /></select></label>
             <div className="asset-region-subgroup">

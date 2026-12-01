@@ -399,6 +399,8 @@ function ManualDraw({ botSelected, initialBackgrounded, onClose }: { botSelected
   const [preview, setPreview] = useState<{ url: string; label: string } | null>(null);
   const [failedImages, setFailedImages] = useState<string[]>([]);
   const characters: IllustrationData[] = catalog.data?.characters || [];
+  const moss = !!catalog.data?.moss;
+  const maxCount = moss ? Math.max(1, characters.length) : Math.min(3, Math.max(1, characters.length));
   const selectedNames = charNames.slice(0, characterCount);
   const selectedCharacters = selectedNames.map(name => characters.find(character => character.name === name));
   const selectedProfiles = selectedCharacters.map(character => character?.profiles.find((profile: IllustrationData) => profile.id === (visualProfileIds[character.name] || character.default_visual_profile_id)));
@@ -406,12 +408,26 @@ function ManualDraw({ botSelected, initialBackgrounded, onClose }: { botSelected
   const ready = catalogMatches && selectedNames.length === characterCount && new Set(selectedNames).size === characterCount && selectedProfiles.every(Boolean);
   const canDraw = ready && (situationMode !== "custom" || !!situation.trim()) && (!postprocessTest || postprocessTextMode !== "custom" || !!postprocessText.trim());
 
+  function selectCharacterCount(count: number) {
+    const clamped = Math.min(maxCount, Math.max(1, Math.floor(count || 1)));
+    const next: string[] = [];
+    for (let index = 0; index < clamped; index++) {
+      const name = charNames[index];
+      const fallback = characters.find(character => !next.includes(character.name));
+      if (name && characters.some(character => character.name === name) && !next.includes(name)) next.push(name);
+      else if (fallback) next.push(fallback.name);
+    }
+    setDraft(current => ({ ...current, charNames: [...next, ...current.charNames.slice(clamped)], characterCount: next.length || 1 }));
+  }
+
   useEffect(() => {
     if (!catalogMatches) return;
     // Reconcile the saved selection without replacing valid characters or cards.
     setDraft(current => {
+      const nextCount = Math.min(Math.max(1, current.characterCount), maxCount);
+      const targetLen = Math.min(characters.length, Math.max(3, nextCount));
       const names: string[] = [];
-      for (let index = 0; index < Math.min(3, characters.length); index++) {
+      for (let index = 0; index < targetLen; index++) {
         const saved = current.charNames[index];
         names.push(characters.some(character => character.name === saved) && !names.includes(saved)
           ? saved : characters.find(character => !names.includes(character.name))!.name);
@@ -419,10 +435,10 @@ function ManualDraw({ botSelected, initialBackgrounded, onClose }: { botSelected
       const profiles = Object.fromEntries(characters.map(character => [character.name,
         character.profiles.some((profile: IllustrationData) => profile.id === current.visualProfileIds[character.name])
           ? current.visualProfileIds[character.name] : character.default_visual_profile_id]));
-      return { ...current, charNames: names, visualProfileIds: profiles, characterCount: Math.min(current.characterCount, Math.max(1, characters.length)) };
+      return { ...current, charNames: names, visualProfileIds: profiles, characterCount: nextCount };
     });
     setFailedImages([]);
-  }, [catalog.data, catalogMatches, setDraft]);
+  }, [catalog.data, catalogMatches, maxCount, setDraft]);
 
   return <Modal title="수동 그리기" initialBackgrounded={initialBackgrounded} onClose={onClose} closeDisabled={action.busy} className="illust-manual-modal">
     <form className="illust-manual-form" onSubmit={event => {
@@ -449,22 +465,25 @@ function ManualDraw({ botSelected, initialBackgrounded, onClose }: { botSelected
         {!catalog.data ? <IllustrationLoading error={catalog.error} retry={catalog.reload} /> : !catalogMatches ? <div className="illust-form"><p className="field-error" role="alert">활성 봇이 변경되었습니다. 캐릭터 목록을 다시 불러오세요.</p><button type="button" className="button" onClick={catalog.reload}>다시 불러오기</button></div> : !characters.length ? <Empty title="캐릭터가 없습니다">삽화용 봇 설정에서 캐릭터와 카드를 추가하세요.</Empty> : <fieldset className="illust-manual-fields" disabled={action.busy}>
           <section className="illust-manual-section" aria-labelledby={`${id}-characters`}>
             <div className="illust-manual-section-heading"><h3 id={`${id}-characters`}>캐릭터</h3>
-              <fieldset className="illust-manual-count"><legend>인원</legend><div className="illust-manual-options">{[1, 2, 3].map(count => <label key={count}>
-                <input type="radio" name={`${id}-count`} value={count} checked={characterCount === count} disabled={characters.length < count} onChange={() => {
-                  const next: string[] = [];
-                  for (let index = 0; index < count; index++) {
-                    const name = charNames[index];
-                    next.push(name && !next.includes(name) ? name : characters.find(character => !next.includes(character.name))!.name);
-                  }
-                  setDraft(current => ({ ...current, charNames: [...next, ...current.charNames.slice(count)], characterCount: count }));
-                }} /><span>{count}인</span>
-              </label>)}</div></fieldset>
+              <fieldset className="illust-manual-count"><legend>인원</legend><div className="illust-manual-options">
+                {Array.from({ length: moss ? Math.min(5, Math.max(3, characters.length)) : 3 }, (_, i) => i + 1).map(count => <label key={count}>
+                  <input type="radio" name={`${id}-count`} value={count} checked={characterCount === count} disabled={characters.length < count} onChange={() => selectCharacterCount(count)} /><span>{count}인</span>
+                </label>)}
+                {moss && characters.length > 5 && <div className="illust-manual-count-input">
+                  <input type="number" aria-label="직접 인원 수" min={1} max={characters.length} step={1} value={characterCount}
+                    onChange={event => {
+                      const parsed = Number(event.target.value);
+                      if (Number.isFinite(parsed) && parsed >= 1) selectCharacterCount(parsed);
+                    }} />
+                  <span>/ {characters.length}인</span>
+                </div>}
+              </div></fieldset>
             </div>
             <div className="illust-manual-characters" data-count={characterCount}>{selectedCharacters.map((character, index) => {
               if (!character) return null;
               const profile = selectedProfiles[index];
               const profileIndex = character.profiles.findIndex((item: IllustrationData) => item.id === profile?.id);
-              const ordinal = ["첫 번째", "두 번째", "세 번째"][index];
+              const ordinal = ["첫 번째", "두 번째", "세 번째"][index] || `${index + 1}번째`;
               const url = profile?.rep_image ? illustrationMedia(`/api/bot_mode/image/${enc(botSelected)}/${enc(character.name)}/${enc(profile.rep_image)}`) : "";
               const label = `${character.name} · ${profile?.label || "프로필 카드"} 대표 이미지`;
               const imageAvailable = !!url && !failedImages.includes(url);

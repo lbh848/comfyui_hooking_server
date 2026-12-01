@@ -24735,15 +24735,39 @@ def _normalize_restore_manual_speak_text(
     return "\n".join(normalized_lines)
 
 
-async def _build_restore_manual_multi_char_context(result: dict) -> dict:
-    """LLM 복원 결과로 기존 V3 Regional RGB 마스크 큐 컨텍스트를 만든다."""
+def _is_active_illustration_moss(config: dict | None = None) -> bool:
+    """현재 활성 삽화 워크플로우가 로컬 MOSS 계열인지 반환한다."""
+    cfg = config if isinstance(config, dict) else app_config
+    workflow_type = workflow_profiles.normalize_illustration_workflow_type(
+        cfg.get("illustration_workflow_type")
+    )
+    if not workflow_profiles.illustration_local_profile(workflow_type):
+        return False
+    source_path = workflow_profiles.active_illustration_source_path(cfg, workflow_type)
+    return workflow_profiles.illustration_model_family(
+        workflow_type,
+        source_path,
+        str(cfg.get("illustration_model_family") or ""),
+    ) == "moss"
+
+
+async def _build_restore_manual_multi_char_context(
+    result: dict,
+    *,
+    allow_unlimited_characters: bool = False,
+) -> dict:
+    """LLM 복원 결과로 기존 V3 Regional RGB 마스크 또는 MOSS 레이아웃 큐 컨텍스트를 만든다."""
     characters = [
         copy.deepcopy(character)
         for character in (result.get("characters") or [])
         if isinstance(character, dict)
         and str(character.get("name") or "").strip()
     ]
-    if len(characters) not in (1, 2, 3):
+    if len(characters) < 1 or (not allow_unlimited_characters and len(characters) > 3):
+        if allow_unlimited_characters:
+            raise ValueError(
+                f"수동 그리기 레이아웃은 1인 이상이 필요합니다: actual={len(characters)}"
+            )
         raise ValueError(
             f"수동 그리기 Regional 마스크는 1~3인이 필요합니다: "
             f"actual={len(characters)}"
@@ -24765,6 +24789,7 @@ async def _build_restore_manual_multi_char_context(result: dict) -> dict:
     await illustration_context_pipeline.calculate_multi_char_layouts(
         [descriptor],
         layout_prompt,
+        allow_unlimited_characters=allow_unlimited_characters,
     )
     layout = descriptor.get("multi_char_layout")
     if not isinstance(layout, dict):
@@ -24837,13 +24862,7 @@ async def handle_api_restore_manual_draw(request: web.Request) -> web.Response:
     # MOSS presets keep their layout and controller in one prompt document.
     # Manual draw must emit that document even when the Regional mask toggles
     # are off, so route the queue through the MOSS builder entry point below.
-    manual_moss = False
-    if workflow_profiles.illustration_local_profile(illustration_workflow_type):
-        manual_moss = workflow_profiles.is_moss_workflow_source(
-            workflow_profiles.active_illustration_source_path(
-                app_config, illustration_workflow_type
-            )
-        )
+    manual_moss = _is_active_illustration_moss(app_config)
     if not workflow_profiles.is_restore_prompt_compatible(
         prompt_file,
         illustration_workflow_type,
@@ -24882,10 +24901,18 @@ async def handle_api_restore_manual_draw(request: web.Request) -> web.Response:
                 raise ValueError("LLM 수동 그리기는 선택된 봇이 필요합니다")
             raw_count = body.get("character_count")
             if isinstance(raw_count, bool):
-                raise ValueError("character_count는 1, 2 또는 3이어야 합니다")
+                raise ValueError(
+                    "character_count는 1 이상의 정수여야 합니다"
+                    if manual_moss
+                    else "character_count는 1, 2 또는 3이어야 합니다"
+                )
             character_count = int(raw_count)
-            if character_count not in (1, 2, 3):
-                raise ValueError("character_count는 1, 2 또는 3이어야 합니다")
+            if character_count < 1 or (not manual_moss and character_count > 3):
+                raise ValueError(
+                    "character_count는 1 이상의 정수여야 합니다"
+                    if manual_moss
+                    else "character_count는 1, 2 또는 3이어야 합니다"
+                )
             raw_names = body.get("char_names")
             if not isinstance(raw_names, list):
                 raise ValueError("char_names는 배열이어야 합니다")
@@ -24992,6 +25019,8 @@ async def handle_api_restore_manual_draw(request: web.Request) -> web.Response:
                 kwargs["postprocess_mode"] = postprocess_mode
             if "character_tags" in body:
                 kwargs["character_tags"] = body["character_tags"]
+            if "max_characters" in run_params:
+                kwargs["max_characters"] = None if manual_moss else 3
         elif char_name and "char_name" in run_params:
             kwargs["char_name"] = char_name
             print(f"[RESTORE_MANUAL] 지정 캐릭터로 그리기: {char_name!r}")
@@ -25042,7 +25071,7 @@ async def handle_api_restore_manual_draw(request: web.Request) -> web.Response:
             ) or []
             if (
                 prompt_file == RESTORE_WORKFLOW_PROMPT_LLM
-                and len(result_characters) in (1, 2, 3)
+                and (len(result_characters) >= 1 if manual_moss else len(result_characters) in (1, 2, 3))
             ):
                 prompt_format = workflow_profiles.illustration_prompt_format(
                     illustration_workflow_type,
@@ -25066,7 +25095,10 @@ async def handle_api_restore_manual_draw(request: web.Request) -> web.Response:
                     # assist. Compute one layout and hand it straight to the
                     # MOSS builder so no V3 mask stage is involved.
                     if manual_moss and len(result_characters) >= 1:
-                        moss_context = await _build_restore_manual_multi_char_context(result)
+                        moss_context = await _build_restore_manual_multi_char_context(
+                            result,
+                            allow_unlimited_characters=True,
+                        )
                         raw_body["illustration_moss_layout"] = copy.deepcopy(
                             moss_context.get("layout") or {}
                         )
@@ -25556,8 +25588,14 @@ async def handle_api_restore_manual_characters(request: web.Request) -> web.Resp
 
     if not characters:
         print(f"[RESTORE_MANUAL_CHARS] 선택된 봇의 캐릭터 목록이 비어 있음: bot={bot_name!r}")
-    print(f"[RESTORE_MANUAL_CHARS] 봇={bot_name!r} 캐릭터 {len(characters)}명")
-    return web.json_response({"bot_name": bot_name, "characters": characters})
+    manual_moss = _is_active_illustration_moss(app_config)
+    print(f"[RESTORE_MANUAL_CHARS] 봇={bot_name!r} 캐릭터 {len(characters)}명 (moss={manual_moss})")
+    return web.json_response({
+        "bot_name": bot_name,
+        "characters": characters,
+        "moss": manual_moss,
+        "max_characters": None if manual_moss else 3,
+    })
 
 
 # ─── LLM / Custom Prompt API ────────────────────────────────

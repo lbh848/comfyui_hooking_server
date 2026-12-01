@@ -3,9 +3,13 @@ import { illustrationMedia, type IllustrationData } from "./illustration";
 import { useVisibleOnce } from "./useVisibleOnce";
 import "./illustration-mask-preview.css";
 
-const regionColors = ["#ef4444", "#22c55e", "#3b82f6"];
+const regionColors = ["#ef4444", "#22c55e", "#3b82f6", "#f59e0b", "#a855f7", "#14b8a6", "#ec4899", "#84cc16"];
 const maskChannels = ["R", "G", "B"];
-export const maskRegionColor = (region: IllustrationData, index: number) => regionColors[Math.max(0, "RGB".indexOf(region.channel || "RGB"[index % 3]))];
+export const maskRegionColor = (region: IllustrationData, index: number) => {
+  const channel = String(region.channel || "");
+  const rgbIndex = channel.length === 1 ? "RGB".indexOf(channel) : -1;
+  return regionColors[(rgbIndex >= 0 ? rgbIndex : index) % regionColors.length];
+};
 
 // Viewers of the same source and size share bytes, including in-flight reads.
 // Release bytes when the last viewer closes so changing runs cannot retain them.
@@ -101,5 +105,5 @@ export function IllustrationPreviewImage({ path, alt, layout, maskPath = "", fac
 }
 
 export function IllustrationMaskLegend({ layout }: { layout?: IllustrationData | null }) {
-  return <div className="illust-mask-legend">{(layout?.regions || []).map((region: IllustrationData, index: number) => <span key={index}><i style={{ background: maskRegionColor(region, index) }} />{region.channel || "RGB"[index]} · {region.name}</span>)}</div>;
+  return <div className="illust-mask-legend">{(layout?.regions || []).map((region: IllustrationData, index: number) => <span key={index}><i style={{ background: maskRegionColor(region, index) }} />{region.channel || (index < 3 ? "RGB"[index] : `R${index + 1}`)} · {region.name}</span>)}</div>;
 }

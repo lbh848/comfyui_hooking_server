@@ -175,8 +175,8 @@ def build_asset_moss_document(document: dict, preset: dict) -> dict:
     multi = fields.get("MULTI_CHAR", {})
     if isinstance(multi, dict) and multi.get("enable") and "layout" in multi:
         names = multi.get("char_name_list")
-        if not isinstance(names, list) or not 1 <= len(names) <= 3 or multi.get("char_num") != len(names):
-            raise ValueError("마스크 기반 생성의 캐릭터 수는 1~3명이어야 합니다.")
+        if not isinstance(names, list) or len(names) < 1 or multi.get("char_num") != len(names):
+            raise ValueError("마스크 기반 생성에는 캐릭터가 1명 이상 필요합니다.")
         if len(set(names)) != len(names) or any(not isinstance(name, str) or not name.strip() for name in names):
             raise ValueError("영역 이름을 확인하세요.")
         for key in ("char_inform", "char_trigger_list"):

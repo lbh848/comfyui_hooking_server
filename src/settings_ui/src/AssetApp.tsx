@@ -953,7 +953,7 @@ function AssetAppContent() {
     <AssetStyleSelectionDialog presets={stylePresets} models={modelSelection.data} disabled={busy || characterMaker.busy || makerTargetBusy || modelSelection.disabled} />
     {toast && <div className="toast" role="status"><Check size={17} /><span>{toast.message}</span><button className="icon-button" aria-label="알림 닫기" onClick={() => setToast("")}><X size={14} /></button></div>}
     {dialog === "preview" && preview && <Modal title="프롬프트 미리보기" className="asset-modal" backgroundable={false} onClose={() => setDialog(null)}><pre className="asset-prompt">{JSON.stringify(preview.prompt_json, (key, value) => key === "data" && typeof value === "string" && value.length > 200 ? `<base64 · ${value.length.toLocaleString()} chars>` : value, 2)}</pre></Modal>}
-    {dialog === "mask" && tags.data && <AssetMaskGeneration slot={draft.slot} tags={tags.data} count={draft.count} inventory={inventory} reloadTags={tags.reload} onClose={() => setDialog(null)} onQueued={count => { setDialog(null); setToast(`마스크 기반 생성 ${count}개를 작업 큐에 추가했습니다.`); }} />}
+    {dialog === "mask" && tags.data && <AssetMaskGeneration slot={draft.slot} tags={tags.data} count={draft.count} inventory={inventory} moss={activeGenerationCapabilities.moss} reloadTags={tags.reload} onClose={() => setDialog(null)} onQueued={count => { setDialog(null); setToast(`마스크 기반 생성 ${count}개를 작업 큐에 추가했습니다.`); }} />}
     {dialog === "chain-bulk-add" && tags.data && <AssetChainBulkAddModal
       tags={tags.data}
       currentSlot={draft.slot}

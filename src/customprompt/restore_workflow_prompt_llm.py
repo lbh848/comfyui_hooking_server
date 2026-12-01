@@ -93,7 +93,12 @@ def _collect_tags(entry: dict | None, key: str) -> list[str]:
     return tags
 
 
-def _resolve_characters(bot: dict, requested_names: list[str] | None) -> list[dict]:
+def _resolve_characters(
+    bot: dict,
+    requested_names: list[str] | None,
+    *,
+    max_characters: int | None = None,
+) -> list[dict]:
     available = [
         character
         for character in (bot.get("characters") or [])
@@ -114,8 +119,10 @@ def _resolve_characters(bot: dict, requested_names: list[str] | None) -> list[di
             f"{chosen.get('name')!r}"
         )
         return [chosen]
-    if len(names) not in (1, 2, 3):
-        raise ValueError(f"캐릭터는 1~3명이어야 합니다: actual={len(names)}")
+    if len(names) < 1 or (max_characters is not None and len(names) > max_characters):
+        if max_characters is None:
+            raise ValueError(f"캐릭터는 1명 이상이어야 합니다: actual={len(names)}")
+        raise ValueError(f"캐릭터는 1~{max_characters}명이어야 합니다: actual={len(names)}")
     if len({name.casefold() for name in names}) != len(names):
         raise ValueError(f"같은 캐릭터를 중복 선택할 수 없습니다: {names}")
 
@@ -534,6 +541,7 @@ async def run(
     speak_text: str | None = None,
     postprocess_mode: str = "vn",
     character_tags: dict[str, dict] | None = None,
+    max_characters: int | None = None,
 ) -> dict:
     config = read_config(CONFIG_PATH)
     bot_name = str(config.get("bot_selected") or "").strip()
@@ -556,7 +564,7 @@ async def run(
         return {"positive": "", "negative": ""}
 
     try:
-        selected = _resolve_characters(bot, char_names)
+        selected = _resolve_characters(bot, char_names, max_characters=max_characters)
         requested_profiles = {
             str(name or "").strip().casefold(): str(profile_id or "").strip()
             for name, profile_id in (visual_profile_ids or {}).items()
