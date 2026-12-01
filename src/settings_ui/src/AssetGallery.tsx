@@ -52,8 +52,8 @@ function imageTime(image: AssetRecord | null) {
   return seconds > 0 && Number.isFinite(date.getTime()) ? { date, label: generatedAt ? "생성 시간" : "파일 저장 시간" } : null;
 }
 
-export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBrowse, onLocationChange, refreshToken = 0, newestFirst = false, controls, scrollable = false, keyboardEnabled = false, builtinUnlockToken = "", onCharacterDeleted, postprocess, className = "" }: {
-  tags: AssetRecord; selection?: AssetRecord; focusTarget?: AssetGalleryFocusTarget | null; onPick?: (url: string, image: AssetRecord) => void | Promise<void>; newestFirst?: boolean; controls?: ReactNode; builtinUnlockToken?: string; onCharacterDeleted?: (name: string) => void;
+export function AssetGallery({ tags, selection, focusTarget = null, onFocusConsumed, onPick, onBrowse, onLocationChange, refreshToken = 0, newestFirst = false, controls, scrollable = false, keyboardEnabled = false, builtinUnlockToken = "", onCharacterDeleted, postprocess, className = "" }: {
+  tags: AssetRecord; selection?: AssetRecord; focusTarget?: AssetGalleryFocusTarget | null; onFocusConsumed?: (token: number) => void; onPick?: (url: string, image: AssetRecord) => void | Promise<void>; newestFirst?: boolean; controls?: ReactNode; builtinUnlockToken?: string; onCharacterDeleted?: (name: string) => void;
   onBrowse?: (character: string, combination: AssetGalleryCombination | null) => Promise<AssetRecord | void>;
   onLocationChange?: (location: AssetGalleryLocation) => void;
   refreshToken?: number;
@@ -63,8 +63,12 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
   className?: string;
 }) {
   const internalScroll = !!controls || scrollable || !!onPick;
-  const [character, setCharacter] = useState(selection?.character || "");
-  const [combination, setCombination] = useState<AssetRecord | null>(null);
+  const [character, setCharacter] = useState(() => focusTarget?.character || selection?.character || "");
+  const [combination, setCombination] = useState<AssetRecord | null>(() => (
+    focusTarget
+      ? { outfit: focusTarget.outfit, expression: focusTarget.expression }
+      : selection?.character ? assetOutputLabels(selection) : null
+  ));
   const [preview, setPreview] = useState<AssetRecord | null>(null);
   const [promptOpen, setPromptOpen] = useState(false);
   const [showMask, setShowMask] = useState(false);
@@ -100,6 +104,7 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
   const groupWriting = useRef(false);
   const browsing = useRef(false);
   const browsedSelection = useRef<string | null>(null);
+  const lastSelectionKey = useRef(selectionKey(selection));
   const lastFocusToken = useRef(0);
   const lastRefreshToken = useRef(refreshToken);
   useEffect(() => {
@@ -110,8 +115,11 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
     });
   }, [character, combination?.outfit, combination?.expression, onLocationChange]);
   useEffect(() => {
+    const key = selectionKey(selection);
+    if (key === lastSelectionKey.current) return;
+    lastSelectionKey.current = key;
     if (browsing.current) return;
-    const fromGallery = browsedSelection.current === selectionKey(selection);
+    const fromGallery = browsedSelection.current === key;
     browsedSelection.current = null;
     if (fromGallery) return;
     setCharacter(selection?.character || "");
@@ -134,7 +142,8 @@ export function AssetGallery({ tags, selection, focusTarget = null, onPick, onBr
     characters.reload();
     gallery.reload();
     images.reload();
-  }, [focusTarget, characters.reload, gallery.reload, images.reload]);
+    onFocusConsumed?.(focusTarget.token);
+  }, [focusTarget, onFocusConsumed, characters.reload, gallery.reload, images.reload]);
   useEffect(() => {
     if (!refreshToken || refreshToken === lastRefreshToken.current) return;
     lastRefreshToken.current = refreshToken;

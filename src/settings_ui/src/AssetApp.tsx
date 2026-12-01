@@ -128,6 +128,18 @@ function AssetAppContent() {
     .filter(entry => !hideInactiveChains || entry.enabled);
   const [batchQueue, setBatchQueue] = useState<AssetQueueState | null>(null);
   const [characterUploadFocus, setCharacterUploadFocus] = useState<AssetGalleryFocusTarget | null>(null);
+  const characterUploadFocusToken = useRef(0);
+  const currentCharacterRef = useRef(draft.slot.character || "");
+  currentCharacterRef.current = draft.slot.character || "";
+  const activeCharacterUploadFocus = characterUploadFocus && characterUploadFocus.character === (draft.slot.character || "")
+    ? characterUploadFocus
+    : null;
+  const consumeCharacterUploadFocus = useCallback((token: number) => {
+    setCharacterUploadFocus(current => (current?.token === token ? null : current));
+  }, []);
+  useEffect(() => {
+    setCharacterUploadFocus(current => (current && current.character !== (draft.slot.character || "") ? null : current));
+  }, [draft.slot.character]);
   const generatingChains = assetChainGenerationStatus(batchQueue);
   const chainSlotIds = chains.map(slot => String(slot._id));
   const batchCharacterProgress = batchCharacterMode ? assetChainCharacterProgress(batchQueue, chainSlotIds) : new Map();
@@ -339,12 +351,14 @@ function AssetAppContent() {
     form.append("metadata", JSON.stringify(payload));
     files.forEach(file => form.append("image", file));
     const result = await assetRequest("asset/character-upload", form);
-    setCharacterUploadFocus(previous => ({
-      character: result.character,
-      outfit: result.outfit,
-      expression: result.expression,
-      token: (previous?.token || 0) + 1,
-    }));
+    if (currentCharacterRef.current === result.character) {
+      setCharacterUploadFocus({
+        character: result.character,
+        outfit: result.outfit,
+        expression: result.expression,
+        token: ++characterUploadFocusToken.current,
+      });
+    }
     setToast(`${result.count}장을 ${result.outfit}/${result.expression} 폴더에 업로드하고 프롬프트 태깅을 작업 큐에 추가했습니다.`);
   }
   async function previewAsset(slot: AssetRecord) {
@@ -704,7 +718,8 @@ function AssetAppContent() {
             generation={{ ...generationControls, onGenerate: () => void run(() => generate([draft.slot], draft.count, `${section === "style" ? "그림체" : "캐릭터"} 메이커`)) }}
             generationError={error} makerVisible={makers[section] && info.id === section} onWorkQueue={() => changePage("work-queue")}
             onCharacterUpload={section === "character" ? files => void run(() => uploadCharacterImages(files), true) : undefined}
-            uploadFocus={section === "character" ? characterUploadFocus : null} />
+            uploadFocus={section === "character" ? activeCharacterUploadFocus : null}
+            onUploadFocusConsumed={section === "character" ? consumeCharacterUploadFocus : undefined} />
         </ModalPage>)}
         <ModalPage page="batch" pageTitle="에셋 일괄 생성" active={info.id === "batch"} onNavigate={changePage}>
           {batchBlockedReason && <p className="field-help" role="status">{batchBlockedReason}</p>}

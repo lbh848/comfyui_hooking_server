@@ -21,7 +21,7 @@ import type { useAssetCharacterSettings } from "./useAssetCharacterSettings";
 import type { useAssetStylePresets } from "./useAssetStylePresets";
 
 export function AssetPresetSettings({ section, slot, defaults, tags, onChange, onDefaultsChange, reloadTags, inventory, disabled, characterSettings, stylePresets, maker, makerOpen, onMakerToggle,
-  targetBusy, targetError, onTargetSelect, generation, generationError, makerVisible, onWorkQueue, onCharacterUpload, uploadFocus }: {
+  targetBusy, targetError, onTargetSelect, generation, generationError, makerVisible, onWorkQueue, onCharacterUpload, uploadFocus, onUploadFocusConsumed }: {
   section: AssetSettingsSection; slot: AssetRecord; defaults: AssetRecord; tags: AssetRecord;
   onChange: (patch: AssetRecord) => void; onDefaultsChange: (patch: AssetRecord) => void;
   reloadTags: () => void; inventory: Resources; disabled: boolean;
@@ -31,7 +31,7 @@ export function AssetPresetSettings({ section, slot, defaults, tags, onChange, o
   targetBusy: boolean; targetError: string;
   onTargetSelect: (id: string) => void;
   generation: AssetGenerationControlsProps; generationError: string; makerVisible: boolean; onWorkQueue: () => void;
-  onCharacterUpload?: (files: File[]) => void; uploadFocus?: AssetGalleryFocusTarget | null;
+  onCharacterUpload?: (files: File[]) => void; uploadFocus?: AssetGalleryFocusTarget | null; onUploadFocusConsumed?: (token: number) => void;
 }) {
   const modelSelection = useIllustrationModelSelection();
   const [switchingCharacter, setSwitchingCharacter] = useState(false);
@@ -96,7 +96,7 @@ export function AssetPresetSettings({ section, slot, defaults, tags, onChange, o
           </div>}
           {generationError && <div className="asset-panel-body"><p className="settings-feedback error" role="alert">{generationError}</p></div>}
         </Panel>
-        {makerVisible && <AssetGallery tags={tags} selection={slot} focusTarget={section === "character" ? uploadFocus : null} builtinUnlockToken={characterSettings.unlockToken} newestFirst scrollable className="asset-group asset-group--gallery" />}
+        {makerVisible && <AssetGallery tags={tags} selection={slot} focusTarget={section === "character" ? uploadFocus : null} onFocusConsumed={section === "character" ? onUploadFocusConsumed : undefined} builtinUnlockToken={characterSettings.unlockToken} newestFirst scrollable className="asset-group asset-group--gallery" />}
         {section === "character"
           ? <AssetCharacterMaker key={slot.character || "empty"} maker={maker} disabled={disabled || switchingCharacter || characterSettings.busy} locked={characterSettings.locked} />
           : <AssetStyleMaker slot={slot} defaults={defaults} tags={tags} presets={stylePresets} onChange={onChange} disabled={disabled || modelSelection.disabled} />}
