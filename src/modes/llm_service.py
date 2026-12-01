@@ -1103,6 +1103,25 @@ def _decode_gemini_whole_base64_response(raw_text: str) -> str:
     return decoded
 
 
+_ILLUSTRATION_BASE64_RECOVERY_TASKS = frozenset({
+    "illustration_call1",
+    "illustration_time_place",
+    "illustration_character_resolve",
+    "illustration_profile_resolve",
+    "illustration_emotion_resolve",
+    "illustration_profile_context_translate",
+    "illustration_npc_generation",
+    "illustration_background_generation",
+    "illustration_call2_plan",
+    "illustration_call2",
+    "illustration_call2_keyvis",
+    "illustration_multi_char_mask",
+    "illustration_visual_correction",
+    "illustration_quality_inspection",
+})
+# Free-text prose, prompt, and tag fields safe for localized Base64 recovery.
+# Machine identifiers (name, slot, anchor_segment, profile_id, id, gender_tag,
+# ref, label, panel, anchors, etc.) are intentionally excluded and stay strict.
 _ILLUSTRATION_PROSE_BASE64_FIELDS = frozenset({
     "instruction",
     "caption",
@@ -1115,6 +1134,57 @@ _ILLUSTRATION_PROSE_BASE64_FIELDS = frozenset({
     "scene",
     "supplement",
     "position",
+    "scene_brief",
+    "description",
+    "visual_context",
+    "visual_context_english",
+    "appearance",
+    "default_outfit",
+    "face_tags",
+    "eye_tags",
+    "outfit",
+    "hair",
+    "lighting",
+    "place",
+    "reason",
+    "uncertainties",
+    "feedback",
+    "summary",
+    "issues",
+    "notes",
+    "action",
+    "contact",
+    "occludes",
+    "text",
+})
+# Narrative/explanatory fields where a single localized UTF-8 glitch without
+# phase shift may fall back to `…` (never used on image-rendering prompts).
+_ILLUSTRATION_NARRATIVE_BASE64_FIELDS = frozenset({
+    "scene_brief",
+    "description",
+    "visual_context",
+    "visual_context_english",
+    "reason",
+    "uncertainties",
+    "feedback",
+    "summary",
+    "issues",
+    "notes",
+})
+# Optional list fields where an unrecoverable element may be dropped cleanly.
+_ILLUSTRATION_OPTIONAL_LIST_BASE64_FIELDS = frozenset({
+    "aliases",
+    "uncertainties",
+    "issues",
+    "notes",
+})
+# Multi-tag list fields where an individual unrecoverable tag may be dropped
+# only while at least one valid tag remains in the same non-empty list.
+_ILLUSTRATION_TAG_LIST_BASE64_FIELDS = frozenset({
+    "appearance",
+    "default_outfit",
+    "face_tags",
+    "eye_tags",
 })
 _EMPTY_SCENE_ENVELOPE_RE = re.compile(
     r'^(?:<lb[-_]xnai[^>]*>\s*)?\{\s*"scenes"\s*:\s*\[\s*\]\s*\}(?:\s*</lb[-_]xnai>)?$',
@@ -1350,7 +1420,7 @@ def _recover_corrupt_base64_prose(payload: str) -> str | None:
     if len(raw) < 24:
         return None
     runs = _find_clean_base64_runs(raw)
-    if not runs or len(runs) > 4:
+    if not runs or len(runs) > 6:
         return None
     covered = sum(end - start for start, end, _ in runs)
     coverage_ratio = covered / len(raw)
@@ -1441,6 +1511,60 @@ def _recover_corrupt_base64_prose(payload: str) -> str | None:
     recovered = re.sub(r",\s*,+", ",", recovered)
     recovered = recovered.strip(" ,")
     return recovered if any(char.isalnum() for char in recovered) else None
+
+
+def _recover_base64_utf8_words(exc: Exception, *, prose_ellipsis: bool) -> str | None:
+    """Recover text when strict UTF-8 failed on 1-2 localized invalid bytes without phase shift."""
+    if not isinstance(exc, UnicodeDecodeError):
+        return None
+    raw_words = exc.object.decode("utf-8", errors="surrogateescape").split()
+    if not raw_words:
+        return None
+    bad_count = 0
+    cleaned: list[str] = []
+    for word in raw_words:
+        if re.search(r"[\udc80-\udcff]", word):
+            bad_count += 1
+            if prose_ellipsis:
+                cleaned.append("…")
+        else:
+            if not _is_clean_prose_text(word):
+                return None
+            cleaned.append(word)
+    good_count = len(raw_words) - bad_count
+    if bad_count == 0 or bad_count > 2 or good_count < 3 or bad_count * 4 > len(raw_words):
+        return None
+    recovered = re.sub(r" {2,}", " ", " ".join(cleaned)).strip()
+    recovered = re.sub(r" ([.,;:])", r"\1", recovered)
+    recovered = re.sub(r",\s*,+", ",", recovered).strip(" ,")
+    return recovered if any(char.isalnum() for char in recovered) else None
+
+
+def _try_recover_illustration_base64_value(
+    item: str,
+    field: str,
+    path: str,
+    exc: Exception,
+) -> str | None:
+    if field not in _ILLUSTRATION_PROSE_BASE64_FIELDS:
+        return None
+    recovered = _recover_corrupt_base64_prose(item[7:])
+    if recovered is None:
+        recovered = _recover_base64_utf8_words(
+            exc,
+            prose_ellipsis=(field in _ILLUSTRATION_NARRATIVE_BASE64_FIELDS),
+        )
+    if recovered is None:
+        return None
+    _record_response_diagnostic(
+        f"Base64 문장 일부 복구: {path}: {type(exc).__name__}: {exc}"
+    )
+    _llm_log(
+        "[LLM_GEMINI_BASE64] 손상된 Base64 문장 일부 복구: "
+        f"slot={_normalize_llm_slot(_llm_slot_ctx.get())}, "
+        f"path={path}, error={type(exc).__name__}: {exc}"
+    )
+    return recovered
 
 
 _BASE64_JSON_PAYLOAD_CHARS = frozenset(
@@ -1899,25 +2023,34 @@ def _decode_structured_base64_values(raw_text: str, *, partial: bool = False) ->
                     position += 1
                 if scenes:
                     return _decode_structured_base64_values(json.dumps({"scenes": scenes}, ensure_ascii=False))
-        if value is None and not partial and resilient_profile is not None:
+        if value is None and not partial and (
+            resilient_profile is not None or task_key == "illustration_npc_generation"
+        ):
+            salvage_profile = resilient_profile or {
+                "item_label": "NPC 카드",
+                "log_label": "삽화 NPC",
+                "array_keys": ("characters",),
+                "output_key": "characters",
+                "top_scalar_keys": (),
+            }
             from modes.llm_prompt_edit import salvage_json_array_objects
             salvage_source = _repair_unterminated_base64_json_strings(raw[start:])
             rows, skipped = salvage_json_array_objects(
-                salvage_source, resilient_profile["array_keys"],
+                salvage_source, salvage_profile["array_keys"],
             )
             if rows:
                 _record_response_diagnostic(
-                    f"JSON {resilient_profile['item_label']} 응답 불완전/파싱 실패로 완성 항목 {len(rows)}개를 복구했습니다"
+                    f"JSON {salvage_profile['item_label']} 응답 불완전/파싱 실패로 완성 항목 {len(rows)}개를 복구했습니다"
                     f"{f' (손상·잘림 {skipped}개 생략)' if skipped else ''}: {document_error}"
                 )
                 print(
-                    f"[LLM_GEMINI_BASE64] 불완전한 {resilient_profile['log_label']} 응답 부분 복구: "
+                    f"[LLM_GEMINI_BASE64] 불완전한 {salvage_profile['log_label']} 응답 부분 복구: "
                     f"slot={_normalize_llm_slot(_llm_slot_ctx.get())}, "
                     f"recovered={len(rows)}, skipped={skipped}, error={document_error}"
                 )
                 salvaged_doc = {}
                 lenient_decoder = json.JSONDecoder(strict=False)
-                for key in resilient_profile["top_scalar_keys"]:
+                for key in salvage_profile["top_scalar_keys"]:
                     key_match = re.search(rf'"{re.escape(key)}"\s*:\s*', salvage_source)
                     if key_match:
                         try:
@@ -1925,7 +2058,7 @@ def _decode_structured_base64_values(raw_text: str, *, partial: bool = False) ->
                             salvaged_doc[key] = scalar_val
                         except json.JSONDecodeError:
                             pass
-                salvaged_doc[resilient_profile["output_key"]] = rows
+                salvaged_doc[salvage_profile["output_key"]] = rows
                 return _decode_structured_base64_values(
                     json.dumps(salvaged_doc, ensure_ascii=False)
                 )
@@ -2024,6 +2157,10 @@ def _decode_structured_base64_values(raw_text: str, *, partial: bool = False) ->
         _gemini_base64_response_mode_ctx.get()
         == GEMINI_BASE64_RESPONSE_ILLUSTRATION_SCENES
     )
+    illustration_recovery_enabled = (
+        illustration_scenes_mode
+        or task_key in _ILLUSTRATION_BASE64_RECOVERY_TASKS
+    )
 
     def restore(item, path, *, field=""):
         nonlocal changed
@@ -2038,23 +2175,49 @@ def _decode_structured_base64_values(raw_text: str, *, partial: bool = False) ->
             return {key: restore(child, f"{path}[{key!r}]", field=key)
                     for key, child in item.items()}
         if isinstance(item, list):
-            return [restore(child, f"{path}[{index}]") for index, child in enumerate(item)]
+            if illustration_recovery_enabled and (
+                field in _ILLUSTRATION_OPTIONAL_LIST_BASE64_FIELDS
+                or field in _ILLUSTRATION_TAG_LIST_BASE64_FIELDS
+            ):
+                restored_items = []
+                dropped_error = None
+                for index, child in enumerate(item):
+                    child_path = f"{path}[{index}]"
+                    try:
+                        restored_items.append(restore(child, child_path, field=field))
+                    except Exception as exc:
+                        if isinstance(child, str) and child.startswith("base64:"):
+                            changed = True
+                            dropped_error = dropped_error or exc
+                            _record_response_diagnostic(
+                                f"복원할 수 없는 Base64 목록 항목 제외: {child_path}: {exc}"
+                            )
+                            print(
+                                "[LLM_GEMINI_BASE64] 복원할 수 없는 목록 항목만 제외: "
+                                f"slot={_normalize_llm_slot(_llm_slot_ctx.get())}, "
+                                f"path={child_path}, error={exc}"
+                            )
+                            continue
+                        raise
+                if (
+                    field in _ILLUSTRATION_TAG_LIST_BASE64_FIELDS
+                    and item
+                    and not restored_items
+                    and dropped_error is not None
+                ):
+                    raise dropped_error
+                return restored_items
+            return [
+                restore(child, f"{path}[{index}]", field=field if isinstance(child, str) else "")
+                for index, child in enumerate(item)
+            ]
         if isinstance(item, str) and item.startswith("base64:"):
             try:
                 decoded = _decode_gemini_scene_document(item)
             except Exception as e:
-                if (illustration_scenes_mode
-                        and field in _ILLUSTRATION_PROSE_BASE64_FIELDS):
-                    recovered = _recover_corrupt_base64_prose(item[7:])
+                if illustration_recovery_enabled:
+                    recovered = _try_recover_illustration_base64_value(item, field, path, e)
                     if recovered is not None:
-                        _record_response_diagnostic(
-                            f"Base64 문장 일부 복구: {path}: {type(e).__name__}: {e}"
-                        )
-                        _llm_log(
-                            "[LLM_GEMINI_BASE64] 손상된 Base64 문장 일부 복구: "
-                            f"slot={_normalize_llm_slot(_llm_slot_ctx.get())}, "
-                            f"path={path}, error={type(e).__name__}: {e}"
-                        )
                         changed = True
                         return recovered
                 raise ValueError(f"{path}: {type(e).__name__}: {e}; value={item!r}") from e
@@ -2097,6 +2260,39 @@ def _decode_structured_base64_values(raw_text: str, *, partial: bool = False) ->
                     _record_response_diagnostic(f"Base64 필드 복호화 실패: field={key!r}, {exc}")
                     print(f"[LLM_GEMINI_BASE64] 삽화 응답 필드 복호화 실패, 해당 필드만 제외: field={key!r}, error={exc}, input={child!r}")
                     traceback.print_exc()
+    elif (task_key == "illustration_npc_generation"
+            and isinstance(value, dict)
+            and isinstance(value.get("characters"), list)):
+        # Isolate per-NPC Base64 failures so one unreadable card does not discard
+        # healthy NPC cards in the same batch; still fail if zero cards survive.
+        cards = []
+        first_error = None
+        for index, card in enumerate(value["characters"]):
+            try:
+                cards.append(restore(card, f"$['characters'][{index}]"))
+            except Exception as exc:
+                changed = True
+                first_error = first_error or exc
+                card_name = card.get("name") if isinstance(card, dict) else None
+                if isinstance(card_name, str) and card_name.startswith("base64:"):
+                    try:
+                        card_name = _decode_gemini_scene_document(card_name)
+                    except (ValueError, UnicodeError):
+                        pass
+                _record_response_diagnostic(
+                    f"Base64 NPC 카드 복호화 실패: index={index}, name={card_name!r}, {exc}")
+                print(
+                    "[LLM_GEMINI_BASE64] 삽화 NPC 카드 복호화 실패, 해당 카드만 제외: "
+                    f"index={index}, name={card_name!r}, error={exc}, input={card!r}"
+                )
+                traceback.print_exc()
+        if value["characters"] and not cards and first_error is not None:
+            raise first_error
+        restored = {**value, "characters": cards}
+        for key, child in value.items():
+            if key == "characters":
+                continue
+            restored[key] = restore(child, f"$[{key!r}]", field=key)
     else:
         restored = restore(value, "$")
     if not changed and repaired_json_source is None:

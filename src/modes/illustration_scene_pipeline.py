@@ -691,6 +691,8 @@ def _manga_panel_item(number: int, panel: dict, width: int, height: int,
         )
         angle = "side_view"
     focus = normalize_choice(panel.get("focus"), PANEL_FOCUS, "deep_focus", "focus")
+    if is_undecoded_base64_value(panel.get("instruction")):
+        raise ValueError(f"DETAIL-MANGA panels[{number - 1}].instruction 값이 Base64 복호화되지 않았습니다")
     attach_note = _manga_attach_note(panel, panel_ids)
     caption = panel_caption(number, panel, shape=shape, camera_distance=distance,
                             camera_angle=angle, focus=focus,
@@ -989,7 +991,8 @@ def _manga_actor_item(number: int, actor: dict, field: str, width: int, height: 
     name = _manga_actor_name(actor.get("name") or actor.get("actorId"))
     if not name:
         raise ValueError(f"DETAIL-MANGA {field}.name이 비어 있습니다")
-    instruction = str(actor.get("instruction") or "").strip()
+    instruction = pipeline.multi_char_mask._prompt_text(
+        actor.get("instruction"), f"{field}.instruction", required=False)
     if not instruction:
         raise ValueError(f"DETAIL-MANGA {field}.instruction이 비어 있습니다")
     bbox = _panel_contained_moss_bbox(
@@ -1008,7 +1011,8 @@ def _manga_actor_item(number: int, actor: dict, field: str, width: int, height: 
 
 def _manga_object_item(number: int, obj: dict, field: str, width: int, height: int,
                        *, panel_bbox: list[int] | None = None) -> dict | None:
-    instruction = str(obj.get("instruction") or "").strip()
+    instruction = pipeline.multi_char_mask._prompt_text(
+        obj.get("instruction"), f"{field}.instruction", required=False)
     if not instruction:
         raise ValueError(f"DETAIL-MANGA {field}.instruction이 비어 있습니다")
     bbox = _panel_contained_moss_bbox(
@@ -1169,8 +1173,10 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[
         raise ValueError(f"DETAIL-MANGA panels 수는 1~5여야 합니다: {len(panels)}")
     page = layout.get("page") if isinstance(layout.get("page"), dict) else {}
     summary = layout.get("summary") if isinstance(layout.get("summary"), dict) else {}
-    setting = str(page.get("caption") or summary.get("caption") or "").strip()
-    instruction = str(page.get("instruction") or "").strip()
+    setting = pipeline.multi_char_mask._prompt_text(
+        page.get("caption") or summary.get("caption"), "page.caption", required=False)
+    instruction = pipeline.multi_char_mask._prompt_text(
+        page.get("instruction"), "page.instruction", required=False)
     boundaries = normalize_choice(page.get("boundaries"), PAGE_BOUNDARIES,
                                   "touching", "boundaries")
     boundary_caption = (BOUNDARY_PHRASES[boundaries].format(panel_count=len(panels))
@@ -1221,7 +1227,8 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[
             print(f"[ILLUST_CONTEXT:DETAIL-MANGA] 크로스패널 항목 제외(유효 panelId 2개 미만): "
                   f"name={name!r}, panelIds={raw_ids!r}")
             continue
-        instruction = str(entry.get("instruction") or "").strip()
+        instruction = pipeline.multi_char_mask._prompt_text(
+            entry.get("instruction"), f"cross_panel_actors[{index}].instruction", required=False)
         if not instruction:
             raise ValueError(f"DETAIL-MANGA cross_panel_actors[{index}].instruction이 비어 있습니다")
         relation = normalize_choice(entry.get("relation"), ACTOR_PANEL_RELATION,
