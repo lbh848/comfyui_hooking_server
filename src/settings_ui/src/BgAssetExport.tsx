@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronLeft, ChevronRight, Download, Eye, RefreshCw, Save, Sparkles, SquaresIntersect } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronLeft, ChevronRight, Download, Eye, RefreshCw, Sparkles, SquaresIntersect } from "lucide-react";
 import { Empty, Modal, Panel } from "./components";
 import { BgAssetExportThemes } from "./BgAssetExportThemes";
 import { ExportPostprocessChoice } from "./AssetPostprocessPage";
@@ -14,6 +14,7 @@ import {
   commonAtmospheresForSelection,
   countAtmospherePlaces,
   downloadAssetExport,
+  getBgNameMappingSaveError,
   reconcileSelectedAtmospheres,
   validateBgAssetExport,
   validateBgAssetExportBatch,
@@ -23,7 +24,7 @@ import {
   type BgAssetNameMapping,
 } from "./bgAssetNameMapping";
 import "./assetExport.css";
-import { useUnsavedChanges } from "./unsavedChanges";
+import { isExportMappingDirty, useExportNameMappingAutosave } from "./useExportNameMappingAutosave";
 
 type ExportDraft = {
   info: AssetRecord; mapping: BgAssetNameMapping; saved: string; places: string[]; atmospheres: string[];
@@ -40,7 +41,6 @@ const stepDescriptions = [
   "파일명에 사용할 이름과 순서, 이미지 출력 방식을 설정하세요.",
   "선택한 테마의 설정을 확인하고 ZIP으로 내보내세요.",
 ];
-const exportOnlyErrors = new Set(["empty_outfit_selection", "empty_expression_selection", "no_exportable_representatives", "no_mapped_export_files"]);
 
 function ExportIssues({ issues, warning = false }: { issues: AssetExportIssue[]; warning?: boolean }) {
   if (!issues.length) return null;
@@ -122,7 +122,25 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
   const applyPostprocessOnExport = !!postprocess?.active && preferPostprocess;
 
   const entry = drafts[theme];
-  const dirty = !!entry && JSON.stringify(entry.mapping) !== entry.saved;
+  const autosave = useExportNameMappingAutosave({
+    drafts,
+    activeName: theme,
+    labelSuffix: "배경 이름 설정",
+    getSaveError: getBgNameMappingSaveError,
+    saveMapping: async (name, mapping) => {
+      await bgAssetRequest("name_mapping", { theme: name, ...mapping });
+    },
+    onSaved: (name, snapshot) => {
+      setDrafts(previous => previous[name]
+        ? ({ ...previous, [name]: { ...previous[name], saved: snapshot } })
+        : previous);
+    },
+    onReview: name => {
+      setSelectedThemes(previous => previous.includes(name) ? previous : [...previous, name]);
+      setTheme(name);
+      setStep(3);
+    },
+  });
   const validationKey = entry ? JSON.stringify([theme, entry.mapping, entry.places, entry.atmospheres]) : "";
   const plan = validation?.key === validationKey ? validation.plan : null;
   const names: string[] = themes.data?.themes || [];
@@ -182,19 +200,13 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
   useEffect(() => { setAtmospherePreview(null); setImportSource(""); setImportError(""); }, [theme]);
   useEffect(() => { if (entry) setQualityDraft(String(entry.mapping.export_quality)); }, [entry?.mapping.export_quality, theme]);
 
-  useUnsavedChanges(Object.entries(drafts).map(([name, draft]) => ({
-    label: `${name} · 배경 이름 설정`,
-    dirty: JSON.stringify(draft.mapping) !== draft.saved,
-    busy: JSON.stringify(draft.mapping) !== draft.saved && !!busy,
-    busyLabel: busy,
-    error,
-    detail: "배경 익스포트의 이름 설정을 저장하세요.",
-    onReview: () => { setSelectedThemes(previous => previous.includes(name) ? previous : [...previous, name]); setTheme(name); setStep(3); },
-  })));
-
-  function update(patch: Partial<ExportDraft>) {
-    setDrafts(previous => ({ ...previous, [theme]: { ...previous[theme], ...patch } }));
+  function updateDraft(target: string, patch: Partial<ExportDraft>) {
+    setDrafts(previous => previous[target] ? ({ ...previous, [target]: { ...previous[target], ...patch } }) : previous);
+    if (patch.mapping) autosave.clearAutosaveErrors([target]);
     setValidation(null); setBatchValidation(null); setError(""); setValidationError("");
+  }
+  function update(patch: Partial<ExportDraft>) {
+    updateDraft(theme, patch);
   }
   function updatePlaces(places: string[]) {
     setDrafts(previous => {
@@ -247,11 +259,12 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
 
   async function importNameMapping(source: string) {
     if (!entry) return;
+    const targetTheme = theme;
     setImporting(true); setImportError("");
     try {
       const info = await bgAssetRequest(`name_mapping/${encodeURIComponent(source)}`);
-      update({ mapping: bgAssetNameMapping(info) });
-      notify(`${source}의 이름 치환 규칙을 가져왔습니다. 검토 후 저장하세요.`);
+      updateDraft(targetTheme, { mapping: bgAssetNameMapping(info) });
+      notify(`${source}의 이름 치환 규칙을 가져왔습니다.`);
       setImportSource("");
     } catch (cause) { setImportError(cause instanceof Error ? cause.message : String(cause)); }
     finally { setImporting(false); }
@@ -268,14 +281,6 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
     const result = await validateBgAssetExport(theme, entry.mapping, entry.places, entry.atmospheres);
     setValidation({ key: validationKey, plan: result });
     return result;
-  }
-
-  async function save() {
-    const result = await validate();
-    if (result.errors.some(issue => !exportOnlyErrors.has(issue.code))) throw new Error("이름 치환 규칙의 오류를 확인하세요.");
-    await bgAssetRequest("name_mapping", { theme, ...entry.mapping });
-    setDrafts(previous => ({ ...previous, [theme]: { ...previous[theme], saved: JSON.stringify(entry.mapping) } }));
-    notify("배경 이름 치환 규칙을 저장했습니다.");
   }
 
   async function validateBatch() {
@@ -310,12 +315,12 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
     if (result.no_changes) { notify(result.message || "수정할 항목이 없습니다."); return; }
     if (!result.mapping) throw new Error("LLM 응답에 이름 치환 규칙이 없습니다.");
     update({ mapping: bgAssetNameMapping(result.mapping, entry.mapping) });
-    notify("LLM 결과를 반영했습니다. 검토 후 저장하세요.");
+    notify("LLM 결과를 반영했습니다.");
   }
 
   function refresh() {
     themes.reload(); setError(""); setLoadError(""); setValidation(null); setBatchValidation(null); setLoadRevision(value => value + 1);
-    setDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([, draft]) => JSON.stringify(draft.mapping) !== draft.saved)));
+    setDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([, draft]) => isExportMappingDirty(draft))));
   }
 
   async function refreshThemeCatalog() {
@@ -377,7 +382,7 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
           : !entry
   );
   const footerStatus = busy
-    || (step === 3 ? (dirty ? "저장하지 않은 변경 사항" : "변경 사항 저장됨")
+    || (step === 3 ? autosave.status
       : step === 1 && emptyPlaceCount > 0 ? `장소 미선택 ${emptyPlaceCount}개`
         : step === 2 && emptyAtmosphereCount > 0 ? `시간대 미선택 ${emptyAtmosphereCount}개`
           : `${selectedThemes.length}개 선택됨`);
@@ -394,6 +399,8 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
           <p className="field-help">{stepDescriptions[step]}</p>
         </header>
         {(themes.error || loadError || error || validationError) && <div className="settings-feedback error" role="alert">{themes.error || loadError || error || validationError}<button type="button" className="button" disabled={!!busy} onClick={refresh}>다시 확인</button></div>}
+        {autosave.autosaveErrorMessage && <div className="settings-feedback error" role="alert">{autosave.autosaveErrorMessage}<button type="button" className="button" disabled={autosave.autosaving} onClick={() => void autosave.flushAutosave(true)}>다시 저장</button></div>}
+        {step === 3 && autosave.activeSaveValidationError && <div className="settings-feedback error" role="alert">입력값을 수정하면 자동으로 저장됩니다. ({autosave.activeSaveValidationError})</div>}
         {step === 0 && <>
           <BgAssetExportThemes active={active} names={names} selectedThemes={selectedThemes} busy={!!busy} onChange={selectThemes} onRefresh={refresh} />
           {!themes.data && !themes.error && active && <p role="status">테마 목록을 불러오는 중…</p>}
@@ -406,7 +413,8 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
               const draft = drafts[name];
               const note = step === 1 && draft && !draft.places.length ? " · 장소 미선택"
                 : step === 2 && draft && !draft.atmospheres.length ? " · 시간대 미선택"
-                  : draft && JSON.stringify(draft.mapping) !== draft.saved ? " · 미저장" : "";
+                  : autosave.itemSaveErrors[name] ? " · 확인 필요"
+                    : isExportMappingDirty(draft) ? " · 저장 중" : "";
               return <option key={name} value={name}>{name}{note}</option>;
             })}
           </select></label>
@@ -499,7 +507,7 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
         {step === 4 && !!selectedThemes.length && <Panel title="선택한 테마 내보내기" aside={<span className="badge">{selectedThemes.length}개</span>}>
           <div className="asset-export-body">
             {!batchReady && !loadError && <p role="status">테마 설정을 불러오는 중… ({batchThemes.length}/{selectedThemes.length})</p>}
-            <p className="field-help">모든 테마의 내보내기 설정을 확인한 뒤 ZIP을 만듭니다. 이 화면에서 수정한 값은 저장 전에도 ZIP에 적용됩니다. 대표 이미지는 배경 생성에서 지정할 수 있습니다.</p>
+            <p className="field-help">모든 테마의 내보내기 설정을 확인한 뒤 ZIP을 만듭니다. 이름 설정 변경 사항은 자동으로 저장됩니다. 대표 이미지는 배경 생성에서 지정할 수 있습니다.</p>
             <ExportPostprocessChoice
               postprocess={postprocess}
               applyPostprocess={preferPostprocess}
@@ -522,7 +530,6 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
         <button type="button" className="button" disabled={!!busy || step === 0} onClick={() => changeStep(step - 1)}><ChevronLeft size={15} />이전</button>
         <span role="status">{footerStatus}</span>
         <div className="asset-actions">
-          {step === 3 && <button type="button" className="button" disabled={!!busy || !entry || !dirty} onClick={() => void run("저장 중…", save)}><Save size={15} />저장</button>}
           {step < 4 ? <button type="button" className="button primary" disabled={nextDisabled} onClick={() => changeStep(step + 1)}>다음 단계<ChevronRight size={15} /></button>
             : <><button type="button" className="button" disabled={!!busy || !batchReady} onClick={() => void run("선택한 테마 확인 중…", async () => { await validateBatch(); })}><RefreshCw size={15} />선택한 테마 확인</button>
               <button type="button" className="button primary" disabled={!!busy || !batchReady} onClick={() => void run("ZIP 생성 중…", exportZip)}><Download size={15} />선택한 {selectedThemes.length}개 ZIP 내보내기</button></>}
@@ -544,7 +551,7 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
     </Modal>}
     {!!importSource && <Modal title="설정 가져오기" className="asset-export-import-modal" backgroundable={false} closeDisabled={importing} onClose={() => { setImportSource(""); setImportError(""); }}>
       <p className="asset-export-import-question">해당 테마의 이름 치환 규칙을 가져오시겠습니까?</p>
-      <p className="field-help"><strong>{importSource}</strong>의 이름 치환 규칙을 현재 테마 <strong>{theme}</strong>에 적용합니다. 저장해야 서버에 반영됩니다.</p>
+      <p className="field-help"><strong>{importSource}</strong>의 이름 치환 규칙을 현재 테마 <strong>{theme}</strong>에 적용합니다. 변경 사항은 자동으로 저장됩니다.</p>
       {importError && <p className="settings-feedback error" role="alert">{importError}</p>}
       <div className="modal-actions">
         <button type="button" className="button secondary" disabled={importing} onClick={() => { setImportSource(""); setImportError(""); }}>취소</button>

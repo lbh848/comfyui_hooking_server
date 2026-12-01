@@ -8,8 +8,7 @@ import { assetMedia, assetRequest, assetResponse, useAssetResource, type AssetRe
 import { applyAssetChainRangeSelection } from "./assetBatch";
 import { applyAssetSelectionBatch, applyOutfitDirectBatch, applyTokenMappingBatch, assetExportFormats, assetNameMapping, assetNamingLabels, buildExpressionMappingExport, downloadAssetExport, expressionMappingExportFilename, getNameMappingSaveError, importExpressionMapping, summarizeAssetSelection, summarizeExpressionMapping, summarizeTokenMapping, validateAssetExport, validateAssetExportBatch, validateExportToken, type AssetExportBatchPlan, type AssetExportIssue, type AssetExportPlan, type AssetNameMapping } from "./assetNameMapping";
 import "./assetExport.css";
-import { useIllustrationSaveReport } from "./IllustrationSaveStatus";
-import { useUnsavedChanges } from "./unsavedChanges";
+import { isExportMappingDirty, useExportNameMappingAutosave } from "./useExportNameMappingAutosave";
 
 type ExportDraft = {
   info: AssetRecord; mapping: AssetNameMapping; saved: string; outfits: string[]; expressions: string[];
@@ -29,7 +28,6 @@ const stepDescriptions = [
   "파일명에 사용할 이름과 순서, 이미지 출력 방식을 설정하세요.",
   "선택한 캐릭터의 설정을 확인하고 ZIP으로 내보내세요.",
 ];
-const isDraftDirty = (draft?: ExportDraft) => !!draft && JSON.stringify(draft.mapping) !== draft.saved;
 function formatSelectionChange(addedCount: number, removedCount: number): string {
   if (addedCount > 0 && removedCount > 0) return `+${addedCount} / -${removedCount}`;
   if (addedCount > 0) return `${addedCount}개 추가`;
@@ -141,7 +139,7 @@ function ExportCharacterSelector({
       {characters.map(name => {
         const draft = drafts[name];
         const selected = name === activeCharacter;
-        const dirty = isDraftDirty(draft);
+        const dirty = isExportMappingDirty(draft);
         const hasSaveError = !!saveErrors[name];
         const emptyExpressions = mode === "expression" && !!draft && draft.expressions.length === 0;
         const expressionSummary = draft && mode === "naming" ? summarizeExpressionMapping(draft.expressions, draft.mapping.expression_mapping) : null;
@@ -281,41 +279,31 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
   const [qualityDraft, setQualityDraft] = useState("");
   const [preferPostprocess, setPreferPostprocess] = useState(true);
   const applyPostprocessOnExport = !!postprocess?.active && preferPostprocess;
-  const [autosaving, setAutosaving] = useState(false);
-  const [autosaveErrors, setAutosaveErrors] = useState<Record<string, string>>({});
-  const autosavingRef = useRef(false);
-  const mountedRef = useRef(false);
   const wasActiveRef = useRef(false);
   const lastLoadRevisionRef = useRef(0);
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
-  const autosaveErrorsRef = useRef(autosaveErrors);
-  autosaveErrorsRef.current = autosaveErrors;
   const entry = drafts[character];
-  const dirty = isDraftDirty(entry);
-  const allDraftEntries = Object.entries(drafts);
-  const dirtyDraftEntries = allDraftEntries.filter(([, draft]) => isDraftDirty(draft));
-  const saveValidationErrors = Object.fromEntries(
-    dirtyDraftEntries.flatMap(([name, draft]) => {
-      const message = getNameMappingSaveError(draft.mapping);
-      return message ? [[name, message]] : [];
-    }),
-  );
-  const characterSaveErrors: Record<string, string> = {};
-  for (const [name] of dirtyDraftEntries) {
-    const message = autosaveErrors[name] || saveValidationErrors[name];
-    if (message) characterSaveErrors[name] = message;
-  }
-  const autosaveQueueKey = dirtyDraftEntries
-    .filter(([name]) => !saveValidationErrors[name] && !autosaveErrors[name])
-    .map(([name, draft]) => `${name}:${JSON.stringify(draft.mapping)}`)
-    .join("\n");
-  const autosaveErrorMessage = Object.entries(autosaveErrors)
-    .filter(([name]) => isDraftDirty(drafts[name]))
-    .map(([name, message]) => `${name}: ${message}`)
-    .join("\n");
-  const activeSaveValidationError = dirty ? saveValidationErrors[character] || "" : "";
-  const firstSaveValidationError = Object.values(saveValidationErrors)[0] || "";
+  const autosave = useExportNameMappingAutosave({
+    drafts,
+    activeName: character,
+    labelSuffix: "이름 설정",
+    getSaveError: getNameMappingSaveError,
+    saveMapping: async (name, mapping) => {
+      await assetRequest("asset_mode/name_mapping", { character: name, ...mapping });
+    },
+    onSaved: (name, snapshot) => {
+      setDrafts(previous => previous[name]
+        ? ({ ...previous, [name]: { ...previous[name], saved: snapshot } })
+        : previous);
+    },
+    onReview: name => {
+      setSelectedCharacters(previous => previous.includes(name) ? previous : [...previous, name]);
+      setCharacter(name);
+      setStep(3);
+    },
+  });
+  const characterSaveErrors = autosave.itemSaveErrors;
   const validationKey = entry ? JSON.stringify([character, entry.mapping, entry.outfits, entry.expressions]) : "";
   const plan = validation?.key === validationKey ? validation.plan : null;
   const names: string[] = characters.data?.characters || [];
@@ -334,7 +322,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
     if (!draft) return [];
     const items = mappingBatchKind === "outfit" ? draft.outfits : draft.expressions;
     const mapping = mappingBatchKind === "outfit" ? draft.mapping.outfit_mapping : draft.mapping.expression_mapping;
-    return [{ name, draft, dirty: isDraftDirty(draft), summary: summarizeTokenMapping(items, mapping) }];
+    return [{ name, draft, dirty: isExportMappingDirty(draft), summary: summarizeTokenMapping(items, mapping) }];
   }) : [];
   const selectedBatchSource = batchSourceOptions.find(item => item.name === batchApplySource) || null;
   const batchTargets = mappingBatchKind && selectedBatchSource ? selectedCharacters.flatMap(name => {
@@ -480,91 +468,12 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
     if (selectionBatchSource && !selectedCharacters.includes(selectionBatchSource)) setSelectionBatchSource("");
   }, [batchApplySource, selectionBatchSource, selectedCharacters]);
   useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
-  useEffect(() => {
-    if (!autosaveQueueKey || autosaving) return;
-    const timer = window.setTimeout(() => { void flushAutosave(); }, 600);
-    return () => window.clearTimeout(timer);
-  }, [autosaveQueueKey, autosaving]);
-  useEffect(() => {
     if (entry) setQualityDraft(String(entry.mapping.export_quality));
   }, [entry?.mapping.export_quality, character]);
-  useUnsavedChanges(allDraftEntries.map(([name, draft]) => ({
-    label: `${name} · 이름 설정`,
-    dirty: isDraftDirty(draft),
-    busy: isDraftDirty(draft) && autosaving,
-    busyLabel: "자동 저장 중…",
-    error: autosaveErrors[name] || "",
-    validation: isDraftDirty(draft) ? saveValidationErrors[name] || "" : "",
-    detail: saveValidationErrors[name]
-      ? "입력값을 수정하면 자동으로 저장됩니다."
-      : "변경 사항이 자동 저장되기를 기다리고 있습니다.",
-    onReview: () => { setSelectedCharacters(previous => previous.includes(name) ? previous : [...previous, name]); setCharacter(name); setStep(3); },
-  })));
-  useIllustrationSaveReport({
-    busy: autosaving,
-    dirty: dirtyDraftEntries.length > 0,
-    error: autosaveErrorMessage,
-    invalid: firstSaveValidationError,
-  });
 
-  async function flushAutosave(forceRetry = false) {
-    if (autosavingRef.current) return;
-    if (forceRetry) {
-      autosaveErrorsRef.current = {};
-      setAutosaveErrors({});
-    }
-    const candidates = Object.entries(draftsRef.current).filter(([name, draft]) =>
-      isDraftDirty(draft)
-      && !getNameMappingSaveError(draft.mapping)
-      && (forceRetry || !autosaveErrorsRef.current[name]),
-    );
-    if (!candidates.length) return;
-    autosavingRef.current = true;
-    setAutosaving(true);
-    try {
-      for (const [name] of candidates) {
-        const current = draftsRef.current[name];
-        if (!current || !isDraftDirty(current)) continue;
-        if (getNameMappingSaveError(current.mapping)) continue;
-        const mappingToSave = current.mapping;
-        const snapshot = JSON.stringify(mappingToSave);
-        try {
-          await assetRequest("asset_mode/name_mapping", { character: name, ...mappingToSave });
-          if (!mountedRef.current) return;
-          setDrafts(previous => previous[name]
-            ? ({ ...previous, [name]: { ...previous[name], saved: snapshot } })
-            : previous);
-          setAutosaveErrors(previous => {
-            if (!previous[name]) return previous;
-            const next = { ...previous };
-            delete next[name];
-            return next;
-          });
-        } catch (cause) {
-          if (!mountedRef.current) return;
-          const message = cause instanceof Error ? cause.message : String(cause);
-          setAutosaveErrors(previous => ({ ...previous, [name]: message }));
-        }
-      }
-    } finally {
-      autosavingRef.current = false;
-      if (mountedRef.current) setAutosaving(false);
-    }
-  }
-  function clearAutosaveErrors(targets: string[]) {
-    setAutosaveErrors(previous => {
-      if (!targets.some(target => target in previous)) return previous;
-      const next = { ...previous };
-      for (const target of targets) delete next[target];
-      return next;
-    });
-  }
   function updateDraft(target: string, patch: Partial<ExportDraft>) {
     setDrafts(previous => previous[target] ? ({ ...previous, [target]: { ...previous[target], ...patch } }) : previous);
-    if (patch.mapping) clearAutosaveErrors([target]);
+    if (patch.mapping) autosave.clearAutosaveErrors([target]);
     setValidation(null); setBatchValidation(null); setError(""); setValidationError("");
   }
   function update(patch: Partial<ExportDraft>) {
@@ -680,7 +589,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
       }
       return next;
     });
-    clearAutosaveErrors([...updates.keys()]);
+    autosave.clearAutosaveErrors([...updates.keys()]);
     setValidation(null); setBatchValidation(null); setError(""); setValidationError("");
     closeBatchApplyModal();
     notify(`${sourceName}의 ${label} 치환 이름을 ${updates.size}명(${batchTotalChanges}개 항목)에 일괄 적용했습니다.`);
@@ -697,7 +606,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
       }
       return next;
     });
-    clearAutosaveErrors([...updates.keys()]);
+    autosave.clearAutosaveErrors([...updates.keys()]);
     setValidation(null); setBatchValidation(null); setError(""); setValidationError("");
     closeBatchApplyModal();
     notify(`복장 치환 이름 ‘${directOutfitTrimmed}’을 ${updates.size}명에 일괄 지정했습니다.`);
@@ -815,7 +724,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
   }
   function refresh() {
     characters.reload(); setError(""); setLoadError(""); setValidation(null); setBatchValidation(null); setLoadRevision(value => value + 1);
-    setDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([, draft]) => isDraftDirty(draft))));
+    setDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([, draft]) => isExportMappingDirty(draft))));
   }
   async function refreshExpressions() {
     const info = await assetRequest(`asset_mode/name_mapping/${encodeURIComponent(character)}`);
@@ -858,13 +767,8 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
         : step === 2 ? !batchReady || emptyOutfitCount > 0
           : !entry
   );
-  const stepThreeStatus = autosaveErrorMessage ? "자동 저장 실패"
-    : (activeSaveValidationError || firstSaveValidationError) ? "입력 확인 필요"
-      : autosaving ? "자동 저장 중…"
-        : dirtyDraftEntries.length > 0 ? "저장 대기 중…"
-          : "자동 저장됨";
   const footerStatus = busy
-    || (step === 3 ? stepThreeStatus
+    || (step === 3 ? autosave.status
       : step === 1 && emptyExpressionCount > 0 ? `표정 미선택 ${emptyExpressionCount}명`
         : step === 2 && emptyOutfitCount > 0 ? `복장 미선택 ${emptyOutfitCount}명`
           : `${selectedCharacters.length}명 선택됨`);
@@ -881,8 +785,8 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
       <p className="field-help">{stepDescriptions[step]}</p>
     </header>
     {(characters.error || loadError || error || validationError) && <div className="settings-feedback error" role="alert">{characters.error || loadError || error || validationError}<button type="button" className="button" disabled={!!busy} onClick={refresh}>다시 확인</button></div>}
-    {autosaveErrorMessage && <div className="settings-feedback error" role="alert">{autosaveErrorMessage}<button type="button" className="button" disabled={autosaving} onClick={() => void flushAutosave(true)}>다시 저장</button></div>}
-    {step === 3 && activeSaveValidationError && <div className="settings-feedback error" role="alert">입력값을 수정하면 자동으로 저장됩니다. ({activeSaveValidationError})</div>}
+    {autosave.autosaveErrorMessage && <div className="settings-feedback error" role="alert">{autosave.autosaveErrorMessage}<button type="button" className="button" disabled={autosave.autosaving} onClick={() => void autosave.flushAutosave(true)}>다시 저장</button></div>}
+    {step === 3 && autosave.activeSaveValidationError && <div className="settings-feedback error" role="alert">입력값을 수정하면 자동으로 저장됩니다. ({autosave.activeSaveValidationError})</div>}
     {step === 0 && <>
     <AssetExportCharacters active={active} names={names} selectedCharacters={selectedCharacters} busy={!!busy} onChange={selectCharacters} onRefresh={refresh} />
     {!characters.data && !characters.error && active && <p role="status">캐릭터 목록을 불러오는 중…</p>}

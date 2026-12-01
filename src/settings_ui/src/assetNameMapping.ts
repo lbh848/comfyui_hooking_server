@@ -98,22 +98,36 @@ export function validateExportToken(value: string, label: string): string {
   return "";
 }
 
-export function getNameMappingSaveError(mapping: AssetNameMapping): string {
-  if (!Object.values(mapping.naming_enabled).some(Boolean)) {
-    return "캐릭터·복장·표정 파일명 블록을 하나 이상 켜야 합니다.";
+export function validateNameMappingForSave(
+  namingEnabled: Record<string, boolean>,
+  exportName: string,
+  groups: readonly [string, Record<string, string>][],
+  labels: { blocks: string; root: string },
+): string {
+  if (!Object.values(namingEnabled).some(Boolean)) {
+    return `${labels.blocks} 파일명 블록을 하나 이상 켜야 합니다.`;
   }
-  if (mapping.export_name) {
-    const error = validateExportToken(mapping.export_name, "캐릭터 이름");
+  if (exportName) {
+    const error = validateExportToken(exportName, labels.root);
     if (error) return error;
   }
-  for (const [category, label] of [["outfit_mapping", "복장"], ["expression_mapping", "표정"]] as const) {
-    for (const [original, mapped] of Object.entries(mapping[category])) {
+  for (const [label, entries] of groups) {
+    for (const [original, mapped] of Object.entries(entries)) {
       if (!mapped) continue;
       const error = validateExportToken(mapped, `${label} '${original}'`);
       if (error) return error;
     }
   }
   return "";
+}
+
+export function getNameMappingSaveError(mapping: AssetNameMapping): string {
+  return validateNameMappingForSave(
+    mapping.naming_enabled,
+    mapping.export_name,
+    [["복장", mapping.outfit_mapping], ["표정", mapping.expression_mapping]],
+    { blocks: "캐릭터·복장·표정", root: "캐릭터 이름" },
+  );
 }
 
 // The portable rule file uses the same fields as the original name-mapping dialog.

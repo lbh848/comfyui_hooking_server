@@ -1,5 +1,5 @@
 import { bgAssetResponse, type AssetRecord } from "./bgAsset";
-import { assetExportFormats, downloadAssetExport, type AssetExportIssue } from "./assetNameMapping";
+import { assetExportFormats, downloadAssetExport, validateNameMappingForSave, type AssetExportIssue } from "./assetNameMapping";
 
 export { assetExportFormats, downloadAssetExport, type AssetExportIssue };
 
@@ -113,6 +113,15 @@ export function commonAtmospheresForSelection(
   const ordered = baseOrder.filter(item => commonSet.has(item));
   const extras = [...commonSet].filter(item => !baseOrder.includes(item)).sort();
   return { atmospheres: [...ordered, ...extras], placeCount: placeSets.length, missingThemeCount: 0 };
+}
+
+export function getBgNameMappingSaveError(mapping: BgAssetNameMapping): string {
+  return validateNameMappingForSave(
+    mapping.naming_enabled,
+    mapping.export_name,
+    [["장소", mapping.place_mapping], ["시간대", mapping.atmosphere_mapping]],
+    { blocks: "테마·장소·시간대", root: "테마 이름" },
+  );
 }
 
 export function bgAssetNameMapping(value: unknown, previous?: BgAssetNameMapping): BgAssetNameMapping {
