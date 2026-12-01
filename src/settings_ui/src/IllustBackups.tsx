@@ -1,11 +1,10 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { CalendarClock, Check, ChevronLeft, ChevronRight, Clock3, Download, FileText, Flag, GitBranch, HeartHandshake, History, Images, LoaderCircle, PencilLine, Plus, RefreshCw, Search, Send, ShieldCheck, Sparkles, Trash2, X, ZoomIn } from "lucide-react";
-import reportAngelJoyful from "./assets/report-angel-joyful.webp";
-import reportAngelProud from "./assets/report-angel-proud.webp";
+import { CalendarClock, Check, ChevronLeft, ChevronRight, Clock3, Download, FileText, Flag, GitBranch, History, Images, LoaderCircle, PencilLine, Plus, RefreshCw, Search, Sparkles, Trash2, X, ZoomIn } from "lucide-react";
 import { Badge, Empty, Modal, Panel, Toggle } from "./components";
 import { IllustBackupEditor } from "./IllustBackupEditor";
 import { IllustImageAnalysis } from "./IllustImageAnalysis";
 import { IllustrationPrompt } from "./IllustrationPrompt";
+import { IllustrationReportModal } from "./IllustrationReportModal";
 import { WorkQueuePage } from "./WorkQueuePage";
 import { flowStatusLabels, useIllustrationFlowHistory } from "./IllustrationFlowHistory";
 import { isFinishedQueueItem, queueHistoryItems } from "./workQueue";
@@ -368,179 +367,12 @@ function BackupLightbox({ item, stillImage, transparent, onClose }: { item: Illu
 function BackupDetails({ item, initialView, onClose, onDelete }: { item: IllustrationData; initialView: string; onClose: () => void; onDelete: () => void }) {
   const action = useIllustrationAction();
   if (initialView === "analysis") return <IllustImageAnalysis item={item} onClose={onClose} />;
-  if (initialView === "report") return <BackupReportModal item={item} onClose={onClose} />;
+  if (initialView === "report") return <IllustrationReportModal target={{ kind: "backup", name: item.name }} onClose={onClose} />;
   if (initialView !== "delete") return <IllustBackupEditor item={item} onClose={onClose} />;
   return <Modal title="삽화 삭제" onClose={onClose} closeDisabled={action.busy}>
     <div className="illust-form"><p>{item.name}</p><p>이 삽화와 함께 저장된 프롬프트를 삭제할까요?</p><IllustrationFeedback {...action} />
       <div className="illust-actions"><button className="button" disabled={action.busy} onClick={onClose}>취소</button><button className="button danger" disabled={action.busy} onClick={() => void action.run(async () => { await illustrationRequest(`backup_delete/${enc(item.name)}`, {}); onDelete(); }, "삭제했습니다.")}><Trash2 size={14} />삭제 확인</button></div>
     </div>
-  </Modal>;
-}
-
-const REPORT_MODE_LABELS: Record<string, string> = {
-  anima: "ANIMA 삽화",
-  moss: "MOSS 삽화",
-  manga_moss: "MOSS 만화",
-  manga_anima: "ANIMA 만화",
-  composite: "합성 삽화",
-  keyvis: "대표 이미지",
-};
-
-function formatByteSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function BackupReportModal({ item, onClose }: { item: IllustrationData; onClose: () => void }) {
-  const preview = useIllustrationResource(`backups/${enc(item.name)}/report`);
-  const action = useIllustrationAction();
-  const [reportReason, setReportReason] = useState("");
-  const [submittedStatus, setSubmittedStatus] = useState<"" | "accepted" | "duplicate">("");
-  const [submittedId, setSubmittedId] = useState("");
-  const reasonId = useId();
-  const faqHeadingId = useId();
-  const data = preview.data;
-  const summary = data?.summary;
-  const canSubmit = !!data?.can_report && !action.busy && !submittedStatus;
-
-  async function submitReport() {
-    if (!canSubmit) return;
-    await action.run(async () => {
-      const result = await illustrationRequest(`backups/${enc(item.name)}/report`, {
-        report_reason: reportReason.trim(),
-      });
-      if (result.status === "duplicate") {
-        setSubmittedStatus("duplicate");
-        setSubmittedId("");
-      } else {
-        setSubmittedStatus("accepted");
-        setSubmittedId(String(result.report_id || ""));
-      }
-    }, "");
-  }
-
-  if (submittedStatus) {
-    return <Modal title="삽화 제보" onClose={onClose} backgroundable={false} className="illust-report-modal illust-report-modal-complete">
-      <div className="illust-report-complete" role="status" aria-live="polite">
-        <div className="illust-report-complete-portrait">
-          <img src={reportAngelProud} alt="엄지를 치켜들고 윙크하는 엔젤" width={176} height={176} decoding="async" />
-        </div>
-        <h3 className="illust-report-complete-title"><HeartHandshake size={20} aria-hidden="true" />협조 감사합니다!</h3>
-        <p className="illust-report-complete-text">
-          {submittedStatus === "duplicate"
-            ? "이미 동일한 내용의 제보가 접수되어 있어 중복 저장 없이 확인되었습니다."
-            : "보내주신 제보는 다양한 채팅 스타일에 더 잘 맞는 디테일 프롬프트를 다듬는 데 소중하게 활용하겠습니다."}
-        </p>
-        {submittedId && <Badge tone="lavender">접수 번호 · {submittedId}</Badge>}
-        <div className="illust-report-complete-actions">
-          <button type="button" className="button primary" onClick={onClose}>닫기</button>
-        </div>
-      </div>
-    </Modal>;
-  }
-
-  return <Modal title="삽화 제보" onClose={onClose} closeDisabled={action.busy} backgroundable={false} className="illust-report-modal">
-    <form className="illust-report-form" onSubmit={event => { event.preventDefault(); void submitReport(); }}>
-      <div className="illust-report-scroll">
-        <section className="illust-report-hero" aria-label="제보 안내">
-          <div className="illust-report-portrait">
-            <img src={reportAngelJoyful} alt="밝게 웃는 엔젤" width={112} height={112} decoding="async" />
-          </div>
-          <div className="illust-report-hero-copy">
-            <h3>채팅과 어긋난 삽화가 나왔나요?</h3>
-            <p>잠깐 제보해 주시면 프롬프트의 취약점을 찾아 더 찰떡같은 삽화가 나오도록 개선하는 데 큰 도움이 됩니다!</p>
-            <span className="illust-report-target" title={item.name}>대상 백업 · {item.name}</span>
-          </div>
-        </section>
-
-        <section className="illust-report-faq" aria-labelledby={faqHeadingId}>
-          <div className="illust-report-faq-title">
-            <ShieldCheck size={15} aria-hidden="true" />
-            <h4 id={faqHeadingId}>제보에 대해서</h4>
-          </div>
-          <ol className="illust-report-faq-list">
-            <li>
-              <span className="illust-report-faq-num" aria-hidden="true">1</span>
-              <div>
-                <strong>분석은 어떻게 진행되나요?</strong>
-                <ul>
-                  <li>ZDR이 적용되는 AI로 시나리오 선별하고 프롬프트의 취약점을 찾습니다.</li>
-                  <li>AI로 1차 수정 후 직접 검수를 진행합니다.</li>
-                </ul>
-              </div>
-            </li>
-            <li>
-              <span className="illust-report-faq-num" aria-hidden="true">2</span>
-              <div>
-                <strong>익명인가요?</strong>
-                <ul>
-                  <li>완전히 익명이며 전송되는 정보는 채팅, 디테일 노드의 결과, 디테일 프롬프트 뿐입니다.</li>
-                </ul>
-              </div>
-            </li>
-            <li>
-              <span className="illust-report-faq-num" aria-hidden="true">3</span>
-              <div>
-                <strong>이거 하면 뭐가 이득인가요?</strong>
-                <ul>
-                  <li>디테일 프롬프트는 순전히 제 경험에 의해서 작성됩니다. 다양한 채팅 스타일을 수집하면, 보다 범용적인 디테일 프롬프트를 만드는데 도움이 됩니다.</li>
-                </ul>
-              </div>
-            </li>
-          </ol>
-        </section>
-
-        {!data ? <IllustrationLoading error={preview.error} retry={preview.reload} /> : !data.can_report ? (
-          <p className="field-error" role="alert">{data.reason_if_unavailable || "이 백업은 제보할 수 없습니다."}</p>
-        ) : <>
-          <section className="illust-report-summary" aria-label="전송 항목 요약">
-            <div className="illust-report-summary-header">
-              <strong>전송 항목 확인</strong>
-              <div className="illust-report-badges">
-                {summary?.mode && <Badge tone="lavender">{REPORT_MODE_LABELS[summary.mode] || summary.mode}</Badge>}
-                {summary?.payload_bytes > 0 && <Badge>{formatByteSize(summary.payload_bytes)}</Badge>}
-              </div>
-            </div>
-            <dl className="illust-report-list">
-              <div><dt>채팅 원문</dt><dd>{summary?.has_chat ? `포함 (과거 ${(summary.past_context_chars || 0).toLocaleString()}자 · 현재 ${(summary.current_source_chars || 0).toLocaleString()}자)` : "별도 채팅 없음 (디테일 입력 기준)"}</dd></div>
-              <div><dt>디테일 결과</dt><dd>{summary?.detail_count || 0}건 ({(summary?.detail_call_names || []).join(", ")})</dd></div>
-              <div><dt>디테일 프롬프트</dt><dd>{summary?.detail_prompt_files?.length ? summary.detail_prompt_files.join(", ") : "없음"}</dd></div>
-            </dl>
-            <p className="field-help">이미지 파일과 개인 설정·API 키는 전송되지 않습니다.</p>
-            {summary?.missing_trace_count > 0 && <p className="field-help">참고: 일부 이전 단계 기록({summary.missing_trace_count}건)은 보관 기간이 지나 제외됩니다.</p>}
-          </section>
-
-          <label className="field" htmlFor={reasonId}>
-            <span>어느 부분이 어긋났나요? (선택)</span>
-            <textarea
-              id={reasonId}
-              rows={2}
-              maxLength={4000}
-              value={reportReason}
-              disabled={action.busy}
-              onChange={event => setReportReason(event.target.value)}
-              placeholder="예: 채팅에서는 실외인데 실내로 그려짐 / 캐릭터 복장이 다름 (비워 두고 바로 보내셔도 됩니다)"
-            />
-          </label>
-        </>}
-      </div>
-
-      <footer className="illust-report-footer">
-        <div className="illust-report-feedback">
-          <IllustrationFeedback error={action.error} />
-          {action.busy && <p className="field-help" role="status">제보 데이터를 안전하게 전송하고 있습니다…</p>}
-        </div>
-        <div className="illust-actions">
-          <button type="button" className="button" disabled={action.busy} onClick={onClose}>닫기</button>
-          {data?.can_report && <button type="submit" className="button primary" disabled={!canSubmit}>
-            {action.busy ? <LoaderCircle size={14} className="illust-manual-spinner" /> : <Send size={14} />}
-            {action.busy ? "전송 중…" : "제보 전송"}
-          </button>}
-        </div>
-      </footer>
-    </form>
   </Modal>;
 }
 

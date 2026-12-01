@@ -94,10 +94,10 @@ def allowed_illustration_path(path: str, method: str) -> bool:
         return method in {"GET", "HEAD", "POST", "DELETE"} and (name.rsplit("/", 1)[1] != "settings" or method != "DELETE")
     if method in {"GET", "HEAD"}:
         return name in READ_PATHS or illustration_media_path(path) or bool(
-            re.fullmatch(r"(?:backup_prompt/[^/]+|backups/[^/]+/(?:llm_trace|report)|illustration_auto_feedback/[A-Za-z0-9_-]+)", name)
+            re.fullmatch(r"(?:backup_prompt/[^/]+|backups/[^/]+/(?:llm_trace|report)|illustration_flow/[A-Za-z0-9_-]+/report|illustration_auto_feedback/[A-Za-z0-9_-]+)", name)
         )
     return method == "POST" and (name in WRITE_PATHS or bool(
-        re.fullmatch(r"(?:backup_delete/[^/]+|backups/[^/]+/(?:llm_trace|report)|illustration_auto_feedback/[A-Za-z0-9_-]+/cancel)", name)
+        re.fullmatch(r"(?:backup_delete/[^/]+|backups/[^/]+/(?:llm_trace|report)|illustration_flow/[A-Za-z0-9_-]+/report|illustration_auto_feedback/[A-Za-z0-9_-]+/cancel)", name)
     ))
 
 

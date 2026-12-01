@@ -1,9 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Maximize, Minus, Plus, RefreshCw, Square } from "lucide-react";
+import { Flag, Maximize, Minus, Plus, RefreshCw, Square } from "lucide-react";
 import { Badge, Empty, Modal, Panel } from "./components";
 import { IllustrationFeedback } from "./IllustBackups";
 import { IllustrationPrompt } from "./IllustrationPrompt";
 import { IllustrationFlowResults } from "./IllustrationFlowResults";
+import { IllustrationReportModal, type IllustrationReportTarget } from "./IllustrationReportModal";
 import { flowStatusLabels as labels, useFlowPoll, useIllustrationFlowHistory } from "./IllustrationFlowHistory";
 import { illustrationRequest, query, useIllustrationAction, type IllustrationData } from "./illustration";
 import { imageMaskNode, layoutNodes, nodePreviewKind, type FlowNode, type IllustrationFlow } from "./illustrationFlowLayout";
@@ -166,12 +167,21 @@ function FlowTimeline({ flow }: { flow: IllustrationFlow }) {
   </div>;
 }
 
-const FlowNodeDetails = memo(function FlowNodeDetails({ runId, nodeId, initialNode, onClose }: { runId: string; nodeId: string; initialNode: FlowNode; onClose: () => void }) {
+const FlowNodeDetails = memo(function FlowNodeDetails({ runId, nodeId, initialNode, flowStatus, onReportNode, onClose }: {
+  runId: string;
+  nodeId: string;
+  initialNode: FlowNode;
+  flowStatus: string;
+  onReportNode?: (node: FlowNode) => void;
+  onClose: () => void;
+}) {
   const pageVisible = usePageVisible();
   const resource = useFlowPoll(`illustration_flow?${query({ run: runId, node: nodeId })}`, {
     poll: pageVisible && live(initialNode.status), enabled: pageVisible, refreshKey: JSON.stringify(initialNode),
   });
   const node = (resource.data?.node || initialNode) as FlowNode;
+  const isLlmNode = executor(node) === "llm";
+  const canReportNode = isLlmNode && !live(flowStatus) && !live(node.status) && !!onReportNode;
   const fields = [
     ["입력", node?.submitted_prompt ? Object.fromEntries(Object.entries(node.input || {}).filter(([key]) => key !== "positive" && key !== "negative")) : node?.input], ["입력 변수", node?.input_variables], ["출력", node?.output],
     ["오류", node?.error], ["호출·재시도 기록", node?.attempts], ["검증 결과", node?.validation_warnings],
@@ -181,7 +191,18 @@ const FlowNodeDetails = memo(function FlowNodeDetails({ runId, nodeId, initialNo
     {!resource.data && !resource.error && <p role="status">노드 상세 정보를 불러오는 중…</p>}
     {resource.error && <button className="button" onClick={resource.reload}>다시 시도</button>}
     {node && <div className="illust-stack">
-      <div className="illust-actions"><Badge>{labels[node.status] || node.status}</Badge><span>{executors[executor(node)] || executor(node)}{node.kind !== "reference" && <> · <FlowElapsed node={node} /></>}</span><span>{modelLabel(node) || node.service || ""}</span></div>
+      <div className="illust-actions illust-flow-detail-meta">
+        <Badge tone={node.status === "failed" ? "rose" : node.status === "completed" ? "green" : undefined}>{labels[node.status] || node.status}</Badge>
+        <span>{executors[executor(node)] || executor(node)}{node.kind !== "reference" && <> · <FlowElapsed node={node} /></>}</span>
+        <span>{modelLabel(node) || node.service || ""}</span>
+        {isLlmNode && onReportNode && <button
+          type="button"
+          className="button secondary illust-flow-node-report"
+          disabled={!canReportNode}
+          title={canReportNode ? "이 노드를 중심으로 흐름의 LLM 응답과 오류·파싱 진단 기록을 제보합니다." : "진행 중인 흐름이 완료되거나 중단된 뒤에 제보할 수 있습니다."}
+          onClick={() => onReportNode(node)}
+        ><Flag size={14} />이 노드 제보</button>}
+      </div>
       <IllustrationFlowResults node={node} />
       {node.final_result?.blocks?.length ? <FinalResultPreview result={node.final_result} /> : null}
       {(node.image_url || node.mask_url) && <div className="illust-flow-detail-images">
@@ -265,13 +286,46 @@ export function IllustFlow({ scope = "illust" }: { scope?: "illust" | "emotion" 
   }, [runId, history.data]);
   const flow = resource.data?.flow as IllustrationFlow | null | undefined;
   const [selected, setSelected] = useState<string | null>(null);
+  const [reportTarget, setReportTarget] = useState<IllustrationReportTarget | null>(null);
   const closeDetails = useCallback(() => setSelected(null), []);
+  const closeReport = useCallback(() => setReportTarget(null), []);
   const action = useIllustrationAction();
-  useEffect(() => setSelected(null), [flow?.id]);
+  useEffect(() => { setSelected(null); setReportTarget(null); }, [flow?.id]);
   const selectedNode = flow?.nodes.find(node => node.id === selected);
+  const hasLlmNodes = !!flow?.nodes.some(node => executor(node) === "llm");
+  const canReportFlow = !!flow && !live(flow.status) && hasLlmNodes && !resource.error;
+  const reportDisabledReason = !flow
+    ? "제보할 삽화 흐름이 없습니다."
+    : live(flow.status)
+      ? "진행 중인 흐름은 완료되거나 중단된 뒤에 제보할 수 있습니다."
+      : !hasLlmNodes
+        ? "LLM 실행 기록이 있는 흐름만 제보할 수 있습니다."
+        : resource.error
+          ? "흐름 정보를 다시 불러온 뒤 제보해 주세요."
+          : "이 흐름의 LLM 입·출력과 실패 응답, 파싱 진단 기록을 제보 서버로 전송합니다.";
+  const reportNode = useCallback((node: FlowNode) => {
+    if (!flow) return;
+    setReportTarget({
+      kind: "flow",
+      runId: flow.id,
+      flowLabel: flow.label || flow.id,
+      nodeId: node.id,
+      nodeLabel: node.label || node.id,
+    });
+  }, [flow]);
   return <Panel title={<>삽화 흐름 {flow && <Badge tone={flow.status === "failed" ? "rose" : flow.status === "completed" ? "green" : undefined}>{labels[flow.status] || flow.status}</Badge>}</>} className="illust-flow-panel" aside={<div className="illust-actions">
-    <button className="button" onClick={() => { resource.reload(); history.reload(); }}><RefreshCw size={14} />새로고침</button>
-    <button className="button danger" disabled={!flow || !live(flow.status) || flow.status === "cancelling" || action.busy || !!resource.error} onClick={() => {
+    <button type="button" className="button" onClick={() => { resource.reload(); history.reload(); }}><RefreshCw size={14} />새로고침</button>
+    <button
+      type="button"
+      className="button secondary"
+      disabled={!canReportFlow}
+      title={reportDisabledReason}
+      onClick={() => {
+        if (!flow) return;
+        setReportTarget({ kind: "flow", runId: flow.id, flowLabel: flow.label || flow.id });
+      }}
+    ><Flag size={14} />제보</button>
+    <button type="button" className="button danger" disabled={!flow || !live(flow.status) || flow.status === "cancelling" || action.busy || !!resource.error} onClick={() => {
       if (!flow || !window.confirm("현재 삽화 처리 흐름을 중단하시겠습니까?")) return;
       void action.run(async () => { await illustrationRequest("illustration_flow/cancel", { run: flow.id }); resource.reload(); }, "삽화 작업 중단을 요청했습니다.");
     }}><Square size={13} />작업 중단</button>
@@ -289,6 +343,7 @@ export function IllustFlow({ scope = "illust" }: { scope?: "illust" | "emotion" 
     {!resource.data && !resource.error && <p className="illust-body" role="status">삽화 흐름을 불러오는 중…</p>}
     {resource.data && !flow && <Empty title="아직 삽화 처리 기록이 없습니다">삽화를 생성하면 요청부터 이미지 생성까지의 흐름이 여기에 나타납니다.</Empty>}
     {pageVisible && flow && <FlowGraph flow={flow} onOpen={setSelected} />}
-    {pageVisible && flow && selectedNode && <FlowNodeDetails key={`${flow.id}:${selectedNode.id}`} runId={flow.id} nodeId={selectedNode.id} initialNode={selectedNode} onClose={closeDetails} />}
+    {pageVisible && flow && selectedNode && <FlowNodeDetails key={`${flow.id}:${selectedNode.id}`} runId={flow.id} nodeId={selectedNode.id} initialNode={selectedNode} flowStatus={flow.status} onReportNode={reportNode} onClose={closeDetails} />}
+    {pageVisible && reportTarget && <IllustrationReportModal key={reportTarget.kind === "flow" ? `${reportTarget.runId}:${reportTarget.nodeId || ""}` : reportTarget.name} target={reportTarget} onClose={closeReport} />}
   </Panel>;
 }

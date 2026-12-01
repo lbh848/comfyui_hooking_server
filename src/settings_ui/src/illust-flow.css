@@ -87,6 +87,11 @@
 .illust-flow-time-track > small { padding-left: 8px; line-height: 20px; }
 .illust-flow-time-axis { display: flex; justify-content: space-between; margin: 6px 0 0 110px; font-size: 10px; color: var(--muted); }
 .modal.illust-flow-detail { width: min(1080px, calc(100vw - 32px)); }
+.illust-flow-detail-meta { align-items: center; }
+.illust-flow-node-report { margin-left: auto; }
+@media (max-width: 600px) {
+  .illust-flow-node-report { margin-left: 0; }
+}
 .illust-flow-detail-section { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .illust-flow-detail-section summary { cursor: pointer; padding: 12px 14px; font-weight: 600; font-size: 12px; }
 .illust-flow-detail-section pre { margin: 0; padding: 14px; max-height: 420px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.7; background: var(--lavender); }

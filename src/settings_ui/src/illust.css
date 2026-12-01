@@ -702,6 +702,13 @@ fieldset.illust-form:not(.illust-body) { padding: 0; }
 .illust-report-complete-text { margin: 0; max-width: 340px; font-size: 13px; color: var(--secondary); line-height: 1.7; }
 .illust-report-complete-actions { display: flex; justify-content: center; width: 100%; margin-top: 4px; }
 .illust-report-complete-actions .button { min-width: 120px; }
+@media (max-width: 600px) {
+  .illust-report-hero { flex-direction: column; align-items: flex-start; }
+  .illust-report-portrait { width: 88px; height: 88px; }
+  .illust-report-list > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .illust-report-scroll { padding: 14px 16px; }
+  .illust-report-footer { padding: 12px 16px; }
+}
 .illust-backup-toggle { display: flex; width: 100%; align-items: center; gap: 6px; border: 0; border-top: 1px solid var(--line); background: none; color: var(--rose-dark); padding: 12px 0 0; cursor: pointer; font-size: 12px; }
 .illust-backup-toggle > svg:last-child { margin-left: auto; transition: transform .15s; }
 .illust-backup-toggle[aria-expanded="true"] > svg:last-child { transform: rotate(90deg); }

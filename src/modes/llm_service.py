@@ -1054,6 +1054,9 @@ def _decode_gemini_whole_base64_response(raw_text: str) -> str:
         return raw
     if raw.lstrip().startswith("[LLM 실패]"):
         return raw
+    sink = _usage_sink_ctx.get()
+    if sink is not None:
+        sink["transport_raw_response"] = raw
 
     try:
         structured = _decode_structured_base64_values(raw)

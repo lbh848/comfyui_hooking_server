@@ -17226,6 +17226,123 @@ async def handle_api_backup_report(request: web.Request) -> web.Response:
         )
 
 
+async def handle_api_illustration_flow_report(request: web.Request) -> web.Response:
+    """GET/POST /api/illustration_flow/{run_id}/report - 삽화 흐름 제보 미리보기 및 외부 제보 서버 전송."""
+    try:
+        run_id = str(request.match_info.get("run_id") or "").strip()
+        if not run_id or not re.match(r"^[A-Za-z0-9_\-]+$", run_id):
+            print(f"[FLOW:REPORT] 잘못된 흐름 ID 거부: run_id={run_id!r}")
+            return web.json_response(
+                {"error": "잘못된 흐름 ID입니다."}, status=400
+            )
+
+        is_submit = request.method == "POST"
+        report_reason = ""
+        focus_node_id = str(request.query.get("node") or "").strip()
+        if is_submit:
+            try:
+                raw_body = await request.text()
+                payload = json.loads(raw_body) if raw_body.strip() else {}
+            except (ValueError, UnicodeDecodeError) as exc:
+                print(f"[FLOW:REPORT] 요청 JSON 파싱 실패: run_id={run_id!r}, error={exc}")
+                return web.json_response({"error": "요청 형식이 올바르지 않습니다."}, status=400)
+            if not isinstance(payload, dict):
+                return web.json_response({"error": "요청 형식이 올바르지 않습니다."}, status=400)
+            raw_reason = payload.get("report_reason")
+            if raw_reason is not None and not isinstance(raw_reason, str):
+                return web.json_response({"error": "제보 사유 형식이 올바르지 않습니다."}, status=400)
+            report_reason = str(raw_reason or "")
+            if not focus_node_id and payload.get("node_id") is not None:
+                if not isinstance(payload.get("node_id"), str):
+                    return web.json_response({"error": "노드 ID 형식이 올바르지 않습니다."}, status=400)
+                focus_node_id = str(payload.get("node_id") or "").strip()
+
+        run = illustration_flow.find_run(run_id)
+        if not isinstance(run, dict):
+            print(f"[FLOW:REPORT] 흐름을 찾을 수 없음: run_id={run_id}")
+            return web.json_response(
+                {"error": f"삽화 흐름 기록을 찾을 수 없습니다: {run_id}"},
+                status=404,
+            )
+
+        # Detach a shallow, binary-free copy on the event loop so off-loop JSON
+        # assembly never touches live preview bytes or races with flow updates.
+        detached_nodes = {}
+        for nid, node in (run.get("nodes") or {}).items():
+            if not isinstance(node, dict):
+                continue
+            detached_nodes[str(nid)] = {
+                key: copy.deepcopy(val)
+                for key, val in node.items()
+                if key not in {
+                    "_preview_image",
+                    "_preview_mask",
+                    "_preview_source",
+                    "_cached_moss_layout",
+                    "_preview_image_from_backup",
+                    "submitted_prompt",
+                }
+            }
+        detached_run = {
+            key: copy.deepcopy(val)
+            for key, val in run.items()
+            if not str(key).startswith("_") and key not in {"publish_pending", "nodes"}
+        }
+        detached_run["nodes"] = detached_nodes
+        workshop = illustration_flow.run_workshop(run)
+        detached_run["workshop"] = workshop
+        raw_toggles = _illustration_raw_toggles_for_workshop(app_config, workshop=workshop)
+
+        def _prepare_flow_report():
+            import illustration_report
+
+            return illustration_report.build_flow_report(
+                detached_run,
+                focus_node_id=focus_node_id,
+                report_reason=report_reason,
+                toggles=raw_toggles,
+            )
+
+        built = await asyncio.to_thread(_prepare_flow_report)
+        if not is_submit:
+            return web.json_response({
+                "run_id": built["run_id"],
+                "focus_node_id": built["focus_node_id"],
+                "name": built["name"],
+                "can_report": built["can_report"],
+                "reason_if_unavailable": built["reason_if_unavailable"],
+                "summary": built["summary"],
+            }, headers={"Cache-Control": "no-store"})
+
+        if not built["can_report"]:
+            return web.json_response(
+                {"error": built["reason_if_unavailable"] or "제보할 흐름 기록이 없습니다."},
+                status=400,
+            )
+
+        import illustration_report
+
+        status, result = await illustration_report.submit_backup_report(built["serialized_bytes"])
+        if status in (200, 201):
+            print(
+                f"[FLOW:REPORT] 전송 완료: run_id={run_id}, node={focus_node_id or '-'}, "
+                f"status={result.get('status')}, report_id={result.get('report_id', '')}, "
+                f"bytes={built['payload_bytes']}"
+            )
+            return web.json_response({
+                **result,
+                "summary": built["summary"],
+            }, status=status)
+        return web.json_response(result, status=status)
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"[FLOW:REPORT] API 실패: {exc}\n{tb}")
+        return web.json_response(
+            {"error": f"흐름 제보 처리 중 오류가 발생했습니다: {exc}"},
+            status=500,
+        )
+
+
 async def handle_api_backups_filters(request: web.Request) -> web.Response:
     """모아보기 필터 드롭다운용: bot_name별 / restore별 개수를 반환한다.
     응답: { filters: [{key, label, count}, ...], total }
@@ -25948,6 +26065,8 @@ app.router.add_post(
     handle_illustration_quality_inspection_review,
 )
 app.router.add_post("/api/illustration_flow/cancel", handle_illustration_flow_cancel)
+app.router.add_get("/api/illustration_flow/{run_id}/report", handle_api_illustration_flow_report)
+app.router.add_post("/api/illustration_flow/{run_id}/report", handle_api_illustration_flow_report)
 app.router.add_static("/static/", os.path.join(FRONTEND_DIR, "static"), show_index=False)
 app.router.add_get("/illustration_flow.js", handle_illustration_flow_script)
 app.router.add_get("/illustration_prompt_inspector.js", handle_illustration_prompt_inspector_script)
