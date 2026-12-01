@@ -92,8 +92,9 @@ export function UpdatesPage({ onUpdating, onUpdated }: { onUpdating: (running: b
   const available = !!status && !busy && !connectionError;
   const fetched = !!status?.checked_at;
   const application = status?.application;
+  const gitInstalled = !status || !!application?.current;
   const missingModels = status?.missing_models;
-  const ready = available && fetched && !application?.update_needed && !application?.restart_required;
+  const ready = available && gitInstalled && fetched && !application?.update_needed && !application?.restart_required;
   const ownJob = job?.operation?.startsWith("panel_");
   const lastLog = job?.logs.at(-1)?.seq;
   useEffect(() => {
@@ -113,12 +114,13 @@ export function UpdatesPage({ onUpdating, onUpdated }: { onUpdating: (running: b
     <SettingsTabs id="update-mode" label="업데이트 방식" values={{ sequential: "순차적 업데이트", individual: "개별적 업데이트" }}
       value={tab} onChange={setTab} />
     {(error || connectionError) && <p className="field-error" role="alert">{error || connectionError}</p>}
+    {!gitInstalled && <p className="field-error" role="alert">이 폴더는 Git 설치(.git 폴더)가 없어 자동 업데이트를 사용할 수 없습니다. 공방을 종료한 뒤 설치 폴더의 <code>repair_git_update.bat</code>를 실행해 Git 연결을 복구하세요.</p>}
     <div role="tabpanel" id="update-mode-panel-sequential" aria-labelledby="update-mode-tab-sequential" hidden={tab !== "sequential"}>
       <Panel title="순차적 업데이트">
         <div className="panel-body form-stack">
           <div className="updates-action-row">
             <p>새 커밋을 확인하고 공방과 내장 워크플로우, Soya 커스텀 노드, Comfy 순서로 업데이트한 뒤 누락된 기본·설치 워크플로우 모델을 받습니다.</p>
-            <button type="button" className="button primary" disabled={!available} onClick={() => void act("sequential")}>
+            <button type="button" className="button primary" disabled={!available || !gitInstalled} onClick={() => void act("sequential")}>
               <ArrowDownToLine size={15} />{actionLabel("sequential", "순차적 업데이트")}
             </button>
           </div>
@@ -133,9 +135,9 @@ export function UpdatesPage({ onUpdating, onUpdated }: { onUpdating: (running: b
       <div className="panel-body form-stack">
         <div className="updates-action-row">
           <p>공방과 Soya 커스텀 노드의 새 커밋을 확인합니다.</p>
-          <button className="button primary" disabled={!available} onClick={() => void act("fetch")}><RefreshCw size={15} />{actionLabel("fetch", "커밋 가져오기")}</button>
+          <button className="button primary" disabled={!available || !gitInstalled} onClick={() => void act("fetch")}><RefreshCw size={15} />{actionLabel("fetch", "커밋 가져오기")}</button>
         </div>
-        <p className="field-help" role="status">{status?.checked_at ? `마지막 확인 · ${new Date(status.checked_at).toLocaleString("ko-KR")}` : status ? "커밋을 가져와 업데이트를 확인하세요." : "업데이트 상태 확인 중…"}</p>
+        <p className="field-help" role="status">{!gitInstalled ? "Git 연결 복구 후 커밋을 가져올 수 있습니다." : status?.checked_at ? `마지막 확인 · ${new Date(status.checked_at).toLocaleString("ko-KR")}` : status ? "커밋을 가져와 업데이트를 확인하세요." : "업데이트 상태 확인 중…"}</p>
         {!!application?.commits.length && <details className="updates-commits"><summary>새 커밋 {application.behind}개{application.behind > 20 ? " · 최근 20개 표시" : ""}</summary><ul>{application.commits.map(commit => <li key={commit}><code>{commit.split("\t")[0]}</code> {commit.split("\t").slice(1).join(" ")}</li>)}</ul></details>}
       </div>
     </Panel>
@@ -143,8 +145,8 @@ export function UpdatesPage({ onUpdating, onUpdated }: { onUpdating: (running: b
       <div className="panel-body form-stack">
         <p className="field-help">공방, Soya 커스텀 노드 또는 Comfy 업데이트를 시작하면 공방에서 실행한 Comfy가 자동으로 종료됩니다.</p>
         <div className="updates-action-row">
-          <div><p>공방 프로그램 · 내장 워크플로우 · 배포 프리셋</p><p className="field-help">현재 <code>{short(application?.current)}</code>{application?.target && <> · 가져온 커밋 <code>{short(application.target)}</code></>}</p></div>
-          <button className="button primary" disabled={!available || !fetched || !application?.update_needed || application.restart_required || !!(application.ahead && application.behind)} onClick={() => void act("application")}><ArrowDownToLine size={15} />{actionLabel("application", "공방 업데이트")}</button>
+          <div><p>공방 프로그램 · 내장 워크플로우 · 배포 프리셋</p><p className="field-help">현재 <code>{application?.current ? short(application.current) : status ? "Git 정보 없음" : "확인 중…"}</code>{application?.target && <> · 가져온 커밋 <code>{short(application.target)}</code></>}</p></div>
+          <button className="button primary" disabled={!available || !gitInstalled || !fetched || !application?.update_needed || application.restart_required || !!(application.ahead && application.behind)} onClick={() => void act("application")}><ArrowDownToLine size={15} />{actionLabel("application", "공방 업데이트")}</button>
         </div>
         <div className="updates-action-row"><span>내장 워크플로우 함께 업데이트</span><Badge tone="green">항상 활성화</Badge></div>
         {application?.restart_required ? <p role="status" className="field-help">공방을 종료한 뒤 다시 실행하고, 공방 업데이트를 눌러 내장 워크플로우 적용을 완료하세요.</p> : fetched && !application?.update_needed && <p role="status" className="field-help">{application?.ahead ? "현재 로컬 커밋이 가져온 커밋보다 앞서 있습니다." : "가져온 커밋이 적용되어 있습니다."}</p>}

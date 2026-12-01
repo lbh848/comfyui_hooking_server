@@ -180,6 +180,7 @@ def _git_value(path: Path, *arguments: str) -> str:
             text=True,
             encoding="utf-8",
             errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return completed.stdout.strip()
     except Exception as exc:

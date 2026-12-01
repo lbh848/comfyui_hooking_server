@@ -1,4 +1,5 @@
 """Distribution catalogs follow the release; user storage is never updated."""
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
 from preset_locations import PRESET_LOCATIONS
@@ -18,7 +19,10 @@ def is_distribution_file(name: str) -> bool:
 
 
 def _git(root: Path, *args: str) -> bytes:
-    result = subprocess.run(["git", "-c", f"safe.directory={root.as_posix()}", *args], cwd=root,
+    config_args = ["-c", f"safe.directory={root.resolve().as_posix()}"]
+    if os.name == "nt":
+        config_args.extend(["-c", "core.longpaths=true"])
+    result = subprocess.run(["git", *config_args, *args], cwd=root,
                             capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode:
         raise RuntimeError(result.stderr.decode("utf-8", errors="replace").strip())

@@ -31,7 +31,9 @@ from .runtime_state import (
     collect_custom_node_state, desired_python_signature, load_runtime_receipt,
 )
 from .updater import (
-    HOOKING_BRANCH, HOOKING_REPOSITORY, _normalize_repository, _run_git_capture,
+    HOOKING_BRANCH, HOOKING_REPOSITORY, HookingServerUpdateError,
+    _REPLACED_EXECUTABLES_DIR_NAME, _cleanup_replaced_executables,
+    _normalize_repository, _run_git_capture,
     _prepare_untracked_quarantine, _restore_untracked_quarantine,
     fetch_hooking_commit, update_hooking_server,
 )
@@ -75,9 +77,24 @@ class WorkshopUpdates:
         return git_head(path) if (path / ".git").is_dir() else None
 
     def _git(self, path: Path, *args: str) -> str:
-        return _run_git_capture(path, *args).decode("utf-8").strip()
+        return _run_git_capture(
+            path,
+            *args,
+            error_message=f"Git 정보를 확인하지 못했습니다: {path}",
+        ).decode("utf-8").strip()
+
+    def _require_git_repository(self, path: Path) -> None:
+        if (path / ".git").is_dir():
+            return
+        if path.resolve() == self.root.resolve():
+            raise ValueError(
+                f"이 폴더는 Git 설치(.git 폴더)가 없어 자동 업데이트를 사용할 수 없습니다: {path}. "
+                "공방을 종료한 뒤 설치 폴더의 repair_git_update.bat를 실행해 Git 연결을 복구하세요."
+            )
+        raise ValueError(f"Git 저장소(.git 폴더)가 없어 업데이트할 수 없습니다: {path}")
 
     def _verify_origin(self, path: Path, repository: str) -> None:
+        self._require_git_repository(path)
         if _normalize_repository(self._git(path, "remote", "get-url", "origin")) != _normalize_repository(repository):
             raise ValueError(f"업데이트 저장소 주소가 다릅니다: {path.name}")
 
@@ -126,7 +143,14 @@ class WorkshopUpdates:
         target = checked.get("application")
         ahead = behind = 0
         if target and current:
-            ahead, behind = map(int, self._git(self.root, "rev-list", "--left-right", "--count", f"{current}...{target}").split())
+            try:
+                ahead, behind = map(int, self._git(self.root, "rev-list", "--left-right", "--count", f"{current}...{target}").split())
+            except (HookingServerUpdateError, ValueError):
+                # Discard stale checked.json cache if the previously fetched commit no longer exists locally.
+                self.checked = {}
+                checked = {}
+                target = None
+                ahead = behind = 0
         manifest = load_install_manifest(self.service.manifest.source_path)
         missing = self._missing_update_models(manifest)
         desired = checked.get("comfy", manifest.comfy)
@@ -186,7 +210,18 @@ class WorkshopUpdates:
                 raise ValueError("진행 중인 작업이 끝난 뒤 BACKUP을 비우세요.")
             self.backup_status()
             if self.backup_root.exists():
-                _remove_tree_force_writable(self.backup_root)
+                _cleanup_replaced_executables(self.backup_root)
+                for child in list(self.backup_root.iterdir()):
+                    if child.name == _REPLACED_EXECUTABLES_DIR_NAME:
+                        continue
+                    if child.is_dir() and not child.is_symlink():
+                        _remove_tree_force_writable(child)
+                    else:
+                        child.unlink(missing_ok=True)
+                try:
+                    self.backup_root.rmdir()
+                except OSError:
+                    pass
         return self.status()
 
     def start_missing_models(self, civitai_key: str) -> dict:
@@ -218,7 +253,9 @@ class WorkshopUpdates:
         with self.service._lock:
             if self.service._thread is not None and self.service._thread.is_alive():
                 raise ValueError("이미 설치 또는 업데이트 작업이 진행 중입니다.")
-            if action not in {"fetch", "sequential"}:
+            if action in {"fetch", "sequential"}:
+                self._require_git_repository(self.root)
+            else:
                 self._validate_action(action, self.status(), workflow_key)
             base_phases = (("fetch", "커밋 가져오기"), ("application", "공방과 내장 워크플로우 업데이트"))
             if action == "sequential":
@@ -238,7 +275,14 @@ class WorkshopUpdates:
         target = fetch_hooking_commit(self.root, cancel_event=self.service._cancel, log=self.service._log)
         self.cache_root.mkdir(parents=True, exist_ok=True)
         manifest_path = self.cache_root / "install_manifest.json"
-        manifest_path.write_bytes(_run_git_capture(self.root, "show", f"{target}:src/comfy_installer/resources/install_manifest.json"))
+        manifest_path.write_bytes(
+            _run_git_capture(
+                self.root,
+                "show",
+                f"{target}:src/comfy_installer/resources/install_manifest.json",
+                error_message=f"원격 설치 매니페스트를 읽지 못했습니다: {self.root}",
+            )
+        )
         manifest = load_install_manifest(manifest_path)
         nodes = {}
         for name in SOYA_NODE_NAMES:
@@ -249,7 +293,7 @@ class WorkshopUpdates:
                 if not (path / ".git").is_dir():
                     path.mkdir(parents=True, exist_ok=True)
                     run_command(["git", "init"], cwd=path)
-                    run_command(["git", "remote", "add", "origin", node["repository"]], cwd=path)
+                run_command(["git", "config", "remote.origin.url", node["repository"]], cwd=path)
             self._verify_origin(path, node["repository"])
             run_command(["git", "fetch", "origin", node.get("tracking_branch", "main")], cwd=path, cancel_event=self.service._cancel, log=self.service._log, timeout=900)
             nodes[name] = self._git(path, "rev-parse", "FETCH_HEAD")

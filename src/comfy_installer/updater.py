@@ -67,7 +67,7 @@ def _git_creationflags() -> int:
 
 def _list_untracked_files(root: Path) -> tuple[Path, ...]:
     command = [
-        "git", "-c", f"safe.directory={root.resolve().as_posix()}",
+        "git", *git_config_args(root),
         "ls-files", "--others", "--exclude-standard", "-z", "--",
     ]
     try:
@@ -411,7 +411,11 @@ def _restore_untracked_quarantine(
     )
 
 
-def _run_git_capture(root: Path, *arguments: str) -> bytes:
+def _run_git_capture(
+    root: Path,
+    *arguments: str,
+    error_message: str | None = None,
+) -> bytes:
     command = ["git", *git_config_args(root), *arguments]
     try:
         completed = subprocess.run(
@@ -428,13 +432,15 @@ def _run_git_capture(root: Path, *arguments: str) -> bytes:
         if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
             stderr = exc.stderr.decode("utf-8", errors="replace").strip()
         print(
-            "[COMFY_INSTALL][UPDATE] Git 변경 내용 캡처 실패: "
+            "[COMFY_INSTALL][UPDATE] Git 명령 출력 캡처 실패: "
             f"root={root}, command={command}, stderr={stderr!r}, error={exc}"
         )
         traceback.print_exc()
-        raise HookingServerUpdateError(
-            f"로컬 수정 백업용 Git 정보를 읽지 못했습니다: {root}"
-        ) from exc
+        base = error_message or f"로컬 수정 백업용 Git 정보를 읽지 못했습니다: {root}"
+        detail = stderr.splitlines()[0].strip() if stderr else ""
+        if detail:
+            base = f"{base} ({detail})"
+        raise HookingServerUpdateError(base) from exc
 
 
 def _parse_porcelain_z(raw_output: bytes) -> list[tuple[str, str, str | None]]:
@@ -790,10 +796,8 @@ def _backup_and_restore_tracked_changes(
             )
         else:
             patch_bytes = _run_git_capture(root, "diff", "--binary", "--full-index", "HEAD", "--")
-        patch_text = patch_bytes.decode("utf-8")
         patch_path = backup_path / "local_changes.patch"
-        with patch_path.open("w", encoding="utf-8", newline="\n") as stream:
-            stream.write(patch_text)
+        patch_path.write_bytes(patch_bytes)
 
         manifest_path = backup_path / "manifest.json"
         manifest = {
@@ -957,20 +961,20 @@ def _cleanup_replaced_executables(backup_root: Path) -> None:
     replaced_root = backup_root / _REPLACED_EXECUTABLES_DIR_NAME
     if not replaced_root.is_dir() or replaced_root.is_symlink():
         return
-    for dirpath, dirnames, filenames in os.walk(replaced_root, topdown=False):
+    for dirpath, dirnames, filenames in os.walk(windows_long_path(replaced_root), topdown=False):
         current = Path(dirpath)
         for filename in filenames:
             try:
-                (current / filename).unlink()
+                os.unlink(windows_long_path(current / filename))
             except OSError:
                 pass
         for dirname in dirnames:
             try:
-                (current / dirname).rmdir()
+                os.rmdir(windows_long_path(current / dirname))
             except OSError:
                 pass
     try:
-        replaced_root.rmdir()
+        os.rmdir(windows_long_path(replaced_root))
     except OSError:
         pass
 
@@ -1049,13 +1053,13 @@ def _move_executables_aside(
     stage_dir = replaced_root / f"{stamp}_{uuid.uuid4().hex[:8]}"
     moved: list[tuple[Path, Path]] = []
     try:
-        stage_dir.mkdir(parents=True, exist_ok=False)
+        Path(windows_long_path(stage_dir)).mkdir(parents=True, exist_ok=False)
         for relative in paths:
             _assert_no_symlink_parent(root, relative)
             source = root / relative
             destination = stage_dir / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(source, destination)
+            Path(windows_long_path(destination.parent)).mkdir(parents=True, exist_ok=True)
+            os.replace(windows_long_path(source), windows_long_path(destination))
             moved.append((source, destination))
             _emit(
                 f"실행 중인 실행 파일 교체를 위해 임시 이동: {relative.as_posix()}",
@@ -1081,9 +1085,9 @@ def _restore_moved_executables(
     log: LogCallback | None,
 ) -> None:
     for source, destination in reversed(moved):
-        if destination.exists() and not source.exists():
+        if os.path.lexists(windows_long_path(destination)) and not os.path.lexists(windows_long_path(source)):
             try:
-                os.replace(destination, source)
+                os.replace(windows_long_path(destination), windows_long_path(source))
                 _emit(f"업데이트 실패로 실행 파일 복원: {source.name}", log)
             except OSError as exc:
                 print(

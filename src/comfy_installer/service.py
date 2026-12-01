@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app_paths import config_root, data_root
+from app_paths import config_root, data_root, install_root
 from json_store import write_json_atomic
 
 import datetime
@@ -243,11 +243,11 @@ class ComfyInstallerService:
     ) -> None:
         self.project_root = Path(project_root).resolve()
         try:
-            self._startup_project_head = git_head(self.project_root)
+            self._startup_project_head = git_head(install_root(self.project_root))
         except Exception as exc:
             print(
                 "[COMFY_INSTALL][SERVICE] 프로세스 시작 Git 커밋 기록 실패: "
-                f"path={self.project_root}, error={exc}"
+                f"path={install_root(self.project_root)}, error={exc}"
             )
             traceback.print_exc()
             self._startup_project_head = None
