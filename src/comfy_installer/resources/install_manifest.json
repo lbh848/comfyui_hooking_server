@@ -685,12 +685,20 @@
       "url": "https://huggingface.co/ChenkinLab/CKMoss-Image-RGBA/resolve/8a53ccca4f36ac090cedbd8422fb5aa44832ad2f/loras/moss_rgba_dit_lora.safetensors"
     },
     {
-      "id": "moss-charref-v2",
+      "id": "snapref-moss-v1-pre1",
       "license": "Apache-2.0",
-      "relative_path": "models/loras/moss_image_charref_v2.safetensors",
-      "sha256": "1a77e98228242d7ca79dd01df737d751f211f2ae676f16cce664987dbf0bac05",
-      "size": 148697656,
-      "url": "https://huggingface.co/7err4/MOSS-Image-CharRef/resolve/70db7d88c478bff21c86a3709673d17655f6e162/moss_image_charref_v2.safetensors"
+      "relative_path": "models/loras/snapref_moss_v1_pre1.safetensors",
+      "sha256": "6cb398e06bdf58772c2632e1677078ae18ec94d4caaca69c6bc7895b65e7a1ad",
+      "size": 363411912,
+      "url": "https://huggingface.co/0ppxnhximxr/SnapRef-Moss-PRE1/resolve/dee4f74a2f300c9e76d1fd15bc80afc63bd61bad/snapref_moss_v1_pre1.safetensors"
+    },
+    {
+      "id": "isnetis-anime-seg",
+      "license": "Apache-2.0",
+      "relative_path": "models/onnx/isnetis.onnx",
+      "sha256": "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
+      "size": 176069933,
+      "url": "https://huggingface.co/skytnt/anime-seg/resolve/493cb60893f47441b26ec4fb9a306bce9e342982/isnetis.onnx"
     },
     {
       "id": "moss-i2i-swap-text-v4",
@@ -1114,10 +1122,12 @@
         ],
         "model_ids": [
           "flux2-vae-small",
+          "isnetis-anime-seg",
+          "moss-i2i-swap-text-v4",
           "moss-image-sft-8step-dmd-int8",
           "moss-image-sft-int8",
-          "moss-charref-v2",
-          "qwen35-9b-w4a8"
+          "qwen35-9b-w4a8",
+          "snapref-moss-v1-pre1"
         ]
       },
       {
@@ -1129,10 +1139,12 @@
         ],
         "model_ids": [
           "flux2-vae-small",
+          "isnetis-anime-seg",
           "moss-4step-akhaliq-v2",
+          "moss-i2i-swap-text-v4",
           "moss-image-sft-int8",
-          "moss-charref-v2",
-          "qwen35-9b-w4a8"
+          "qwen35-9b-w4a8",
+          "snapref-moss-v1-pre1"
         ]
       },
       {
@@ -1145,8 +1157,10 @@
         ],
         "model_ids": [
           "flux2-vae-small",
+          "isnetis-anime-seg",
           "moss-image-sft-8step-dmd-int8",
-          "qwen35-9b-w4a8"
+          "qwen35-9b-w4a8",
+          "snapref-moss-v1-pre1"
         ]
       },
       {
@@ -1158,9 +1172,11 @@
         ],
         "model_ids": [
           "flux2-vae-small",
+          "isnetis-anime-seg",
           "moss-4step-akhaliq-v2",
           "moss-image-sft-int8",
-          "qwen35-9b-w4a8"
+          "qwen35-9b-w4a8",
+          "snapref-moss-v1-pre1"
         ]
       },
       {
@@ -1171,11 +1187,13 @@
           "workflow_pack_extra_paths.asset_moss_4step_rgba"
         ],
         "model_ids": [
+          "isnetis-anime-seg",
           "moss-4step-akhaliq-v2",
           "moss-image-sft-int8",
           "moss-rgba-dit-lora",
           "moss-rgba-vae",
-          "qwen35-9b-w4a8"
+          "qwen35-9b-w4a8",
+          "snapref-moss-v1-pre1"
         ]
       },
       {
@@ -1187,8 +1205,10 @@
         ],
         "model_ids": [
           "flux2-vae-small",
+          "isnetis-anime-seg",
           "moss-image-sft-int8",
-          "qwen35-9b-w4a8"
+          "qwen35-9b-w4a8",
+          "snapref-moss-v1-pre1"
         ]
       },
       {

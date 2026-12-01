@@ -614,10 +614,6 @@ def _reference_choice_instruction(target_subject: str) -> str:
 
 
 def _moss_reference_instruction(manga: bool, natural: bool) -> str:
-    reference_order = (
-        "the actor items appear across each scene's panels and cross_panel_actors"
-        if manga else "the character items appear in each image's items array"
-    )
     reference_caption = "actor instruction" if manga else "character item's caption"
     ref_target = (
         "Every actor object in `panels[].actors[]` and `cross_panel_actors[]`"
@@ -626,19 +622,19 @@ def _moss_reference_instruction(manga: bool, natural: bool) -> str:
     return prompt_join(
         "\n\n",
         (
-            "REFERENCE PICTURE MODE\n"
-            "The image model receives up to 4 reference pictures assigned Picture 1 through Picture 4 in the order "
-            + reference_order + ". For every "
-            "character whose name is supplied in the reference list, preserve the complete visible "
-            "identity and current wardrobe from its selected Profile and state in its " + reference_caption + ", "
-            "including appearance, face_tags, eye_tags, eye_prompt and absolute_tags. Reference pictures "
-            "supplement those settings; they never authorize a shorter appearance summary, omission of "
+            "CHARACTER REFERENCE MODE\n"
+            "The image model receives character reference images for every character whose name is supplied in "
+            "the reference list, routed to each character's own region. For every referenced character, preserve "
+            "the complete visible identity and current wardrobe from its selected Profile and state in its "
+            + reference_caption + ", including appearance, face_tags, eye_tags, eye_prompt and absolute_tags. "
+            "Reference images supplement those settings; they never authorize a shorter appearance summary, "
+            "omission of "
             + ("distinctive visible traits or a different outfit. Express all retained profile and wardrobe "
                "traits in fluent natural-language English sentences without Danbooru tags or emphasis weights. "
                if natural else "distinctive tags or a different outfit. ")
-            + "Do not write the character's identity name "
-            "in the " + reference_caption + ". Do not add Picture N markers yourself; the server adds them at "
-            "encode time. Characters without a reference keep the ordinary instruction rules.",
+            + "Do not write the character's identity name in the " + reference_caption + ". "
+            "Do not add reference-picture numbering or markers to the text. "
+            "Characters without a reference keep the ordinary instruction rules.",
             _reference_choice_instruction(ref_target),
         ),
     )

@@ -123,6 +123,7 @@ export function IllustBotGenerationSettings({ botName, readOnly, onDirtyChange, 
             snapref_detailer_reference: "",
             moss_ref_enabled: false,
             moss_ref_strength: 1,
+            moss_ref_fidelity: 1,
             moss_ref_primary_reference: "none",
             moss_ref_megapixels: MOSS_REF_DEFAULT_MEGAPIXELS,
             ...settings.solo,
@@ -202,13 +203,14 @@ function CommonGenerationFields({ value, tags, capabilities, readOnly, update, o
         {check("moss_ref_enabled", "MOSS 이미지 레퍼런스 사용", mossRefChecked)}
         {mossRefChecked && <div className="illust-form illust-bot-generation-dependent">
           {range("moss_ref_strength", "Strength · 레퍼런스 강도", 0, 2, .05, "", 1, "MOSS Strength · 레퍼런스 강도")}
+          {range("moss_ref_fidelity", "Fidelity · 디테일 유지", 0, 1, .05, "", 1, "MOSS Fidelity · 디테일 유지")}
           <div className="illust-bot-generation-columns">
             <label className="field">레퍼런스 전달<select aria-label="MOSS 레퍼런스 전달" value={mossReferenceDelivery(value)} onChange={event => update("moss_ref_primary_reference", event.target.value)}>
               {mossReferenceDeliveryOptions.map(([optionValue, label]) => <option key={optionValue} value={optionValue}>{label}</option>)}
             </select></label>
             {range("moss_ref_megapixels", "레퍼런스 해상도", MOSS_REF_MIN_MEGAPIXELS, MOSS_REF_MAX_MEGAPIXELS, .05, " MP", MOSS_REF_DEFAULT_MEGAPIXELS, "MOSS 레퍼런스 해상도")}
           </div>
-          <p className="field-help">최대 4명의 캐릭터를 참조합니다. 참고 이미지는 자동 크롭되어 완성 이미지에 보이지 않으며, 레퍼런스 해상도 0.3 MP·강도 1.0~1.5를 권장합니다.</p>
+          <p className="field-help">강도 0은 참조를 적용하지 않습니다. 디테일 유지 1은 참조 이미지의 디테일을 유지하고, 낮출수록 프롬프트를 더 자유롭게 따릅니다. 기본 권장값은 강도 1.0·디테일 유지 1.0·레퍼런스 해상도 0.5 MP입니다.</p>
         </div>}
       </fieldset>
       <fieldset className="illust-form illust-bot-generation-family" data-family="anima" disabled={!animaRefEditable}>

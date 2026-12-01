@@ -8310,8 +8310,9 @@ DEFAULT_ILLUST_SETTINGS = {
     "snapref_megapixels": 1.0,
     "moss_ref_enabled": False,
     "moss_ref_strength": 1.0,
+    "moss_ref_fidelity": 1.0,
     "moss_ref_primary_reference": "none",
-    "moss_ref_megapixels": 0.3,
+    "moss_ref_megapixels": 0.5,
     "seed": -1,
     "face_lora_upscale_size": "",
 }

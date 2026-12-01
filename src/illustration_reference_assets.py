@@ -5,9 +5,11 @@ only mirrors the selected asset IDs for the application's flow previews.
 """
 from __future__ import annotations
 
+import math
+
 
 REFERENCE_REFS = ("body", "face")
-MOSS_REFERENCE_DELIVERY_MODES = frozenset({"none", "face_only", "llm"})
+MOSS_REFERENCE_DELIVERY_MODES = frozenset({"none", "face_only", "face", "representative", "llm"})
 SNAPREF_SETTING_FIELDS = {
     "snapref_enabled": "enabled",
     "snapref_preprocess": "preprocess",
@@ -21,6 +23,7 @@ SNAPREF_SETTING_FIELDS = {
     "snapref_megapixels": "megapixels",
     "moss_ref_enabled": "moss_enabled",
     "moss_ref_strength": "moss_strength",
+    "moss_ref_fidelity": "moss_fidelity",
     "moss_ref_primary_reference": "moss_primary_reference",
     "moss_ref_megapixels": "moss_megapixels",
 }
@@ -45,8 +48,9 @@ def build_snapref_payload(settings: dict) -> dict:
         "megapixels": settings.get("snapref_megapixels", 1.0),
         "moss_enabled": bool(settings.get("moss_ref_enabled", False)),
         "moss_strength": settings.get("moss_ref_strength", 1.0),
+        "moss_fidelity": settings.get("moss_ref_fidelity", 1.0),
         "moss_primary_reference": moss_delivery,
-        "moss_megapixels": settings.get("moss_ref_megapixels", 0.3),
+        "moss_megapixels": settings.get("moss_ref_megapixels", 0.5),
     }
 
 
@@ -65,6 +69,20 @@ def moss_reference_strength(settings) -> float:
         return 1.0
     raw = settings["moss_strength"] if "moss_strength" in settings else settings.get("strength", 1.0)
     return float(raw)
+
+
+def moss_reference_fidelity(settings) -> float:
+    """Read MOSS reference fidelity (0..1), falling back to generic fidelity for asset/legacy documents."""
+    if not isinstance(settings, dict):
+        return 1.0
+    raw = settings["moss_fidelity"] if "moss_fidelity" in settings else settings.get("fidelity", 1.0)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(value):
+        return 1.0
+    return min(1.0, max(0.0, value))
 
 
 def moss_reference_active(settings) -> bool:

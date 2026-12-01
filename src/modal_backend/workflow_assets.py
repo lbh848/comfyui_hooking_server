@@ -12,6 +12,9 @@ _LORA_INPUT_FIELDS = {"lora_name", "lora", "snapref_model"}
 _IMAGE_INPUT_FIELDS = {"image"}
 _SOYA_FIRST_SAMPLER_CLASS = "SoyaFirstSampler_mdsoya"
 _SOYA_FIRST_SAMPLER_CLASSES = {_SOYA_FIRST_SAMPLER_CLASS, "SoyaFirstSamplerV2_mdsoya"}
+_SOYA_MOSS_SNAPREF_CLASS = "SoyaMossSnapRefV2_mdsoya"
+_SOYA_MOSS_SNAPREF_DEFAULT_ADAPTER = "snapref_moss_v1_pre1.safetensors"
+_SOYA_MOSS_SNAPREF_ISNETIS_MODEL = "onnx/isnetis.onnx"
 _SOYA_PROMPT_PARSER_CLASS = "SoyaPromptParser_mdsoya"
 _SOYA_ASSET_PROMPT_PARSER_CLASS = "SoyaAssetV2PromptParser_mdsoya"
 _SOYA_PROMPT_PARSER_CLASSES = frozenset(
@@ -120,6 +123,18 @@ def _workflow_string_values(value: Any) -> Iterable[str]:
             value = {**value, "inputs": {
                 key: child for key, child in inputs.items() if key != "snapref_model"
             }}
+        elif (value.get("class_type") == _SOYA_MOSS_SNAPREF_CLASS
+              and isinstance(inputs, Mapping) and "adapter" in inputs):
+            # Resolved conditionally through _moss_snapref_paths from workflow.reference.
+            value = {**value, "inputs": {
+                key: child for key, child in inputs.items() if key != "adapter"
+            }}
+        elif (value.get("type") == _SOYA_MOSS_SNAPREF_CLASS
+              and "class_type" not in value
+              and value.get("mode", 0) not in (2, 4)):
+            # Raw ComfyUI graph templates declare the adapter widget directly,
+            # while the ISNet matting model is loaded by fixed filename.
+            yield _SOYA_MOSS_SNAPREF_ISNETIS_MODEL
         for child in value.values():
             yield from _workflow_string_values(child)
         return
@@ -151,7 +166,8 @@ def resolve_workflow_model_files(
             )
             raise ValueError("Modal 모델 동기화에 사용할 워크플로우가 비어 있습니다.")
         for raw_value in (*_workflow_string_values(workflow),
-                          *_workflow_paths(workflow, _LORA_INPUT_FIELDS)):
+                          *_workflow_paths(workflow, _LORA_INPUT_FIELDS),
+                          *_moss_snapref_paths(workflow, include_matting=True)):
             normalized = raw_value.replace("\\", "/").casefold()
             for entry in lookup.get(normalized, []):
                 selected[str(entry["source_path"])] = dict(entry)
@@ -232,6 +248,59 @@ def _workflow_paths(workflow: Mapping[str, Any], field_names: set[str]) -> list[
                     continue
             if isinstance(value, str) and value.strip():
                 result.append(value.strip().replace("\\", "/"))
+    if field_names & _LORA_INPUT_FIELDS:
+        result.extend(_moss_snapref_paths(workflow, include_matting=False))
+    return list(dict.fromkeys(result))
+
+
+def _moss_snapref_paths(
+    workflow: Mapping[str, Any],
+    *,
+    include_matting: bool = True,
+) -> list[str]:
+    """Resolve adapter and matting model paths for API SoyaMossSnapRefV2_mdsoya nodes."""
+    result: list[str] = []
+    for node in workflow.values():
+        if not isinstance(node, Mapping) or node.get("class_type") != _SOYA_MOSS_SNAPREF_CLASS:
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, Mapping):
+            continue
+        default_adapter = str(inputs.get("adapter") or _SOYA_MOSS_SNAPREF_DEFAULT_ADAPTER).strip()
+        moss_docs: list[Mapping[str, Any]] = []
+        if "prompt_json" in inputs:
+            for text in _resolve_linked_strings(workflow, inputs.get("prompt_json")):
+                stripped = str(text or "").strip()
+                if not stripped:
+                    continue
+                try:
+                    payload = json.loads(stripped)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(payload, Mapping) and isinstance(payload.get("workflow"), Mapping):
+                    moss_docs.append(payload)
+        if moss_docs:
+            for doc in moss_docs:
+                ref = doc["workflow"].get("reference")
+                if not isinstance(ref, Mapping) or not ref.get("activate"):
+                    continue
+                try:
+                    strength = float(ref.get("strength", 1.0))
+                except (TypeError, ValueError):
+                    strength = 1.0
+                if strength <= 0.0:
+                    continue
+                adapter = str(ref.get("adapter") or default_adapter).strip().replace("\\", "/")
+                if adapter:
+                    result.append(adapter)
+                if include_matting and str(ref.get("background") or "auto").strip().lower() != "keep":
+                    result.append(_SOYA_MOSS_SNAPREF_ISNETIS_MODEL)
+        else:
+            adapter = default_adapter.replace("\\", "/")
+            if adapter:
+                result.append(adapter)
+            if include_matting:
+                result.append(_SOYA_MOSS_SNAPREF_ISNETIS_MODEL)
     return list(dict.fromkeys(result))
 
 

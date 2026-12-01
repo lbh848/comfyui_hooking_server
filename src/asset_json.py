@@ -15,9 +15,9 @@ import workflow_profiles
 
 from illustration_json import (
     DEFAULT_CLIP_DEVICE,
-    MOSS_DIPTYCH_DEFAULT_MEGAPIXELS,
-    MOSS_DIPTYCH_MAX_MEGAPIXELS,
-    MOSS_DIPTYCH_MIN_MEGAPIXELS,
+    MOSS_SNAPREF_DEFAULT_MEGAPIXELS,
+    MOSS_SNAPREF_MAX_MEGAPIXELS,
+    MOSS_SNAPREF_MIN_MEGAPIXELS,
     _embed_moss_asset,
     build_moss_reference,
     enabled_lora_list,
@@ -293,11 +293,12 @@ def build_asset_moss_document(document: dict, preset: dict) -> dict:
             if isinstance(asset_id, str) and asset_id in doc_assets:
                 moss_doc.setdefault("assets", {})[asset_id] = copy.deepcopy(doc_assets[asset_id])
         logging.info(
-            "[MOSS:REF] asset document mode=%s pictures=%s assets=%d mp=%s strength=%s model=%s loras=%d",
+            "[MOSS:REF] asset document mode=%s pictures=%s assets=%d mp=%s strength=%s fidelity=%s model=%s loras=%d",
             reference.get("mode"),
             [(item["picture"], item["name"], item["kind"], str(item.get("asset") or "")[:12])
              for item in reference["pictures"]],
-            len(moss_doc.get("assets") or {}), reference.get("megapixels"), reference.get("strength"),
+            len(moss_doc.get("assets") or {}), reference.get("megapixels"),
+            reference.get("strength"), reference.get("fidelity"),
             settings.get("workflow.model", ""), len(merged_loras),
         )
     bg_i2i = fields.get("BG_I2I")
@@ -428,16 +429,22 @@ def _embed_reference_images(document: dict, references: list, names: list, *, mo
             raise ValueError("영역의 참조 이미지와 캐릭터 연결을 확인하세요.")
         seen.add(name)
         if moss:
-            raw_ref_mode = reference.get("secondary_reference")
-            ref_mode = "face_only" if (raw_ref_mode == "face_only" or (not raw_ref_mode and mode == "face_only")) else "none"
-            face = embed(reference.get("face_images", []), "얼굴 이미지") if ref_mode == "face_only" else None
-            primary = face if face else embed(reference.get("images", []), "대표 이미지")
+            raw_ref_mode = str(reference.get("secondary_reference") or "").strip()
+            ref_mode = raw_ref_mode if raw_ref_mode in {"none", "face_only", "face", "representative"} else (
+                mode if mode in {"none", "face_only", "face", "representative"} else "none"
+            )
+            face = embed(reference.get("face_images", []), "얼굴 이미지") if ref_mode in {"face_only", "face"} else None
+            primary = face if ref_mode == "face_only" and face else embed(reference.get("images", []), "대표 이미지")
             if not primary:
                 raise ValueError("Ref 이미지가 켜져 있지만 얼굴 이미지와 대표 이미지가 모두 없습니다." if ref_mode == "face_only" else "Ref 이미지가 켜져 있지만 대표 이미지가 없습니다.")
+            entry = {"CHAR": name, "asset": primary, "delivery": ref_mode}
             if face:
-                embedded.append({"CHAR": name, "asset": face, "face_asset": face, "ref": "face"})
-            else:
-                embedded.append({"CHAR": name, "asset": primary, "ref": "body"})
+                entry["face_asset"] = face
+            embedded.append(entry)
+            if ref_mode == "representative":
+                secondary = embed(reference.get("secondary_images", []), "두 번째 대표 이미지")
+                if secondary:
+                    embedded.append({"CHAR": name, "asset": secondary, "role": "representative", "delivery": ref_mode})
             continue
         face = embed(reference.get("face_images", []), "얼굴 이미지") if mode in {"face_only", "face", "stage"} else None
         primary = face if mode == "face_only" and face else embed(reference.get("images", []), "대표 이미지")
@@ -449,8 +456,6 @@ def _embed_reference_images(document: dict, references: list, names: list, *, mo
             if secondary:
                 embedded.append({"CHAR": name, "asset": secondary, "role": "representative"})
     settings["references"] = embedded
-    if moss:
-        settings["primary_reference"] = "llm"
     settings.pop("dir", None)
 
 
@@ -477,9 +482,9 @@ def prepare_asset_references(document: dict, job: dict, *, moss: bool = False) -
     if moss or "moss_megapixels" in settings:
         numeric_checks.append((
             "moss_megapixels",
-            MOSS_DIPTYCH_DEFAULT_MEGAPIXELS,
-            MOSS_DIPTYCH_MIN_MEGAPIXELS,
-            MOSS_DIPTYCH_MAX_MEGAPIXELS,
+            MOSS_SNAPREF_DEFAULT_MEGAPIXELS,
+            MOSS_SNAPREF_MIN_MEGAPIXELS,
+            MOSS_SNAPREF_MAX_MEGAPIXELS,
         ))
     for key, default, low, high in numeric_checks:
         value = settings.get(key, default)

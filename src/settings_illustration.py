@@ -437,7 +437,7 @@ def register_illustration_config(server, *, model_presets=None, background_prese
             local_profile = workflow_profiles.illustration_local_profile(workflow_type)
             source_paths = server.app_config.get("illustration_workflow_source_paths") or {}
             workflow_source_path = str(source_paths.get(local_profile) or "") if local_profile else ""
-            # 그리기 설정의 CharRef v2 / MOSS 잠금은 활성 프리셋의 그림 모델
+            # 그리기 설정의 MOSS SnapRef 잠금은 활성 프리셋의 그림 모델
             # 선택을 따른다. 선택값이 없는 예전 프리셋만 경로에서 이관한다.
             model_family = str(server.app_config.get("illustration_model_family") or "")
         return web.json_response({

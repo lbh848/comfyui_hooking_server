@@ -275,7 +275,7 @@ function prepareAssetSlot(slot: AssetRecord, tags: AssetRecord, selection: Asset
     snapref_enabled: snaprefEnabled,
     snapref_images: references("snapref", snaprefEnabled).slice(0, 1),
     snapref_face_images: references("snapref_face", snaprefEnabled).slice(0, 1),
-    snapref_secondary_images: references("snapref_secondary", capabilities.anima && snaprefEnabled).slice(0, 1),
+    snapref_secondary_images: references("snapref_secondary", (capabilities.anima || capabilities.mossReference) && snaprefEnabled).slice(0, 1),
     snapref_dir: "", ...assetReferenceSettings(slot),
   };
   return { slot: resolved, job };

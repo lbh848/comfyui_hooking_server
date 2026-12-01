@@ -12,17 +12,17 @@ export const referenceStageDeliveryOptions = [
   ...referenceDeliveryOptions.filter(([value]) => value !== "stage"),
   ["llm", "LLM이 결정"],
 ] as const;
-const mossReferenceDeliveryValues = new Set(["none", "face_only", "llm"]);
+const mossReferenceDeliveryValues = new Set(["none", "face_only", "face", "representative", "llm"]);
 export const mossReferenceDeliveryOptions = referenceStageDeliveryOptions.filter(
   ([value]) => mossReferenceDeliveryValues.has(value),
 );
-const assetMossReferenceDeliveryValues = new Set(["none", "face_only"]);
+const assetMossReferenceDeliveryValues = new Set(["none", "face_only", "face", "representative"]);
 export const assetMossReferenceDeliveryOptions = referenceDeliveryOptions.filter(
   ([value]) => assetMossReferenceDeliveryValues.has(value),
 );
-export const MOSS_REF_DEFAULT_MEGAPIXELS = 0.3;
+export const MOSS_REF_DEFAULT_MEGAPIXELS = 0.5;
 export const MOSS_REF_MIN_MEGAPIXELS = 0.2;
-export const MOSS_REF_MAX_MEGAPIXELS = 0.6;
+export const MOSS_REF_MAX_MEGAPIXELS = 1.0;
 
 export function referenceStageDelivery(settings: AssetRecord, stage: "primary" | "detailer"): string {
   const legacy = settings.snapref_secondary_reference || "none";

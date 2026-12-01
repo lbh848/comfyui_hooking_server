@@ -801,7 +801,7 @@ def record_reference_images(prompt_json, *, decoded_assets=None):
             role = {"face": "얼굴 이미지", "second_representative": "두 번째 대표 이미지"}.get(kind, "대표 이미지")
             picture = entry.get("picture")
             node_id = f"{generation['id']}-reference-{len(node_ids)}"
-            label = f"MOSS 레퍼런스 · Picture {picture} · {character or '참조'}"
+            label = f"MOSS SnapRef · {character or '참조'} · {role}"
             if node_id not in run["nodes"]:
                 add_node(run, label, dependencies=dependencies, node_id=node_id,
                          kind="reference", executor="process", layout_group="reference_preprocessing",

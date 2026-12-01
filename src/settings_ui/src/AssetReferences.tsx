@@ -126,7 +126,7 @@ export function AssetReferences({ slot, onChange, showOptions = true, batchPatch
           {batchPatch && <option value={assetBatchSkip}>적용 안 함</option>}
           {deliveryOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         <label className="field">Strength · 레퍼런스 강도<input type="number" min="0" max="2" step="0.05" value={settings.snapref_strength} onChange={event => change({ snapref_strength: Number(event.target.value) })} /></label>
-        {!moss && <label className="field">Fidelity · 디테일 유지<input type="number" min="0" max="1" step="0.05" value={settings.snapref_fidelity} onChange={event => change({ snapref_fidelity: Number(event.target.value) })} /></label>}
+        <label className="field">Fidelity · 디테일 유지<input type="number" min="0" max="1" step="0.05" value={settings.snapref_fidelity} onChange={event => change({ snapref_fidelity: Number(event.target.value) })} /></label>
         {!moss && <label className="field">Ref 모드<select value={assetBatchSelectValue(batchPatch, ["snapref_mode"], settings.snapref_mode)} onChange={event => change({ snapref_mode: event.target.value === assetBatchSkip ? undefined : event.target.value })}>
           {batchPatch && <option value={assetBatchSkip}>적용 안 함</option>}<option value="char">캐릭터 외형</option><option value="cs">외형 + 화풍</option></select></label>}
         {moss
@@ -134,15 +134,16 @@ export function AssetReferences({ slot, onChange, showOptions = true, batchPatch
           : <label className="field">레퍼런스 해상도 (MP)<input type="number" min="0.1" max="4" step="0.05" value={settings.snapref_megapixels} onChange={event => change({ snapref_megapixels: Number(event.target.value) })} /></label>}
       </div>}
       {showOptions && <p className="field-help">{moss
-        ? "강도 0은 참조를 적용하지 않습니다. 참고 이미지는 자동 크롭되어 완성 이미지에 보이지 않으며, 레퍼런스 해상도 0.3 MP·강도 1.0~1.5를 권장합니다."
+        ? "강도 0은 참조를 적용하지 않습니다. 디테일 유지 1은 참조 이미지의 디테일을 유지하고, 낮출수록 프롬프트를 더 자유롭게 따릅니다. MOSS 기본 권장값은 강도 1.0·디테일 유지 1.0·레퍼런스 해상도 0.5 MP입니다."
         : "강도 0은 참조를 적용하지 않습니다. 디테일 유지 1은 참조 이미지의 디테일을 유지하고, 낮출수록 프롬프트를 더 자유롭게 따릅니다."}</p>}
       <ReferenceImage label="대표 이미지" images={representative} onChange={images => change({ snapref_images: images })}
         action={<button type="button" className="button" disabled={!representative.length} onClick={() => setCropping(true)}><Crop size={14} />얼굴 자르기</button>}
         extraImages={faceImages} extraBadge="얼굴"
         onRemoveExtra={index => change({ snapref_face_images: faceImages.filter((_, i) => i !== index) })} />
       <p className="field-help">{moss
-        ? (delivery === "face_only" ? "MOSS 생성에 얼굴 이미지만 전달합니다. 얼굴 이미지가 없으면 대표 이미지를 사용합니다."
-          : "MOSS 생성에 대표 이미지를 전달합니다.")
+        ? (delivery === "face_only" ? "MOSS SnapRef 생성에 얼굴 이미지만 전달합니다. 얼굴 이미지가 없으면 대표 이미지를 사용합니다."
+          : delivery === "face" || delivery === "representative" ? "MOSS SnapRef 생성에 두 이미지를 함께 전달합니다. 추가 이미지가 없으면 대표 이미지를 사용합니다."
+          : "MOSS SnapRef 생성에 대표 이미지를 전달합니다.")
         : <>{delivery === "stage" ? "기본 생성·손 보정·고해상도 보정에는 대표 이미지를, 얼굴·눈 보정에는 얼굴 이미지를 전달합니다."
           : delivery === "face_only" ? "모든 ANIMA 생성·보정 단계에 얼굴 이미지만 전달합니다."
           : delivery === "face" || delivery === "representative" ? "모든 ANIMA 생성·보정 단계에 두 이미지를 함께 전달합니다." : "모든 ANIMA 생성·보정 단계에 대표 이미지를 전달합니다."}

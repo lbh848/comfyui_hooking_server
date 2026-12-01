@@ -1238,7 +1238,7 @@ class AssetMode:
             }
             if capabilities["moss_reference"]:
                 snapref_payload["moss_megapixels"] = (
-                    (preset_selections or {}).get("moss_ref_megapixels", 0.3)
+                    (preset_selections or {}).get("moss_ref_megapixels", 0.5)
                 )
             positive += "\n[SNAPREF]\n" + json.dumps(snapref_payload, ensure_ascii=False)
         elif snapref_enabled:

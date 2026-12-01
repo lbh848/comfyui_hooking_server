@@ -16,7 +16,7 @@ ILLUST_V3_ANIMA = "v3_anima"
 ILLUST_CHANSUB = "chansub"
 ILLUST_CHANSUB_V3_ANIMA = "chansub_v3_anima"
 
-# MOSS image reference uses diptych (2x-canvas + Qwen3.5 Vision, no CharRef LoRA).
+# MOSS character image reference uses SnapRef Moss TA attention (no CharRef LoRA / diptych).
 MOSS_REFERENCE_ENABLED = True
 
 ILLUSTRATION_WORKFLOW_TYPES = (
@@ -163,7 +163,7 @@ def illustration_local_profile(workflow_type: str) -> str | None:
 
 
 def is_moss_workflow_source(workflow_source_path: str) -> bool:
-    """MOSS 워크플로우 파일명인지 확인한다(HIRESFIX 미지원, CharRef 레퍼런스 지원)."""
+    """MOSS 워크플로우 파일명인지 확인한다(SnapRef Moss 레퍼런스 지원)."""
     name = str(workflow_source_path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
     return "moss" in name
 

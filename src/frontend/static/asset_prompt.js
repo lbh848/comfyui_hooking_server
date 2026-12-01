@@ -167,7 +167,7 @@ globalThis.ComfyAssetPrompt = (() => {
                     dir: slot.snapref_enabled ? (slot.snapref_dir || '') : '',
                 };
                 if (capabilities.mossReference) {
-                    snapref.moss_megapixels = slot.moss_ref_megapixels ?? 0.3;
+                    snapref.moss_megapixels = slot.moss_ref_megapixels ?? 0.5;
                 }
                 positiveFull += '\n[SNAPREF]\n' + JSON.stringify(snapref);
             }

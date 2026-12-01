@@ -56,14 +56,15 @@ def normalize_settings(value, mode):
         "snapref_detailer_reference": {"", "none", "face_only", "face", "representative", "llm"},
         "snapref_mode": {"char", "cs"},
         "snapref_strength_scale": {"linear"},
-        "moss_ref_primary_reference": {"none", "face_only", "llm"},
+        "moss_ref_primary_reference": {"none", "face_only", "face", "representative", "llm"},
     }
     ranges = {
         "img_w": (256, 4096), "img_h": (256, 4096), "seed": (-1, 9007199254740991),
         "manga_scale": (0.2, 2.0), "manga_seed": (-1, 9007199254740991),
         "hrf_size": (1, 3), "snapref_strength": (0, 2), "snapref_fidelity": (0, 1),
         "snapref_megapixels": (.25, 2), "moss_ref_strength": (0, 2),
-        "moss_ref_megapixels": (.2, .6), "face_id_str": (0, 1),
+        "moss_ref_fidelity": (0, 1), "moss_ref_megapixels": (.2, 1.0),
+        "face_id_str": (0, 1),
     }
     for settings in (solo, group):
         # Keep the manga resolution selection canonical and non-empty; the

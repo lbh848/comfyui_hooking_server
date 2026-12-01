@@ -39,12 +39,6 @@ MOSS_TEXT_DETAILER_LORA = "moss_i2i_swap_text_v4.safetensors"
 MOSS_TEXT_DETAILER_UNCOND_SKIP = "22"
 _HANGUL_RE = re.compile(r"[가-힣]")
 
-# CharRef v2 is an ai-toolkit edit LoRA. Reference mode only adds the LoRA and
-# picture conditioning; the selected preset's model and sampling values stay
-# untouched so the user can tune them.
-MOSS_CHARREF_LORA = "moss_image_charref_v2.safetensors"
-MOSS_CHARREF_PROMPT_PREFIX = "Same character and art style as Picture 1."
-
 
 def _finite(value, field: str, name: str) -> float:
     if isinstance(value, bool):
@@ -613,10 +607,6 @@ def build_controller(*, model="", clip="", vae="", width=1024, height=1024,
     from illustration_json import normalize_clip_device
 
     loras = list(lora_list or [])
-    if not workflow_profiles.MOSS_REFERENCE_ENABLED:
-        loras = [item for item in loras
-                 if _text(item.get("lora_path")).replace("\\", "/").split("/")[-1].casefold()
-                 != MOSS_CHARREF_LORA.casefold()]
     controller = {
         "model": _text(model),
         "clip": _text(clip),

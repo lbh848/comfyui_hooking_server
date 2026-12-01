@@ -294,8 +294,8 @@ DEFAULT_TOGGLES = {
     "illustration_model_family": "anima",
     # MOSS DETAIL prompt mode: "tags" (existing tag-based) or "natural" (natural-language sentences).
     "moss_detail_prompt_mode": DEFAULT_MOSS_DETAIL_PROMPT_MODE,
-    # CharRef v2 reference mode for MOSS. The names list lets DETAIL-MOSS write
-    # reference-friendly appearance words for characters that have a card.
+    # SnapRef Moss character reference mode for MOSS. The names list lets DETAIL-MOSS
+    # emit per-character ref choices and keep full appearance details for cards.
     "moss_reference": False,
     # 말풍선 한국어 교정은 항상 끈다. workflow.dialogue_repair 블록은
     # 문서에 남고, 비활성 교정 분기는 실행 시 우회한다.
