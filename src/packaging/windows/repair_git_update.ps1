@@ -72,10 +72,14 @@ function Assert-InstallationNotRunning([string]$RootPath) {
                 throw "A process inside this installation is still running ($($proc.Name), PID $procId). Close Comfy Workshop completely and try again."
             }
             $cmdLine = [string]$proc.CommandLine
+            $posixRoot = $RootPath.TrimEnd('\').Replace('\', '/')
             if (-not [string]::IsNullOrWhiteSpace($cmdLine) -and
                 ($cmdLine.IndexOf((Join-Path $RootPath 'src\settings_server.py'), [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                 $cmdLine.IndexOf((Join-Path $RootPath 'src\run_settings.ps1'), [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
-                throw "Comfy Workshop appears to be running ($($proc.Name), PID $procId). Close Comfy Workshop completely and try again."
+                 $cmdLine.IndexOf((Join-Path $RootPath 'src\run_settings.ps1'), [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                 ($proc.Name -ieq 'git.exe' -and
+                  ($cmdLine.IndexOf($RootPath.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                   $cmdLine.IndexOf($posixRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0)))) {
+                throw "A Comfy Workshop or Git process appears to be running ($($proc.Name), PID $procId). Close Comfy Workshop completely and try again."
             }
         }
         return
@@ -295,6 +299,16 @@ $dirtyRecords = @()
 
 if (Test-Path -LiteralPath $gitEntry -PathType Leaf) {
     throw "This folder uses a linked .git file rather than a standalone repository: $gitEntry"
+}
+
+$indexLock = Join-Path $gitEntry 'index.lock'
+if (Test-Path -LiteralPath $indexLock -PathType Leaf) {
+    if ($Force) {
+        Write-Host "Removing stale Git lock file: $indexLock"
+        Remove-Item -LiteralPath $indexLock -Force
+    } else {
+        throw "A stale Git lock file exists: $indexLock. Confirm no Git process is running, then delete it or run repair_git_update.bat --force."
+    }
 }
 
 try {

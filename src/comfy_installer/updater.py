@@ -817,18 +817,43 @@ def _backup_and_restore_tracked_changes(
         with manifest_path.open("w", encoding="utf-8", newline="\n") as stream:
             stream.write(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
 
-        run_command(
-            [
-                "git",
-                "restore",
-                "--source=HEAD",
-                "--staged",
-                "--worktree",
-                "--",
-                ".",
-            ],
-            cwd=root,
+        effective_backup_root = (
+            backup_root.resolve()
+            if backup_root is not None
+            else root / _TRACKED_BACKUP_ROOT_NAME
         )
+        _cleanup_replaced_executables(effective_backup_root)
+        moved_executables = _move_executables_aside(
+            root,
+            _existing_executable_paths(root, resolved_entries),
+            backup_root=effective_backup_root,
+            log=log,
+        )
+        try:
+            run_command(
+                [
+                    "git",
+                    "restore",
+                    "--source=HEAD",
+                    "--staged",
+                    "--worktree",
+                    "--",
+                    ".",
+                ],
+                cwd=root,
+            )
+        except Exception as restore_exc:
+            _restore_moved_executables(moved_executables, log=log)
+            print(
+                "[COMFY_INSTALL][UPDATE] 백업 후 Git 추적 파일 원본 복구 실패: "
+                f"root={root}, backup={backup_path}, error={restore_exc}"
+            )
+            traceback.print_exc()
+            raise HookingServerUpdateError(
+                "로컬 수정은 백업했지만 Git 원본 복구에 실패했습니다. "
+                f"백업 위치: {backup_path}; 원인: {restore_exc}"
+            ) from restore_exc
+        _cleanup_replaced_executables(effective_backup_root)
         remaining = tracked_change_status(root)
         if remaining:
             print(
@@ -950,6 +975,23 @@ def _cleanup_replaced_executables(backup_root: Path) -> None:
         pass
 
 
+def _existing_executable_paths(
+    root: Path,
+    paths: tuple[Path, ...],
+) -> tuple[Path, ...]:
+    """Return existing regular Windows ``.exe`` paths from a validated path list."""
+    if os.name != "nt":
+        return ()
+    executables: list[Path] = []
+    for relative in paths:
+        if relative.suffix.casefold() != ".exe":
+            continue
+        source = root / relative
+        if os.path.lexists(source) and source.is_file() and not source.is_symlink():
+            executables.append(relative)
+    return tuple(executables)
+
+
 def _changed_executable_paths(root: Path, target_ref: str) -> tuple[Path, ...]:
     """Return tracked Windows ``.exe`` paths that Git must unlink or replace."""
     if os.name != "nt":
@@ -980,14 +1022,7 @@ def _changed_executable_paths(root: Path, target_ref: str) -> tuple[Path, ...]:
         ) from exc
     raw_paths = [path for path in decoded.split("\0") if path]
     validated = _validate_tracked_change_paths(root, raw_paths)
-    executables: list[Path] = []
-    for relative in validated:
-        if relative.suffix.casefold() != ".exe":
-            continue
-        source = root / relative
-        if os.path.lexists(source) and source.is_file() and not source.is_symlink():
-            executables.append(relative)
-    return tuple(executables)
+    return _existing_executable_paths(root, validated)
 
 
 def _move_executables_aside(
