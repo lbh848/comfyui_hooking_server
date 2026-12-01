@@ -1007,15 +1007,28 @@ def _strip_base64_fence(text: str) -> str:
 
 
 _GEMINI_SCENE_OPEN_RE = re.compile(
-    r"<lb-scene\s+slot\s*=\s*[\"']?([A-Za-z0-9_-]+)[\"']?\s*>",
+    r"<lb-scene\s+slot\s*=\s*[\"']?((?:base64:)?[A-Za-z0-9+/=_-]+)[\"']?\s*>",
     re.IGNORECASE,
 )
 _GEMINI_SCENE_CLOSE_RE = re.compile(r"</lb-scene\s*>", re.IGNORECASE)
 _GEMINI_SCENE_FRAME_RE = re.compile(
-    r"<lb-scene\s+slot\s*=\s*[\"']?([A-Za-z0-9_-]+)[\"']?\s*>"
+    r"<lb-scene\s+slot\s*=\s*[\"']?((?:base64:)?[A-Za-z0-9+/=_-]+)[\"']?\s*>"
     r"([\s\S]*?)</lb-scene\s*>",
     re.IGNORECASE,
 )
+
+
+def _normalize_gemini_scene_slot(raw_slot: str) -> str:
+    """Decode a `<lb-scene slot="base64:...">` attribute when the model encodes it."""
+    slot = str(raw_slot or "").strip()
+    if slot.lower().startswith("base64:"):
+        try:
+            decoded = _decode_base64_utf8_payload(slot[7:]).strip()
+            if decoded:
+                return decoded
+        except (ValueError, UnicodeDecodeError):
+            pass
+    return slot
 
 
 def _record_response_diagnostic(message: str) -> None:
@@ -2426,7 +2439,7 @@ def _decode_gemini_scene_base64_response(raw_text: str) -> str:
     decoded_documents: list[str] = []
     failed_slots: list[str] = []
     for frame in frames:
-        scene_slot = frame.group(1)
+        scene_slot = _normalize_gemini_scene_slot(frame.group(1))
         compact = "".join(frame.group(2).split())
         try:
             decoded = _decode_gemini_scene_document(frame.group(2), scene_slot=scene_slot)
@@ -2456,8 +2469,11 @@ def _decode_gemini_scene_base64_response(raw_text: str) -> str:
     incomplete_count = max(0, open_count - len(frames))
     if incomplete_count or close_count != open_count:
         frame_starts = {frame.start() for frame in frames}
-        incomplete_slots = [opening.group(1) for opening in _GEMINI_SCENE_OPEN_RE.finditer(raw)
-                            if opening.start() not in frame_starts]
+        incomplete_slots = [
+            _normalize_gemini_scene_slot(opening.group(1))
+            for opening in _GEMINI_SCENE_OPEN_RE.finditer(raw)
+            if opening.start() not in frame_starts
+        ]
         _record_response_diagnostic(
             f"장면 응답 블록 미완성/태그 불일치: slots={incomplete_slots}, "
             f"open={open_count}, closed={close_count}, incomplete={incomplete_count}")
@@ -2534,7 +2550,7 @@ class _GeminiBase64StreamDecoder:
                 self._scene_frame_buffer = self._scene_frame_buffer[opening.start():]
                 break
 
-            scene_slot = opening.group(1)
+            scene_slot = _normalize_gemini_scene_slot(opening.group(1))
             payload = self._scene_frame_buffer[opening.end():closing.start()]
             self._scene_frame_buffer = self._scene_frame_buffer[closing.end():]
             compact = "".join(payload.split())
