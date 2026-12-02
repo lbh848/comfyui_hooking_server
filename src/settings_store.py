@@ -93,6 +93,7 @@ class LlmSlot(SettingsValue):
     providerId: Identifier | Literal[""]
     model: Text = ""
     alias: Text = ""
+    risu_model_mode: Literal["model", "submodel"] = "model"
     stream: bool = SLOT_DEFAULTS["stream"]
     vision_compress: bool = False
     gemini_base64: bool = False
@@ -178,7 +179,7 @@ class SettingsDocument(SettingsValue):
             raise ValueError("API key has no matching provider")
         if self.draft.llms:
             if {slot.id for slot in self.draft.llms} != set(SLOT_IDS):
-                raise ValueError("Exactly LLM1 through LLM10 and the configured Gemma slots are required")
+                raise ValueError("Exactly LLM1 through LLM10 and the configured special slots are required")
             if any(slot.providerId and slot.providerId not in {p.id for p in self.draft.llmProviders} for slot in self.draft.llms):
                 raise ValueError("LLM has no matching provider")
         return self

@@ -351,3 +351,73 @@ def strip_wardrobe_items_for_coverage(worn: list[str], coverage: str) -> tuple[l
     """Split ``worn`` garment tags into ``(still_worn, stripped)`` for a coverage transition."""
     tokens = [str(part).strip() for part in (worn or []) if str(part).strip()]
     return _strip_slots_for_coverage(tokens, forced_coverage=coverage)
+
+
+def _singularize_exclusion_word(word: str) -> str:
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+def _exclusion_words(raw: str) -> tuple[str, ...]:
+    norm = _normalize_coverage_tag(raw).replace("-", " ")
+    parts = [part.strip(".,;:!?\"'") for part in norm.split()]
+    return tuple(_singularize_exclusion_word(part) for part in parts if part)
+
+
+def _drop_hair_qualifier(words: tuple[str, ...]) -> tuple[str, ...]:
+    if len(words) >= 3 and "hair" in words:
+        reduced = tuple(word for word in words if word != "hair")
+        if len(reduced) >= 2:
+            return reduced
+    return words
+
+
+def _has_contiguous_words(needle: tuple[str, ...], haystack: tuple[str, ...]) -> bool:
+    if not needle or len(needle) > len(haystack):
+        return False
+    span = len(needle)
+    return any(haystack[i:i + span] == needle for i in range(len(haystack) - span + 1))
+
+
+def _matches_character_negative(tag: str, negative_phrases: list[tuple[tuple[str, ...], tuple[str, ...]]]) -> bool:
+    tag_words = _exclusion_words(tag)
+    if not tag_words:
+        return False
+    tag_core = _drop_hair_qualifier(tag_words)
+    for neg_words, neg_core in negative_phrases:
+        if _has_contiguous_words(neg_words, tag_words):
+            return True
+        if (neg_core != neg_words or tag_core != tag_words) and _has_contiguous_words(neg_core, tag_core):
+            return True
+    return False
+
+
+def strip_character_negative_tags(tags, character_negative):
+    """Deterministically strip tags matching a character's ``character_negative`` exclusions.
+
+    Accepts a comma-separated tag string or a list of tags and returns the same
+    type with excluded tags removed while preserving all other tags unchanged.
+    """
+    if isinstance(character_negative, str):
+        raw_negatives = [part.strip() for part in re.split(r"[,\n]+", character_negative) if part.strip()]
+    elif isinstance(character_negative, (list, tuple, set)):
+        raw_negatives = [str(part).strip() for part in character_negative if str(part).strip()]
+    else:
+        return tags
+    negative_phrases = []
+    for raw in raw_negatives:
+        words = _exclusion_words(raw)
+        if words:
+            negative_phrases.append((words, _drop_hair_qualifier(words)))
+    if not negative_phrases:
+        return tags
+
+    if isinstance(tags, str):
+        tokens = [part.strip() for part in tags.split(",") if part.strip()]
+        kept = [token for token in tokens if not _matches_character_negative(token, negative_phrases)]
+        return ", ".join(kept)
+    if isinstance(tags, list):
+        tokens = [str(part).strip() for part in tags if str(part).strip()]
+        return [token for token in tokens if not _matches_character_negative(token, negative_phrases)]
+    return tags

@@ -184,6 +184,151 @@ def profile_for_detail(name: str, base: dict, extra_reference: str,
     return {"lb_extra": block} if block else {}
 
 
+def _strip_character_negative_from_state(
+    state: dict,
+    character_negative: str,
+    *,
+    character: str = "",
+    slot=None,
+) -> dict:
+    """Remove tags excluded by ``character_negative`` from a character's outfit/hair dict.
+
+    If stripping empties a previously non-empty field, omit that field instead of
+    emitting ``""`` (which downstream prompts treat as an explicit clear/removal).
+    """
+    neg = str(character_negative or "").strip()
+    if not neg or not isinstance(state, dict):
+        return state
+    from modes.tag_classifier import strip_character_negative_tags
+
+    cleaned = dict(state)
+    for field in ("outfit", "hair"):
+        value = cleaned.get(field)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        updated = strip_character_negative_tags(value, neg)
+        if updated != value:
+            print(
+                f"[ILLUST_CONTEXT:CHARACTER_NEGATIVE] 제외 태그 정리: "
+                f"character={character!r}, slot={slot!r}, field={field!r}, "
+                f"negative={neg!r}, before={value!r}, after={updated!r}"
+            )
+            if updated:
+                cleaned[field] = updated
+            else:
+                cleaned.pop(field, None)
+    return cleaned
+
+
+def prior_status_negatives(names: list[str], history_plan: dict | None,
+                           visual_profiles: dict | None) -> dict[str, str]:
+    """Resolve each character's active/default ``character_negative`` before PROFILE-RESOLVE."""
+    if not isinstance(visual_profiles, dict):
+        return {}
+    states = (history_plan or {}).get("state_before") or {}
+    negatives = {}
+    for name in names:
+        char_profiles = visual_profiles.get(name)
+        if not isinstance(char_profiles, dict):
+            continue
+        tracked = next((value for key, value in states.items()
+                        if isinstance(value, dict) and
+                        str(value.get("canonical_name") or key).strip().casefold() == name.casefold()), None)
+        active_id = str((tracked or {}).get("active_visual_profile_id") or "").strip()
+        selected_id = active_id if active_id and profile_by_id(char_profiles, active_id) is not None else ""
+        base = resolve_visual_base(char_profiles, selected_id)
+        neg = str(((base or {}).get("render_overrides") or {}).get("character_negative") or "").strip()
+        if neg:
+            negatives[name] = neg
+    return negatives
+
+
+def sanitize_prior_statuses(prior_status: dict, negative_by_character: dict[str, str] | None) -> dict:
+    """Strip ``character_negative`` tags from saved JSON outfit/hair checkpoints."""
+    if not isinstance(prior_status, dict) or not negative_by_character:
+        return prior_status
+    result = {}
+    for name, entries in prior_status.items():
+        neg = str(negative_by_character.get(name) or "").strip()
+        if not neg or not isinstance(entries, list):
+            result[name] = entries
+            continue
+        cleaned_entries = []
+        for entry in entries:
+            if isinstance(entry, str) and entry.lstrip().startswith("{"):
+                try:
+                    checkpoint = json.loads(entry)
+                except json.JSONDecodeError:
+                    cleaned_entries.append(entry)
+                    continue
+                if isinstance(checkpoint, dict) and checkpoint and all(
+                    field in ("outfit", "hair") and isinstance(value, str)
+                    for field, value in checkpoint.items()
+                ):
+                    cleaned = _strip_character_negative_from_state(
+                        checkpoint, neg, character=name, slot="prior",
+                    )
+                    if cleaned:
+                        cleaned_entries.append(json.dumps(cleaned, ensure_ascii=False))
+                    continue
+            cleaned_entries.append(entry)
+        if cleaned_entries:
+            result[name] = cleaned_entries
+    return result
+
+
+def sanitize_state_table_negatives(
+    state_table: dict | None,
+    *,
+    segment_slots: dict[str, int] | None,
+    profile_result: dict,
+    visual_profiles: dict | None,
+    segment_order: dict[str, int],
+) -> dict | None:
+    """Strip each character's active ``character_negative`` tags from OUTFIT changes and states."""
+    if not isinstance(state_table, dict):
+        return state_table
+    slot_to_anchor = {f"SLOT{slot}": anchor for anchor, slot in (segment_slots or {}).items()}
+    anchor_by_slot_key = {}
+    last_anchor = "START"
+    for slot in state_table.get("slots") or []:
+        slot_key = f"SLOT{slot}" if isinstance(slot, int) else str(slot)
+        if slot_key in slot_to_anchor:
+            last_anchor = slot_to_anchor[slot_key]
+        anchor_by_slot_key[slot_key] = last_anchor
+
+    neg_cache: dict[tuple[str, str], str] = {}
+
+    def neg_for(name: str, slot_key: str) -> str:
+        anchor = anchor_by_slot_key.get(slot_key, "START")
+        cache_key = (name, anchor)
+        if cache_key not in neg_cache:
+            base = active_profile(name, anchor, profile_result, visual_profiles, segment_order)
+            neg_cache[cache_key] = str(
+                ((base or {}).get("render_overrides") or {}).get("character_negative") or ""
+            ).strip()
+        return neg_cache[cache_key]
+
+    cleaned_table = deepcopy(state_table)
+    for section in ("changes", "states"):
+        mapping = cleaned_table.get(section)
+        if not isinstance(mapping, dict):
+            continue
+        for slot_key, characters in mapping.items():
+            if not isinstance(characters, dict):
+                continue
+            for name, state in list(characters.items()):
+                if not isinstance(state, dict):
+                    continue
+                neg = neg_for(name, slot_key)
+                if not neg:
+                    continue
+                characters[name] = _strip_character_negative_from_state(
+                    state, neg, character=name, slot=slot_key,
+                )
+    return cleaned_table
+
+
 def previous_statuses(names: list[str], history_plan: dict | None) -> dict[str, list[str]]:
     """Resolve tag checkpoints by field; keep legacy prose events losslessly."""
     states = (history_plan or {}).get("state_before") or {}
@@ -458,6 +603,12 @@ def slice_scene(plan: dict, *, slot_map: dict[str, int], profile_result: dict,
                         f"before={character_state['outfit']!r}, after={cleaned_outfit!r}"
                     )
                     character_state["outfit"] = cleaned_outfit
+            character_state = _strip_character_negative_from_state(
+                character_state,
+                character["profile"].get("character_negative") or "",
+                character=name,
+                slot=scene["slot"],
+            )
             character["state"] = character_state
         if time_place is not None:
             character["time_place"] = deepcopy(time_place.get(f"SLOT{scene['slot']}", {}).get(name, {}))
@@ -1945,32 +2096,12 @@ def parse_detail_batch(text: str, scenes: list[dict], *, allow_partial: bool = F
                 else str(text or "") if not openings else "")
         documents = [block.group(1) for block in blocks]
         tail = re.sub(r"^\s*(?:```[^\r\n]*\r?\n|\[TOON\]\s*)", "", tail).lstrip()
-        decoded = []
-        array = re.match(r'(?:\{\s*"scenes"\s*:\s*)?\[\s*', tail)
-        if array:
-            offset = array.end()
-            decoder = json.JSONDecoder()
-            while offset < len(tail):
-                try:
-                    item, offset = decoder.raw_decode(tail, offset)
-                except json.JSONDecodeError:
-                    break  # A split value is ordinary streaming progress.
-                decoded.append(item)
-                separator = re.match(r"\s*,\s*", tail[offset:])
-                if not separator:
-                    break
-                offset += separator.end()
-        elif tail.startswith("{"):
-            try:
-                item, end = json.JSONDecoder().raw_decode(tail)
-                if isinstance(item, dict) and isinstance(item.get("scenes"), list):
-                    # A complete root object carrying backgrounds and scenes.
-                    # Keep it as one document so background ids resolve.
-                    documents.append(tail[:end])
-                elif isinstance(item, dict) and "slot" in item:
-                    decoded.append(item)
-            except json.JSONDecodeError:
-                pass  # A single-scene document has not closed yet.
+        if tail.startswith(("{", "[")) or pipeline._JSON_SCENE_ROOT_RE.search(tail):
+            recovered_tail, _ = pipeline._recover_structured_scene_document(
+                tail, streaming=True,
+            )
+            if isinstance(recovered_tail, dict):
+                documents.append(recovered_tail)
         else:
             header = re.match(r"scenes(?:\[\d+\])?(?:\{[^{}\r\n]+\})?:[^\S\r\n]*\r?\n", tail)
             if header:
@@ -1987,23 +2118,42 @@ def parse_detail_batch(text: str, scenes: list[dict], *, allow_partial: bool = F
                         siblings = [entry for entry in entries if entry.group(1) == entries[0].group(1)]
                         if len(siblings) > 1:
                             documents.append(tail[:header.end() + siblings[-1].start()])
-        if decoded:
-            documents.append(json.dumps({"scenes": decoded}, ensure_ascii=False))
     parsed_documents, backgrounds = [], {}
     for document_index, document in enumerate(documents):
-        raw = pipeline._json_object_from_text(document, array_key="scenes")
+        skipped_items = []
+        if isinstance(document, dict):
+            raw = document
+        else:
+            raw = pipeline._json_object_from_text(document, array_key="scenes")
+            if raw is None and allow_partial:
+                raw, skipped_items = pipeline._recover_structured_scene_document(
+                    document, streaming=False,
+                )
         if isinstance(raw, dict) and "scenes" not in raw and "slot" in raw:
             print(f"[ILLUST_CONTEXT:CALL2-DETAIL] 단일 장면 루트 복구: slot={raw['slot']!r}")
             raw = {"scenes": [raw]}
+        if skipped_items and not streaming:
+            for skipped in skipped_items:
+                slot_label = skipped.get("slot")
+                detail = (
+                    f"장면 JSON 파싱 실패: document={document_index + 1}, "
+                    f"index={skipped['index']}, slot={slot_label!r}, {skipped['error']}"
+                )
+                if diagnostics is not None:
+                    diagnostics.append(detail)
+                print(
+                    f"[ILLUST_CONTEXT:CALL2-DETAIL] 깨진 장면 항목만 제외, "
+                    f"다른 장면 보존: {detail}"
+                )
         if not isinstance(raw, dict) or not isinstance(raw.get("scenes"), list):
             if allow_partial:
                 if diagnostics is not None and not streaming:
                     diagnostics.append(
                         f"장면 문서 파싱 실패: document={document_index + 1}, "
-                        + ("복구 가능한 scenes 배열 없음" if document.strip() else "빈 응답"))
-                print(f"[ILLUST_CONTEXT:CALL2-DETAIL] 파싱 불가 장면 문서 제외, 다른 장면 보존: input={document[:500]!r}")
+                        + ("복구 가능한 scenes 배열 없음" if str(document).strip() else "빈 응답"))
+                print(f"[ILLUST_CONTEXT:CALL2-DETAIL] 파싱 불가 장면 문서 제외, 다른 장면 보존: input={str(document)[:500]!r}")
                 continue
-            _fail("CALL2-DETAIL", "복구 가능한 scenes 배열 없음", document[:500])
+            _fail("CALL2-DETAIL", "복구 가능한 scenes 배열 없음", str(document)[:500])
         if composite:
             for background_id, positive in illustration_composite.declared_backgrounds(
                     raw.get("backgrounds")).items():
@@ -2486,6 +2636,10 @@ async def build_from_context(
             name, active_profile(name, "START", profile_result, visual_profiles, segment_order),
             extra_costume or extra_reference, visual_profiles,
         ) for name in names}
+        prior_status = sanitize_prior_statuses(
+            prior_status,
+            {name: str((baselines.get(name) or {}).get("character_negative") or "") for name in names},
+        )
         candidate_casefold = {
             str(candidate.get("name") or "").strip().casefold()
             for candidate in (profile_result.get("npc_candidates") or [])
@@ -2514,7 +2668,13 @@ async def build_from_context(
                                                      stream_notify, result_validator=validate_state, json_mode=True)
             changes = parse_state(call1_output, names, state_slots, segment_slots=segment_slots,
                                   optional_initial_names=pending_npc_names)
-            table = fill_state_table(changes, names, state_slots)
+            table = sanitize_state_table_negatives(
+                fill_state_table(changes, names, state_slots),
+                segment_slots=segment_slots,
+                profile_result=profile_result,
+                visual_profiles=visual_profiles,
+                segment_order=segment_order,
+            )
             illustration_flow.record_call1_state_table(table)
             return call1_output, table
 
@@ -2679,7 +2839,13 @@ async def build_from_context(
                         entry["outfit"] = default_outfit
                         backfilled = True
                 if backfilled:
-                    state_table = fill_state_table(changes, names, state_slots)
+                    state_table = sanitize_state_table_negatives(
+                        fill_state_table(changes, names, state_slots),
+                        segment_slots=segment_slots,
+                        profile_result=profile_result,
+                        visual_profiles=visual_profiles,
+                        segment_order=segment_order,
+                    )
                     illustration_flow.record_call1_state_table(state_table)
         plan_profiles = []
         for name in names:

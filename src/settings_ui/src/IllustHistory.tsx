@@ -1,10 +1,23 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { RefreshCw, Save, Search, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, RefreshCw, Save, Search, Trash2 } from "lucide-react";
 import { Badge, Empty, Modal, Panel } from "./components";
 import { IllustrationFeedback, IllustrationLoading } from "./IllustBackups";
 import { IllustrationPrompt } from "./IllustrationPrompt";
 import { enc, useIllustrationAction, type IllustrationData } from "./illustration";
 import { useBotApi, useBotResource } from "./BotApiScope";
+
+export const TRACKED_STATE_SIDES = {
+  characters: {
+    label: "다음 대화에 적용할 저장 상태",
+    help: "새 대화를 이어서 진행할 때 사용할 프로필·복장·머리입니다.",
+    shortHelp: "새 대화를 이어서 진행할 때 적용됩니다.",
+  },
+  state_before: {
+    label: "리롤·현재 장면 재생성에 적용할 시작 상태",
+    help: "현재 장면을 리롤하거나 다시 생성할 때 사용할 시작 프로필·복장·머리입니다. 현재 장면의 변화가 이 상태에 적용됩니다.",
+    shortHelp: "현재 장면을 리롤하거나 다시 생성할 때 적용됩니다.",
+  },
+} as const;
 
 export const illustrationText = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value ?? {}, null, 2);
 const time = (value: number) => value ? new Date(value * 1000).toLocaleString("ko-KR") : "—";
@@ -104,7 +117,10 @@ function HistoryDetail({ historyId, onClose, onSaved }: { historyId: string; onC
       <details className="illust-section"><summary>원문 CHAT 메시지 <Badge>{record.messages?.length || 0}개</Badge></summary><div className="illust-history-messages">{!record.messages?.length && <p className="field-help">저장된 원문 메시지가 없습니다.</p>}{record.messages?.map((message: IllustrationData, index: number) => <article className="illust-message" data-role={message.role} key={message.id || index}><header><strong>{index + 1}. {String(message.role || "user").toUpperCase()}</strong>{!!message.trimmed_prefix_chars && <span> · 앞 {Number(message.trimmed_prefix_chars).toLocaleString()}자 잘림</span>}{message.id && <span> · {message.id}</span>}</header><pre className="illust-text" tabIndex={0}>{message.content}</pre></article>)}</div></details>
       <details className="illust-section"><summary>캐릭터 프로필·복장·머리 상태 편집 {dirty && <Badge tone="rose">저장하지 않은 변경</Badge>}</summary><fieldset className="illust-form illust-history-state-editor" disabled={action.busy}>
         <p className="field-help">등록된 프로필 카드를 선택하고 복장·머리 태그를 편집할 수 있습니다. 프로필을 바꾸면 기존 판단 근거는 비워지며, 필요한 경우 새 근거를 입력할 수 있습니다. 이전 변경 기록은 그대로 유지됩니다.</p>
-        {([['characters', '다음 대화에 적용할 저장 상태', '이어서 진행할 때 사용할 현재 프로필·복장·머리입니다.'], ['state_before', '현재 장면 재생성에 적용할 시작 상태', '같은 장면을 다시 생성할 때 사용할 시작 프로필·복장·머리입니다. 현재 장면의 변화가 이 상태에 적용됩니다.']] as const).map(([key, label, help]) => <section key={key} className="illust-history-state-group"><h3>{label}</h3><p className="field-help">{help}</p><HistoryStates states={states![key]} participants={{ ...states!.characters, ...states!.state_before }} profileOptions={resource.data?.profile_options || {}} botName={record.source?.bot_name || ""} onChange={value => setRecord(key === "characters" ? { ...record, characters: value } : { ...record, active_turn: { ...record.active_turn, state_before: value } })} /></section>)}
+        {([
+          ["characters", TRACKED_STATE_SIDES.characters.label, TRACKED_STATE_SIDES.characters.help],
+          ["state_before", TRACKED_STATE_SIDES.state_before.label, TRACKED_STATE_SIDES.state_before.help],
+        ] as const).map(([key, label, help]) => <section key={key} className="illust-history-state-group"><div className="illust-history-state-group-head"><div><h3>{label}</h3><p className="field-help">{help}</p></div>{key === "characters" ? <button type="button" className="button secondary small" onClick={() => setRecord({ ...record, active_turn: { ...record.active_turn, state_before: JSON.parse(JSON.stringify(states!.characters)) } })}><ArrowDown size={13} />리롤 시작 상태로 복사</button> : <button type="button" className="button secondary small" onClick={() => setRecord({ ...record, characters: JSON.parse(JSON.stringify(states!.state_before)) })}><ArrowUp size={13} />다음 대화 상태로 복사</button>}</div><HistoryStates states={states![key]} participants={{ ...states!.characters, ...states!.state_before }} profileOptions={resource.data?.profile_options || {}} botName={record.source?.bot_name || ""} onChange={value => setRecord(key === "characters" ? { ...record, characters: value } : { ...record, active_turn: { ...record.active_turn, state_before: value } })} /></section>)}
         <IllustrationFeedback {...action} /><button className="button primary" disabled={!dirty} onClick={() => void action.run(async () => { accept(await api.request(`illustration_context/chat-histories/${enc(historyId)}`, states)); onSaved(); }, "캐릭터 상태를 저장했습니다.")}><Save size={14} />상태 저장</button>
       </fieldset></details>
       <IllustrationRecord title="현재 턴·연속성·리롤 상태" value={record.active_turn} />
@@ -129,12 +145,39 @@ function HistoryProfileTable({ data }: { data: IllustrationData }) {
   })}</tr>)}</tbody></table></div></section>;
 }
 
-function historyStatusTags(raw: string): IllustrationData | null {
+export function historyStatusTags(raw: string): IllustrationData | null {
   try {
     const parsed = JSON.parse(raw);
     if (parsed && !Array.isArray(parsed) && ["outfit", "hair"].some(field => typeof parsed[field] === "string") && ["outfit", "hair"].every(field => parsed[field] === undefined || typeof parsed[field] === "string")) return parsed;
   } catch { /* Legacy states remain editable as text. */ }
   return null;
+}
+
+export function findTrackedCharacterState(states: IllustrationData | null | undefined, characterName: string): { key: string; state: IllustrationData } | null {
+  if (!states || typeof states !== "object") return null;
+  const wanted = String(characterName || "").trim().toLowerCase();
+  if (!wanted) return null;
+  for (const [key, value] of Object.entries(states)) {
+    if (!value || typeof value !== "object") continue;
+    const canonical = String((value as IllustrationData).canonical_name || key).trim().toLowerCase();
+    if (canonical === wanted || key.trim().toLowerCase() === wanted) return { key, state: value as IllustrationData };
+  }
+  return null;
+}
+
+export function latestTrackedTags(tracked: IllustrationData | null | undefined): { outfit: string; hair: string; raw: string | undefined; isJson: boolean } {
+  const chain = tracked?.call1_status_history?.length ? tracked.call1_status_history : tracked?.call1_status ? [tracked.call1_status] : [];
+  if (!chain.length) return { outfit: "", hair: "", raw: undefined, isJson: true };
+  let merged: IllustrationData | null = {};
+  for (const entry of chain) {
+    const parsed = typeof entry === "string" ? historyStatusTags(entry) : null;
+    if (!parsed) { merged = null; break; }
+    merged = { ...merged, ...parsed };
+  }
+  if (merged) {
+    return { outfit: String(merged.outfit || ""), hair: String(merged.hair || ""), raw: chain[chain.length - 1], isJson: true };
+  }
+  return { outfit: "", hair: "", raw: chain[chain.length - 1], isJson: false };
 }
 
 function HistoryStates({ states, participants, profileOptions, botName, onChange }: { states: IllustrationData; participants: IllustrationData; profileOptions: IllustrationData; botName: string; onChange: (value: IllustrationData) => void }) {
@@ -148,12 +191,12 @@ function HistoryStates({ states, participants, profileOptions, botName, onChange
     const profile = options.find(item => item.id === tracked.active_visual_profile_id);
     const update = (value: IllustrationData) => onChange({ ...states, [key]: { canonical_name: name, ...tracked, ...value } });
     const chain = tracked.call1_status_history?.length ? tracked.call1_status_history : tracked.call1_status ? [tracked.call1_status] : [];
-    const raw = chain[chain.length - 1]; const tags = historyStatusTags(raw);
+    const raw = chain[chain.length - 1]; const tags = raw === undefined ? { outfit: "", hair: "" } : historyStatusTags(raw);
     const updateStatus = (value: string) => update({ call1_status: value, ...(tracked.call1_status_history?.length ? { call1_status_history: [...chain.slice(0, -1), value] } : {}) });
     const imageUrl = profile?.rep_image ? api.media(`/api/bot_mode/image/${enc(botName)}/${enc(registeredName)}/${enc(profile.rep_image)}`) : "";
     return <fieldset className="illust-history-state" key={key}><legend>{name}</legend><div className="illust-fields">
       {(options.length > 0 || tracked.active_visual_profile_id) && <><div className="illust-history-profile-picker">{imageUrl && <button type="button" className="illust-image-button" aria-label={`${name} 대표 이미지 확대`} onClick={() => setPreview({ name, src: imageUrl })}><img className="illust-profile-thumb" src={imageUrl} alt={`${name} 대표 이미지`} /></button>}<label className="field">적용 프로필 카드<select aria-label={`${name} 적용 프로필 카드`} value={tracked.active_visual_profile_id || ""} onChange={event => update({ active_visual_profile_id: event.target.value, active_visual_profile_state: "" })}><option value="">대화와 설정으로 판단</option>{options.map(item => <option key={item.id} value={item.id}>{item.label} · {item.id}</option>)}{tracked.active_visual_profile_id && !profile && <option value={tracked.active_visual_profile_id}>{tracked.active_visual_profile_id} · 저장된 카드</option>}</select></label></div><label className="field">프로필 상태·판단 근거 (선택)<textarea rows={3} value={tracked.active_visual_profile_state || ""} onChange={event => update({ active_visual_profile_state: event.target.value })} /></label></>}
-      {tags ? ["outfit", "hair"].map(field => <label className="field" key={field}>{field === "outfit" ? "복장" : "머리"}<textarea rows={3} aria-label={`${name} ${field === "outfit" ? "복장" : "머리"}`} value={tags![field] || ""} onChange={event => updateStatus(JSON.stringify({ ...tags, [field]: event.target.value }))} /></label>) : raw !== undefined ? <label className="field">저장된 상태 원문<textarea rows={4} value={illustrationText(raw)} onChange={event => updateStatus(event.target.value)} /></label> : <p className="field-help">저장된 복장·머리 상태가 없습니다.</p>}
+      {tags ? ["outfit", "hair"].map(field => <label className="field" key={field}>{field === "outfit" ? "복장" : "머리"}<textarea rows={3} aria-label={`${name} ${field === "outfit" ? "복장" : "머리"}`} placeholder={field === "outfit" ? "저장된 복장 태그 없음" : "저장된 머리 태그 없음"} value={tags[field] || ""} onChange={event => updateStatus(JSON.stringify({ ...tags, [field]: event.target.value }))} /></label>) : <label className="field">저장된 상태 원문<textarea rows={4} value={illustrationText(raw)} onChange={event => updateStatus(event.target.value)} /></label>}
     </div>{chain.length > 1 && <details className="illust-section illust-history-past"><summary>이전 변경 기록 {chain.length - 1}개 · 읽기 전용</summary>{chain.slice(0, -1).map((value: string, index: number) => {
       const previous = historyStatusTags(value);
       return <dl key={index}><dt>이전 상태 {index + 1}</dt><dd />{(previous ? [['복장', previous.outfit], ['머리', previous.hair]] : [['저장된 상태 원문', illustrationText(value)]]).map(([label, text]) => <div key={label}><dt>{label}</dt><dd>{text || "(비어 있음)"}</dd></div>)}</dl>;

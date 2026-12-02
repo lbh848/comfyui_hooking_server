@@ -25,6 +25,7 @@ import traceback
 import datetime
 import uuid
 from copy import deepcopy
+from functools import lru_cache
 from urllib.parse import quote
 
 import yaml
@@ -2961,6 +2962,320 @@ def _segment_current_context(
     return "\n\n".join(rendered), segments
 
 
+_JSON_SCAN_TOKEN_RE = re.compile(r'["{}\[\]]')
+_JSON_STRING_END_RE = re.compile(r'[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
+_JSON_STRING_OR_TRAILING_COMMA_RE = re.compile(
+    r'("[^"\\]*(?:\\.[^"\\]*)*")|,\s*(?=[}\]])', re.DOTALL,
+)
+_JSON_SLOT_HINT_RE = re.compile(r'"slot"\s*:\s*(?:"([^"]+)"|([+-]?\d+))')
+_JSON_NEXT_SCENE_RESYNC_RE = re.compile(r',\s*(?=\{\s*"slot"\s*:)')
+_JSON_SCENE_ROOT_RE = re.compile(r'\{\s*"(?:scenes|backgrounds|keyvis)"\s*:')
+
+
+def _strip_structured_document_wrappers(text: str) -> str:
+    candidate = str(text or "").lstrip().rstrip(" \t")
+    while opening := re.match(
+        r"^(?:```[^\r\n]*\r?\n|<lb[-_]xnai[^>]*>\s*|<scenes>\s*|\[TOON\]\s*)",
+        candidate, re.I,
+    ):
+        candidate = candidate[opening.end():].lstrip().rstrip(" \t")
+    while closing := re.search(
+        r"(?:```|</lb[-_]xnai>|</scenes>|\[/TOON\])\s*$", candidate, re.I,
+    ):
+        candidate = candidate[:closing.start()].lstrip().rstrip(" \t")
+    return candidate
+
+
+def _skip_json_ws(text: str, pos: int) -> int:
+    length = len(text)
+    while pos < length and text[pos] in " \t\r\n":
+        pos += 1
+    return pos
+
+
+def _scan_balanced_json_container(text: str, start: int) -> int | None:
+    """Return exclusive end offset of a balanced JSON {...} or [...], or None."""
+    if start >= len(text) or text[start] not in "{[":
+        return None
+    stack = ["]" if text[start] == "[" else "}"]
+    pos = start + 1
+    while True:
+        match = _JSON_SCAN_TOKEN_RE.search(text, pos)
+        if match is None:
+            return None
+        ch = match.group()
+        pos = match.end()
+        if ch == '"':
+            end_match = _JSON_STRING_END_RE.match(text, pos)
+            if end_match is None:
+                return None
+            pos = end_match.end()
+        elif ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        else:
+            if not stack or ch != stack[-1]:
+                return None
+            stack.pop()
+            if not stack:
+                return pos
+
+
+def _strip_json_trailing_commas(text: str) -> str:
+    return _JSON_STRING_OR_TRAILING_COMMA_RE.sub(
+        lambda match: match.group(1) if match.group(1) is not None else "",
+        text,
+    )
+
+
+@lru_cache(maxsize=64)
+def _parse_malformed_json_container_cached(chunk: str, expect_kind: str) -> str | None:
+    expected_type = dict if expect_kind == "{" else list
+    for candidate in (chunk, _strip_json_trailing_commas(chunk)):
+        try:
+            value = json.loads(candidate, strict=False)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, expected_type):
+            try:
+                return json.dumps(value, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _parse_malformed_json_container(chunk: str, expect_kind: str):
+    serialized = _parse_malformed_json_container_cached(chunk, expect_kind)
+    return json.loads(serialized) if serialized is not None else None
+
+
+def _slot_hint_from_chunk(chunk: str) -> str | int | None:
+    match = _JSON_SLOT_HINT_RE.search(chunk[:256])
+    if match is None:
+        return None
+    if match.group(1) is not None:
+        return match.group(1)
+    try:
+        return int(match.group(2))
+    except ValueError:
+        return match.group(2)
+
+
+def _decode_json_array_items(
+    text: str,
+    start: int,
+    *,
+    streaming: bool = False,
+) -> tuple[list, list[dict], int | None]:
+    """Decode elements of a JSON array starting right after '['.
+
+    Valid items use json.JSONDecoder.raw_decode. Closed malformed container
+    items are recovered via non-strict JSON / YAML when possible, or skipped so
+    subsequent valid items continue streaming and parsing without stalling.
+    """
+    decoder = json.JSONDecoder()
+    items = []
+    skipped = []
+    pos = _skip_json_ws(text, start)
+    length = len(text)
+    item_index = 0
+    while pos < length:
+        if text[pos] == "]":
+            return items, skipped, pos + 1
+        try:
+            item, next_pos = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError as exc:
+            if text[pos] not in "{[":
+                return items, skipped, None
+            element_end = _scan_balanced_json_container(text, pos)
+            if element_end is not None:
+                after = _skip_json_ws(text, element_end)
+                sealed = after < length and text[after] in ",]{"
+                if sealed or (not streaming and after >= length):
+                    chunk = text[pos:element_end]
+                    recovered = _parse_malformed_json_container(chunk, text[pos])
+                    if recovered is not None:
+                        items.append(recovered)
+                    else:
+                        skipped.append({
+                            "index": item_index,
+                            "slot": _slot_hint_from_chunk(chunk),
+                            "error": f"{exc.msg} (char {exc.pos})",
+                        })
+                    item_index += 1
+                    if after >= length:
+                        return items, skipped, None
+                    if text[after] == ",":
+                        pos = _skip_json_ws(text, after + 1)
+                        continue
+                    if text[after] == "]":
+                        return items, skipped, after + 1
+                    if text[after] == "{":
+                        pos = after
+                        continue
+                    return items, skipped, None
+                if streaming and after >= length:
+                    # Wait for ',' or ']' to seal this element before skipping.
+                    return items, skipped, None
+            # Unbalanced delimiters (or trailing tokens after an early '}'):
+            # only advance when a clearly separate sibling scene object follows.
+            resync = _JSON_NEXT_SCENE_RESYNC_RE.search(text, pos + 1)
+            if resync is None:
+                return items, skipped, None
+            chunk = text[pos:resync.start()]
+            skipped.append({
+                "index": item_index,
+                "slot": _slot_hint_from_chunk(chunk),
+                "error": f"{exc.msg} (char {exc.pos})",
+            })
+            item_index += 1
+            pos = resync.end()
+            continue
+        items.append(item)
+        item_index += 1
+        pos = _skip_json_ws(text, next_pos)
+        if pos >= length:
+            return items, skipped, None
+        if text[pos] == ",":
+            pos = _skip_json_ws(text, pos + 1)
+            continue
+        if text[pos] == "]":
+            return items, skipped, pos + 1
+        if text[pos] == "{":
+            # Tolerate a missing comma between adjacent scene objects.
+            continue
+        return items, skipped, None
+    return items, skipped, None
+
+
+def _recover_structured_scene_document(
+    text: str,
+    *,
+    streaming: bool = False,
+) -> tuple[dict | None, list[dict]]:
+    """Recover a scenes/keyvis/backgrounds JSON document item-by-item.
+
+    Handles both streaming prefixes and completed documents containing one or
+    more malformed scene entries inside ``scenes``. Never invents closing
+    delimiters for truncated values.
+    """
+    source = str(text or "").lstrip().rstrip(" \t")
+    candidates = (
+        [
+            match.group(1)
+            for match in re.finditer(
+                r"```(?:[A-Za-z0-9_-]+)?\s*\n([\s\S]*?)```", source, re.I,
+            )
+        ]
+        if not streaming
+        else []
+    )
+    candidates.append(source)
+    decoder = json.JSONDecoder()
+    for raw_candidate in candidates:
+        candidate = _strip_structured_document_wrappers(raw_candidate)
+        if not candidate:
+            continue
+        start = 0
+        if candidate[0] not in "{[":
+            root_match = _JSON_SCENE_ROOT_RE.search(candidate)
+            if root_match is None:
+                continue
+            start = root_match.start()
+        if candidate[start] == "[":
+            items, skipped, _arr_end = _decode_json_array_items(
+                candidate, start + 1, streaming=streaming,
+            )
+            if items or (not streaming and skipped):
+                return {"scenes": items}, skipped
+            continue
+        try:
+            whole, _end = decoder.raw_decode(candidate, start)
+        except json.JSONDecodeError:
+            whole = None
+        if isinstance(whole, dict) and (
+            isinstance(whole.get("scenes"), list)
+            or isinstance(whole.get("keyvis"), dict)
+            or "slot" in whole
+        ):
+            return whole, []
+        result = {}
+        skipped = []
+        pos = _skip_json_ws(candidate, start + 1)
+        length = len(candidate)
+        closed = False
+        while pos < length:
+            if candidate[pos] == "}":
+                closed = True
+                break
+            if candidate[pos] != '"':
+                break
+            try:
+                key, next_pos = decoder.raw_decode(candidate, pos)
+            except json.JSONDecodeError:
+                break
+            if not isinstance(key, str):
+                break
+            pos = _skip_json_ws(candidate, next_pos)
+            if pos >= length or candidate[pos] != ":":
+                break
+            pos = _skip_json_ws(candidate, pos + 1)
+            if pos >= length:
+                break
+            if key == "scenes" and candidate[pos] == "[":
+                items, skipped_here, arr_end = _decode_json_array_items(
+                    candidate, pos + 1, streaming=streaming,
+                )
+                result["scenes"] = items
+                skipped.extend(skipped_here)
+                if arr_end is None:
+                    break
+                pos = _skip_json_ws(candidate, arr_end)
+            else:
+                try:
+                    value, next_pos = decoder.raw_decode(candidate, pos)
+                except json.JSONDecodeError:
+                    if candidate[pos] not in "{[":
+                        break
+                    val_end = _scan_balanced_json_container(candidate, pos)
+                    if val_end is None:
+                        break
+                    after = _skip_json_ws(candidate, val_end)
+                    if streaming and after >= length:
+                        break
+                    recovered = _parse_malformed_json_container(
+                        candidate[pos:val_end], candidate[pos],
+                    )
+                    if recovered is not None:
+                        result[key] = recovered
+                    pos = after
+                else:
+                    result[key] = value
+                    pos = _skip_json_ws(candidate, next_pos)
+            if pos >= length:
+                break
+            if candidate[pos] == ",":
+                pos = _skip_json_ws(candidate, pos + 1)
+                continue
+            if candidate[pos] == "}":
+                closed = True
+                break
+            break
+        has_scenes = isinstance(result.get("scenes"), list) and (
+            bool(result["scenes"]) or (not streaming and bool(skipped))
+        )
+        has_keyvis = isinstance(result.get("keyvis"), dict)
+        has_complete_single = closed and "slot" in result
+        if (
+            has_scenes
+            or (not streaming and (has_keyvis or has_complete_single))
+            or (streaming and has_complete_single)
+        ):
+            return result, skipped
+    return None, []
+
+
 def _json_object_from_text(
     text: str, *, array_key: str | None = None, allow_partial: bool = True,
 ) -> dict | None:
@@ -2972,15 +3287,7 @@ def _json_object_from_text(
     for candidate in candidates:
         # Remove enclosing syntax only; never edit tags or punctuation inside
         # a string value. A missing closing wrapper does not damage its body.
-        while opening := re.match(
-            r"^(?:```[^\r\n]*\r?\n|<lb[-_]xnai[^>]*>\s*|<scenes>\s*|\[TOON\]\s*)",
-            candidate, re.I,
-        ):
-            candidate = candidate[opening.end():].lstrip().rstrip(" \t")
-        while closing := re.search(
-            r"(?:```|</lb[-_]xnai>|</scenes>|\[/TOON\])\s*$", candidate, re.I,
-        ):
-            candidate = candidate[:closing.start()].lstrip().rstrip(" \t")
+        candidate = _strip_structured_document_wrappers(candidate)
         try:
             value = json.loads(candidate)
         except json.JSONDecodeError:
@@ -6267,6 +6574,8 @@ def _parse_call2_keyvis_output(
         unassigned_manga_pages = []
         for document in documents:
             candidate = _json_object_from_text(document)
+            if candidate is None:
+                candidate, _ = _recover_structured_scene_document(document, streaming=False)
             if isinstance(candidate, dict) and isinstance(candidate.get("keyvis"), dict):
                 raw = candidate
                 if len(documents) > 1:
@@ -6302,6 +6611,8 @@ def _parse_call2_keyvis_output(
             backgrounds = {}
             for document in documents:
                 candidate = _json_object_from_text(document)
+                if candidate is None:
+                    candidate, _ = _recover_structured_scene_document(document, streaming=False)
                 if not isinstance(candidate, dict):
                     continue
                 for background_id, positive in declared_backgrounds(
@@ -9785,6 +10096,20 @@ async def _run_resolution_stage(
         return "", _empty_profile_result()
 
     selected_names = list(selected_profiles)
+    registered_aliases: dict[str, list[str]] = {}
+    persona_names: set[str] = set()
+    if not profile_inference_enabled:
+        from modes.illustration_npc import (
+            find_scene_identity_mismatches,
+            parse_candidates,
+            registered_aliases_from_profiles,
+        )
+        registered_aliases = registered_aliases_from_profiles(selected_profiles)
+        persona_names = {
+            name
+            for name, profile in selected_profiles.items()
+            if isinstance(profile, dict) and profile.get("is_persona") is True
+        }
     persona_context = _persona_identity_context(
         selected_profiles,
         selected_names,
@@ -9812,7 +10137,8 @@ async def _run_resolution_stage(
         segmented_current, card_identity_context, persona_context, profile_system,
         selection=selection_messages, anchors=list(current_segments),
         draw_point_anchors=[key for key, value in current_segments.items() if value.get("draw_point")],
-        emotion=emotion, background_context=background_context))
+        emotion=emotion, background_context=background_context,
+        registered_aliases=registered_aliases if not profile_inference_enabled else None))
 
     def validate_shape(result):
         raw = _json_object_from_text(result)
@@ -9826,6 +10152,22 @@ async def _run_resolution_stage(
                 selected_background_cards(raw.get("scene_plan") or [], background_context)
             except (ValueError, TypeError, KeyError) as error:
                 return False, str(error)
+        if not profile_inference_enabled and selection_messages is not None and not emotion:
+            mismatches = find_scene_identity_mismatches(
+                raw,
+                selected_names,
+                registered_aliases,
+                segments=current_segments,
+                persona_names=persona_names,
+            )
+            if mismatches:
+                details = "; ".join(
+                    f"{item['anchor_segment'] or '?'}"
+                    f"(brief={','.join(item['missing_named'])} 누락 / "
+                    f"배정={','.join(item['unmentioned_assigned'])} 미언급)"
+                    for item in mismatches[:3]
+                )
+                return False, f"{stage_call_name} 장면 인물 식별 불일치: {details}"
         return True, ""
 
     raw_output = await _call_pipeline_llm(
@@ -9875,10 +10217,6 @@ async def _run_resolution_stage(
             if isinstance(item, dict) and str(item.get("name") or "").strip()
         ]
         if selection_messages is not None:
-            from modes.illustration_npc import (
-                parse_candidates,
-                registered_aliases_from_profiles,
-            )
             raw_candidates = normalized_raw.get("npc_candidates", [])
             if "npc_candidates" not in normalized_raw:
                 print(f"[ILLUST_CONTEXT:NPC] {stage_call_name} 응답에 npc_candidates 필드 없음")
@@ -9887,7 +10225,7 @@ async def _run_resolution_stage(
                 candidate_names,
                 current_segments,
                 repair=True,
-                registered_aliases=registered_aliases_from_profiles(selected_profiles),
+                registered_aliases=registered_aliases,
                 remapped_out=remapped_npcs,
             )
             print(
@@ -10738,7 +11076,10 @@ async def resolve_profiles_before_generation(
                 protected, extra_instruction,
                 **prompt_builders.genre_role_kwargs(prompts, toggles)),
             render_plan_output_count_rule(toggles, len(segment_slots)), toggles,
-            scenes.previous_statuses(candidate_names, history_plan), _history_messages_text(history_slice), "",
+            scenes.sanitize_prior_statuses(
+                scenes.previous_statuses(candidate_names, history_plan),
+                scenes.prior_status_negatives(candidate_names, history_plan, visual_profiles),
+            ), _history_messages_text(history_slice), "",
             emotion=emotion)
     character_output, character_result = await run_stage(_run_character_resolution,
         character_system=prompts.get("character_resolve", ""),

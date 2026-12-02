@@ -1012,7 +1012,30 @@ def keyvis_system_prompt(prompts, *, explicit_policy="", moss=False,
         prompts.get("call2_keyvis", ""),
     ) if part))
 
-def resolution_messages(profile_inference_enabled, selected_names, tracked_state, catalog, segmented_current, card_identity_context, persona_context, profile_system, *, selection=None, anchors=None, draw_point_anchors=None, emotion=False, background_context=None):
+def _registered_alias_reference(selected_names, registered_aliases) -> str:
+    if not isinstance(registered_aliases, dict):
+        return ""
+    by_folded = {
+        str(name or "").strip().casefold(): values
+        for name, values in registered_aliases.items()
+        if str(name or "").strip() and isinstance(values, list)
+    }
+    lines = []
+    for name in selected_names or []:
+        canonical = str(name or "").strip()
+        if not canonical:
+            continue
+        aliases = [
+            str(alias or "").strip()
+            for alias in by_folded.get(canonical.casefold(), [])
+            if str(alias or "").strip()
+        ]
+        if aliases:
+            lines.append(f"- {canonical}: {', '.join(aliases)}")
+    return "\n".join(lines)
+
+
+def resolution_messages(profile_inference_enabled, selected_names, tracked_state, catalog, segmented_current, card_identity_context, persona_context, profile_system, *, selection=None, anchors=None, draw_point_anchors=None, emotion=False, background_context=None, registered_aliases=None):
     # NPC candidates are part of the resolve contract regardless of whether the
     # NPC card-generation node is enabled. The toggle only controls card/image
     # creation, not whether unregistered participants are identified.
@@ -1052,11 +1075,17 @@ def resolution_messages(profile_inference_enabled, selected_names, tracked_state
                "stable English identifier. The role belongs in description, not in name: a maid named Ella is "
                "\"Ella\", never \"Ella_maid\" or \"Maid_Ella\". If two different people share one name, distinguish "
                "them with a numeric suffix only. No spaces, commas, path separators, trailing period or Windows "
-               "reserved names. aliases may repeat that name or list other narrative spellings. "
+               "reserved names. aliases may repeat that name and list natural surface variations of that person's "
+               "actual name likely to appear in the story (such as full name joined and spaced, standalone given name, "
+               "and original-script/romanized spellings), without inventing nicknames or adding generic role nouns. "
                if emotion else
                "Each name must be a stable English storage identifier using only A-Z, a-z, 0-9, underscore, hyphen "
-               "or period; no spaces, commas, path separators, trailing period or Windows reserved names. Preserve "
-               "actual narrative names/titles as aliases. ")
+               "or period; no spaces, commas, path separators, trailing period or Windows reserved names. In aliases, "
+               "list natural surface variations of this person's actual name likely to appear in the story—such as "
+               "full name joined and spaced, standalone given name, and original-script plus romanized/English forms "
+               "(only including a title or call-name if it specifically identifies this person in the source). Do not "
+               "invent nicknames and exclude generic role nouns shared by many people (such as student, senior, "
+               "teacher, boy, girl or man). ")
             + "description is a short English source-grounded identity and role; anchors lists exact "
             "CURRENT C segment identifiers in three-digit form (for example C001) establishing participation. "
             "A named person who acts, speaks, is addressed or is physically depicted in CURRENT is individually "
@@ -1124,6 +1153,7 @@ def resolution_messages(profile_inference_enabled, selected_names, tracked_state
             + ("" if emotion else "Apply the active single/shared policy to the visible subjects, not this array's length. ")
             + "No extra fields."
         )
+        alias_reference = _registered_alias_reference(selected_names, registered_aliases)
         user_content = (
             "# COMPLETE REGISTERED CHARACTER ROSTER\n"
             + variable(json.dumps(selected_names, ensure_ascii=False), "등록 캐릭터 목록")
@@ -1144,7 +1174,14 @@ def resolution_messages(profile_inference_enabled, selected_names, tracked_state
             "do not substitute narrative aliases there. An NPC candidate name is not a registered name "
             "and is never valid in top-level characters[].name, but it is valid in scene_plan.characters:\n"
             + variable(json.dumps(selected_names, ensure_ascii=False), "출력 가능한 등록 이름")
-            + "\nBefore returning, compare every top-level characters[].name against that list. "
+            + ("\nRegistered canonical name to card aliases (always copy the exact canonical name on the left; "
+               "never confuse similar-sounding roster names):\n"
+               + variable(alias_reference, "출력 가능한 등록 이름별 별칭")
+               if alias_reference else "")
+            + "\nBefore returning, compare every top-level characters[].name against that list, and "
+            "cross-check every canonical name in top-level characters and scene_plan[].characters against "
+            "the card aliases and the person actually named in CURRENT and scene_brief; never substitute "
+            "a different similar-sounding registered name for another roster member. "
             "If a value is not an exact member, replace it with the exact registered name "
             "when identity is established; otherwise omit the item. "
             "Return characters: [] when CURRENT has no registered participants; unregistered participants remain valid source subjects. "
@@ -1622,7 +1659,7 @@ def keyvis_context_messages(keyvis_system, lb_extra_system_prompt, keyvis_profil
         + "\n\nA resolved Profile applies from its START/Cxxx anchor, including scenes anchored there and owns fixed identity, including inherent hair color, eye color and skin tone (do not alter or tint them from atmospheric, poetic, or lighting-sheen prose; override hair color only for an explicit dyeing, bleaching, wig, or literal color-transformation event). When an outfit/hair checkpoint timeline is supplied, its carried-forward values own the current wardrobe and hairstyle/arrangement: "
         + ("choose each panel's supported instant compatible with its own C anchor state, " if manga else
            "choose one supported instant compatible with its own C anchor state, ")
-        + "preserving established items, garment colors and hair arrangement while keeping the Profile's inherent hair color. When the timeline is absent, determine current outfit and hair from source chronology and earlier context; Profile defaults apply only when narrative and memory are silent. Do not merge incompatible instants."})
+        + "preserving established items, garment colors and hair arrangement while keeping the Profile's inherent hair color and omitting any trait excluded by that character's Profile character_negative (applied only to its owner, never to other characters). When the timeline is absent, determine current outfit and hair from source chronology and earlier context; Profile defaults apply only when narrative and memory are silent. Do not merge incompatible instants."})
     if prior_status:
         keyvis_messages.append({"role": "user", "content": "# PREVIOUS SAVED OUTFIT (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
             + variable(json.dumps(prior_status, ensure_ascii=False), "이전 저장 복장")})

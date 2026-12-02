@@ -19,11 +19,11 @@ const editFields = [
   { id: "negative_tags", label: "부정", editorLabel: "부정 태그" },
 ] as const;
 
-export function IllustCharacterTags({ botName, characterName, card, render, index, references, face, imagesLoading, imagesError, reloadImages, saved, savedReferences, readOnly, parentDirty, onSave, onClose }: {
-  botName: string; characterName: string; card: IllustrationData; render: IllustrationData; index: number;
+export function IllustCharacterTags({ botName, characterName, card, render, sharedNegative = "", index, references, face, imagesLoading, imagesError, reloadImages, saved, savedReferences, readOnly, parentDirty, onSave, onClose }: {
+  botName: string; characterName: string; card: IllustrationData; render: IllustrationData; sharedNegative?: string; index: number;
   references: IllustrationData[]; face?: IllustrationData; imagesLoading: boolean; imagesError: string; reloadImages: () => void;
   saved: boolean; savedReferences: string[]; readOnly: boolean; parentDirty: boolean;
-  onSave: (changes: IllustrationData) => Promise<void>; onClose: () => void;
+  onSave: (changes: IllustrationData, sharedCharacterNegative?: string) => Promise<void>; onClose: () => void;
 }) {
   const api = useBotApi();
   const gender = render.gender_tag || "1girl";
@@ -33,10 +33,11 @@ export function IllustCharacterTags({ botName, characterName, card, render, inde
     face_tags: text(withoutGender(tagEntries(render.face_tags || ""), gender)), eye_tags: render.eye_tags || "", absolute_tags: render.absolute_tags || "",
     negative_tags: render.character_negative || "",
   }, gender, syncCharacterAppearance);
+  const [sharedNegativeText, setSharedNegativeText] = useState(sharedNegative);
   const [nameTag, setNameTag] = useState(render.image_name_tag || "");
   const [useNameTag, setUseNameTag] = useState(!!render.use_image_name_tag);
   const [skipRefine, setSkipRefine] = useState(!!card.skip_lb_extra_batch_refine);
-  const snapshot = JSON.stringify([state.fields, nameTag, useNameTag, skipRefine]);
+  const snapshot = JSON.stringify([state.fields, sharedNegativeText.trim(), nameTag, useNameTag, skipRefine]);
   const [checkpoint, setCheckpoint] = useState(snapshot);
   const [promptOpen, setPromptOpen] = useState<"face" | "appearance" | null>(null);
   const [tool, setTool] = useState<"history" | "settings" | "secondary-bot" | null>(null);
@@ -89,7 +90,7 @@ export function IllustCharacterTags({ botName, characterName, card, render, inde
         character_negative: state.fields.negative_tags.trim(), use_image_name_tag: useNameTag, image_name_tag: nameTag.trim(),
       }, appearance: appearance(), default_outfit: outfit(), skip_lb_extra_batch_refine: skipRefine,
     };
-    await onSave(changes); setCheckpoint(snapshot);
+    await onSave(changes, sharedNegativeText.trim()); setCheckpoint(snapshot);
   }
   async function llm(kind: "face" | "appearance") {
     const isFace = kind === "face";
@@ -119,7 +120,14 @@ export function IllustCharacterTags({ botName, characterName, card, render, inde
     }, "현재 편집값으로 삽화 그리기를 요청했습니다. 완료되면 그리기 내역에서 확인할 수 있습니다.");
   }
   const fieldGender = (name: string) => name === "face_tags" || name === "appearance" ? gender : "";
-  const tagCount = (name: string) => tagEntries([fieldGender(name), ...tagEntries(state.fields[name])]).length;
+  const tagCount = (name: string) => name === "negative_tags"
+    ? tagEntries([sharedNegativeText, state.fields.negative_tags].filter(Boolean).join(", ")).length
+    : tagEntries([fieldGender(name), ...tagEntries(state.fields[name])]).length;
+  function promoteCardNegativeToShared() {
+    const merged = text(tagEntries([sharedNegativeText, state.fields.negative_tags].filter(Boolean).join(", "), known));
+    setSharedNegativeText(merged);
+    state.change("negative_tags", "");
+  }
   const editor = (name: string, label: string) => <TagEditor key={name} name={name} label={label} value={state.fields[name]} known={known} gender={fieldGender(name)} scope={state.scope} mode={state.mode} descriptions={state.descriptions} disabled={disabled} active={state.active === name} onActivate={() => state.setActive(name)} onChange={value => state.change(name, value)} onMove={state.move} />;
   const previewImages = [{ ...(face || {}), previewLabel: "얼굴 이미지" }, ...references.map((item, i) => ({ ...item, previewLabel: `대표 이미지 ${i + 1}`, previewAlt: "대표 이미지" }))];
   return <Modal title={`${characterName} · ${card.label} · 캐릭터 태그 편집`} onClose={close} closeDisabled={busy} backgroundable={false} className="illust-tag-editor-modal unified">
@@ -150,8 +158,20 @@ export function IllustCharacterTags({ botName, characterName, card, render, inde
           }}>{item.label}<Badge>{tagCount(item.id)}</Badge></button>)}
         </div>
         <div className="illust-tag-board-heading"><p>원본 태그를 클릭하거나 편집칸으로 끌어 놓으세요.</p><span>{snapshot !== checkpoint ? "저장하지 않은 변경" : "저장됨"}</span></div>
-        {editFields.map(item => <div key={item.id} className="illust-tag-panel" role="tabpanel" id={`${state.scope}-panel-${item.id}`} aria-labelledby={`${state.scope}-tab-${item.id}`} hidden={state.active !== item.id}>{editor(item.id, item.editorLabel)}</div>)}
-        <p className="illust-tag-board-note">{state.active === "negative_tags" ? "부정 태그에는 카드의 긍정 묘사에서 제외할 특징을 입력하세요." : "얼굴·눈·절대 태그를 바꾸면 외모에도 반영됩니다."} 탭을 바꿔도 편집값은 유지됩니다.</p>
+        {editFields.map(item => <div key={item.id} className="illust-tag-panel" role="tabpanel" id={`${state.scope}-panel-${item.id}`} aria-labelledby={`${state.scope}-tab-${item.id}`} hidden={state.active !== item.id}>
+          {item.id === "negative_tags" ? <div className="illust-negative-tag-stack">
+            <div className="illust-shared-negative-box">
+              <div className="illust-shared-negative-head">
+                <label htmlFor={`${state.scope}-shared-negative`}><strong>캐릭터 공통 부정 태그</strong> <Badge tone="lavender">모든 프로필 공통</Badge></label>
+                {!!state.fields.negative_tags.trim() && <button type="button" className="button secondary small" disabled={disabled} onClick={promoteCardNegativeToShared}>이 카드 태그를 공통으로 이동</button>}
+              </div>
+              <textarea id={`${state.scope}-shared-negative`} rows={2} value={sharedNegativeText} disabled={disabled} placeholder="예: double bun, halo (쉼표로 구분)" onChange={event => setSharedNegativeText(event.target.value)} />
+              <p className="field-help">이 캐릭터의 모든 프로필 카드와 새로 추가하는 카드에 자동으로 함께 적용됩니다.</p>
+            </div>
+            {editor(item.id, `이 카드 전용 부정 태그 (${card.label})`)}
+          </div> : editor(item.id, item.editorLabel)}
+        </div>)}
+        <p className="illust-tag-board-note">{state.active === "negative_tags" ? "공통 부정 태그와 이 카드 전용 부정 태그는 생성 시 자동으로 합쳐져 해당 캐릭터의 긍정 묘사에서 제외됩니다." : "얼굴·눈·절대 태그를 바꾸면 외모에도 반영됩니다."} 탭을 바꿔도 편집값은 유지됩니다.</p>
       </section>
     </div>
     <footer className="illust-tag-footer"><button type="button" className="button secondary" disabled={disabled || !saved} onClick={() => void draw()}>삽화 자동 그리기</button><p className="field-help">{parentDirty ? "캐릭터 카드의 다른 변경도 함께 저장합니다." : "이 카드의 모든 태그를 함께 저장합니다."}</p><button type="button" className="button secondary" onClick={close} disabled={busy}>닫기</button><button type="button" className="button primary" disabled={disabled} onClick={() => void action.run(save)}><Save size={14} />카드에 저장</button></footer>

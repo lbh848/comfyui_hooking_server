@@ -28,7 +28,7 @@ from app_paths import SOURCE_DIR
 from settings_store import SettingsStore, SettingsConflict, SettingsDocument, ValidationError
 from settings_resources import ResourceDeleteBlockedError, ResourceMoveBlockedError, ResourceLibrary
 from settings_workflows import WorkflowGroups, WorkflowGroupMoveBlocked, delete_local_workflow, effective_workflow_groups, validate_workflow_group_move, workflow_catalog, workflow_selection
-from llm_settings import LLM_SP, LLM_SP_SLOTS, import_llm_settings, migrate_document
+from llm_settings import LLM_RISU_SLOTS, LLM_SP, LLM_SP_SLOTS, import_llm_settings, migrate_document
 from emotion_preset_groups import EmotionPresetGroups
 
 SETTINGS_HOST = "127.0.0.1"
@@ -312,7 +312,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
         sp_max_images = int(LLM_SP.get("max_images", 10))
         if slot["id"] in LLM_SP_SLOTS and len(test.images) > sp_max_images:
             return web.json_response({"error": f"LLM_SP에는 이미지를 최대 {sp_max_images}장까지 추가할 수 있습니다."}, status=400, headers=headers)
-        if slot["id"] not in LLM_SP_SLOTS and (not slot["providerId"] or not slot["model"].strip()):
+        if slot["id"] not in LLM_SP_SLOTS and slot["id"] not in LLM_RISU_SLOTS and (not slot["providerId"] or not slot["model"].strip()):
             return web.json_response({"error": "프로바이더와 모델명을 설정한 뒤 테스트하세요."}, status=400, headers=headers)
         if llm_tests is None:
             llm_tests = LlmTestService(history_writer=record_llm_history)
@@ -879,6 +879,23 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
     app.router.add_get("/api/setting/status", status)
     from settings_internal_lora import register_internal_lora
     internal_lora = register_internal_lora(app, project_root, SETTINGS_UI_SCHEMA)
+    import risu_llm_bridge
+    risu_llm_bridge.configure_remote_hub(
+        lambda: (
+            {"url": internal_lora.url, "token": internal_lora.token, "session": internal_lora.session}
+            if internal_lora.is_ready() and internal_lora.session is not None
+            else None
+        )
+    )
+
+    async def risu_bridge_status(request: web.Request) -> web.Response:
+        if request.headers.get("X-Comfy-Settings") != "1":
+            raise web.HTTPForbidden()
+        return web.json_response(
+            await risu_llm_bridge.get_bridge_status(),
+            headers={"Cache-Control": "no-store"},
+        )
+
     from settings_external_connection import register_external_connection
     stop_external_connections = register_external_connection(app, internal_lora, SETTINGS_UI_SCHEMA)
     from danbooru_browser import register_danbooru_browser
@@ -924,6 +941,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
     app.router.add_post("/api/setting/resources/download/{action}", resource_download)
     app.router.add_get("/api/setting/config", settings)
     app.router.add_post("/api/setting/llm/test", llm_test)
+    app.router.add_get("/api/setting/llm/risu-bridge/status", risu_bridge_status)
     app.router.add_put("/api/setting/config", settings)
     app.router.add_get("/api/setting/install", install)
     app.router.add_post("/api/setting/install", install)

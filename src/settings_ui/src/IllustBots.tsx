@@ -14,6 +14,7 @@ import { useCharacterAddDialogs } from "./IllustCharacterAdd";
 import { IllustRepresentativeBatch } from "./IllustRepresentativeBatch";
 import { IllustLoraBatch } from "./IllustLoraBatch";
 import { IllustCharacterSummary } from "./IllustCharacterSummary";
+import { IllustCharacterTrackedState, summarizeCharacterTrackedState } from "./IllustCharacterTrackedState";
 import { CharacterImportedLore } from "./IllustCharacterLore";
 import { IllustLoreLinking, loreLinkingTitle } from "./IllustLoreLinking";
 import { IllustBotTransfer } from "./IllustBotTransfer";
@@ -41,6 +42,7 @@ function canonicalCharacterCardSnapshot(value: IllustrationData | null): string 
   if (!value) return "";
   return JSON.stringify({
     ...value,
+    shared_character_negative: String(value.shared_character_negative || "").trim(),
     profiles: (value.profiles || []).map((profile: IllustrationData) => ({
       ...profile,
       label: String(profile.label || "").trim(),
@@ -106,10 +108,11 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
   const bots: IllustrationData[] = resource.data?.bots || [];
   const bot = bots.find(item => item.name === botName);
   const patchStatus = useIllustrationResource(viewMode === "compact" && bot ? api.path(`bot_mode/check_patch_files?${query({ bot_name: bot.name })}`) : null);
+  const trackedHistories = useIllustrationResource(!emotionScope && bot ? api.path(`illustration_context/chat-histories/by-bot?${query({ bot_name: bot.name })}`) : null, true);
   const refreshCharacterStatus = useCallback((requery = true) => {
     if (!requery) return;
-    resource.reload(); patchStatus.reload(); setCardRevision(value => value + 1);
-  }, [resource.reload, patchStatus.reload]);
+    resource.reload(); patchStatus.reload(); trackedHistories.reload(); setCardRevision(value => value + 1);
+  }, [resource.reload, patchStatus.reload, trackedHistories.reload]);
   const pageVisible = usePageVisible();
   const onPreparationRunningChange = useDataPreparationRefresh(refreshCharacterStatus);
   useEffect(() => {
@@ -244,6 +247,10 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
             <CharacterEditor botName={item.name} characterName={entry.name} cardData={entry.card_data} onReload={refreshCharacterStatus} embedded inventory={inventory} refreshKey={cardRevision}
               active={pageVisible && item.name === bot?.name}
               compact={viewMode === "compact"} patchStatus={item.name === bot?.name ? patchStatus.data?.[entry.name] : undefined} patchLoading={!patchStatus.data && !patchStatus.error} patchError={patchStatus.error}
+              trackedHistories={!emotionScope && item.name === bot?.name ? (trackedHistories.data?.histories || []) : undefined}
+              trackedLoading={!emotionScope && item.name === bot?.name && !trackedHistories.data && !trackedHistories.error}
+              trackedError={!emotionScope && item.name === bot?.name ? trackedHistories.error : ""}
+              onReloadTracked={trackedHistories.reload}
               gallery={gallery?.botName === item.name && gallery?.name === entry.name} onOpenImages={() => { listScroll.current = window.scrollY; setGallery({ botName: item.name, name: entry.name }); }} onClose={() => setGallery(null)}
               readOnly={isLocked(item.name) || distributionBusy} onDelete={() => setDeleteTarget({ name: entry.name, character: true })} allowRename onRenamed={() => { setGallery(null); setSearch(""); }}
               persona={item.persona_character_name === entry.name} onPersona={value => void action.run(async () => { await api.request("bot_mode/action", { action: "update_persona_character", bot_name: item.name, char_name: value ? entry.name : "" }); resource.reload(); }, "페르소나를 변경했습니다.")} personaBusy={action.busy} />
@@ -300,12 +307,13 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
   </div>;
 }
 
-export function CharacterEditor({ botName, characterName, cardData, onReload, onClose, initialCardId = "", tagsOnly = false, readOnly = false, embedded = false, gallery = false, onOpenImages, onEnter, onDelete, inventory, persona = false, onPersona, personaBusy = false, refreshKey = 0, active = true, compact = false, patchStatus, patchLoading = false, patchError = "", allowRename = false, onRenamed, showProfileTree = false }: {
+export function CharacterEditor({ botName, characterName, cardData, onReload, onClose, initialCardId = "", tagsOnly = false, readOnly = false, embedded = false, gallery = false, onOpenImages, onEnter, onDelete, inventory, persona = false, onPersona, personaBusy = false, refreshKey = 0, active = true, compact = false, patchStatus, patchLoading = false, patchError = "", trackedHistories, trackedLoading = false, trackedError = "", onReloadTracked, allowRename = false, onRenamed, showProfileTree = false }: {
   botName: string; characterName: string; onClose: () => void; initialCardId?: string; readOnly?: boolean;
   embedded?: boolean; gallery?: boolean; tagsOnly?: boolean; onOpenImages?: () => void; onEnter?: () => void; onDelete?: () => void; inventory?: Resources;
   persona?: boolean; onPersona?: (value: boolean) => void; personaBusy?: boolean;
   refreshKey?: number; active?: boolean; cardData?: IllustrationData; onReload?: () => void;
   compact?: boolean; patchStatus?: IllustrationData; patchLoading?: boolean; patchError?: string;
+  trackedHistories?: IllustrationData[]; trackedLoading?: boolean; trackedError?: string; onReloadTracked?: () => void;
   allowRename?: boolean; onRenamed?: (newName: string) => void; showProfileTree?: boolean;
 }) {
   const api = useBotApi();
@@ -740,11 +748,16 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
     }, targets.length === 1 ? "이미지를 삭제했습니다." : `선택한 이미지 ${targets.length}장을 삭제했습니다.`);
   };
   const loraLabels: Record<string, string> = { face_loras: "얼굴 LoRA", loras: "캐릭터 LoRA", loras_solo: "1인 전용 LoRA", loras_group: "다인 전용 LoRA" };
+  const trackedSummary = api.scope !== "emotion" && draft ? summarizeCharacterTrackedState(trackedHistories, characterName, draft.profiles) : null;
   const tagEditor = draft && card && <IllustCharacterTags key={card.id}
-    botName={botName} characterName={characterName} card={card} render={render} index={index} references={references} face={face || undefined}
+    botName={botName} characterName={characterName} card={card} render={render} sharedNegative={draft.shared_character_negative || ""} index={index} references={references} face={face || undefined}
     imagesLoading={!images.data} imagesError={images.error} reloadImages={images.reload} saved={!!savedCard} savedReferences={savedCard?.render_overrides?.rep_images || []}
-    readOnly={readOnly} parentDirty={dirty} onClose={tagsOnly ? onClose : () => setDetail(null)} onSave={async changes => {
-      const next = { ...draft, profiles: draft.profiles.map((item: IllustrationData) => item.id === card.id ? { ...item, ...changes } : item) };
+    readOnly={readOnly} parentDirty={dirty} onClose={tagsOnly ? onClose : () => setDetail(null)} onSave={async (changes, sharedCharacterNegative) => {
+      const next = {
+        ...draft,
+        ...(sharedCharacterNegative !== undefined ? { shared_character_negative: sharedCharacterNegative } : {}),
+        profiles: draft.profiles.map((item: IllustrationData) => item.id === card.id ? { ...item, ...changes } : item),
+      };
       const result = await api.request("bot_mode/character_cards", { bot_name: botName, character: characterName, data: next, base });
       setDraft(result.character); setBase(result.character);
     }} />;
@@ -773,11 +786,27 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
       </header>
       <IllustrationFeedback {...npcLifetimeAction} />
       <div hidden={showGallery}>
+        <fieldset className="illust-character-shared-fields" disabled={busy || readOnly}>
+          <label className="field">
+            <span className="illust-shared-field-label">캐릭터 공통 부정 태그 <Badge tone="lavender">모든 카드 공통</Badge></span>
+            <input value={draft.shared_character_negative || ""} placeholder="예: double bun, halo (쉼표로 구분)" onChange={event => setDraft(current => current && ({ ...current, shared_character_negative: event.target.value }))} />
+            <span className="field-help">이 캐릭터의 모든 프로필 카드와 새로 추가하는 카드에 자동으로 함께 적용됩니다. 카드별 추가 부정 태그는 ‘캐릭터 태그 편집 &gt; 부정’ 탭에서 설정할 수 있습니다.</span>
+          </label>
+        </fieldset>
         <fieldset className="illust-card-metadata" disabled={busy || readOnly}>
           <div className="illust-form"><label className="field">카드 이름<input required value={card.label} onChange={event => update({ label: event.target.value })} /></label><label className="field">작중 별칭<textarea rows={3} value={(card.aliases || []).join("\n")} placeholder="한 줄에 별칭 하나" onChange={event => update({ aliases: event.target.value.split("\n") })} /></label></div>
           <label className="field">자연어 선택 기준<textarea rows={7} value={card.selection_guide || ""} onChange={event => update({ selection_guide: event.target.value })} /></label>
           <label className="field">대표 이미지 외형 참고<textarea rows={7} value={card.visual_context || ""} onChange={event => update({ visual_context: event.target.value })} /></label>
         </fieldset>
+        {api.scope !== "emotion" && <IllustCharacterTrackedState
+          botName={botName}
+          characterName={characterName}
+          profiles={draft.profiles || []}
+          histories={trackedHistories}
+          loading={trackedLoading}
+          error={trackedError}
+          onReload={onReloadTracked}
+        />}
         <section className="illust-character-section"><div className="illust-actions"><h3>캐릭터 데이터</h3><button type="button" className="button" onClick={openImages}>대표 이미지 선택</button></div>
           {!images.data ? <IllustrationLoading error={images.error} retry={images.reload} /> : <div className="illust-character-data">
             <div className="illust-face-data"><h4>얼굴</h4>{face ? <><button type="button" className="illust-reference-preview" onClick={() => setPreview(face)}><img src={api.media(face.url)} alt={`${characterName} ${card.label} 얼굴`} loading="lazy" /></button><p className="illust-image-prompt">{face.prompt || "프롬프트 없음"}</p></> : <div className="illust-face-empty">얼굴 이미지 없음</div>}
@@ -913,7 +942,7 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
   const content = <>
     {summaryMode && <IllustrationFeedback {...npcLifetimeAction} />}
     {summaryMode && draft && card ? <IllustCharacterSummary
-      characterName={characterName} card={card} render={render} index={index} count={draft.profiles.length} isDefault={card.id === draft.default_visual_profile_id} npcLifetimeControls={npcLifetimeControls}
+      characterName={characterName} card={card} render={render} sharedNegative={draft.shared_character_negative || ""} trackedSummary={trackedSummary} index={index} count={draft.profiles.length} isDefault={card.id === draft.default_visual_profile_id} npcLifetimeControls={npcLifetimeControls}
       onRename={canRename ? () => void flushAndRun(openRename) : undefined}
       references={references} imagesLoaded={!!images.data} imagesError={images.error} hasFace={!!face} saved={!!savedCard}
       patch={savedCard?.id === base?.profiles[0]?.id ? patchStatus : patchStatus?.cards?.[card.id]} patchLoading={patchLoading} patchError={patchError}

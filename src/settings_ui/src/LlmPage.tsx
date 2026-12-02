@@ -1,11 +1,26 @@
-import { useState, type Dispatch, type SetStateAction } from "react";
-import { ChevronRight, FlaskConical, KeyRound, Plus, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { ChevronRight, FlaskConical, KeyRound, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Badge, CredentialField, Empty, Modal, Panel, Toggle } from "./components";
 import { type Draft } from "./data";
-import { imagePdfDefaults, llmSp, llmSpProfile, llmSlotLabel, services, serviceName, type LlmSlot } from "./llm";
+import { imagePdfDefaults, isRisuSlot, llmSp, llmSpProfile, llmSlotLabel, risuModelModeLabel, services, serviceName, type LlmSlot } from "./llm";
 import { httpUrl } from "./urls";
 import { LlmTestModal } from "./LlmTestModal";
 import { LlmRoutingPanel } from "./LlmRoutingPanel";
+
+interface RisuBridgeStatus {
+  connected: boolean;
+  clients: number;
+  supported_clients: number;
+  active_polls: number;
+  active_jobs: number;
+  pending_jobs: number;
+  completed_count: number;
+  error_count: number;
+  plugin_version: string;
+  last_seen_ago_sec: number | null;
+  last_model: string;
+  last_error: string;
+}
 
 const llmTabs = [["providers", "프로바이더 공통 설정"], ["settings", "LLM 설정"], ["routing", "외부 LLM 분기"]];
 
@@ -94,13 +109,41 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
   const [keyValid, setKeyValid] = useState(true);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [imagePdfReset, setImagePdfReset] = useState(0);
+  const [risuStatus, setRisuStatus] = useState<RisuBridgeStatus | null>(null);
+  const [risuStatusLoading, setRisuStatusLoading] = useState(false);
   const slot = draft.llms.find((entry) => entry.id === selected)!;
   const spProfile = llmSpProfile(slot.id);
+  const risuSlot = isRisuSlot(slot.id);
   const provider = draft.llmProviders.find((entry) => entry.id === slot.providerId);
   const selectedProvider = draft.llmProviders.find((entry) => entry.id === selectedProviderId) ?? draft.llmProviders[0];
   const gemini = provider?.service === "gemini" || provider?.service === "vertex";
   const deletingProvider = draft.llmProviders.find((entry) => entry.id === deletingId);
   const affectedSlots = draft.llms.filter((entry) => entry.providerId === deletingId);
+  const loadRisuStatus = useCallback(async () => {
+    setRisuStatusLoading(true);
+    try {
+      const response = await fetch("/api/setting/llm/risu-bridge/status", {
+        cache: "no-store",
+        headers: { "X-Comfy-Settings": "1" },
+      });
+      if (response.ok) {
+        const data = await response.json();
+        if (data && typeof data === "object") setRisuStatus(data as RisuBridgeStatus);
+      }
+    } catch {
+      // Keep the last known bridge snapshot on transient poll errors.
+    } finally {
+      setRisuStatusLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    if (tab !== "settings" || !risuSlot) return;
+    void loadRisuStatus();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadRisuStatus();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [tab, risuSlot, loadRisuStatus]);
   function edit(patch: Partial<LlmSlot>) {
     setDraft((current) => ({ ...current, llms: current.llms.map((entry) => entry.id === slot.id ? { ...entry, ...patch } : entry) }));
   }
@@ -164,11 +207,17 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
     <Panel title={`${llmSlotLabel(slot.id)} 설정`} aside={<button type="button" className="button secondary" onClick={() => setTesting(true)}><FlaskConical size={15} />테스트</button>}>
       <div className="llm-slot-list" aria-label="LLM 선택">
         {draft.llms.map((entry) => {
-          const providerName = llmSpProfile(entry.id) ? "ComfyUI 워크플로우" : draft.llmProviders.find((provider) => provider.id === entry.providerId)?.name || "프로바이더 미선택";
+          const entryIsRisu = isRisuSlot(entry.id);
+          const providerName = llmSpProfile(entry.id)
+            ? "ComfyUI 워크플로우"
+            : entryIsRisu
+              ? "RisuAI 플러그인 브리지"
+              : draft.llmProviders.find((provider) => provider.id === entry.providerId)?.name || "프로바이더 미선택";
+          const subtitle = entry.alias || entry.model || (entryIsRisu ? risuModelModeLabel(entry.risu_model_mode) : "모델 미설정");
           return <button key={entry.id} type="button" className={`llm-slot ${entry.id === slot.id ? "selected" : ""}`}
             aria-pressed={entry.id === slot.id} onClick={() => setSelected(entry.id)}>
-            <strong>{llmSlotLabel(entry.id)}<span className={`llm-dot ${llmSpProfile(entry.id) || entry.model && entry.providerId ? "configured" : ""}`} /></strong>
-            <span title={entry.alias || entry.model}>{entry.alias || entry.model || "모델 미설정"}</span>
+            <strong>{llmSlotLabel(entry.id)}<span className={`llm-dot ${llmSpProfile(entry.id) || entryIsRisu || entry.model && entry.providerId ? "configured" : ""}`} /></strong>
+            <span title={subtitle}>{subtitle}</span>
             <span className="llm-slot-provider" title={providerName}><KeyRound size={12} aria-hidden="true" /><span>{providerName}</span></span>
           </button>;
         })}
@@ -199,6 +248,54 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
               <label className="field">응답 방식<input readOnly value="스트리밍" /></label>
             </div>
             <p className="field-help">Comfy #1에서 프롬프트에 응답합니다. 이미지는 선택 사항이며 최대 {llmSp.max_images}장까지 전달할 수 있습니다. 응답 후 모델을 유지하고, 같은 Comfy에서 그림 작업을 시작할 때 해제합니다.</p>
+          </div> : risuSlot ? <div className="panel-body form-stack" key={slot.id}>
+            <div className="setting-row no-top">
+              <div>
+                <strong>
+                  RisuAI 플러그인 연결 상태{" "}
+                  <Badge tone={risuStatus?.connected ? "green" : risuStatus && risuStatus.clients > 0 ? "rose" : "neutral"}>
+                    {risuStatus?.connected
+                      ? `연결됨 (${risuStatus.supported_clients}개 탭)`
+                      : risuStatus && risuStatus.clients > 0
+                        ? "runLLMModel 미지원"
+                        : "연결 대기 중"}
+                  </Badge>
+                </strong>
+                <p>
+                  {risuStatus?.connected
+                    ? `플러그인 v${risuStatus.plugin_version || "?"} · 처리 중 ${risuStatus.active_jobs}건 · 누적 완료 ${risuStatus.completed_count}건${risuStatus.last_model ? ` · 최근 모델: ${risuStatus.last_model}` : ""}`
+                    : "RisuAI 탭을 열고 「soya comfy 플러그인」 → 「설정」 탭에서 「공방 LLM 중계」를 켜면 자동 연결됩니다."}
+                </p>
+                {risuStatus?.last_error && <p className="llm-field-error">최근 중계 오류: {risuStatus.last_error}</p>}
+              </div>
+              <button type="button" className="button secondary" disabled={risuStatusLoading} onClick={() => void loadRisuStatus()}>
+                <RefreshCw size={14} />{risuStatusLoading ? "확인 중…" : "상태 새로고침"}
+              </button>
+            </div>
+            <div className="llm-fields">
+              <label className="field">Risu 호출 대상
+                <select value={slot.risu_model_mode} onChange={(e) => edit({ risu_model_mode: e.target.value as "model" | "submodel" })}>
+                  <option value="model">Risu 메인 모델 (model)</option>
+                  <option value="submodel">Risu 보조 모델 (submodel)</option>
+                </select>
+                <span className="field-help">고정 모델 ID를 비워두면 Risu에서 선택한 메인 또는 보조 모델 설정을 그대로 사용합니다.</span>
+              </label>
+              <label className="field">고정 모델 ID (선택)
+                <input value={slot.model} onChange={(e) => edit({ model: e.target.value })} placeholder="비워두면 Risu 현재 모델 사용 (예: pluginmodel:::[PM] ...)" />
+                <span className="field-help">특정 모델이나 Provider Manager 모델을 강제 지정하려면 Risu의 정확한 모델 ID(staticModel)를 입력하세요.</span>
+              </label>
+              <label className="field">별칭 (선택)
+                <input value={slot.alias} onChange={(e) => edit({ alias: e.target.value })} placeholder="비워두면 Risu 호출 대상 또는 모델 ID 표시" />
+              </label>
+            </div>
+            <div>
+              {toggle("stream", "스트리밍", "응답을 실시간으로 받아 LLM로그창에 표시합니다.")}
+              {toggle("vision_compress", "비전 이미지 압축", "브리지 전송 용량을 줄이기 위해 이미지를 WebP로 압축해 전달합니다.")}
+            </div>
+            <div className="llm-fields">
+              <NumberField label="스트림 무응답 제한(초)" value={slot.stream_idle_timeout_seconds} onChange={(stream_idle_timeout_seconds) => edit({ stream_idle_timeout_seconds })} max={3600} timeout help="0은 비활성화, 그 외에는 10~3600초입니다." />
+            </div>
+            <p className="field-help">RisuAI Plugin API v3의 통합 모델 라우터(runLLMModel)를 통해 실행되므로 별도 API 키나 IPC 허용 설정 없이 Yumi Provider Manager, Copilot Manager, 기본 프로바이더를 모두 사용할 수 있습니다. Temperature·토큰 한도·추론 강도 등은 RisuAI 쪽 모델 설정을 따릅니다.</p>
           </div> : <div className="panel-body form-stack" key={slot.id}>
             <div className="llm-fields">
               <label className="field">프로바이더

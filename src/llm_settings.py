@@ -7,13 +7,22 @@ from pathlib import Path
 
 LLM_SP = json.loads(Path(__file__).with_name("llm_sp.json").read_text(encoding="utf-8"))
 LLM_SP_SLOTS = {slot["id"]: slot for slot in LLM_SP["slots"]}
+LLM_RISU_SLOT = "llm_risu"
+LLM_RISU_SERVICE = "risu_bridge"
+LLM_RISU_DEFAULT_MODE = "model"
+LLM_RISU_MODEL_MODES = ("model", "submodel")
+LLM_RISU_MAX_CONCURRENCY = 2
+LLM_RISU_SLOTS = {
+    "llm_risu": {"id": "llm_risu", "label": "RisuAI 연동 LLM 1", "risu_model_mode": "model"},
+    "llm_risu2": {"id": "llm_risu2", "label": "RisuAI 연동 LLM 2", "risu_model_mode": "submodel"},
+}
 SLOT_COUNT = 10  # Numbered slots; named slots are included in SLOT_IDS.
-SLOT_IDS = (*(f"llm{i}" for i in range(1, SLOT_COUNT + 1)), *LLM_SP_SLOTS)
+SLOT_IDS = (*(f"llm{i}" for i in range(1, SLOT_COUNT + 1)), *LLM_SP_SLOTS, *LLM_RISU_SLOTS)
 SLOT_SUFFIXES = tuple("" if slot == "llm1" else slot[3:] for slot in SLOT_IDS)
-SLOT_PATTERN = r"llm(?:[1-9]|10|_sp2?)"
+SLOT_PATTERN = r"llm(?:[1-9]|10|_sp2?|_risu2?)"
 UNCONFIGURED_SERVICE = "unconfigured"
 SLOT_DEFAULTS = {
-    "model": "", "alias": "",
+    "model": "", "alias": "", "risu_model_mode": LLM_RISU_DEFAULT_MODE,
     "stream": True, "vision_compress": False, "gemini_base64": False,
     "pdf_prompt": False, "pdf_prompt_format": "pdf", "max_tokens": 0,
     "pdf_image_media_resolution": "medium",
@@ -85,14 +94,57 @@ def fixed_sp_slot(slot_id: str = LLM_SP["id"], *, reasoning_budget_tokens: int |
             "stream": True, "stream_idle_timeout_seconds": 0.0}
 
 
+def risu_slot_display_model(model: str = "", risu_model_mode: str = LLM_RISU_DEFAULT_MODE) -> str:
+    clean = str(model or "").strip()
+    if clean:
+        return clean
+    return "Risu 보조 모델" if risu_model_mode == "submodel" else "Risu 메인 모델"
+
+
+def fixed_risu_slot(
+    slot_id: str = LLM_RISU_SLOT,
+    *,
+    model: str = "",
+    alias: str = "",
+    risu_model_mode: str | None = None,
+    stream: bool = True,
+    vision_compress: bool = True,
+    stream_idle_timeout_seconds: float = 120.0,
+) -> dict:
+    profile = LLM_RISU_SLOTS[slot_id]
+    default_mode = profile["risu_model_mode"]
+    mode = risu_model_mode if risu_model_mode in LLM_RISU_MODEL_MODES else default_mode
+    return {
+        **SLOT_DEFAULTS,
+        "id": slot_id,
+        "providerId": "",
+        "model": str(model or ""),
+        "alias": str(alias or ""),
+        "risu_model_mode": mode,
+        "stream": bool(stream),
+        "vision_compress": bool(vision_compress),
+        "stream_idle_timeout_seconds": stream_idle_timeout_seconds,
+    }
+
+
 def normalize_llm_slot(slot: dict) -> dict:
-    if slot.get("id") not in LLM_SP_SLOTS:
-        return slot
-    return fixed_sp_slot(
-        slot["id"], reasoning_budget_tokens=slot.get("reasoning_budget_tokens"),
-        context_size=slot.get("context_size", LLM_SP["context_size"]),
-        vram_headroom_mib=slot.get("vram_headroom_mib", LLM_SP["vram_headroom_mib"]),
-    )
+    if slot.get("id") in LLM_SP_SLOTS:
+        return fixed_sp_slot(
+            slot["id"], reasoning_budget_tokens=slot.get("reasoning_budget_tokens"),
+            context_size=slot.get("context_size", LLM_SP["context_size"]),
+            vram_headroom_mib=slot.get("vram_headroom_mib", LLM_SP["vram_headroom_mib"]),
+        )
+    if slot.get("id") in LLM_RISU_SLOTS:
+        return fixed_risu_slot(
+            slot["id"],
+            model=slot.get("model", ""),
+            alias=slot.get("alias", ""),
+            risu_model_mode=slot.get("risu_model_mode"),
+            stream=slot.get("stream", True),
+            vision_compress=slot.get("vision_compress", True),
+            stream_idle_timeout_seconds=slot.get("stream_idle_timeout_seconds", 120.0),
+        )
+    return slot
 
 
 def default_llm_routing() -> dict:
@@ -239,6 +291,9 @@ def import_llm_settings(root: Path, old_settings: dict | None = None) -> dict:
         if slot_id in LLM_SP_SLOTS:
             slots.append(fixed_sp_slot(slot_id))
             continue
+        if slot_id in LLM_RISU_SLOTS:
+            slots.append(fixed_risu_slot(slot_id))
+            continue
         slot = {key: config.get(f"llm_{key}{suffix}", default)
                 for key, default in SLOT_DEFAULTS.items()}
         slot["url"] = config.get(f"llm_url{suffix}", "")
@@ -317,12 +372,16 @@ def migrate_document(value: dict, root: Path) -> dict:
         value = migrate_provider_urls(migrate_provider_services(value))
         providers = {provider["id"]: provider for provider in value["draft"]["llmProviders"]}
         for slot in value["draft"]["llms"]:
+            slot.setdefault("risu_model_mode", LLM_RISU_DEFAULT_MODE)
             slot["reasoning_preset"] = migrate_reasoning_preset(
                 slot.get("reasoning_preset", "auto"), slot.get("model", ""),
                 providers.get(slot["providerId"], {}).get("service", ""))
         for slot_id in LLM_SP_SLOTS:
             if not any(slot.get("id") == slot_id for slot in value["draft"]["llms"]):
                 value["draft"]["llms"].append(fixed_sp_slot(slot_id))
+        for slot_id in LLM_RISU_SLOTS:
+            if not any(slot.get("id") == slot_id for slot in value["draft"]["llms"]):
+                value["draft"]["llms"].append(fixed_risu_slot(slot_id))
         return value
     value = copy.deepcopy(value)
     imported = import_llm_settings(root, value)
@@ -364,6 +423,10 @@ def runtime_config(document: dict) -> dict:
             result[f"llm_vram_headroom_mib{suffix}"] = slot["vram_headroom_mib"]
             result[f"llm_service{suffix}"] = LLM_SP["service"]
             result[f"llm_provider_id{suffix}"] = LLM_SP["service"]
+        elif slot["id"] in LLM_RISU_SLOTS:
+            result[f"llm_service{suffix}"] = LLM_RISU_SERVICE
+            result[f"llm_provider_id{suffix}"] = LLM_RISU_SERVICE
+            result[f"llm_max_concurrency{suffix}"] = LLM_RISU_MAX_CONCURRENCY
     return result
 
 

@@ -2,7 +2,7 @@ import { useState, type CSSProperties, type Dispatch, type SetStateAction } from
 import { ChevronDown } from "lucide-react";
 import { Badge, Panel } from "./components";
 import { type Draft } from "./data";
-import { llmSlotLabel, type LlmSlot } from "./llm";
+import { isRisuSlot, llmSlotLabel, risuModelModeLabel, type LlmSlot } from "./llm";
 import { llmRoutingGroups, llmRoutingModalities, llmRoutingTasks, type LlmRoute } from "./llmRouting";
 
 type RouteValues = { [Field in keyof LlmRoute]: string };
@@ -34,8 +34,8 @@ function RouteFields({ label, values, llms, onChange, mixed = false }: {
             onChange={(event) => onChange(slotField, event.target.value)}>
             <option value="" disabled>{mixed ? "개별 설정 혼합됨" : "LLM 선택"}</option>
             {fallback && <option value="none">없음</option>}
-            {llms.map((slot) => <option key={slot.id} value={slot.id} disabled={!slot.model.trim()}>
-              {llmSlotLabel(slot.id)} · {slot.alias.trim() || slot.model.trim() || "모델명 미설정"}
+            {llms.map((slot) => <option key={slot.id} value={slot.id} disabled={!isRisuSlot(slot.id) && !slot.model.trim()}>
+              {llmSlotLabel(slot.id)} · {slot.alias.trim() || slot.model.trim() || (isRisuSlot(slot.id) ? risuModelModeLabel(slot.risu_model_mode) : "모델명 미설정")}
             </option>)}
           </select>
         </label>

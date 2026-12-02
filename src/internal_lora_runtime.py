@@ -92,9 +92,13 @@ def main() -> None:
         # Image storage uses only the scoped bot directory and preflight data.
         # Avoid reloading generation settings and API keys for every image.
         image_storage = request.path in {"/api/bot_mode/upload", "/api/bot_mode/upload_preflight"}
-        if not image_storage and (request.method == "POST" or illustration or asset or bg_asset or external):
+        bridge_llm_traffic = request.path.startswith((
+            "/api/illustration_context/bridge/llm/",
+            "/api/internal/risu_llm_bridge/",
+        ))
+        if not image_storage and not bridge_llm_traffic and (request.method == "POST" or illustration or asset or bg_asset or external):
             refresh_config()
-        if request.method == "POST" and not image_storage:
+        if request.method == "POST" and not image_storage and not bridge_llm_traffic:
             server._load_llm_keys_into_config()
             if illustration or external:
                 server._load_chansub_key()

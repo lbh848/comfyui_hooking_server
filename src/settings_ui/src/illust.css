@@ -1318,7 +1318,10 @@ fieldset.illust-form:not(.illust-body) { padding: 0; }
 .illust-history-detail .illust-section > .illust-text { margin: 0; padding: 14px; font: 12px/1.7 ui-monospace, monospace; max-height: 430px; }
 .illust-history-detail fieldset.illust-history-state-editor { padding: 14px; }
 .illust-history-state-group { border-top: 1px solid var(--line); padding-top: 16px; }
-.illust-history-state-group > h3 { border-left: 3px solid var(--rose); padding-left: 10px; }
+.illust-history-state-group-head { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 10px; }
+.illust-history-state-group-head > div { min-width: 0; }
+.illust-history-state-group-head h3, .illust-history-state-group > h3 { margin: 0; border-left: 3px solid var(--rose); padding-left: 10px; }
+.illust-history-state-group-head .field-help { margin: 4px 0 0; }
 .illust-history-state-editor .illust-history-state { margin: 0; background: var(--panel); padding: 12px; }
 .illust-history-state-editor legend { color: var(--rose-dark); }
 .illust-history-state-editor textarea { font: 12px/1.6 ui-monospace, monospace; }
@@ -1860,4 +1863,35 @@ fieldset.illust-form:not(.illust-body) { padding: 0; }
 @media (max-width: 760px) {
   .illust-bot-transfer-metrics { grid-template-columns: minmax(0, 1fr); }
   .illust-bot-transfer-footer > .button { flex: 1 1 auto; justify-content: center; }
+}
+
+/* Character shared negative & recent tracked state */
+.illust-character-shared-fields { padding: 14px 20px 0; border: 0; margin: 0; min-width: 0; }
+.illust-character-shared-fields .field { min-width: 0; }
+.illust-shared-field-label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.illust-tracked-state-section { display: flex; flex-direction: column; gap: 12px; }
+.illust-tracked-state-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.illust-tracked-state-header h3 { margin: 0; }
+.illust-tracked-history-select select { max-width: 280px; }
+.illust-tracked-editor { border: 0; padding: 0; margin: 0; min-width: 0; }
+.illust-tracked-meta { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--lavender); font-size: 12px; color: var(--secondary); }
+.illust-tracked-chat-title, .illust-tracked-time-place { min-width: 0; overflow-wrap: anywhere; }
+.illust-tracked-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
+.illust-tracked-side { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); transition: border-color .15s ease; }
+.illust-tracked-side.is-synced { border-color: color-mix(in srgb, var(--rose) 35%, var(--line)); }
+.illust-tracked-side-head { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.illust-tracked-side-head > div { min-width: 0; flex: 1 1 180px; }
+.illust-tracked-side-head h4 { margin: 0; font-size: 13px; font-weight: 650; color: var(--rose-dark); }
+.illust-tracked-side-head .field-help { margin: 3px 0 0; }
+.illust-tracked-empty-note { margin: 0; padding: 7px 10px; border-radius: 6px; background: var(--lavender); }
+.illust-tracked-side textarea { font: 12px/1.55 ui-monospace, monospace; resize: vertical; }
+.illust-tracked-tag-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.illust-tracked-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.illust-tracked-sync-toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--ink); cursor: pointer; }
+@media (max-width: 860px) {
+  .illust-tracked-sides { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 720px) {
+  .illust-character-shared-fields { padding: 14px 14px 0; }
+  .illust-tracked-history-select select { max-width: 100%; width: 100%; }
 }

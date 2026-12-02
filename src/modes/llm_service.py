@@ -14,7 +14,11 @@ customprompt/ 폴더의 스크립트에서 callLLM 함수를 import하여 사용
 from app_paths import config_root, data_root
 from llm_token_usage import approx_tokens as _approx_tokens, output_token_stats
 from llm_failure_details import format_llm_failure, is_undecoded_base64_value
-from llm_settings import LLM_SP, LLM_SP_SLOTS, SLOT_DEFAULTS, fixed_sp_slot, RuntimeSettingsReader, SLOT_COUNT, SLOT_IDS, SLOT_SUFFIXES, UNCONFIGURED_SERVICE, runtime_config
+from llm_settings import (
+    LLM_RISU_DEFAULT_MODE, LLM_RISU_SERVICE, LLM_RISU_SLOT, LLM_SP, LLM_SP_SLOTS,
+    SLOT_DEFAULTS, fixed_sp_slot, risu_slot_display_model,
+    RuntimeSettingsReader, SLOT_COUNT, SLOT_IDS, SLOT_SUFFIXES, UNCONFIGURED_SERVICE, runtime_config,
+)
 
 import asyncio
 import illustration_flow
@@ -24,6 +28,7 @@ import copy
 import datetime
 import functools
 import hashlib
+import importlib.util
 import inspect
 import json
 import math
@@ -329,6 +334,45 @@ def _log_history(service: str, model: str, messages: list, output: str,
 # ─── Vertex AI 초기화 ──────────────────────────────────────
 
 _vertex_credentials: dict[str, tuple[tuple, Any, asyncio.Lock]] = {}
+_H2_AVAILABLE = importlib.util.find_spec("h2") is not None
+_gemini_http_clients_by_loop: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_VERTEX_SAFETY_SETTINGS = (
+    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "OFF"},
+    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "OFF"},
+    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF"},
+    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "OFF"},
+    {"category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "OFF"},
+    {"category": "HARM_CATEGORY_JAILBREAK", "threshold": "OFF"},
+)
+
+
+def _get_gemini_http_client() -> httpx.AsyncClient:
+    """Return a per-event-loop pooled HTTP/2 client for Gemini/Vertex REST calls."""
+    loop = asyncio.get_running_loop()
+    client = _gemini_http_clients_by_loop.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            http2=_H2_AVAILABLE,
+            timeout=_stream_http_timeout(),
+            limits=httpx.Limits(
+                max_connections=20,
+                max_keepalive_connections=10,
+                keepalive_expiry=90.0,
+            ),
+        )
+        _gemini_http_clients_by_loop[loop] = client
+    return client
+
+
+async def close_gemini_http_client(_app=None) -> None:
+    """Close the pooled Gemini/Vertex HTTP client for the active event loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    client = _gemini_http_clients_by_loop.pop(loop, None)
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def invalidate_vertex_client(slot: str) -> None:
@@ -640,6 +684,7 @@ def _slot_config_overrides(slot: str) -> dict:
         ("llm_custom_body", f"llm_custom_body{suffix}", ""),
         ("llm_reasoning_budget_tokens", f"llm_reasoning_budget_tokens{suffix}", 0),
         ("llm_temperature", f"llm_temperature{suffix}", 1.0),
+        ("llm_risu_model_mode", f"llm_risu_model_mode{suffix}", LLM_RISU_DEFAULT_MODE),
     ):
         overrides[base_key] = _base_config_get(slot_key, base_default)
     overrides["llm_reasoning_preset"] = overrides["llm_reasoning_preset"] or "auto"
@@ -856,11 +901,13 @@ async def _count_gemini_original_tokens(
             )
             generate_request = _build_gemini_request_body(messages, actual_model, service=service)
             body = {key: generate_request[key] for key in ("contents", "systemInstruction") if key in generate_request}
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(
-                    url, json=body,
-                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-                )
+            client = _get_gemini_http_client()
+            response = await client.post(
+                url,
+                json=body,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                timeout=60.0,
+            )
             if response.status_code != 200:
                 raise RuntimeError(f"Vertex countTokens {response.status_code}: {response.text[:500]}")
             total_tokens = _normalize_actual_usage_count(
@@ -880,12 +927,13 @@ async def _count_gemini_original_tokens(
                 f"{base.rstrip('/')}/v1beta/models/{model}:countTokens?key={api_key}"
             )
             generate_request = _build_gemini_request_body(messages, model)
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(
-                    url,
-                    json={"generateContentRequest": generate_request},
-                    headers={"Content-Type": "application/json"},
-                )
+            client = _get_gemini_http_client()
+            response = await client.post(
+                url,
+                json={"generateContentRequest": generate_request},
+                headers={"Content-Type": "application/json"},
+                timeout=60.0,
+            )
             if response.status_code != 200:
                 raise RuntimeError(
                     f"Gemini countTokens {response.status_code}: {response.text[:500]}"
@@ -3608,6 +3656,8 @@ def _build_gemini_request_body(messages: list, model: str, *, service: str = "ge
     else:
         print(f"[LLM_GEMINI] 모델 기본 thinking 설정 사용: model={model}, service={service}")
     body["generationConfig"] = generation_config
+    if service == "vertex":
+        body["safetySettings"] = [dict(item) for item in _VERTEX_SAFETY_SETTINGS]
 
     return body
 
@@ -3693,6 +3743,7 @@ VISION_SUPPORTED_SERVICES = {
     "ollama", "ollama-cloud", "lmstudio", "vertex-openai",
     # 자체 포맷으로 변환하는 서비스들
     "gemini", "claude", "vertex",  # native REST inline_data media parts
+    LLM_RISU_SERVICE,  # RisuAI plugin bridge multimodals
 }
 
 VISION_UNSUPPORTED_SERVICES = {
@@ -4571,46 +4622,46 @@ async def _call_gemini(messages: list, model: str, *, service: str = "gemini") -
             url = f"{base.rstrip('/')}/v1beta/models/{model}:generateContent?key={api_key}"
         body = _build_gemini_request_body(messages, model, service=service)
         _llm_log(f"{service} REST 요청: model={model} messages={len(messages)}")
-        async with httpx.AsyncClient(timeout=300.0) as client:
-            response = await client.post(url, json=body, headers=headers)
-            if response.status_code == 200:
-                data = response.json()
-                candidates = data.get("candidates") or []
-                candidate = candidates[0] if candidates else {}
-                parts = candidate.get("content", {}).get("parts", [])
-                _capture_thinking_metadata(data.get("usageMetadata"), "".join(p.get("text", "") for p in parts if p.get("thought")))
-                finish_reason, finish_message = _extract_vertex_finish_details(data)
-                prompt_tokens, completion_tokens = _extract_vertex_usage(data.get("usageMetadata"))
-                _store_actual_usage_in_sink(
-                    prompt_tokens, completion_tokens, provider=service,
-                    finish_reason=finish_reason, finish_message=finish_message,
-                    max_output_tokens=_configured_max_output_tokens(),
+        client = _get_gemini_http_client()
+        response = await client.post(url, json=body, headers=headers, timeout=300.0)
+        if response.status_code == 200:
+            data = response.json()
+            candidates = data.get("candidates") or []
+            candidate = candidates[0] if candidates else {}
+            parts = candidate.get("content", {}).get("parts", [])
+            _capture_thinking_metadata(data.get("usageMetadata"), "".join(p.get("text", "") for p in parts if p.get("thought")))
+            finish_reason, finish_message = _extract_vertex_finish_details(data)
+            prompt_tokens, completion_tokens = _extract_vertex_usage(data.get("usageMetadata"))
+            _store_actual_usage_in_sink(
+                prompt_tokens, completion_tokens, provider=service,
+                finish_reason=finish_reason, finish_message=finish_message,
+                max_output_tokens=_configured_max_output_tokens(),
+            )
+            content = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+            if not content:
+                finish_reason = candidate.get("finishReason") or "없음"
+                prompt_feedback = data.get("promptFeedback") or {}
+                diagnostic = json.dumps(
+                    {
+                        "finish_reason": finish_reason,
+                        "safety_ratings": candidate.get("safetyRatings") or [],
+                        "prompt_feedback": prompt_feedback,
+                    },
+                    ensure_ascii=False,
                 )
-                content = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-                if not content:
-                    finish_reason = candidate.get("finishReason") or "없음"
-                    prompt_feedback = data.get("promptFeedback") or {}
-                    diagnostic = json.dumps(
-                        {
-                            "finish_reason": finish_reason,
-                            "safety_ratings": candidate.get("safetyRatings") or [],
-                            "prompt_feedback": prompt_feedback,
-                        },
-                        ensure_ascii=False,
-                    )
-                    print(
-                        "[LLM_GEMINI] 응답 텍스트 비어 있음: "
-                        f"service={service} model={model} status={response.status_code} diagnostic={diagnostic[:2000]}"
-                    )
-                    return (
-                        f"[LLM 실패] {service} 응답이 비어 있습니다: "
-                        f"finish_reason={finish_reason}, prompt_feedback={prompt_feedback}"
-                    )
-                _llm_log(f"{service} REST 성공: {len(content)}자")
-                return content
-            error_text = response.text[:500]
-            _llm_log(f"{service} REST 실패: {response.status_code} - {error_text}")
-            return f"[LLM 실패] {service} {response.status_code}: {error_text}"
+                print(
+                    "[LLM_GEMINI] 응답 텍스트 비어 있음: "
+                    f"service={service} model={model} status={response.status_code} diagnostic={diagnostic[:2000]}"
+                )
+                return (
+                    f"[LLM 실패] {service} 응답이 비어 있습니다: "
+                    f"finish_reason={finish_reason}, prompt_feedback={prompt_feedback}"
+                )
+            _llm_log(f"{service} REST 성공: {len(content)}자")
+            return content
+        error_text = response.text[:500]
+        _llm_log(f"{service} REST 실패: {response.status_code} - {error_text}")
+        return f"[LLM 실패] {service} {response.status_code}: {error_text}"
     except httpx.TimeoutException:
         _llm_log(f"{service} REST 타임아웃: model={model}, messages={len(messages)}")
         traceback.print_exc()
@@ -4676,6 +4727,81 @@ async def _call_claude(messages: list, model: str) -> str:
         return f"[LLM 실패] claude 예외: {e}"
 
 
+# ─── RisuAI 플러그인 브리지 호출 ──────────────────────────────
+
+def _resolve_slot_model(slot: str, service: str, model: str | None = None) -> str:
+    suffix = _slot_suffix(slot)
+    raw = (model or _base_config_get(f"llm_model{suffix}", "") or "").strip()
+    if service == LLM_RISU_SERVICE:
+        risu_mode = str(
+            _base_config_get(f"llm_risu_model_mode{suffix}", LLM_RISU_DEFAULT_MODE)
+            or LLM_RISU_DEFAULT_MODE
+        )
+        return risu_slot_display_model(raw, risu_mode)
+    return raw
+
+
+async def _stream_risu_bridge(messages: list, model: str):
+    from risu_llm_bridge import stream_via_bridge
+
+    risu_mode = (
+        str(_current_config.get("llm_risu_model_mode") or LLM_RISU_DEFAULT_MODE).strip()
+        or LLM_RISU_DEFAULT_MODE
+    )
+    configured_static = str(_current_config.get("llm_model") or "").strip()
+    default_display = risu_slot_display_model("", risu_mode)
+    clean_model = str(model or "").strip()
+    static_model = (
+        configured_static
+        if (not clean_model or clean_model == default_display)
+        else clean_model
+    )
+    idle_timeout = _stream_idle_timeout_seconds()
+    upstream = stream_via_bridge(
+        messages,
+        risu_mode=risu_mode,
+        static_model=static_model,
+        idle_timeout_seconds=idle_timeout,
+    )
+    try:
+        async for event in upstream:
+            yield event
+    finally:
+        await _close_stream_iterator(upstream)
+
+
+async def _call_risu_bridge(messages: list, model: str) -> str:
+    final_text = ""
+    final_reasoning = ""
+    done_event = None
+    stream = _stream_risu_bridge(messages, model)
+    try:
+        async for event in stream:
+            ev_type = event.get("type")
+            if ev_type == "error":
+                return f"[LLM 실패] {event.get('error') or 'RisuAI 중계 호출 실패'}"
+            if ev_type == "done":
+                done_event = event
+                final_text = str(event.get("text") or "")
+                final_reasoning = str(event.get("reasoning_text") or "")
+    finally:
+        await _close_stream_iterator(stream)
+    if done_event is None:
+        return "[LLM 실패] RisuAI 중계 응답이 완료되지 않았습니다."
+    sink = _usage_sink_ctx.get()
+    if isinstance(sink, dict):
+        for key in (
+            "prompt_tokens", "completion_tokens", "reasoning_tokens",
+            "reasoning_text", "reasoning_chars", "tokens_estimated",
+            "reasoning_tokens_estimated", "ttft", "tps", "elapsed",
+        ):
+            if key in done_event and done_event[key] is not None:
+                sink[key] = done_event[key]
+    if final_reasoning:
+        _capture_thinking_metadata(None, final_reasoning)
+    return final_text
+
+
 # ─── 공개 함수 ──────────────────────────────────────────────
 
 async def _dispatch_unlimited(messages: list, service: str, model: str) -> str:
@@ -4689,6 +4815,8 @@ async def _dispatch_unlimited(messages: list, service: str, model: str) -> str:
                                  **local_llm_workflow_options(_llm_slot_ctx.get()))
         except (ValueError, RuntimeError, OSError, aiohttp.ClientError) as exc:
             return f"[LLM 실패] {exc}"
+    if service == LLM_RISU_SERVICE:
+        return await _call_risu_bridge(messages, model)
     if service == UNCONFIGURED_SERVICE:
         return "[LLM 실패] LLM 설정에서 프로바이더를 선택하세요."
     if service == "copilot":
@@ -5177,8 +5305,8 @@ def _track_flow_llm(fn):
                 usage.clear()
             slot = event.get("slot") or event.get("llm_slot")
             suffix = _slot_suffix(slot) if slot else ""
-            model = inputs.get("model") or _base_config_get(f"llm_model{suffix}") or ""
             service = _base_config_get(f"llm_service{suffix}") or "openai" or ""
+            model = _resolve_slot_model(slot, service, inputs.get("model")) if slot else (inputs.get("model") or _base_config_get("llm_model") or "")
             alias = _base_config_get(f"llm_alias{suffix}") or ""
             illustration_flow.llm_attempt(event, model, service, alias)
             illustration_flow.llm_metadata(
@@ -5563,6 +5691,8 @@ async def callLLMVisionTaskResult(
         "llm10": callLLMVision10,
         "llm_sp": callLLMVision_sp,
         "llm_sp2": callLLMVision_sp2,
+        "llm_risu": callLLMVision_risu,
+        "llm_risu2": callLLMVision_risu2,
     }
 
     async def _invoke(slot: str) -> str:
@@ -7049,10 +7179,7 @@ async def callLLMTrackedStream(
         if suffix
         else _base_config_get("llm_service")
     ) or "openai"
-    use_model = model or _base_config_get(
-        f"llm_model{suffix}" if suffix else "llm_model",
-        "",
-    )
+    use_model = _resolve_slot_model(normalized_slot, service, model)
     if not use_model:
         error = f"{normalized_slot.upper()} 모델명이 설정되지 않았습니다"
         print(
@@ -7537,7 +7664,7 @@ async def _stream_gemini(messages: list, model: str, *, service: str = "gemini")
     finish_message = ""
     max_output_tokens = _configured_max_output_tokens()
     transport = {
-        "http_status": None, "http_headers_elapsed": None,
+        "http_status": None, "http_version": None, "http_headers_elapsed": None,
         "first_byte_elapsed": None, "last_raw_elapsed": None, "raw_bytes": 0,
         "http_request_sent_elapsed": None,
     }
@@ -7551,7 +7678,11 @@ async def _stream_gemini(messages: list, model: str, *, service: str = "gemini")
     yield {"type": "start", "service": service, "model": model, **transport}
 
     try:
-        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Accept-Encoding": "identity",
+        }
         if service == "vertex":
             key_path = _get_vertex_key_path()
             if not key_path:
@@ -7572,125 +7703,139 @@ async def _stream_gemini(messages: list, model: str, *, service: str = "gemini")
             base = _current_config.get("llm_url") or "https://generativelanguage.googleapis.com"
             url = f"{base.rstrip('/')}/v1beta/models/{model}:streamGenerateContent?alt=sse&key={api_key}"
         body = _build_gemini_request_body(messages, model, service=service)
-        async with httpx.AsyncClient(timeout=_stream_http_timeout()) as client:
-            request = httpx.Request("POST", url, json=body, headers=headers)
+        client = _get_gemini_http_client()
+        request = httpx.Request("POST", url, json=body, headers=headers)
+        transport.update(
+            http_request_bytes=len(request.content),
+            http_request_sha256=hashlib.sha256(request.content).hexdigest(),
+        )
+
+        async def trace(event_name, _info):
+            # HTTPcore reports this only after headers AND the complete
+            # request body have been written, even if no response arrives.
+            if event_name in {"http11.send_request_body.complete", "http2.send_request_body.complete"}:
+                transport["http_request_sent_elapsed"] = time.time() - t0
+                record = _active_streams.get(str(metadata.get("stream_id") or ""))
+                if record is not None:
+                    record.update(transport)
+                    record["last_event_at"] = time.time()
+                _llm_log(f"{service} REST 요청 전송 완료: {request_identity}, transport={transport}")
+
+        # Use the freshly serialized immutable body for this attempt.
+        # Never pass a consumed request/response stream into a retry.
+        async with client.stream(
+            "POST",
+            url,
+            content=request.content,
+            headers=request.headers,
+            timeout=_stream_http_timeout(),
+            extensions={"trace": trace},
+        ) as response:
             transport.update(
-                http_request_bytes=len(request.content),
-                http_request_sha256=hashlib.sha256(request.content).hexdigest(),
+                http_status=response.status_code,
+                http_version=response.http_version,
+                http_headers_elapsed=time.time() - t0,
             )
-
-            async def trace(event_name, _info):
-                # HTTPcore reports this only after headers AND the complete
-                # request body have been written, even if no response arrives.
-                if event_name in {"http11.send_request_body.complete", "http2.send_request_body.complete"}:
-                    transport["http_request_sent_elapsed"] = time.time() - t0
-                    record = _active_streams.get(str(metadata.get("stream_id") or ""))
-                    if record is not None:
-                        record.update(transport)
-                        record["last_event_at"] = time.time()
-                    _llm_log(f"{service} REST 요청 전송 완료: {request_identity}, transport={transport}")
-
-            # Use the freshly serialized immutable body for this attempt.
-            # Never pass a consumed request/response stream into a retry.
-            async with client.stream("POST", url, content=request.content, headers=request.headers, extensions={"trace": trace}) as response:
-                transport.update(http_status=response.status_code, http_headers_elapsed=time.time() - t0)
-                _llm_log(f"{service} REST 응답 헤더: model={model}, status={response.status_code}, elapsed={transport['http_headers_elapsed']:.2f}s, {request_identity}")
-                yield {"type": "transport", **transport}
-                if response.status_code != 200:
-                    err_bytes = await response.aread()
-                    err_text = err_bytes.decode("utf-8", errors="replace")[:500]
-                    _llm_log(f"{service} stream 실패: {response.status_code} - {err_text}")
-                    yield {"type": "error", "error": f"{service} HTTP {response.status_code}: {err_text}", **transport}
-                    return
-                byte_iterator = response.aiter_bytes().__aiter__()
-                utf8 = codecs.getincrementaldecoder("utf-8")()
-                pending = ""
-                data_lines = []
-                finished_at = None
-                while True:
-                    eof = False
-                    try:
-                        if finished_at is None:
-                            raw = await anext(byte_iterator)
-                        else:
-                            # Terminal content may precede a separate usage frame.
-                            remaining = _OPENAI_POST_FINISH_USAGE_GRACE_SECONDS - (time.monotonic() - finished_at)
-                            if remaining <= 0:
-                                break
-                            raw = await asyncio.wait_for(anext(byte_iterator), remaining)
-                    except StopAsyncIteration:
-                        eof = True
-                    except asyncio.TimeoutError:
-                        if finished_at is None:
-                            raise
-                        break
-                    if eof:
-                        pending += utf8.decode(b"", final=True) + "\n\n"
+            _llm_log(
+                f"{service} REST 응답 헤더: model={model}, status={response.status_code}, "
+                f"http={response.http_version}, elapsed={transport['http_headers_elapsed']:.2f}s, {request_identity}"
+            )
+            yield {"type": "transport", **transport}
+            if response.status_code != 200:
+                err_bytes = await response.aread()
+                err_text = err_bytes.decode("utf-8", errors="replace")[:500]
+                _llm_log(f"{service} stream 실패: {response.status_code} - {err_text}")
+                yield {"type": "error", "error": f"{service} HTTP {response.status_code}: {err_text}", **transport}
+                return
+            byte_iterator = response.aiter_bytes().__aiter__()
+            utf8 = codecs.getincrementaldecoder("utf-8")()
+            pending = ""
+            data_lines = []
+            finished_at = None
+            while True:
+                eof = False
+                try:
+                    if finished_at is None:
+                        raw = await anext(byte_iterator)
                     else:
-                        elapsed_raw = time.time() - t0
-                        transport["raw_bytes"] += len(raw)
-                        transport["last_raw_elapsed"] = elapsed_raw
-                        if transport["first_byte_elapsed"] is None:
-                            transport["first_byte_elapsed"] = elapsed_raw
-                        pending += utf8.decode(raw)
-                        # Even heartbeat, partial UTF-8, thought and usage bytes
-                        # are activity; Base64 buffering must not hide them.
-                        yield {"type": "transport", **transport}
-                    frames = []
-                    offset = 0
-                    for separator in re.finditer(r"\r\n|\n|\r", pending):
-                        if separator.group() == "\r" and separator.end() == len(pending) and not eof:
-                            break  # CRLF can be split across network chunks.
-                        line = pending[offset:separator.start()]
-                        offset = separator.end()
-                        if not line:
-                            if data_lines:
-                                frames.append("\n".join(data_lines))
-                                data_lines = []
-                        elif line.startswith("data:"):
-                            value = line[5:]
-                            data_lines.append(value[1:] if value.startswith(" ") else value)
-                    pending = pending[offset:]
-                    for data_str in frames:
-                        if data_str == "[DONE]":
-                            finished_at = finished_at or time.monotonic()
-                            continue
-                        chunk = json.loads(data_str)
-                        if chunk.get("error"):
-                            raise RuntimeError(f"{service} SSE 오류: {chunk['error']}")
-                        finish = _extract_vertex_finish_details(chunk)
-                        if finish[0]:
-                            finish_reason = finish[0]
-                            finished_at = finished_at or time.monotonic()
-                        if finish[1]:
-                            finish_message = finish[1]
-                        feedback = chunk.get("promptFeedback") or {}
-                        if feedback.get("blockReason"):
-                            raise RuntimeError(f"{service} promptFeedback: {feedback}")
-                        md = chunk.get("usageMetadata") or {}
-                        rt = _extract_reasoning_tokens(md)
-                        if rt is not None:
-                            reasoning_tokens = rt
-                        actual_prompt, actual_completion = _extract_vertex_usage(md)
-                        if actual_prompt is not None:
-                            prompt_tokens = actual_prompt
-                        if actual_completion is not None:
-                            completion_tokens = actual_completion
-                        candidates = chunk.get("candidates") or []
-                        if candidates:
-                            parts = candidates[0].get("content", {}).get("parts", []) or []
-                            reasoning = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("thought"))
-                            text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
-                            if reasoning:
-                                reasoning_parts.append(reasoning)
-                                yield {"type": "delta", "reasoning": reasoning, "elapsed": time.time() - t0}
-                            if text:
-                                if ttft is None:
-                                    ttft = time.time() - t0
-                                accumulated.append(text)
-                                yield {"type": "delta", "text": text, "elapsed": time.time() - t0, "ttft": ttft}
-                    if eof:
-                        break
+                        # Terminal content may precede a separate usage frame.
+                        remaining = _OPENAI_POST_FINISH_USAGE_GRACE_SECONDS - (time.monotonic() - finished_at)
+                        if remaining <= 0:
+                            break
+                        raw = await asyncio.wait_for(anext(byte_iterator), remaining)
+                except StopAsyncIteration:
+                    eof = True
+                except asyncio.TimeoutError:
+                    if finished_at is None:
+                        raise
+                    break
+                if eof:
+                    pending += utf8.decode(b"", final=True) + "\n\n"
+                else:
+                    elapsed_raw = time.time() - t0
+                    transport["raw_bytes"] += len(raw)
+                    transport["last_raw_elapsed"] = elapsed_raw
+                    if transport["first_byte_elapsed"] is None:
+                        transport["first_byte_elapsed"] = elapsed_raw
+                    pending += utf8.decode(raw)
+                    # Even heartbeat, partial UTF-8, thought and usage bytes
+                    # are activity; Base64 buffering must not hide them.
+                    yield {"type": "transport", **transport}
+                frames = []
+                offset = 0
+                for separator in re.finditer(r"\r\n|\n|\r", pending):
+                    if separator.group() == "\r" and separator.end() == len(pending) and not eof:
+                        break  # CRLF can be split across network chunks.
+                    line = pending[offset:separator.start()]
+                    offset = separator.end()
+                    if not line:
+                        if data_lines:
+                            frames.append("\n".join(data_lines))
+                            data_lines = []
+                    elif line.startswith("data:"):
+                        value = line[5:]
+                        data_lines.append(value[1:] if value.startswith(" ") else value)
+                pending = pending[offset:]
+                for data_str in frames:
+                    if data_str == "[DONE]":
+                        finished_at = finished_at or time.monotonic()
+                        continue
+                    chunk = json.loads(data_str)
+                    if chunk.get("error"):
+                        raise RuntimeError(f"{service} SSE 오류: {chunk['error']}")
+                    finish = _extract_vertex_finish_details(chunk)
+                    if finish[0]:
+                        finish_reason = finish[0]
+                        finished_at = finished_at or time.monotonic()
+                    if finish[1]:
+                        finish_message = finish[1]
+                    feedback = chunk.get("promptFeedback") or {}
+                    if feedback.get("blockReason"):
+                        raise RuntimeError(f"{service} promptFeedback: {feedback}")
+                    md = chunk.get("usageMetadata") or {}
+                    rt = _extract_reasoning_tokens(md)
+                    if rt is not None:
+                        reasoning_tokens = rt
+                    actual_prompt, actual_completion = _extract_vertex_usage(md)
+                    if actual_prompt is not None:
+                        prompt_tokens = actual_prompt
+                    if actual_completion is not None:
+                        completion_tokens = actual_completion
+                    candidates = chunk.get("candidates") or []
+                    if candidates:
+                        parts = candidates[0].get("content", {}).get("parts", []) or []
+                        reasoning = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("thought"))
+                        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+                        if reasoning:
+                            reasoning_parts.append(reasoning)
+                            yield {"type": "delta", "reasoning": reasoning, "elapsed": time.time() - t0}
+                        if text:
+                            if ttft is None:
+                                ttft = time.time() - t0
+                            accumulated.append(text)
+                            yield {"type": "delta", "text": text, "elapsed": time.time() - t0, "ttft": ttft}
+                if eof:
+                    break
 
         full = "".join(accumulated)
         if not full:
@@ -8002,6 +8147,14 @@ async def _dispatch_stream_unlimited(messages: list, service: str, model: str):
         finally:
             await _close_stream_iterator(upstream)
         return
+    if service == LLM_RISU_SERVICE:
+        stream = _stream_risu_bridge(messages, model)
+        try:
+            async for ev in stream:
+                yield ev
+        finally:
+            await _close_stream_iterator(stream)
+        return
     if service == UNCONFIGURED_SERVICE:
         yield {"type": "error", "error": "LLM 설정에서 프로바이더를 선택하세요."}
         return
@@ -8288,7 +8441,7 @@ async def _call_llm_slot_text(slot, messages, model=None, json_mode=False):
     slot = _normalize_llm_slot(slot)
     suffix = _slot_suffix(slot)
     service = _base_config_get(f"llm_service{suffix}") or "openai"
-    use_model = model or _base_config_get(f"llm_model{suffix}")
+    use_model = _resolve_slot_model(slot, service, model)
     if not use_model:
         error = f"[LLM 실패] LLM{_slot_number(slot)} 모델명이 설정되지 않았습니다"
         print(
@@ -8313,7 +8466,7 @@ async def _call_llm_slot_text_stream(slot, messages, model=None, log_history=Tru
     slot = _normalize_llm_slot(slot)
     suffix = _slot_suffix(slot)
     service = _base_config_get(f"llm_service{suffix}") or "openai"
-    use_model = model or _base_config_get(f"llm_model{suffix}")
+    use_model = _resolve_slot_model(slot, service, model)
     if not use_model:
         error = f"[LLM 실패] LLM{_slot_number(slot)} 모델명이 설정되지 않았습니다"
         print(
@@ -8375,7 +8528,7 @@ async def _call_llm_slot_vision(slot, messages, image_b64=None, image_mime="imag
         )
         return error
 
-    use_model = model or _base_config_get(f"llm_model{suffix}")
+    use_model = _resolve_slot_model(slot, service, model)
     if not use_model:
         error = f"[LLM 실패] LLM{_slot_number(slot)} 모델명이 설정되지 않았습니다"
         print(
@@ -8428,7 +8581,7 @@ async def _call_llm_slot_vision_stream(slot, messages, image_b64=None, image_mim
         )
         yield {"type": "error", "error": error}
         return
-    use_model = model or _base_config_get(f"llm_model{suffix}")
+    use_model = _resolve_slot_model(slot, service, model)
     if not use_model:
         error = f"[LLM 실패] LLM{_slot_number(slot)} 모델명이 설정되지 않았습니다"
         print(
@@ -8523,6 +8676,58 @@ async def callLLMVision_sp2Stream(messages: list, image_b64: str = None, image_m
     async for event in _call_llm_slot_vision_stream("llm_sp2", messages, image_b64, image_mime,
                                                    model=model, log_history=log_history,
                                                    json_mode=json_mode, images=images):
+        yield event
+
+
+async def callLLM_risu(messages: list, model: str = None, json_mode: bool = False) -> str:
+    return await _call_llm_slot_text(LLM_RISU_SLOT, messages, model=model, json_mode=json_mode)
+
+
+async def callLLM_risuStream(messages: list, model: str = None, log_history: bool = True,
+                             json_mode: bool = False):
+    async for event in _call_llm_slot_text_stream(LLM_RISU_SLOT, messages, model=model,
+                                                  log_history=log_history, json_mode=json_mode):
+        yield event
+
+
+async def callLLMVision_risu(messages: list, image_b64: str = None, image_mime: str = "image/webp",
+                             model: str = None, json_mode: bool = False, images: list = None) -> str:
+    return await _call_llm_slot_vision(LLM_RISU_SLOT, messages, image_b64, image_mime,
+                                       model=model, json_mode=json_mode, images=images)
+
+
+async def callLLMVision_risuStream(messages: list, image_b64: str = None, image_mime: str = "image/webp",
+                                   model: str = None, log_history: bool = True,
+                                   json_mode: bool = False, images: list = None):
+    async for event in _call_llm_slot_vision_stream(LLM_RISU_SLOT, messages, image_b64, image_mime,
+                                                    model=model, log_history=log_history,
+                                                    json_mode=json_mode, images=images):
+        yield event
+
+
+async def callLLM_risu2(messages: list, model: str = None, json_mode: bool = False) -> str:
+    return await _call_llm_slot_text("llm_risu2", messages, model=model, json_mode=json_mode)
+
+
+async def callLLM_risu2Stream(messages: list, model: str = None, log_history: bool = True,
+                              json_mode: bool = False):
+    async for event in _call_llm_slot_text_stream("llm_risu2", messages, model=model,
+                                                  log_history=log_history, json_mode=json_mode):
+        yield event
+
+
+async def callLLMVision_risu2(messages: list, image_b64: str = None, image_mime: str = "image/webp",
+                              model: str = None, json_mode: bool = False, images: list = None) -> str:
+    return await _call_llm_slot_vision("llm_risu2", messages, image_b64, image_mime,
+                                       model=model, json_mode=json_mode, images=images)
+
+
+async def callLLMVision_risu2Stream(messages: list, image_b64: str = None, image_mime: str = "image/webp",
+                                    model: str = None, log_history: bool = True,
+                                    json_mode: bool = False, images: list = None):
+    async for event in _call_llm_slot_vision_stream("llm_risu2", messages, image_b64, image_mime,
+                                                    model=model, log_history=log_history,
+                                                    json_mode=json_mode, images=images):
         yield event
 
 

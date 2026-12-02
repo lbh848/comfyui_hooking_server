@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ImagePlus, Send, Square, X } from "lucide-react";
 import { Badge, Modal } from "./components";
-import { llmSp, llmSpProfile, llmSlotLabel, type LlmProvider, type LlmSlot } from "./llm";
+import { isRisuSlot, llmSp, llmSpProfile, llmSlotLabel, risuModelModeLabel, type LlmProvider, type LlmSlot } from "./llm";
 
 type TestImage = { name: string; mime: string; b64: string; size: number };
 type TestResult = {
@@ -33,8 +33,10 @@ export function LlmTestModal({ slot, provider, isSaved, revision, onClose }: {
   const started = useRef(0);
   const running = result.phase === "running";
   const workflow = !!llmSpProfile(slot.id);
+  const risuBridge = isRisuSlot(slot.id);
+  const specialSlot = workflow || risuBridge;
   const maxImages = workflow ? Math.min(6, llmSp.max_images) : 6;
-  const missing = !workflow && !provider ? "프로바이더를 선택하세요." : !workflow && !slot.model.trim() ? "모델명을 입력하세요." : !isSaved ? "설정이 저장된 후 테스트할 수 있습니다." : "";
+  const missing = !specialSlot && !provider ? "프로바이더를 선택하세요." : !specialSlot && !slot.model.trim() ? "모델명을 입력하세요." : !isSaved ? "설정이 저장된 후 테스트할 수 있습니다." : "";
   useEffect(() => () => controller.current?.abort(), []);
   useEffect(() => {
     if (!running) return;
@@ -104,7 +106,7 @@ export function LlmTestModal({ slot, provider, isSaved, revision, onClose }: {
 
   return <Modal title={`${llmSlotLabel(slot.id)} 테스트`} onClose={onClose} working={running || readingImages}>
     <form className="form-stack" onSubmit={(event) => { event.preventDefault(); void send(); }}>
-      <div className="llm-test-summary"><strong>{workflow ? "ComfyUI 워크플로우" : provider?.name || "프로바이더 미선택"}</strong><span>{workflow ? llmSp.workflow_name : slot.model || "모델 미설정"}</span><Badge>{slot.stream ? "스트리밍" : "단일 응답"}</Badge></div>
+      <div className="llm-test-summary"><strong>{workflow ? "ComfyUI 워크플로우" : risuBridge ? "RisuAI 플러그인 브리지" : provider?.name || "프로바이더 미선택"}</strong><span>{workflow ? llmSp.workflow_name : risuBridge ? (slot.model.trim() || risuModelModeLabel(slot.risu_model_mode)) : slot.model || "모델 미설정"}</span><Badge>{slot.stream ? "스트리밍" : "단일 응답"}</Badge></div>
       <label className="field">테스트 메시지<textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="테스트할 메시지를 입력하세요" maxLength={32768} disabled={running} /></label>
       <div className="llm-test-actions">
         <button type="button" className="button secondary" disabled={running || readingImages} onClick={() => imageInput.current?.click()}><ImagePlus size={15} />{readingImages ? "이미지 읽는 중…" : "이미지 추가"}</button>

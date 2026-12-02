@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ArrowUpRight, Check, ChevronLeft, ChevronRight, FolderOpen, ImageOff, Minus, Pencil, RefreshCw, X } from "lucide-react";
 import { Badge } from "./components";
+import { type CharacterTrackedSummary } from "./IllustCharacterTrackedState";
 import { type IllustrationData } from "./illustration";
 import { useBotApi } from "./BotApiScope";
 
@@ -23,8 +24,8 @@ function LoraStatus({ entries }: { entries: IllustrationData[] }) {
   })}</ul>;
 }
 
-export function IllustCharacterSummary({ characterName, card, render, index, count, isDefault, references, imagesLoaded, imagesError, hasFace, saved, patch, patchLoading, patchError, readOnly, persona, dirty, busy, onChangeProfile, onPreview, onShowDetails, onEnter, onDelete, onRegenerate, npcLifetimeControls, onRename }: {
-  characterName: string; card: IllustrationData; render: IllustrationData; index: number; count: number; isDefault: boolean;
+export function IllustCharacterSummary({ characterName, card, render, sharedNegative = "", trackedSummary = null, index, count, isDefault, references, imagesLoaded, imagesError, hasFace, saved, patch, patchLoading, patchError, readOnly, persona, dirty, busy, onChangeProfile, onPreview, onShowDetails, onEnter, onDelete, onRegenerate, npcLifetimeControls, onRename }: {
+  characterName: string; card: IllustrationData; render: IllustrationData; sharedNegative?: string; trackedSummary?: CharacterTrackedSummary | null; index: number; count: number; isDefault: boolean;
   references: IllustrationData[]; imagesLoaded: boolean; imagesError: string; hasFace: boolean; saved: boolean;
   patch?: IllustrationData; patchLoading: boolean; patchError: string; readOnly: boolean; persona: boolean; dirty: boolean; busy: boolean;
   onChangeProfile: (index: number) => void; onPreview: (image: IllustrationData) => void; onShowDetails: () => void; onEnter?: () => void;
@@ -43,6 +44,18 @@ export function IllustCharacterSummary({ characterName, card, render, index, cou
   const imageStatus = imagesError ? <Status tone="pending" title={imagesError}>확인 실패</Status> : !imagesLoaded ? <Status tone="pending">확인 중</Status> : null;
   const patchReady = !!patch?.face;
   const patchHint = `FACE 이미지 ${patchReady ? "있음" : "없음"}`;
+  const hasSharedNeg = hasText(sharedNegative);
+  const hasCardNeg = hasText(render.character_negative);
+  const negativeHint = [
+    hasSharedNeg ? `공통: ${sharedNegative.trim()}` : "",
+    hasCardNeg ? `카드: ${String(render.character_negative).trim()}` : "",
+  ].filter(Boolean).join("\n") || undefined;
+  const trackedHint = trackedSummary ? [
+    `프로필: ${trackedSummary.profileLabel}`,
+    trackedSummary.outfit ? `복장: ${trackedSummary.outfit}` : "",
+    trackedSummary.hair ? `머리: ${trackedSummary.hair}` : "",
+    trackedSummary.timePlace ? `시간·장소: ${trackedSummary.timePlace}` : "",
+  ].filter(Boolean).join("\n") : undefined;
   return <>
     <header className={`illust-summary-heading${npcLifetimeControls ? " has-npc" : ""}`}>
       <div><div className="illust-summary-title"><h2>{characterName}</h2>{onRename && <button type="button" className="icon-button illust-character-rename" aria-label={`${characterName} 캐릭터 이름 변경`} title={dirty ? "변경 사항을 먼저 저장하세요" : "캐릭터 이름 변경"} disabled={readOnly || busy || dirty} onClick={onRename}><Pencil size={14} aria-hidden="true" /></button>}</div><p>{card.label}{isDefault && <Badge>기본</Badge>}</p></div>
@@ -71,9 +84,11 @@ export function IllustCharacterSummary({ characterName, card, render, index, cou
         <div><dt>얼굴 세팅</dt><dd title="얼굴 태그 설정 여부"><Setting set={hasText(render.face_tags)} /></dd></div>
         <div><dt>외모</dt><dd><Setting set={appearance} /></dd></div>
         <div><dt>기본 복장</dt><dd><Setting set={outfit} /></dd></div>
+        <div><dt>부정 태그</dt><dd title={negativeHint}>{hasSharedNeg || hasCardNeg ? <Status tone="ready" title={negativeHint}>{hasSharedNeg && hasCardNeg ? "공통·카드" : hasSharedNeg ? "공통" : "카드"}</Status> : <Status tone="missing">미설정</Status>}</dd></div>
         <div className="illust-summary-setting-divider"><dt>얼굴 LoRA</dt><dd><LoraStatus entries={render.face_loras || []} /></dd></div>
         <div><dt>캐릭터 LoRA</dt><dd><LoraStatus entries={render.loras || []} /></dd></div>
-        <div className="illust-summary-setting-divider"><dt>데이터 패치</dt><dd>{!saved ? <Status tone="missing">저장 전</Status> : patchError ? <Status tone="pending" title={patchError}>확인 실패</Status> : patchLoading ? <Status tone="pending">확인 중</Status> : <Status tone={patchReady ? "ready" : "missing"} title={patchHint}>{patchReady ? "패치됨" : "패치 안 됨"}</Status>}</dd></div>
+        {api.scope !== "emotion" && <div className="illust-summary-setting-divider"><dt>최근 추적</dt><dd title={trackedHint}>{trackedSummary ? <Status tone="ready" title={trackedHint}>{trackedSummary.profileLabel}</Status> : <Status tone="missing">기록 없음</Status>}</dd></div>}
+        <div className={api.scope === "emotion" ? "illust-summary-setting-divider" : undefined}><dt>데이터 패치</dt><dd>{!saved ? <Status tone="missing">저장 전</Status> : patchError ? <Status tone="pending" title={patchError}>확인 실패</Status> : patchLoading ? <Status tone="pending">확인 중</Status> : <Status tone={patchReady ? "ready" : "missing"} title={patchHint}>{patchReady ? "패치됨" : "패치 안 됨"}</Status>}</dd></div>
       </dl>
     </div>
     <footer className="illust-summary-footer">

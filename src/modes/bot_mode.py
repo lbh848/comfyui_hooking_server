@@ -5672,9 +5672,22 @@ class BotMode:
                             order += [card_id for card_id in current_by_id if card_id not in order]
                             cards = [current_by_id[card_id] for card_id in order if card_id in current_by_id]
                         stored_cards = store_visual_cards(root_character, cards)
+                        if "shared_character_negative" in raw_character:
+                            submitted_shared_neg = str(raw_character.get("shared_character_negative") or "").strip()
+                            base_shared_neg = (
+                                str(item["base"].get("shared_character_negative") or "").strip()
+                                if "base" in item and isinstance(item.get("base"), dict)
+                                else None
+                            )
+                            if base_shared_neg is None or submitted_shared_neg != base_shared_neg:
+                                if submitted_shared_neg:
+                                    root_character["shared_character_negative"] = submitted_shared_neg
+                                else:
+                                    root_character.pop("shared_character_negative", None)
                         saved_character = cards_to_character_profiles(canonical_name, stored_cards)
                         saved_character["imported_lore"] = deepcopy(root_character.get("imported_lore", []))
                         saved_character["lb_extra_batch_locked"] = bool(root_character.get("lb_extra_batch_locked", False))
+                        saved_character["shared_character_negative"] = str(root_character.get("shared_character_negative") or "").strip()
                         saved_character.update(_npc_lifetime_data(root_character))
                         saved_characters.append(saved_character)
                     except VisualProfileValidationError as exc:

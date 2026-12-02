@@ -11,7 +11,7 @@ from json_store import write_json_atomic
 from modes.character_lore import normalize_character_lore
 from modes.visual_profiles import (
     MAX_VISUAL_CARDS, PROFILE_ASSET_FOLDER, effective_character_cards,
-    store_visual_cards, sync_primary_cards_to_portable_data,
+    merge_character_negative_tags, store_visual_cards, sync_primary_cards_to_portable_data,
 )
 
 
@@ -130,6 +130,14 @@ def manage_characters(data, body, *, merge=False):
                     lore.append(entry)
             store_visual_cards(characters[target_name], cards)
             characters[target_name]["imported_lore"] = normalize_character_lore(lore)
+            merged_shared_negative = merge_character_negative_tags(
+                characters[target_name].get("shared_character_negative"),
+                *(characters[name].get("shared_character_negative") for name in names),
+            )
+            if merged_shared_negative:
+                characters[target_name]["shared_character_negative"] = merged_shared_negative
+            else:
+                characters[target_name].pop("shared_character_negative", None)
         bot["characters"] = [item for item in bot["characters"] if item["name"] not in names]
         if bot.get("persona_character_name") in names:
             bot["persona_character_name"] = target_name or ""

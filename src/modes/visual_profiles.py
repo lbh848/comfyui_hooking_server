@@ -67,6 +67,24 @@ def _clean_text(value) -> str:
     return str(value or "").strip()
 
 
+def merge_character_negative_tags(*values) -> str:
+    """Merge comma/newline-separated negative tags without case-insensitive duplicates."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        text = str(value or "")
+        for part in re.split(r"[,\n]+", text):
+            tag = part.strip()
+            if not tag:
+                continue
+            key = re.sub(r"\s+", " ", tag.lower().replace("_", " "))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(tag)
+    return ", ".join(merged)
+
+
 def _require_id(value, field: str) -> str:
     normalized = _clean_text(value)
     if not normalized or not _ID_PATTERN.fullmatch(normalized):
@@ -608,6 +626,7 @@ def effective_character_profiles(
     cards, source = effective_character_cards(root, lb_extra_character)
     character = cards_to_character_profiles(character_name, cards)
     character["lb_extra_batch_locked"] = bool(root.get("lb_extra_batch_locked", False))
+    character["shared_character_negative"] = _clean_text(root.get("shared_character_negative"))
     return character, source
 
 
@@ -729,6 +748,14 @@ def resolve_visual_base(
         print(f"[CHARACTER_CARD] 카드 해석 실패: {error}")
         raise VisualProfileValidationError(error)
 
+    render_overrides = deepcopy(profile.get("render_overrides") or {})
+    merged_negative = merge_character_negative_tags(
+        character_profiles.get("shared_character_negative"),
+        render_overrides.get("character_negative"),
+    )
+    if merged_negative or "character_negative" in render_overrides:
+        render_overrides["character_negative"] = merged_negative
+
     return {
         "character": _clean_text(character_profiles.get("name")),
         "visual_profile_id": profile["id"],
@@ -737,7 +764,7 @@ def resolve_visual_base(
         "appearance": deepcopy(profile.get("appearance") or []),
         "outfit": deepcopy(profile.get("default_outfit") or []),
         "outfit_presets": deepcopy(profile.get("outfit_presets") or []),
-        "render_overrides": deepcopy(profile.get("render_overrides") or {}),
+        "render_overrides": render_overrides,
     }
 
 

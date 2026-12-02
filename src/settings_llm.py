@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from llm_settings import LLM_SP, LLM_SP_SLOTS, SLOT_PATTERN
+from llm_settings import LLM_RISU_SERVICE, LLM_RISU_SLOTS, LLM_SP, LLM_SP_SLOTS, SLOT_PATTERN, risu_slot_display_model
 
 
 class TestImage(BaseModel):
@@ -57,8 +57,17 @@ class LlmTestService:
             started = time.monotonic()
             usage = {}
             provider = next((provider for provider in document["draft"]["llmProviders"] if provider["id"] == slot["providerId"]), {})
+            if slot["id"] in LLM_SP_SLOTS:
+                history_service = LLM_SP["service"]
+                history_model = slot["model"]
+            elif slot["id"] in LLM_RISU_SLOTS:
+                history_service = LLM_RISU_SERVICE
+                history_model = risu_slot_display_model(slot.get("model", ""), slot.get("risu_model_mode", "model"))
+            else:
+                history_service = provider.get("service", "")
+                history_model = slot["model"]
             history = {"call_name": "LLM TEST", "task_key": "llm_test", "llm_slot": slot["id"],
-                       "model": slot["model"], "service": LLM_SP["service"] if slot["id"] in LLM_SP_SLOTS else provider.get("service", ""), "input": messages,
+                       "model": history_model, "service": history_service, "input": messages,
                        "image_count": len(request.images), "output": "", "status": "cancelled"}
             with engine.settings_context(document):
                 metadata_token = engine._stream_metadata_ctx.set({"task_key": "llm_test", "call_name": "LLM TEST"})

@@ -29,7 +29,7 @@ READ_PATHS = {
     "bot_mode/illust_settings", "illustration/generation-presets", "bot_mode/system_prompt", "bot_mode/asset_output_instruction", "bot_mode/positive_rules",
     "frontend_ws", "bot_mode/check_patch_files",
     "bot_mode/data_preparation", "bot_mode/patch_settings", "bot_mode/rep_preview", "bot_mode/utility_preview", "bot_mode/tag_filter_profiles",
-    "illustration_context/chat-histories", "illustration_context/chat-histories/settings",
+    "illustration_context/chat-histories", "illustration_context/chat-histories/settings", "illustration_context/chat-histories/by-bot",
     "bot_mode/illust_logs", "bot_mode/lb_extra", "bot_mode/lb_extra_refine_prompt", "bot_mode/auto_face_tag_prompt",
     "bot_mode/emotion_characters", "bot_mode/emotion_profiles", "bot_mode/emotion_outfits",
     "bot_mode/emotion_emotions", "bot_mode/emotion_assets", "bot_mode/emotion_image_prompt",
@@ -62,7 +62,7 @@ WRITE_PATHS = {
     "bot_mode/character_cards", "bot_mode/update_illust_settings", "illustration/generation-presets",
     "bot_mode/character_cards/suggest_metadata", "bot_mode/character_cards/suggest_metadata/cancel", "bot_mode/character_cards/apply_metadata",
     "bot_mode/system_prompt", "bot_mode/asset_output_instruction", "bot_mode/positive_rules",
-    "illustration_context/chat-histories/settings", "bot_mode/lb_extra",
+    "illustration_context/chat-histories/settings", "illustration_context/chat-histories/by-bot", "bot_mode/lb_extra",
     "bot_mode/lb_extra_refine", "bot_mode/lb_extra_refine_prompt",
     "bot_mode/auto_group_prompt", "bot_mode/auto_classify_face_tags", "bot_mode/auto_face_tag_prompt",
     "bot_mode/data_preparation",
@@ -91,7 +91,7 @@ def allowed_illustration_path(path: str, method: str) -> bool:
     if name == "bot_mode/system_prompt_presets":
         return method == "DELETE"
     if re.fullmatch(r"illustration_context/chat-histories/[A-Za-z0-9_-]+", name):
-        return method in {"GET", "HEAD", "POST", "DELETE"} and (name.rsplit("/", 1)[1] != "settings" or method != "DELETE")
+        return method in {"GET", "HEAD", "POST", "DELETE"} and (name.rsplit("/", 1)[1] not in {"settings", "by-bot"} or method != "DELETE")
     if method in {"GET", "HEAD"}:
         return name in READ_PATHS or illustration_media_path(path) or bool(
             re.fullmatch(r"(?:backup_prompt/[^/]+|backups/[^/]+/(?:llm_trace|report)|illustration_flow/[A-Za-z0-9_-]+/report|illustration_auto_feedback/[A-Za-z0-9_-]+)", name)

@@ -1537,6 +1537,151 @@ def list_histories(query: str = "", limit: int = 100, workshop: str = "illustrat
     return summaries[:safe_limit]
 
 
+def _tracked_history_summary(record: dict) -> dict:
+    active_turn = record.get("active_turn") or {}
+    return {
+        "history_id": record.get("history_id", ""),
+        "title": record.get("title", ""),
+        "bot_name": (record.get("source") or {}).get("bot_name", ""),
+        "updated_at": record.get("updated_at", 0),
+        "revision": record.get("revision", 0),
+        "operation": active_turn.get("operation", ""),
+        "reroll_index": active_turn.get("reroll_index", 0),
+        "characters": deepcopy(record.get("characters") or {}),
+        "state_before": deepcopy(active_turn.get("state_before") or {}),
+    }
+
+
+def _save_history_states_locked(
+    path: str,
+    record: dict,
+    characters: dict,
+    state_before: dict,
+) -> dict:
+    history_id = str(record.get("history_id") or "")
+    active_turn = record.setdefault("active_turn", {})
+    if (record.get("characters") == characters
+            and active_turn.get("state_before") == state_before
+            and active_turn.get("state_after") == characters):
+        print(f"[ILLUST_HISTORY] 상태 편집 변경 없음, 저장 생략: history={history_id}")
+        return record
+    _backup_existing(path, f"{history_id}.json")
+    record["characters"] = deepcopy(characters)
+    active_turn["state_before"] = deepcopy(state_before)
+    active_turn["state_after"] = deepcopy(characters)
+    record["revision"] = int(record.get("revision") or 0) + 1
+    record["updated_at"] = time.time()
+    try:
+        _atomic_write_json(path, record)
+    except Exception as e:
+        print(f"[ILLUST_HISTORY] 상태 편집 저장 실패: history={history_id}, error={e}")
+        traceback.print_exc()
+        raise
+    print(
+        f"[ILLUST_HISTORY] 캐릭터 추적 상태 편집 저장: history={history_id}, "
+        f"characters={list(characters)}, revision={record['revision']}"
+    )
+    return record
+
+
+def list_bot_recent_character_states(
+    bot_name: str,
+    *,
+    workshop: str = "illustration",
+    limit: int = 8,
+) -> list[dict]:
+    """Return lightweight recent tracked character states for one bot without loading messages."""
+    target_bot = str(bot_name or "").strip()
+    if not target_bot:
+        return []
+    target_workshop = "emotion" if str(workshop or "").strip().lower() == "emotion" else "illustration"
+    safe_limit = max(1, min(30, int(limit)))
+    with _IO_LOCK:
+        _ensure_dirs()
+        candidates = []
+        try:
+            with os.scandir(RECORDS_DIR) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    path = os.path.abspath(entry.path)
+                    try:
+                        stat = entry.stat()
+                    except OSError:
+                        continue
+                    candidates.append((stat.st_mtime_ns, entry.name, path, _record_signature(stat)))
+        except Exception as e:
+            print(f"[ILLUST_HISTORY] 봇별 최근 상태 스캔 실패: bot={target_bot!r}, error={e}")
+            traceback.print_exc()
+            return []
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        matched = []
+        for _, name, path, signature in candidates:
+            indexed = _RECORD_BOT_INDEX.get(path)
+            if indexed is not None and indexed[0] == signature:
+                if indexed[1] != target_bot:
+                    continue
+            record, record_bot = _load_valid_record_locked(path, name, signature)
+            if record is None or record_bot != target_bot:
+                continue
+            record_workshop = str((record.get("source") or {}).get("workshop") or "illustration").strip().lower()
+            if record_workshop != target_workshop:
+                continue
+            matched.append(_tracked_history_summary(record))
+            if len(matched) >= safe_limit:
+                break
+    matched.sort(key=lambda item: float(item.get("updated_at") or 0), reverse=True)
+    return matched[:safe_limit]
+
+
+def update_history_character_state(
+    history_id: str,
+    character_name: str,
+    *,
+    character_state: dict | None = None,
+    state_before: dict | None = None,
+) -> dict | None:
+    """Update a single character's tracked state in one history without clobbering other characters."""
+    target_name = str(character_name or "").strip()
+    if not target_name:
+        raise ValueError("캐릭터 이름이 필요합니다.")
+    if character_state is None and state_before is None:
+        raise ValueError("저장할 캐릭터 상태가 필요합니다.")
+    if character_state is not None and not isinstance(character_state, dict):
+        raise ValueError("캐릭터 상태는 JSON 객체여야 합니다.")
+    if state_before is not None and not isinstance(state_before, dict):
+        raise ValueError("현재 턴 시작 상태는 JSON 객체여야 합니다.")
+
+    def _find_key(mapping: dict) -> str:
+        for key, value in mapping.items():
+            if isinstance(value, dict) and str(value.get("canonical_name") or key).strip().casefold() == target_name.casefold():
+                return key
+            if str(key).strip().casefold() == target_name.casefold():
+                return key
+        return target_name.casefold()
+
+    with _IO_LOCK:
+        path = _record_path(history_id)
+        record = _load_json(path)
+        if record is None:
+            print(f"[ILLUST_HISTORY] 단일 캐릭터 상태 편집 대상 없음: history={history_id}")
+            return None
+        next_characters = deepcopy(record.get("characters") or {})
+        next_state_before = deepcopy((record.get("active_turn") or {}).get("state_before") or {})
+        if character_state is not None:
+            key = _find_key(next_characters)
+            entry = deepcopy(character_state)
+            entry.setdefault("canonical_name", target_name)
+            next_characters[key] = entry
+        if state_before is not None:
+            key = _find_key(next_state_before)
+            entry = deepcopy(state_before)
+            entry.setdefault("canonical_name", target_name)
+            next_state_before[key] = entry
+        saved = _save_history_states_locked(path, record, next_characters, next_state_before)
+        return _tracked_history_summary(saved)
+
+
 def get_history(
     history_id: str,
     *,
@@ -1557,28 +1702,7 @@ def get_history(
                     f"characters={characters!r}, state_before={state_before!r}"
                 )
                 raise ValueError("캐릭터 상태와 현재 턴 시작 상태는 JSON 객체여야 합니다.")
-            active_turn = record.setdefault("active_turn", {})
-            if (record.get("characters") == characters
-                    and active_turn.get("state_before") == state_before
-                    and active_turn.get("state_after") == characters):
-                print(f"[ILLUST_HISTORY] 상태 편집 변경 없음, 저장 생략: history={history_id}")
-                return record
-            _backup_existing(path, f"{history_id}.json")
-            record["characters"] = deepcopy(characters)
-            active_turn["state_before"] = deepcopy(state_before)
-            active_turn["state_after"] = deepcopy(characters)
-            record["revision"] = int(record.get("revision") or 0) + 1
-            record["updated_at"] = time.time()
-            try:
-                _atomic_write_json(path, record)
-            except Exception as e:
-                print(f"[ILLUST_HISTORY] 상태 편집 저장 실패: history={history_id}, error={e}")
-                traceback.print_exc()
-                raise
-            print(
-                f"[ILLUST_HISTORY] 캐릭터 추적 상태 편집 저장: history={history_id}, "
-                f"characters={list(characters)}, revision={record['revision']}"
-            )
+            return _save_history_states_locked(path, record, characters, state_before)
         return record
 
 

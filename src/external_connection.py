@@ -40,6 +40,8 @@ EXTERNAL_ROUTES = (
     ("GET", "/api/illustration_context/bridge/session/{sid}"),
     ("POST", "/api/illustration_context/bridge/session/{sid}/cancel"),
     ("GET", "/api/illustration_context/bridge/session/{sid}/image/{slot}"),
+    ("GET", "/api/illustration_context/bridge/llm/poll"),
+    ("POST", "/api/illustration_context/bridge/llm/job/{job_id}/event"),
 )
 _EXTERNAL_PATTERNS = tuple(
     (method, re.compile(re.sub(r"\{[^}]+\}", "[^/]+", path)))

@@ -67,6 +67,7 @@ function ExtraEditor({ botName, readOnly, inventory, onChanged, onBusyChange }: 
         { key: "appearance", label: "외모", tags: tagEntries(profile.appearance || []) },
         { key: "outfit", label: "기본 복장", tags: tagEntries(profile.default_outfit || []) },
         ...(render.absolute_tags ? [{ key: "absolute", label: "절대 태그", tags: tagEntries(render.absolute_tags, known) }] : []),
+        ...(character.shared_character_negative ? [{ key: "shared_negative", label: "공통 부정 태그", tags: tagEntries(character.shared_character_negative, known) }] : []),
         ...(render.character_negative ? [{ key: "negative", label: "캐릭터 부정 태그", tags: tagEntries(render.character_negative, known) }] : []),
       ].map(group => ({ ...group, nodeKey: `${profileKey}:${group.key}` }));
       return { profile, index, groups };

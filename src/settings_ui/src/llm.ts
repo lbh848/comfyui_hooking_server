@@ -1,7 +1,14 @@
 import llmSp from "../../llm_sp.json";
 export { llmSp };
+export const llmRisuSlots = [
+  { id: "llm_risu", label: "RisuAI 연동 LLM 1", risu_model_mode: "model" as const },
+  { id: "llm_risu2", label: "RisuAI 연동 LLM 2", risu_model_mode: "submodel" as const },
+];
 export const llmSpProfile = (id: string) => llmSp.slots.find((slot) => slot.id === id);
-export const llmSlotLabel = (id?: string) => id ? llmSpProfile(id)?.label || id.toUpperCase() : "LLM";
+export const llmRisuProfile = (id?: string) => llmRisuSlots.find((slot) => slot.id === id);
+export const isRisuSlot = (id?: string) => Boolean(llmRisuProfile(id));
+export const risuModelModeLabel = (mode?: string) => mode === "submodel" ? "Risu 보조 모델" : "Risu 메인 모델";
+export const llmSlotLabel = (id?: string) => id ? (llmRisuProfile(id)?.label || llmSpProfile(id)?.label || id.toUpperCase()) : "LLM";
 
 export interface LlmProvider {
   id: string;
@@ -15,6 +22,7 @@ export interface LlmSlot {
   providerId: string;
   model: string;
   alias: string;
+  risu_model_mode: "model" | "submodel";
   stream: boolean;
   vision_compress: boolean;
   gemini_base64: boolean;
@@ -49,7 +57,7 @@ export const llmProviders: LlmProvider[] = [
   { id: "claude", name: "Claude", service: "claude", url: "", maxConcurrency: 1 },
   { id: "vertex", name: "Vertex Gemini", service: "vertex", url: "", maxConcurrency: 1 },
 ];
-export const llmSlotIds = [...Array.from({ length: 10 }, (_, index) => `llm${index + 1}`), ...llmSp.slots.map((slot) => slot.id)];
+export const llmSlotIds = [...Array.from({ length: 10 }, (_, index) => `llm${index + 1}`), ...llmSp.slots.map((slot) => slot.id), ...llmRisuSlots.map((slot) => slot.id)];
 export const imagePdfDefaults = {
   pdf_image_media_resolution: "medium" as const,
   pdf_image_page_width: 1191,
@@ -65,9 +73,13 @@ export const imagePdfDefaults = {
   pdf_image_preserve_system_prompt: true,
 };
 export const llms: LlmSlot[] = llmSlotIds.map((id) => ({
-  id, providerId: llmSpProfile(id) ? "" : "openai", model: llmSpProfile(id) ? llmSp.workflow_name : "", alias: llmSpProfile(id)?.alias || "",
-  stream: true, vision_compress: false, gemini_base64: false, pdf_prompt: false,
-  pdf_prompt_format: "pdf", ...imagePdfDefaults, max_tokens: llmSpProfile(id) ? 8196 : 0, stream_idle_timeout_seconds: llmSpProfile(id) ? 0 : 90,
+  id, providerId: llmSpProfile(id) || isRisuSlot(id) ? "" : "openai",
+  model: llmSpProfile(id) ? llmSp.workflow_name : "",
+  alias: llmSpProfile(id)?.alias || "",
+  risu_model_mode: llmRisuProfile(id)?.risu_model_mode ?? "model",
+  stream: true, vision_compress: isRisuSlot(id), gemini_base64: false, pdf_prompt: false,
+  pdf_prompt_format: "pdf", ...imagePdfDefaults, max_tokens: llmSpProfile(id) ? 8196 : 0,
+  stream_idle_timeout_seconds: llmSpProfile(id) ? 0 : isRisuSlot(id) ? 120 : 90,
   context_size: llmSp.context_size,
   ...(llmSpProfile(id) ? { vram_headroom_mib: llmSp.vram_headroom_mib } : {}),
   reasoning_preset: "custom", reasoning_effort: "", reasoning_budget_tokens: llmSpProfile(id)?.reasoning_budget_tokens || 0,

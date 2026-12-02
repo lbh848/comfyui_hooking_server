@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { Badge, Panel } from "./components";
 import { TagTextarea } from "./TagTextarea";
-import { llmSpProfile, llmSlotLabel, type LlmSlot } from "./llm";
+import { isRisuSlot, llmSpProfile, llmSlotLabel, type LlmSlot } from "./llm";
 import { presetCategories, presetRequest, readPresetFile } from "./presets";
 
 interface Fragment { id: string; text: string; original_text: string; category: string; llm_category: string | null; llm_eligible: boolean; origin: string; excluded: boolean }
@@ -106,7 +106,7 @@ export function PresetImport({ revision, reload, notify, llms, isSaved }: { revi
         {analysis.warnings.length > 0 && <details><summary>확인이 필요한 내용 ({analysis.warnings.length})</summary>{analysis.warnings.map((warning, index) => <p key={index}>{warning.message}</p>)}</details>}
         <div className="preset-toolbar"><button className="button secondary small" disabled={busy || completed} onClick={() => update({ ...analysis, items: analysis.items.map(entry => ({ ...entry, selected: true })) })}>전체 선택</button><button className="button secondary small" disabled={busy || completed} onClick={() => update({ ...analysis, items: analysis.items.map(entry => ({ ...entry, selected: false })) })}>전체 제외</button>
           <label className="field">분류 LLM<select disabled={busy} value={slot} onChange={event => setSlot(event.target.value)}>{llms.map(entry => <option key={entry.id} value={entry.id}>{llmSlotLabel(entry.id)}{entry.alias ? ` · ${entry.alias}` : ""}</option>)}</select></label>
-          <button className="button secondary" disabled={busy || completed || !unassignedCount || !isSaved || (!selectedSlot?.providerId && !llmSpProfile(selectedSlot?.id || "")) || !selectedSlot?.model} onClick={() => void classify()}>미분류 태그 LLM 분류</button>
+          <button className="button secondary" disabled={busy || completed || !unassignedCount || !isSaved || (!selectedSlot?.providerId && !llmSpProfile(selectedSlot?.id || "") && !isRisuSlot(selectedSlot?.id || "")) || (!selectedSlot?.model && !isRisuSlot(selectedSlot?.id || ""))} onClick={() => void classify()}>미분류 태그 LLM 분류</button>
           {busy && <button className="button secondary" onClick={() => { cancelled.current = true; }}>현재 분류 후 중지</button>}
         </div>
       </div></Panel>

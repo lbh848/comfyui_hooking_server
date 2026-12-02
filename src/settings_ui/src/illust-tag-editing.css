@@ -82,6 +82,12 @@
 .illust-tag-history-image { border: 0; background: var(--lavender); padding: 0; cursor: zoom-in; }
 .illust-tag-history-image img { width: 100%; height: 130px; object-fit: contain; display: block; }
 .illust-tag-prompt-preview { max-height: 55vh; padding: 14px; background: var(--lavender); border-radius: 8px; }
+.illust-negative-tag-stack { display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
+.illust-shared-negative-box { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--lavender); }
+.illust-shared-negative-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+.illust-shared-negative-head label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 13px; }
+.illust-shared-negative-box textarea { width: 100%; min-height: 54px; resize: vertical; }
+.illust-shared-negative-box .field-help { margin: 0; }
 @media (min-width: 1001px) and (max-width: 1200px) {
   .illust-tag-workspace { gap: 12px; }
   .illust-tag-group-tabs button { font-size: 12px; }

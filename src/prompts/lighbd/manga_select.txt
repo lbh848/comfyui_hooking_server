@@ -34,4 +34,4 @@ Use the existing characters, npc_candidates and scene_plan response. For each pa
 
 FINAL CHECK
 
-Requested page count, chronological order, exact end anchors and distinct event ranges. If an authorized explicit event is selected, its range contains the act itself and its source-established response or consequence, not only setup or aftermath. Confirm that actor and target keep their source-supported direction across the page. Keep each scene_brief to one concise sentence.
+Requested page count, chronological order, exact end anchors and distinct event ranges. If an authorized explicit event is selected, its range contains the act itself and its source-established response or consequence, not only setup or aftermath. Confirm that actor and target keep their source-supported direction across the page. Verify that every registered identifier in top-level characters and scene_plan.characters matches the exact roster entry for the person named in scene_brief and CURRENT, never a different similar-sounding roster entry. Keep each scene_brief to one concise sentence.

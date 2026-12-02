@@ -11840,6 +11840,7 @@ async def handle_api_illustration_context_bridge_health(request: web.Request) ->
         "asset_display_metadata": True,
         "asset_reroll": True,
         "session_cancel": True,
+        "llm_bridge": True,
         "lookup_key_length": 24,
         "max_slot_manifest_count": illustration_context_pipeline.MAX_ILLUSTRATION_SLOT_COUNT,
         "progress_phases": ["call1", "call2", "call2_select", "call2_plan", "call2_keyvis", "call2_detail", "call2_fallback", "call3", "multi_char_mask", "asset_reroll", "enqueue", "generating", "retrying", "regenerating", "cancelling", "cancelled", "ready", "error"],
@@ -12513,6 +12514,50 @@ async def handle_api_illustration_chat_histories(request: web.Request) -> web.Re
         return web.json_response({"error": str(e)}, status=500)
 
 
+async def handle_api_illustration_chat_history_by_bot(request: web.Request) -> web.Response:
+    """Read recent tracked character states for one bot, or update one character's state in a history."""
+    try:
+        if request.method == "POST":
+            body = await request.json()
+            if not isinstance(body, dict):
+                return web.json_response({"error": "요청 본문은 JSON 객체여야 합니다."}, status=400)
+            history_id = str(body.get("history_id") or "").strip()
+            character_name = str(body.get("character") or "").strip()
+            character_state = body.get("character_state")
+            state_before = body.get("state_before")
+            if not history_id or not character_name:
+                return web.json_response({"error": "history_id와 character가 필요합니다."}, status=400)
+            updated = illustration_chat_history.update_history_character_state(
+                history_id,
+                character_name,
+                character_state=character_state,
+                state_before=state_before,
+            )
+            if updated is None:
+                return web.json_response({"error": "history not found"}, status=404)
+            return web.json_response({"history": updated})
+        bot_name = str(request.query.get("bot_name") or "").strip()
+        if not bot_name:
+            return web.json_response({"histories": []})
+        try:
+            limit = max(1, min(30, int(request.query.get("limit", "8"))))
+        except Exception:
+            limit = 8
+        histories = illustration_chat_history.list_bot_recent_character_states(
+            bot_name,
+            workshop=_request_workshop(request),
+            limit=limit,
+        )
+        return web.json_response({"histories": histories})
+    except ValueError as e:
+        print(f"[ILLUST_HISTORY] 봇별 추적 상태 입력 오류: error={e}")
+        return web.json_response({"error": str(e)}, status=400)
+    except Exception as e:
+        print(f"[ILLUST_HISTORY] 봇별 추적 상태 API 실패: error={e}")
+        traceback.print_exc()
+        return web.json_response({"error": str(e)}, status=500)
+
+
 async def handle_api_illustration_chat_history_detail(request: web.Request) -> web.Response:
     """Read, edit live character states, or soft-delete one CHAT history."""
     history_id = str(request.match_info.get("history_id") or "")
@@ -13152,6 +13197,8 @@ async def handle_api_llm_test_stream(request: web.Request) -> web.StreamResponse
         "llm10": (llm_service.callLLM10, llm_service.callLLMVision10),
         "llm_sp": (llm_service.callLLM_sp, llm_service.callLLMVision_sp),
         "llm_sp2": (llm_service.callLLM_sp2, llm_service.callLLMVision_sp2),
+        "llm_risu": (llm_service.callLLM_risu, llm_service.callLLMVision_risu),
+        "llm_risu2": (llm_service.callLLM_risu2, llm_service.callLLMVision_risu2),
     }
     cfg = llm_service.get_config()
     _suffix = "" if target == "llm1" else target[3:]
@@ -25981,6 +26028,8 @@ app.router.add_post("/api/illustration_context/bridge/client-log", handle_api_il
 app.router.add_get("/api/illustration_context/bridge/session/{sid}", handle_api_illustration_context_bridge_session)
 app.router.add_post("/api/illustration_context/bridge/session/{sid}/cancel", handle_api_illustration_context_bridge_session_cancel)
 app.router.add_get("/api/illustration_context/bridge/session/{sid}/image/{slot}", handle_api_illustration_context_bridge_image)
+from risu_llm_bridge import register_risu_llm_bridge_routes
+register_risu_llm_bridge_routes(app)
 app.router.add_get("/api/illustration_context/prompts", handle_api_illustration_context_prompts)
 app.router.add_get("/api/illustration_context/prompt-structure", handle_api_illustration_prompt_structure)
 app.router.add_post("/api/illustration_context/prompt-structure", handle_api_illustration_prompt_structure)
@@ -25996,6 +26045,14 @@ app.router.add_get(
 app.router.add_post(
     "/api/illustration_context/chat-histories/settings",
     handle_api_illustration_chat_history_settings,
+)
+app.router.add_get(
+    "/api/illustration_context/chat-histories/by-bot",
+    handle_api_illustration_chat_history_by_bot,
+)
+app.router.add_post(
+    "/api/illustration_context/chat-histories/by-bot",
+    handle_api_illustration_chat_history_by_bot,
 )
 app.router.add_get(
     "/api/illustration_context/chat-histories/{history_id}",
@@ -38545,6 +38602,7 @@ app.on_cleanup.append(_video_postprocess_background_cleanup)
 app.on_cleanup.append(_tunnel_cleanup)
 app.on_cleanup.append(_character_maker_rag_runtime_cleanup)
 app.on_cleanup.append(_system_monitor_cleanup)
+app.on_cleanup.append(llm_service.close_gemini_http_client)
 app.on_cleanup.append(illustration_flow.flush_history)
 
 if __name__ == "__main__":

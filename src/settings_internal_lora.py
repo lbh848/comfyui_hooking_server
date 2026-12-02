@@ -29,6 +29,8 @@ SHARED_PATHS = {
     "/api/negative_presets", "/api/queue/status", "/api/queue/cancel",
     "/api/queue/cancel_all", "/api/queue/pause", "/api/queue/remove",
     "/api/llm/streams",
+    "/api/internal/risu_llm_bridge/status",
+    "/api/internal/risu_llm_bridge/dispatch",
 }
 EXPORT_DOWNLOAD_RE = re.compile(r"/api/internal-lora/export/download/[A-Za-z0-9_-]{8,64}")
 
