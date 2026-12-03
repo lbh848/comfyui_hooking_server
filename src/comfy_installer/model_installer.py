@@ -124,10 +124,16 @@ def install_models(
                 cancel_event=cancel_event,
                 progress=_item_progress,
             )
+            effective_url = result.resolved_url or str(model["url"])
+            if log and effective_url != str(model["url"]):
+                log(
+                    "[모델] Hugging Face 고정 커밋 404로 main 브랜치에서 "
+                    f"다운로드했습니다: {model_id}"
+                )
             if log:
                 log(f"[메타데이터·썸네일] 확인: {model_id}")
             warning = install_model_sidecars(
-                url=str(model["url"]), target=result.path, root=comfy_root / "models",
+                url=effective_url, target=result.path, root=comfy_root / "models",
                 civitai_key=civitai_key, cancel_event=cancel_event,
                 sha256=result.sha256,
             )

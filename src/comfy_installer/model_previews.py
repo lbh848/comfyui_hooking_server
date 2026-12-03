@@ -14,6 +14,8 @@ from urllib.parse import quote, unquote, urlsplit
 import httpx
 from PIL import Image
 
+from huggingface_urls import huggingface_main_fallback_url
+
 from .downloader import ClientFactory
 from .model_metadata import download_metadata, metadata_details, metadata_paths, save_model_metadata
 
@@ -166,20 +168,31 @@ def install_model_sidecars(
             page_url = f"https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=true&expand=false&limit=1000"
             preview_paths = []
             sidecar_paths = set()
+            fallback_url = huggingface_main_fallback_url(url)
             with client_factory() as client:
-                for _ in range(100):
+                page_index = 0
+                while page_index < 100:
                     if cancel_event.is_set():
                         return "모델 파일은 저장했지만 썸네일 다운로드가 중단되었습니다."
                     public_url(page_url)
                     if urlsplit(page_url).hostname != "huggingface.co":
                         raise ValueError("Hugging Face 파일 목록 주소를 확인하세요.")
                     response = client.get(page_url)
+                    if response.status_code == 404 and page_index == 0 and fallback_url:
+                        fallback_parsed = urlsplit(fallback_url)
+                        metadata["download_url"] = fallback_parsed._replace(query="", fragment="").geturl()
+                        revision = "main"
+                        prefix = f"https://huggingface.co/{repo}/resolve/{revision}/"
+                        page_url = f"https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=true&expand=false&limit=1000"
+                        fallback_url = None
+                        continue
                     response.raise_for_status()
                     entries = response.json()
                     preview_paths.extend(entry["path"] for entry in entries
                                          if entry.get("type") == "file" and Path(entry.get("path", "")).suffix.lower() in PREVIEW_EXTENSIONS)
                     sidecar_paths.update(entry["path"] for entry in entries if entry.get("type") == "file" and entry.get("path", "").endswith((".json", ".civitai.info")))
                     page_url = response.links.get("next", {}).get("url")
+                    page_index += 1
                     if not page_url:
                         break
             urls = huggingface_preview_urls(path, preview_paths, prefix)

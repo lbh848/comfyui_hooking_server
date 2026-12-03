@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 
 import modal
 
+from huggingface_urls import huggingface_main_fallback_url
 from modal_backend.comfy_http import raise_for_comfy_status
 from modal_backend.custom_nodes import LOCAL_COPY_IGNORE_PATTERNS
 from modal_backend.settings import MAX_WORKFLOW_TIMEOUT_SECONDS
@@ -416,7 +417,7 @@ runtime_image = (
 # 전부 이미지에 있어야 한다. 진입 패키지(`modal_backend`)는 자동으로 들어가지만
 # 저장소 루트의 최상위 모듈은 들어가지 않는다 — `remote_comfy_vram` 이 빠져
 # 워커 전체가 크래시 루프에 빠진 적이 있다. 자동 포함에 기대지 않고 명시한다.
-LOCAL_PYTHON_SOURCES = ("modal_backend", "remote_comfy_vram")
+LOCAL_PYTHON_SOURCES = ("modal_backend", "remote_comfy_vram", "huggingface_urls")
 
 
 def with_local_python_sources(image: modal.Image) -> modal.Image:
@@ -514,6 +515,7 @@ def sync_models_from_source(
 
     _announce_call_started("sync_models_from_source")
     import hashlib
+    import urllib.error
     import urllib.parse
     import urllib.request
 
@@ -598,8 +600,8 @@ def sync_models_from_source(
             print(f"[MODAL_MODEL_SYNC] 이미 있음(해시 일치): {relative_path}", flush=True)
             continue
 
-        request = urllib.request.Request(url, headers={"User-Agent": "soya-comfy-worker"})
         auth_kind = str(entry.get("auth") or "").strip().lower()
+        auth_header = ""
         if auth_kind:
             token = str(tokens.get(auth_kind) or "").strip()
             if not token:
@@ -609,15 +611,40 @@ def sync_models_from_source(
                     flush=True,
                 )
                 continue
-            request.add_header("Authorization", f"Bearer {token}")
+            auth_header = f"Bearer {token}"
 
+        def _build_request(target_url: str) -> urllib.request.Request:
+            req = urllib.request.Request(
+                target_url, headers={"User-Agent": "soya-comfy-worker"}
+            )
+            if auth_header:
+                req.add_header("Authorization", auth_header)
+            return req
+
+        fallback_url = huggingface_main_fallback_url(url)
         target.parent.mkdir(parents=True, exist_ok=True)
         staging = target.with_name(target.name + ".partial")
         digest = hashlib.sha256()
         received = 0
         started = time.monotonic()
         try:
-            with opener.open(request, timeout=300) as response:
+            try:
+                response_stream = opener.open(_build_request(url), timeout=300)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404 and fallback_url and fallback_url != url:
+                    exc.close()
+                    print(
+                        "[MODAL_MODEL_SYNC] Hugging Face 고정 커밋 404, "
+                        "main 브랜치로 폴백: "
+                        f"id={model_id}, fallback={fallback_url}",
+                        flush=True,
+                    )
+                    response_stream = opener.open(
+                        _build_request(fallback_url), timeout=300
+                    )
+                else:
+                    raise
+            with response_stream as response:
                 with staging.open("wb") as handle:
                     while True:
                         chunk = response.read(8 * 1024 * 1024)

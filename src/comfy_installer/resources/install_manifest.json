@@ -690,7 +690,7 @@
       "relative_path": "models/loras/snapref_moss_v1_pre1.safetensors",
       "sha256": "6cb398e06bdf58772c2632e1677078ae18ec94d4caaca69c6bc7895b65e7a1ad",
       "size": 363411912,
-      "url": "https://huggingface.co/0ppxnhximxr/SnapRef-Moss-PRE1/resolve/dee4f74a2f300c9e76d1fd15bc80afc63bd61bad/snapref_moss_v1_pre1.safetensors"
+      "url": "https://huggingface.co/0ppxnhximxr/SnapRef-Moss-PRE1/resolve/0ab7cee434c3171cbd3378e60496f159d30610af/snapref_moss_v1_pre1.safetensors"
     },
     {
       "id": "isnetis-anime-seg",
