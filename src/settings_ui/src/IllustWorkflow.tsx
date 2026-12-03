@@ -36,6 +36,12 @@ const fastFieldOptions: Record<string, { min: number; max: number; step: number 
   spd_scale: { min: 0.25, max: 1, step: 0.05 },
   spd_sigma: { min: 0, max: 1, step: 0.01 },
 };
+const nagFieldOptions: Record<string, { label: string; min: number; max: number; step: number; help: string }> = {
+  scale: { label: "NAG scale", min: 1, max: 10, step: 0.1, help: "부정 프롬프트 유도 강도 · 1~10" },
+  alpha: { label: "NAG alpha", min: 0, max: 1, step: 0.05, help: "원본 어텐션과의 혼합 비율 · 0~1" },
+  tau: { label: "NAG tau", min: 1, max: 10, step: 0.1, help: "노름 클리핑 상한 · 1~10" },
+};
+const nagHelp = "CFG 1.0 터보 모델에서 부정 프롬프트를 적용합니다. 기본 생성과 고해상도 보정에 함께 적용되며, CFG > 1에서도 긍정 분기에 함께 동작합니다.";
 
 const isLoraDataKey = (key: string) => key === "LORA_DATA" || key.endsWith("_LORA_DATA");
 const loraSetLabels: Record<string, { label: string; description: string }> = {
@@ -47,7 +53,7 @@ const loraSetLabels: Record<string, { label: string; description: string }> = {
 function groupSamplingStages(fields: IllustrationData) {
   const groups = new Map<string, { key: string; label: string; stages: [string, IllustrationData][] }>();
   const stages = Object.entries(fields)
-    .filter(([key, value]) => !isLoraDataKey(key) && key !== "STYLE_REF" && value && typeof value === "object" && !Array.isArray(value))
+    .filter(([key, value]) => !isLoraDataKey(key) && key !== "STYLE_REF" && key !== "workflow.nag" && value && typeof value === "object" && !Array.isArray(value))
     .sort(([a], [b]) => (stageOrder.get(a) ?? stageOrder.size) - (stageOrder.get(b) ?? stageOrder.size));
   for (const [key, value] of stages) {
     const detailerModel = /^(ANIMA|ILXL)_(?:FACE|HAND|EYE)_DETAILER$/.exec(key)?.[1];
@@ -297,7 +303,44 @@ function WorkflowEditor({ active, presetId, profile, modelKey, path, inventory, 
               {!choices.includes(selected) && <option value={selected}>{selected ? `${selected} · 현재 설정` : "선택하세요"}</option>}
               {choices.map(choice => <option key={choice} value={choice}>{field === "sampler_mode" ? samplerModeLabels[choice] || choice : choice}</option>)}
             </select> : <input aria-label={label} required type={numeric ? "number" : "text"} min={fastOptions?.min ?? (field === "steps" ? 1 : 0)} max={fastOptions?.max ?? (field === "denoise" ? 1 : undefined)} step={fastOptions?.step ?? (field === "steps" ? 1 : "any")} value={selected} onChange={event => update(key, { ...value, [field]: numeric && event.target.value !== "" ? Number(event.target.value) : event.target.value })} />}{fastOptions && <span className="field-help">FAST 전용 · {fastOptions.min}~{fastOptions.max}</span>}</label>;
-                })}</div>
+                })}
+                {(key === "ANIMA_FIRST_SAMPLER" || key === "workflow.sampling" || key === "MOSS_FIRST_SAMPLER") && fields["workflow.nag"] && typeof fields["workflow.nag"] === "object" && !Array.isArray(fields["workflow.nag"]) && (() => {
+                  const nag = fields["workflow.nag"] as IllustrationData;
+                  const enabled = nag.enabled === true;
+                  const stageName = stageLabels[key] || key;
+                  return <>
+                    <div className="field" key="workflow.nag.enabled">
+                      <span>NAG</span>
+                      <div className="illust-actions">
+                        <Toggle label={`${stageName} NAG`} checked={enabled} onChange={next => update("workflow.nag", { ...nag, enabled: next })} />
+                        <span>{enabled ? "켜짐" : "꺼짐"}</span>
+                      </div>
+                      <span className="field-help">{nagHelp}</span>
+                    </div>
+                    {enabled && Object.entries(nagFieldOptions).map(([param, option]) => {
+                      const current = nag[param];
+                      const selected = String(current ?? "");
+                      return <label className="field" key={`workflow.nag.${param}`}>
+                        {option.label}
+                        <input
+                          aria-label={`${stageName} ${option.label}`}
+                          required
+                          type="number"
+                          min={option.min}
+                          max={option.max}
+                          step={option.step}
+                          value={selected}
+                          onChange={event => update("workflow.nag", {
+                            ...nag,
+                            [param]: event.target.value !== "" ? Number(event.target.value) : event.target.value,
+                          })}
+                        />
+                        <span className="field-help">{option.help}</span>
+                      </label>;
+                    })}
+                  </>;
+                })()}
+                </div>
               </section>)}
             </div>
           </details>)}

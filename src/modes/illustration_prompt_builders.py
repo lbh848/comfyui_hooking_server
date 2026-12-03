@@ -121,7 +121,7 @@ def call1_messages(prompts, names, prior_status, baselines, past_text, segmented
         {"role": "user", "content": "# CURRENT CANONICAL CHARACTERS\n" + variable(json.dumps(names, ensure_ascii=False), "현재 대화의 등록 인물")
          + "\n\n# PREVIOUS SAVED OUTFIT STATE (RESOLVED START; LEGACY PROSE MAY BE CHRONOLOGICAL)\n"
          + variable(json.dumps(prior_status, ensure_ascii=False), "이전 저장 상태")
-         + "\n\n# SELECTED PROFILE / LB.EXTRA BASELINE (FALLBACK ONLY FOR FIELDS WITHOUT SAVED OR NARRATIVE STATE)\n"
+         + "\n\n# SELECTED PROFILE / LB.EXTRA BASELINE (DEFAULT LOOK FOR UNSAVED FIELDS, EXPLICIT RETURNS TO DEFAULT, OR NEW-DAY/ROUTINE TRANSITIONS)\n"
          + variable(json.dumps(baselines, ensure_ascii=False), "프로필·복장 기준")
          + "\n\n# PAST HISTORY (CONTEXT; RECONSTRUCT ONLY FIELDS WITHOUT SAVED STATE)\n"
          + variable(past_text or "(none)", "과거 대화")
@@ -267,8 +267,59 @@ def _emotion_asset_note(batch) -> str:
 
 
 def _apply_overthinking_prevention(detail_system, toggles):
-    if not (toggles or {}).get("overthinking_prevention_enabled"):
+    toggles = toggles or {}
+    if not toggles.get("overthinking_prevention_enabled"):
         return detail_system
+    if toggles.get("illustration_output_mode") in ("manga", "manga_both"):
+        composition_hints = bool(toggles.get("manga_composition_hint_enabled"))
+        if composition_hints:
+            budget = "at most ~15 short lines / ~250 words total across the entire request, regardless of page count"
+            page_rule = (
+                "- Never walk through pages or panels one by one in thinking. Decide each page's shots, "
+                "beats, framing, cast, interactions, and dialogue on the fly while writing that page's JSON.\n"
+            )
+            scratchpad = (
+                "- Allowed scratchpad only: write at most ONE compact `slot:ID` line "
+                "(e.g., `C001:125, C002:2, ...`—no beat descriptions, panel counts, or notation) "
+                "assigning unique `summary` composition IDs with an approximate divided/layered split "
+                "across all assigned anchors (and `-1` if requested), plus at most 1-2 short phrases for "
+                "any batch-wide constraint (such as a `character_negative` exclusion). "
+                "Pick directly from explicitly listed catalog IDs on the first pass—never derive or "
+                "debate transpose algebra, notation syntax, or forbidden IDs.\n"
+                "- Stop thinking immediately after that single compact allocation and begin `<lb-xnai>`. "
+                "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
+            )
+        else:
+            budget = "at most ~10 short lines / ~150 words total across the entire request, regardless of page count"
+            page_rule = (
+                "- Never walk through pages or panels one by one in thinking. Decide each page's divided "
+                "or layered layout, shots, beats, framing, cast, interactions, and dialogue on the fly "
+                "while writing that page's JSON.\n"
+            )
+            scratchpad = (
+                "- Allowed scratchpad only: at most 1-2 short phrases for any batch-wide constraint "
+                "(such as a `character_negative` exclusion), then stop thinking immediately and begin `<lb-xnai>`. "
+                "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
+            )
+        manga_discipline = (
+            "THINKING BUDGET AND SINGLE-PASS EXECUTION (HIGHEST PRIORITY)\n"
+            f"Keep internal thinking minimal, non-iterative, and strictly capped ({budget}), "
+            "then immediately begin `<lb-xnai>` and emit the final JSON directly.\n"
+            + page_rule
+            + "- Never write numeric `[y0,x0,y1,x1]` bboxes, canvas bounds/half-widths, overlap or "
+            "containment arithmetic, or `attachedTo` adjacency graphs in thinking; compute each box "
+            "and reciprocal `attachedTo` edge once while emitting that panel.\n"
+            "- Never pre-draft panel scripts, dialogue quotes or character-count checks, character "
+            "appearance/wardrobe templates or tag lists, `page.caption`, or `page.instruction` prose "
+            "in thinking.\n"
+            "- Never recite, summarize, or double-check system rules (enums, `character_negative`, "
+            "formatting, or final-check items) in thinking, never compare alternative layouts, and "
+            "never backtrack or revise an already chosen decision. Downstream \"plan/design/locate before\" "
+            "and final-check instructions are satisfied inline as you stream each JSON object's fields "
+            "in order—never by pre-solving pages or running verification passes in thinking.\n"
+            + scratchpad
+        )
+        return prompt_join("\n\n", (manga_discipline, detail_system))
     return prompt_join("\n\n", (
         "Reasoning Discipline: Keep internal thinking brief, high-level, and single-pass. "
         "For each scene, make one concise high-level decision—selected beats, layout or composition choice, "
@@ -1659,7 +1710,7 @@ def keyvis_context_messages(keyvis_system, lb_extra_system_prompt, keyvis_profil
         + "\n\nA resolved Profile applies from its START/Cxxx anchor, including scenes anchored there and owns fixed identity, including inherent hair color, eye color and skin tone (do not alter or tint them from atmospheric, poetic, or lighting-sheen prose; override hair color only for an explicit dyeing, bleaching, wig, or literal color-transformation event). When an outfit/hair checkpoint timeline is supplied, its carried-forward values own the current wardrobe and hairstyle/arrangement: "
         + ("choose each panel's supported instant compatible with its own C anchor state, " if manga else
            "choose one supported instant compatible with its own C anchor state, ")
-        + "preserving established items, garment colors and hair arrangement while keeping the Profile's inherent hair color and omitting any trait excluded by that character's Profile character_negative (applied only to its owner, never to other characters). When the timeline is absent, determine current outfit and hair from source chronology and earlier context; Profile defaults apply only when narrative and memory are silent. Do not merge incompatible instants."})
+        + "preserving established items, garment colors and hair arrangement while keeping the Profile's inherent hair color, describing hair from the finished visual silhouette (omitting any Profile default hairstyle or unrendered hanging length/drape superseded by the anchor's tracked hair—never blending a superseded bun into tracked `hair down` or adding `long hair` to a fully gathered bun/updo with no hanging hair), and omitting any trait excluded by that character's Profile character_negative (applied only to its owner, never to other characters). When the timeline is absent, determine current outfit and hair from source chronology and earlier context—letting explicit source-established outfit or hairstyle changes supersede conflicting Profile defaults without blending superseded defaults or unrendered hanging length in—while applying Profile defaults whenever narrative and memory are silent or return to the character's usual look. Do not merge incompatible instants."})
     if prior_status:
         keyvis_messages.append({"role": "user", "content": "# PREVIOUS SAVED OUTFIT (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
             + variable(json.dumps(prior_status, ensure_ascii=False), "이전 저장 복장")})

@@ -49,10 +49,58 @@ FIRST_SAMPLER_NUMERIC_CONTROLS = {"spd_scale": (0.25, 1.0), "spd_sigma": (0.0, 1
 FIRST_SAMPLER_CONTROLS = ("sampler_mode", "sage_attention", *FIRST_SAMPLER_NUMERIC_CONTROLS)
 CLIP_DEVICES = ("gpu", "default", "cpu")
 DEFAULT_CLIP_DEVICE = "gpu"
+NAG_KEY = "workflow.nag"
+NAG_NUMERIC_CONTROLS = {
+    "scale": (1.0, 10.0),
+    "alpha": (0.0, 1.0),
+    "tau": (1.0, 10.0),
+}
+DEFAULT_NAG_SCALE = 3.0
+DEFAULT_NAG_TAU = 2.5
+DEFAULT_ANIMA_NAG_ALPHA = 0.3
+DEFAULT_MOSS_NAG_ALPHA = 0.25
 REFERENCE_PREPROCESS_LABELS = {
     "none": "전처리 없음", "lineart": "선만 따기(흑백)",
     "lineart_color": "선만 따기(원본 색상)", "grayscale": "흑백화",
 }
+
+
+def default_nag_settings(family: str = "anima") -> dict:
+    return {
+        "enabled": False,
+        "scale": DEFAULT_NAG_SCALE,
+        "alpha": DEFAULT_MOSS_NAG_ALPHA if family == "moss" else DEFAULT_ANIMA_NAG_ALPHA,
+        "tau": DEFAULT_NAG_TAU,
+    }
+
+
+def normalize_nag_settings(value, *, family: str = "anima") -> dict:
+    defaults = default_nag_settings(family)
+    if not isinstance(value, dict):
+        return defaults
+    result = dict(defaults)
+    if isinstance(value.get("enabled"), bool):
+        result["enabled"] = value["enabled"]
+    for name, (minimum, maximum) in NAG_NUMERIC_CONTROLS.items():
+        raw = value.get(name)
+        if not isinstance(raw, bool) and isinstance(raw, (int, float)) and math.isfinite(raw):
+            numeric = float(raw)
+            if minimum <= numeric <= maximum:
+                result[name] = numeric
+    return result
+
+
+def validate_nag_settings(value) -> None:
+    expected = {"enabled", *NAG_NUMERIC_CONTROLS}
+    if not isinstance(value, dict) or set(value) != expected:
+        raise ValueError("workflow.nag: NAG 설정 항목을 확인하세요.")
+    if not isinstance(value.get("enabled"), bool):
+        raise ValueError("workflow.nag.enabled: 켜기 또는 끄기를 선택하세요.")
+    for name, (minimum, maximum) in NAG_NUMERIC_CONTROLS.items():
+        setting = value.get(name)
+        if (isinstance(setting, bool) or not isinstance(setting, (int, float))
+                or not math.isfinite(setting) or not minimum <= setting <= maximum):
+            raise ValueError(f"workflow.nag.{name}: {minimum:g}~{maximum:g} 사이의 숫자를 입력하세요.")
 
 
 def normalize_clip_device(value, default: str = DEFAULT_CLIP_DEVICE) -> str:
@@ -590,6 +638,10 @@ def workflow_json_defaults(workflow: dict) -> dict:
         payload = json.loads(source)
         if is_moss_document(payload) or "ANIMA_FIRST_SAMPLER" in keys:
             result["workflow.sequential_offload"] = read_prompt_path(payload, "workflow.sequential_offload") is True
+            result[NAG_KEY] = normalize_nag_settings(
+                read_prompt_path(payload, NAG_KEY),
+                family="moss" if is_moss_document(payload) else "anima",
+            )
         if not is_moss_document(payload) and "ANIMA_FIRST_SAMPLER" in keys:
             result[STYLE_REF_KEY] = normalize_style_ref(read_prompt_path(payload, STYLE_REF_KEY))
         for key, value_type in keys.items():
@@ -640,6 +692,9 @@ def validate_workflow_json_settings(fields: dict, defaults: dict) -> None:
             continue
         if key == STYLE_REF_KEY:
             validate_style_ref(value)
+            continue
+        if key == NAG_KEY:
+            validate_nag_settings(value)
             continue
         if _is_lora_data_key(key):
             if not isinstance(value, dict) or set(value) != {"list"} or not isinstance(value["list"], list):
@@ -719,10 +774,19 @@ def update_workflow_json_settings(workflow: dict, fields: dict) -> dict:
                     fields.pop(key)
             for key, value in defaults.items():
                 fields.setdefault(key, copy.deepcopy(value))
+            if NAG_KEY in defaults and isinstance(fields.get(NAG_KEY), dict):
+                for subkey, subval in defaults[NAG_KEY].items():
+                    fields[NAG_KEY].setdefault(subkey, subval)
         else:
             for key in ("workflow.clip", "workflow.clip_device", "workflow.sequential_offload"):
                 if key in defaults:
                     fields.setdefault(key, defaults[key])
+            if NAG_KEY in defaults:
+                if NAG_KEY not in fields:
+                    fields[NAG_KEY] = copy.deepcopy(defaults[NAG_KEY])
+                elif isinstance(fields[NAG_KEY], dict):
+                    for subkey, subval in defaults[NAG_KEY].items():
+                        fields[NAG_KEY].setdefault(subkey, subval)
             if STYLE_REF_KEY in defaults:
                 if STYLE_REF_KEY not in fields:
                     fields[STYLE_REF_KEY] = copy.deepcopy(defaults[STYLE_REF_KEY])
@@ -1351,6 +1415,7 @@ def _moss_regeneration(document: dict, negative: str, workflow_defaults: dict,
         clip_device=workflow.get("clip_device") or workflow_defaults.get("workflow.clip_device") or DEFAULT_CLIP_DEVICE,
         sequential_offload=workflow.get("sequential_offload", workflow_defaults.get("workflow.sequential_offload", False)),
         hiresfix=hiresfix,
+        nag=workflow.get("nag") if isinstance(workflow.get("nag"), dict) else workflow_defaults.get(NAG_KEY),
     )
     rebuilt = MossPromptBuilder.build(moss, controller)
     # A replay keeps the source captured with the original request, but the
@@ -1432,6 +1497,7 @@ def _moss_document(fields: dict, negative: str, layout, *, workflow_defaults: di
         clip_device=fields.get("workflow.clip_device") or workflow_defaults.get("workflow.clip_device") or DEFAULT_CLIP_DEVICE,
         sequential_offload=fields.get("workflow.sequential_offload", workflow_defaults.get("workflow.sequential_offload", False)),
         hiresfix=hiresfix,
+        nag=fields.get(NAG_KEY) if isinstance(fields.get(NAG_KEY), dict) else workflow_defaults.get(NAG_KEY),
     )
     rebuilt = MossPromptBuilder.build(moss, controller)
     add_character_lora_triggers(rebuilt["moss"], controller["loras"])

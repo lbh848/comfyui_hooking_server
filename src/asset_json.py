@@ -282,6 +282,7 @@ def build_asset_moss_document(document: dict, preset: dict) -> dict:
         lora_filter="",
         sequential_offload=settings.get("workflow.sequential_offload") is True,
         hiresfix=hiresfix,
+        nag=settings.get("workflow.nag"),
     )
     moss_doc = MossPromptBuilder.build(moss, controller)
     doc_assets = document.get("assets") if isinstance(document.get("assets"), dict) else {}

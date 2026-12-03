@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
-import { ArrowLeft, ArrowRight, RefreshCw, Save } from "lucide-react";
-import { Badge, Toggle } from "./components";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, ArrowRight, RefreshCw } from "lucide-react";
+import { Badge } from "./components";
 import { IllustrationFeedback, IllustrationLoading } from "./IllustBackups";
 import { TRACKED_STATE_SIDES, findTrackedCharacterState, illustrationText, latestTrackedTags } from "./IllustHistory";
-import { query, useIllustrationAction, type IllustrationData } from "./illustration";
+import { query, type IllustrationData } from "./illustration";
 import { useBotApi, useBotResource } from "./BotApiScope";
+import { useWorkflowAutosave } from "./useWorkflowAutosave";
 
 export type CharacterTrackedSummary = {
   historyId: string;
@@ -66,6 +67,11 @@ type EditableSide = {
   rawText: string;
   isJson: boolean;
   present: boolean;
+};
+
+type EditablePair = {
+  current: EditableSide;
+  before: EditableSide;
 };
 
 function toEditableSide(tracked: IllustrationData | null | undefined): EditableSide {
@@ -162,83 +168,88 @@ export function IllustCharacterTrackedState({
     [activeHistory, characterName],
   );
 
-  const initialPair = useMemo(() => ({
+  const initialPair = useMemo<EditablePair>(() => ({
     current: toEditableSide(originalCurrent),
     before: toEditableSide(originalBefore),
   }), [originalCurrent, originalBefore]);
 
-  const [draft, setDraft] = useState(initialPair);
+  const [draft, setDraft] = useState<EditablePair>(initialPair);
   const [baseSnapshot, setBaseSnapshot] = useState(() => JSON.stringify(initialPair));
-  const [syncBoth, setSyncBoth] = useState(() => areSidesEqual(initialPair.current, initialPair.before));
-  const saveAction = useIllustrationAction();
+  const [composing, setComposing] = useState(false);
+  const lastSavedRevision = useRef<{ historyId: string; revision: number } | null>(null);
 
   useEffect(() => {
+    const historyId = String(activeHistory?.history_id || "");
+    const revision = Number(activeHistory?.revision || 0);
+    if (
+      lastSavedRevision.current
+      && lastSavedRevision.current.historyId === historyId
+      && lastSavedRevision.current.revision === revision
+    ) {
+      return;
+    }
     setDraft(initialPair);
     setBaseSnapshot(JSON.stringify(initialPair));
-    setSyncBoth(areSidesEqual(initialPair.current, initialPair.before));
   }, [activeHistory?.history_id, activeHistory?.revision, initialPair]);
 
-  const dirty = !!activeHistory && JSON.stringify(draft) !== baseSnapshot;
+  const draftValue = useMemo(() => JSON.stringify(draft), [draft]);
+  const dirty = !!activeHistory && draftValue !== baseSnapshot;
   const sidesMatch = areSidesEqual(draft.current, draft.before);
   const activeProfile = profiles.find(item => item.id === draft.current.profileId);
   const timePlaceText = formatTimePlace(originalCurrent?.time_place || originalBefore?.time_place);
 
-  function patchSide(sideKey: "current" | "before", patch: Partial<EditableSide>) {
-    setDraft(prev => {
-      const nextPrimary = { ...prev[sideKey], ...patch, present: true };
-      if (!syncBoth) {
-        return { ...prev, [sideKey]: nextPrimary };
-      }
-      const otherKey = sideKey === "current" ? "before" : "current";
-      const canMirrorContent = prev.current.isJson === prev.before.isJson;
-      const mirrorPatch: Partial<EditableSide> = canMirrorContent
-        ? patch
-        : {
-            ...(patch.profileId !== undefined ? { profileId: patch.profileId } : {}),
-            ...(patch.profileState !== undefined ? { profileState: patch.profileState } : {}),
-          };
-      if (!Object.keys(mirrorPatch).length) {
-        return { ...prev, [sideKey]: nextPrimary };
-      }
-      return {
-        ...prev,
-        [sideKey]: nextPrimary,
-        [otherKey]: { ...prev[otherKey], ...mirrorPatch, present: true },
-      };
+  async function persistTrackedState() {
+    if (!activeHistory) return;
+    const sent = draft;
+    const sentKey = JSON.stringify(sent);
+    const currentChanged = JSON.stringify(sent.current) !== JSON.stringify(initialPair.current);
+    const beforeChanged = JSON.stringify(sent.before) !== JSON.stringify(initialPair.before);
+    const nextCurrent = sent.current.present || currentChanged
+      ? applyEditableSide(originalCurrent, characterName, sent.current)
+      : undefined;
+    const nextBefore = sent.before.present || beforeChanged
+      ? applyEditableSide(originalBefore, characterName, sent.before)
+      : undefined;
+    const result = await api.request("illustration_context/chat-histories/by-bot", {
+      history_id: activeHistory.history_id,
+      character: characterName,
+      ...(nextCurrent !== undefined ? { character_state: nextCurrent } : {}),
+      ...(nextBefore !== undefined ? { state_before: nextBefore } : {}),
     });
+    if (result.history) {
+      lastSavedRevision.current = {
+        historyId: String(result.history.history_id || activeHistory.history_id || ""),
+        revision: Number(result.history.revision || 0),
+      };
+      onSaved?.(result.history);
+    }
+    setBaseSnapshot(sentKey);
+    if (shouldFetchOwn) ownResource.reload();
+    else onReload?.();
   }
 
-  async function saveTrackedState() {
-    if (!activeHistory) return;
-    await saveAction.run(async () => {
-      const currentChanged = JSON.stringify(draft.current) !== JSON.stringify(initialPair.current);
-      const beforeChanged = JSON.stringify(draft.before) !== JSON.stringify(initialPair.before);
-      const nextCurrent = draft.current.present || currentChanged
-        ? applyEditableSide(originalCurrent, characterName, draft.current)
-        : undefined;
-      const nextBefore = draft.before.present || beforeChanged
-        ? applyEditableSide(originalBefore, characterName, draft.before)
-        : undefined;
-      const result = await api.request("illustration_context/chat-histories/by-bot", {
-        history_id: activeHistory.history_id,
-        character: characterName,
-        ...(nextCurrent !== undefined ? { character_state: nextCurrent } : {}),
-        ...(nextBefore !== undefined ? { state_before: nextBefore } : {}),
-      });
-      if (result.history) {
-        onSaved?.(result.history);
-      }
-      if (shouldFetchOwn) ownResource.reload();
-      else onReload?.();
-    }, "최근 추적 상태를 저장했습니다.");
+  const autosave = useWorkflowAutosave({
+    label: `${botName} · ${characterName} · 최근 추적 상태`,
+    modalTitle: `${characterName} · 최근 추적 상태`,
+    value: draftValue,
+    dirty,
+    paused: composing || !activeHistory,
+    save: persistTrackedState,
+  });
+
+  function patchSide(sideKey: "current" | "before", patch: Partial<EditableSide>) {
+    setDraft(prev => ({
+      ...prev,
+      [sideKey]: { ...prev[sideKey], ...patch, present: true },
+    }));
   }
 
   function renderSideEditor(sideKey: "current" | "before") {
     const side = draft[sideKey];
     const meta = sideKey === "current" ? TRACKED_STATE_SIDES.characters : TRACKED_STATE_SIDES.state_before;
     const matched = profiles.find(item => item.id === side.profileId);
-    const copyDisabled = saveAction.busy || sidesMatch || (sideKey === "before" && !draft.before.present) || (sideKey === "current" && !draft.current.present);
-    return <section className={`illust-tracked-side${syncBoth ? " is-synced" : ""}`} aria-label={`${characterName} ${meta.label}`}>
+    const copyDisabled = sidesMatch || (sideKey === "before" && !draft.before.present) || (sideKey === "current" && !draft.current.present);
+    return <section className="illust-tracked-side" aria-label={`${characterName} ${meta.label}`}>
       <header className="illust-tracked-side-head">
         <div>
           <h4>{meta.label}</h4>
@@ -279,30 +290,36 @@ export function IllustCharacterTrackedState({
     </section>;
   }
 
-  return <section className="illust-character-section illust-tracked-state-section" aria-label={`${characterName} 최근 추적 상태`}>
+  return <section
+    className="illust-character-section illust-tracked-state-section"
+    aria-label={`${characterName} 최근 추적 상태`}
+    onCompositionStart={() => setComposing(true)}
+    onCompositionEnd={() => setComposing(false)}
+  >
     <div className="illust-tracked-state-header">
       <div className="illust-actions">
         <h3>최근 추적 상태</h3>
         {activeHistory ? <>
           <Badge tone="lavender">{activeProfile?.label || draft.current.profileId || "프로필 미지정"}</Badge>
           <Badge tone={sidesMatch ? "green" : "neutral"}>{sidesMatch ? "다음 대화·리롤 동일" : "다음 대화·리롤 다름"}</Badge>
+          <span role="status"><Badge tone={autosave.error ? "rose" : undefined}>{autosave.status}</Badge></span>
           <span className="field-help">{formatTime(Number(activeHistory.updated_at || 0))}</span>
         </> : !loading && <Badge>기록 없음</Badge>}
-        {dirty && <Badge tone="rose">저장하지 않은 변경</Badge>}
       </div>
       <div className="illust-actions">
         {matchingHistories.length > 1 && <label className="illust-tracked-history-select">
           <span className="sr-only">채팅 히스토리 선택</span>
-          <select value={activeHistory?.history_id || ""} disabled={saveAction.busy} onChange={event => setSelectedHistoryId(event.target.value)}>
+          <select value={activeHistory?.history_id || ""} disabled={autosave.busy} onChange={event => { lastSavedRevision.current = null; setSelectedHistoryId(event.target.value); }}>
             {matchingHistories.map(item => <option key={item.history_id} value={item.history_id}>{(item.title || item.history_id).slice(0, 36)} · {formatTime(Number(item.updated_at || 0))}</option>)}
           </select>
         </label>}
-        <button type="button" className="button secondary small" disabled={saveAction.busy} onClick={() => reload()}><RefreshCw size={13} />새로고침</button>
+        {autosave.error && <button type="button" className="button secondary small" disabled={autosave.busy} onClick={() => void autosave.retry()}><RefreshCw size={13} />저장 다시 시도</button>}
+        <button type="button" className="button secondary small" disabled={autosave.busy} onClick={() => { lastSavedRevision.current = null; reload(); }}><RefreshCw size={13} />새로고침</button>
       </div>
     </div>
     {loading ? <IllustrationLoading error={error} retry={reload} /> : error ? <IllustrationFeedback error={error} /> : !activeHistory ? (
       <p className="field-help">최근 채팅 히스토리에서 이 캐릭터가 추적된 기록이 없습니다. 삽화를 생성하면 최근 프로필·복장·머리 상태가 여기에 표시됩니다.</p>
-    ) : <fieldset className="illust-form illust-tracked-editor" disabled={saveAction.busy}>
+    ) : <div className="illust-form illust-tracked-editor">
       <div className="illust-tracked-meta">
         <span className="illust-tracked-chat-title" title={activeHistory.title || activeHistory.history_id}>채팅: {activeHistory.title || activeHistory.history_id}</span>
         {timePlaceText && <span className="illust-tracked-time-place" title={timePlaceText}>시간·장소: {timePlaceText}</span>}
@@ -311,26 +328,7 @@ export function IllustCharacterTrackedState({
         {renderSideEditor("current")}
         {renderSideEditor("before")}
       </div>
-      <div className="illust-tracked-actions">
-        <label className="illust-tracked-sync-toggle" title="켜면 한쪽에서 수정한 프로필·복장·머리가 양쪽에 동시에 반영됩니다.">
-          <Toggle
-            checked={syncBoth}
-            onChange={setSyncBoth}
-            label="다음 대화·리롤 함께 수정"
-            disabled={saveAction.busy}
-          />
-          <span>다음 대화·리롤 함께 수정</span>
-        </label>
-        <div className="illust-actions">
-          {dirty && <button type="button" className="button secondary small" disabled={saveAction.busy} onClick={() => {
-            setDraft(initialPair);
-            setSyncBoth(areSidesEqual(initialPair.current, initialPair.before));
-            saveAction.clearError();
-          }}>되돌리기</button>}
-          <button type="button" className="button primary small" disabled={!dirty || saveAction.busy} onClick={() => void saveTrackedState()}><Save size={13} />{saveAction.busy ? "저장 중…" : "추적 상태 저장"}</button>
-        </div>
-      </div>
-      <IllustrationFeedback {...saveAction} />
-    </fieldset>}
+      <IllustrationFeedback error={autosave.error} />
+    </div>}
   </section>;
 }

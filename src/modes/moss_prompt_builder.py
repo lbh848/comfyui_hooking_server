@@ -602,9 +602,9 @@ def build_moss_hiresfix(fields: dict, settings: dict, *,
 def build_controller(*, model="", clip="", vae="", width=1024, height=1024,
                      batch_size=1, seed=0, negative="", sampling=None,
                      lora_list=None, lora_filter="", clip_device="gpu",
-                     sequential_offload=False, hiresfix=None) -> dict:
+                     sequential_offload=False, hiresfix=None, nag=None) -> dict:
     """Build the workflow controller object shared by every MOSS V2 wrapper."""
-    from illustration_json import normalize_clip_device
+    from illustration_json import normalize_clip_device, normalize_nag_settings
 
     loras = list(lora_list or [])
     controller = {
@@ -619,6 +619,7 @@ def build_controller(*, model="", clip="", vae="", width=1024, height=1024,
         "negative": str(negative or ""),
         "sampling": dict(sampling or {}),
         "sequential_offload": sequential_offload is True,
+        "nag": normalize_nag_settings(nag, family="moss"),
         "loras": {
             "activate": bool(loras),
             "list": loras,

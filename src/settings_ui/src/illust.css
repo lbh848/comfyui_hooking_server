@@ -1877,8 +1877,7 @@ fieldset.illust-form:not(.illust-body) { padding: 0; }
 .illust-tracked-meta { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--lavender); font-size: 12px; color: var(--secondary); }
 .illust-tracked-chat-title, .illust-tracked-time-place { min-width: 0; overflow-wrap: anywhere; }
 .illust-tracked-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
-.illust-tracked-side { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); transition: border-color .15s ease; }
-.illust-tracked-side.is-synced { border-color: color-mix(in srgb, var(--rose) 35%, var(--line)); }
+.illust-tracked-side { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
 .illust-tracked-side-head { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .illust-tracked-side-head > div { min-width: 0; flex: 1 1 180px; }
 .illust-tracked-side-head h4 { margin: 0; font-size: 13px; font-weight: 650; color: var(--rose-dark); }
@@ -1886,8 +1885,6 @@ fieldset.illust-form:not(.illust-body) { padding: 0; }
 .illust-tracked-empty-note { margin: 0; padding: 7px 10px; border-radius: 6px; background: var(--lavender); }
 .illust-tracked-side textarea { font: 12px/1.55 ui-monospace, monospace; resize: vertical; }
 .illust-tracked-tag-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
-.illust-tracked-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
-.illust-tracked-sync-toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--ink); cursor: pointer; }
 @media (max-width: 860px) {
   .illust-tracked-sides { grid-template-columns: minmax(0, 1fr); }
 }
