@@ -7347,7 +7347,7 @@ def _collect_lb_extra_impl(bot_name: str) -> dict | None:
         return None
     try:
         from modes.bot_mode import (
-            _load_bot_data,
+            _load_bot_data_readonly,
             _load_builtin_presets,
             _load_lb_extra,
         )
@@ -7356,7 +7356,7 @@ def _collect_lb_extra_impl(bot_name: str) -> dict | None:
             effective_bot_profiles,
             resolve_visual_base,
         )
-        data = _load_bot_data()
+        data = _load_bot_data_readonly()
         bot = next((b for b in data.get("bots", []) if b.get("name") == bot_name), None)
         if not bot:
             print(f"[ILLUST_CONTEXT] 활성 봇을 찾지 못함: {bot_name}")
@@ -10393,7 +10393,7 @@ async def process_illustration_context_queue_item(item) -> dict:
                 background_render_task = illustration_flow.create_task(render_cards())
 
             async def render_npc_image(root, render_bot):
-                from modes.illustration_npc import character_image_descriptor
+                from modes.illustration_npc import character_image_descriptor, ensure_npc_face_positions
                 # 감정 삽화에서는 프리셋 설정에서 별표한 복장 대표 표정을 NPC
                 # 대표 이미지에도 적용한다. 표정·구도 태그가 없으면 자유 포즈가
                 # 나오므로, 감정 에셋 대표 생성과 같은 태그를 쓴다.
@@ -10419,7 +10419,16 @@ async def process_illustration_context_queue_item(item) -> dict:
                     if not pixels:
                         raise RuntimeError(f"NPC 대표 이미지 생성 실패: {error}")
                     info = (prompts.get(child_id, {}).get("_deferred_finalize") or {}).get("conversion_info") or {}
-                    return {"image_bytes": pixels, "face_positions": copy.deepcopy(info.get("face_positions") or [])}
+                    tracked_faces = copy.deepcopy(info.get("face_positions") or [])
+                    face_positions = await ensure_npc_face_positions(pixels, root["name"], tracked_faces)
+                    if face_positions and face_positions != tracked_faces:
+                        binding = getattr(child_item, "_illustration_flow", None)
+                        if binding:
+                            import illustration_flow as _illustration_flow
+                            _illustration_flow.update(
+                                binding[0], binding[1], face_positions=copy.deepcopy(face_positions),
+                            )
+                    return {"image_bytes": pixels, "face_positions": face_positions}
                 except asyncio.CancelledError:
                     if not child_item.completion_future.done():
                         await queue_manager.cancel_item(child_item.id)
@@ -11858,10 +11867,10 @@ async def handle_api_illustration_context_bridge_bots(
         try:
             if scope == "emotion":
                 # 감정 삽화 워크숍은 자체 봇 저장소를 사용한다.
-                from modes.bot_mode import _load_bot_data, reset_bot_scope, set_bot_scope
+                from modes.bot_mode import _load_bot_data_readonly as _load_scoped_bot_data_readonly, reset_bot_scope, set_bot_scope
                 scope_token = set_bot_scope("emotion")
                 try:
-                    bot_data = _load_bot_data()
+                    bot_data = _load_scoped_bot_data_readonly()
                 finally:
                     reset_bot_scope(scope_token)
             else:
@@ -15917,7 +15926,8 @@ def _read_backup_multi_char_context(backup_name: str, source_positive: str) -> d
 
 
 def _load_bot_data_readonly() -> dict:
-    """배포 갱신을 반영한 뒤 현재 스코프의 봇 데이터를 읽는다."""
+    """배포 갱신을 반영한 뒤 현재 스코프의 봇 데이터를 캐시된 읽기 전용 스냅샷으로 읽는다."""
+    from contextlib import nullcontext
     from importlib import import_module
     from illustration_bot_distribution import bot_distributions
     # modes/__init__.py 가 bot_mode 인스턴스를 패키지 속성으로 노출하므로
@@ -15925,18 +15935,24 @@ def _load_bot_data_readonly() -> dict:
     # 모듈 함수(bot_scope 등)를 쓰려면 sys.modules 를 직접 조회한다.
     bot_mode_module = import_module("modes.bot_mode")
     scope = bot_mode_module.bot_scope()
-    bot_distributions[scope].sync()
+    distribution = bot_distributions[scope]
     path = str(bot_mode_module.BOT_DATA_FILE)
-    if not os.path.isfile(path):
-        print(f"[LLM_EDIT:IDENTITY] bot.json 파일 없음: {path}")
-        raise FileNotFoundError(f"봇 데이터 파일이 없습니다: {path}")
-    try:
-        with open(path, "r", encoding="utf-8") as file:
-            data = json.load(file)
-    except Exception as exc:
-        print(f"[LLM_EDIT:IDENTITY] bot.json 읽기 실패: path={path}, error={exc}")
-        traceback.print_exc()
-        raise
+    lock = getattr(distribution, "lock", None) or nullcontext()
+    sync = getattr(distribution, "sync", None)
+    with lock:
+        if callable(sync):
+            sync()
+        if not os.path.isfile(path):
+            print(f"[LLM_EDIT:IDENTITY] bot.json 파일 없음: {path}")
+            raise FileNotFoundError(f"봇 데이터 파일이 없습니다: {path}")
+        try:
+            data = bot_mode_module._bot_data_caches[scope].read_shared(
+                path, loader=bot_mode_module._read_bot_data,
+            )
+        except Exception as exc:
+            print(f"[LLM_EDIT:IDENTITY] bot.json 읽기 실패: path={path}, error={exc}")
+            traceback.print_exc()
+            raise
     if not isinstance(data, dict) or not isinstance(data.get("bots"), list):
         print(
             f"[LLM_EDIT:IDENTITY] bot.json 구조 오류: "

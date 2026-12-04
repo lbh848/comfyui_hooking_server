@@ -111,6 +111,40 @@ export function CredentialField({
     </label>
   );
 }
+export function LazyDetails({
+  summary,
+  className,
+  defaultOpen = false,
+  forceOpen = false,
+  children,
+}: {
+  summary: ReactNode;
+  className?: string;
+  defaultOpen?: boolean;
+  forceOpen?: boolean;
+  children: () => ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen || forceOpen);
+  const [lastForceOpen, setLastForceOpen] = useState(forceOpen);
+  if (forceOpen !== lastForceOpen) {
+    setLastForceOpen(forceOpen);
+    if (forceOpen) setOpen(true);
+  }
+  return (
+    <details
+      className={className}
+      open={open}
+      onToggle={event => {
+        const next = event.currentTarget.open;
+        if (next !== open) setOpen(next);
+      }}
+    >
+      <summary>{summary}</summary>
+      {open ? children() : null}
+    </details>
+  );
+}
+
 export function Note({ children }: { children: ReactNode }) {
   return (
     <div className="note">

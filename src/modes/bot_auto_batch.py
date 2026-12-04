@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 from io import BytesIO
 from pathlib import Path
@@ -71,32 +72,94 @@ def candidate_identity(filename: str, indices: list[str], exclude_indices=()) ->
     return None
 
 
-def character_candidates(bot_name: str, character: dict, directory: Path, indices: list[str], exclude_indices=()) -> dict:
+def _compile_terms(terms) -> list[tuple[str, re.Pattern[str]]]:
+    return [(word, re.compile(re.escape(word), re.IGNORECASE)) for word in terms]
+
+
+def _is_excluded_stem(stem: str, exclude_patterns: list[tuple[str, re.Pattern[str]]]) -> bool:
+    return any(pattern.search(stem) for _word, pattern in exclude_patterns)
+
+
+def _candidate_identity_from_stem(
+    stem: str,
+    index_patterns: list[tuple[str, re.Pattern[str]]],
+    exclude_patterns: list[tuple[str, re.Pattern[str]]] = (),
+) -> tuple[str, str] | None:
+    if _is_excluded_stem(stem, exclude_patterns):
+        return None
+    if not index_patterns:
+        return re.sub(r"[_\s-]+", "_", stem.strip(" _-.")).casefold(), ""
+    for word, pattern in index_patterns:
+        match = pattern.search(stem)
+        if match:
+            remainder = (stem[:match.start()] + stem[match.end():]).strip(" _-.")
+            key = re.sub(r"[_\s-]+", "_", remainder).casefold()
+            return key, word
+    return None
+
+
+def character_candidates(
+    bot_name: str,
+    character: dict,
+    directory: Path,
+    indices: list[str],
+    exclude_indices=(),
+    *,
+    _index_patterns: list[tuple[str, re.Pattern[str]]] | None = None,
+    _exclude_patterns: list[tuple[str, re.Pattern[str]]] | None = None,
+) -> dict:
     groups = {}
     stats = []
     all_candidates = []
     all_stats = []
+    index_patterns = (
+        _index_patterns
+        if _index_patterns is not None
+        else _compile_terms(sorted(indices, key=len, reverse=True))
+    )
+    exclude_patterns = (
+        _exclude_patterns
+        if _exclude_patterns is not None
+        else _compile_terms(exclude_indices)
+    )
     directory = directory.resolve()
-    for path in sorted(directory.iterdir() if directory.is_dir() else [], key=lambda path: path.name.casefold()):
-        if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS or path.name.startswith("_"):
-            continue
-        if path.resolve().parent != directory or is_excluded(path.name, exclude_indices):
-            continue
-        stat = path.stat()
-        file_stat = (path.name, stat.st_size, stat.st_mtime_ns)
-        candidate = {
-            "filename": path.name, "emotion": "",
-            "url": "/api/bot_mode/image/" + "/".join(quote(value, safe="") for value in (bot_name, character["name"], path.name)) + f"?v={stat.st_mtime_ns}",
-        }
-        all_candidates.append(candidate)
-        all_stats.append(file_stat)
-        identity = candidate_identity(path.name, indices, exclude_indices)
-        if identity is None:
-            continue
-        key, emotion = identity
-        stats.append(file_stat)
-        group = groups.setdefault(key, {"key": key, "label": key.replace("_", " "), "candidates": []})
-        group["candidates"].append({**candidate, "emotion": emotion})
+    quoted_bot = quote(bot_name, safe="")
+    quoted_char = quote(character["name"], safe="")
+    url_prefix = f"/api/bot_mode/image/{quoted_bot}/{quoted_char}/"
+    if directory.is_dir():
+        with os.scandir(directory) as scan:
+            entries = sorted(scan, key=lambda entry: entry.name.casefold())
+        for entry in entries:
+            name = entry.name
+            if name.startswith("_") or os.path.splitext(name)[1].lower() not in IMAGE_EXTENSIONS:
+                continue
+            stem = image_stem(name)
+            if _is_excluded_stem(stem, exclude_patterns):
+                continue
+            is_link = entry.is_symlink()
+            if is_link:
+                path = Path(entry.path)
+                if not path.is_file() or path.resolve().parent != directory:
+                    continue
+                stat = path.stat()
+            else:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                stat = entry.stat(follow_symlinks=False)
+            file_stat = (name, stat.st_size, stat.st_mtime_ns)
+            candidate = {
+                "filename": name, "emotion": "",
+                "url": f"{url_prefix}{quote(name, safe='')}?v={stat.st_mtime_ns}",
+            }
+            all_candidates.append(candidate)
+            all_stats.append(file_stat)
+            identity = _candidate_identity_from_stem(stem, index_patterns)
+            if identity is None:
+                continue
+            key, emotion = identity
+            stats.append(file_stat)
+            group = groups.setdefault(key, {"key": key, "label": key.replace("_", " "), "candidates": []})
+            group["candidates"].append({**candidate, "emotion": emotion})
     cards, _ = effective_character_cards(character, None)
     grouped = list(groups.values())
     used = set()
@@ -106,7 +169,7 @@ def character_candidates(bot_name: str, character: dict, directory: Path, indice
             if card["id"] in used:
                 continue
             rep = next(iter(card.get("rep_images") or []), "")
-            identity = candidate_identity(rep, indices, exclude_indices)
+            identity = _candidate_identity_from_stem(image_stem(rep), index_patterns, exclude_patterns) if rep else None
             rep_key = identity[0] if identity else re.sub(r"[_\s-]+", "_", image_stem(rep).strip(" _-.")).casefold()
             if rep and rep_key == group["key"]:
                 group["visual_card_id"] = card["id"]
@@ -128,7 +191,14 @@ def character_candidates(bot_name: str, character: dict, directory: Path, indice
         stats = all_stats
     assigned = {group["visual_card_id"] for group in grouped}
     removed = [card["id"] for card in cards if card["id"] not in assigned] if grouped and not fallback_first else []
-    fingerprint = hashlib.sha256(json.dumps([character, indices, list(exclude_indices), stats], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    fingerprint_character = (
+        {key: value for key, value in character.items() if key != "imported_lore"}
+        if "imported_lore" in character
+        else character
+    )
+    fingerprint = hashlib.sha256(
+        json.dumps([fingerprint_character, indices, list(exclude_indices), stats], sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
     return {
         "character": character["name"], "groups": grouped, "fingerprint": fingerprint,
         "current_count": len(cards), "removed_card_ids": removed,
@@ -149,12 +219,19 @@ def preview(data: dict, bot_name: str, directory: Path, indices, characters=None
     known = {char["name"]: char for char in bot.get("characters", [])}
     if any(name not in known for name in names):
         raise ValueError("캐릭터 목록이 변경되었습니다. 다시 검색하세요.")
+    resolved_root = directory.resolve()
+    bot_root = resolved_root / bot_name
+    index_patterns = _compile_terms(sorted(indices, key=len, reverse=True))
+    exclude_patterns = _compile_terms(exclude_indices)
     rows = []
     for name in dict.fromkeys(names):
-        path = (directory / bot_name / name).resolve()
-        if not path.is_relative_to(directory.resolve()):
+        path = (bot_root / name).resolve()
+        if not path.is_relative_to(resolved_root):
             raise ValueError("캐릭터 이미지 경로가 올바르지 않습니다.")
-        rows.append(character_candidates(bot_name, known[name], path, indices, exclude_indices))
+        rows.append(character_candidates(
+            bot_name, known[name], path, indices, exclude_indices,
+            _index_patterns=index_patterns, _exclude_patterns=exclude_patterns,
+        ))
     return {"indices": indices, "exclude_indices": exclude_indices, "rows": rows, "prompt": PROMPT_PATH.read_text(encoding="utf-8"), "max_cards": MAX_VISUAL_CARDS}
 
 
@@ -168,6 +245,55 @@ def checked_row(data, directory, body):
     if row["fingerprint"] != body.get("fingerprint"):
         raise ValueError("검색 후 카드 또는 이미지가 변경되었습니다. 후보를 다시 검색하세요.")
     return row
+
+
+def checked_batch_items(data, directory, body) -> tuple[list[dict], list[dict]]:
+    """Validate a multi-character auto_batch_apply payload in one preview pass."""
+    entries = body.get("characters")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("적용할 캐릭터 목록이 필요합니다.")
+    requested_names = []
+    valid_entries = []
+    errors = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("character"), str) or not entry["character"].strip():
+            errors.append({"character": "", "error": "캐릭터 정보가 올바르지 않습니다."})
+            continue
+        name = entry["character"].strip()
+        requested_names.append(name)
+        valid_entries.append((name, entry))
+    if not requested_names:
+        return [], errors
+    bot_name = str(body.get("bot_name") or "")
+    bot = next((b for b in data.get("bots", []) if b.get("name") == bot_name), None)
+    if bot is None:
+        raise ValueError("봇을 찾을 수 없습니다.")
+    known_names = {str(char.get("name") or "") for char in bot.get("characters", [])}
+    existing_names = [name for name in dict.fromkeys(requested_names) if name in known_names]
+    rows_by_name = {}
+    if existing_names:
+        result = preview(data, bot_name, directory, body.get("indices"), existing_names, body.get("exclude_indices"))
+        rows_by_name = {row["character"]: row for row in result["rows"]}
+    items = []
+    for name, entry in valid_entries:
+        row = rows_by_name.get(name)
+        if row is None:
+            errors.append({"character": name, "error": "캐릭터 목록이 변경되었습니다. 다시 검색하세요."})
+            continue
+        if row["error"]:
+            errors.append({"character": name, "error": row["error"]})
+            continue
+        if not row["groups"]:
+            errors.append({"character": name, "error": "대표로 설정할 이미지가 없습니다."})
+            continue
+        if row["fingerprint"] != entry.get("fingerprint"):
+            errors.append({"character": name, "error": "검색 후 카드 또는 이미지가 변경되었습니다. 후보를 다시 검색하세요."})
+            continue
+        try:
+            items.extend(apply_items(row, entry.get("selections")))
+        except ValueError as exc:
+            errors.append({"character": name, "error": str(exc)})
+    return items, errors
 
 
 def _build_comparison_sheet(candidates: list[dict], directory: Path) -> bytes:

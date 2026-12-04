@@ -151,8 +151,10 @@ globalThis.ComfyBotBatch = (() => {
                     form.append('file', entry.file);
                     form.append('bot', botName);
                     form.append('character', entry.name);
-                    form.append('preflight_id', preflightId);
-                    form.append('preflight_index', String(entry.preflightIndex));
+                    if (preflightId && entry.preflightIndex != null) {
+                        form.append('preflight_id', preflightId);
+                        form.append('preflight_index', String(entry.preflightIndex));
+                    }
                     try {
                         const data = await request('bot_mode/upload', form);
                         if (data.action === 'unchanged' || data.duplicate === true) result.skipped++;

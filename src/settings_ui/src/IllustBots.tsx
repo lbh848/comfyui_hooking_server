@@ -40,8 +40,9 @@ const OUTFIT_SETTLE_MS = 220; // matches the carousel height transition in illus
 
 function canonicalCharacterCardSnapshot(value: IllustrationData | null): string {
   if (!value) return "";
+  const { imported_lore: _lore, imported_lore_count: _loreCount, ...rest } = value;
   return JSON.stringify({
-    ...value,
+    ...rest,
     shared_character_negative: String(value.shared_character_negative || "").trim(),
     profiles: (value.profiles || []).map((profile: IllustrationData) => ({
       ...profile,
@@ -762,7 +763,7 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
       setDraft(result.character); setBase(result.character);
     }} />;
   const editor = !draft || !card ? <div className="illust-body"><IllustrationLoading error={data?.error || resource.error} retry={onReload || resource.reload} /></div> : <form ref={form} className="illust-character-editor" onSubmit={event => { event.preventDefault(); if (readOnly || savingOrBusy) return; void autosave.retry(); }} onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}>
-      <CharacterImportedLore entries={draft.imported_lore || []} />
+      <CharacterImportedLore entries={draft.imported_lore || []} totalCount={Number(draft.imported_lore_count || 0)} botName={botName} characterName={characterName} />
       <div className="illust-card-slots" aria-label={`${characterName} 외형 카드`}>
         <strong>캐릭터 카드</strong>
         {draft.profiles.map((item: IllustrationData, i: number) => <button type="button" key={item.id} className={`button ${index === i ? "primary" : ""}`} aria-pressed={index === i} aria-label={`${characterName} 카드 ${i + 1} · ${item.label}`} disabled={savingOrBusy} onClick={() => { setIndex(i); setDetail(null); }}>{i + 1}{item.id === draft.default_visual_profile_id ? " · 기본" : ""}</button>)}

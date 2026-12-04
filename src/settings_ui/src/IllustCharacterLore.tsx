@@ -1,9 +1,10 @@
-import { useState } from "react";
-import { Modal, Panel } from "./components";
+import { useEffect, useState } from "react";
+import { LazyDetails, Modal, Panel } from "./components";
 import { SearchableSelect } from "./SearchableSelect";
 import { characterLoreId, type CharacterLoreEntry } from "./characterLore";
 import { useBotApi } from "./BotApiScope";
 import { IllustrationFeedback } from "./IllustBackups";
+import { query } from "./illustration";
 
 type CharacterLoreAutoLink = { character: string; entries: Pick<CharacterLoreEntry, "source" | "entry_id">[]; reason: string };
 
@@ -18,14 +19,57 @@ export function LoreContent({ entry }: { entry: CharacterLoreEntry }) {
   </div>;
 }
 
-export function CharacterImportedLore({ entries }: { entries: CharacterLoreEntry[] }) {
-  if (!entries.length) return null;
+function LazyCharacterImportedLore({ botName, characterName, totalCount }: {
+  botName: string; characterName: string; totalCount: number;
+}) {
+  const api = useBotApi();
+  const [loaded, setLoaded] = useState<CharacterLoreEntry[] | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoaded(null);
+    setError("");
+    void api.request(
+      `bot_mode/character_cards?${query({ bot_name: botName, character: characterName })}`,
+      undefined,
+      controller.signal,
+    ).then(
+      data => { if (!controller.signal.aborted) setLoaded(Array.isArray(data?.character?.imported_lore) ? data.character.imported_lore : []); },
+      err => { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err)); },
+    );
+    return () => controller.abort();
+  }, [api, botName, characterName]);
+
+  if (error) return <IllustrationFeedback error={error} />;
+  if (loaded === null) return <p className="field-help" role="status">로어북 {totalCount}개를 불러오는 중…</p>;
+  if (!loaded.length) return <p className="field-help">연결된 로어북이 없습니다.</p>;
+  return <>{loaded.map(entry => <LazyDetails
+    key={characterLoreId(entry)}
+    className="illust-lore-entry"
+    summary={<>{entry.title}<span className="field-help">{entry.keys.join(", ")}</span></>}
+  >{() => <LoreContent entry={entry} />}</LazyDetails>)}</>;
+}
+
+export function CharacterImportedLore({ entries, totalCount, botName, characterName }: {
+  entries: CharacterLoreEntry[]; totalCount?: number; botName?: string; characterName?: string;
+}) {
+  if (!entries.length) {
+    if (!totalCount || !botName || !characterName) return null;
+    return <section className="illust-imported-lore" aria-label="가져온 로어북">
+      <LazyDetails
+        className="illust-lore-entry"
+        summary={<><strong>가져온 로어북</strong> <span className="field-help">{totalCount}개 · 캐릭터 공통</span></>}
+      >{() => <LazyCharacterImportedLore botName={botName} characterName={characterName} totalCount={totalCount} />}</LazyDetails>
+    </section>;
+  }
   return <section className="illust-imported-lore" aria-label="가져온 로어북">
     <h3>가져온 로어북 <span className="field-help">{entries.length}개 · 캐릭터 공통</span></h3>
-    {entries.map(entry => <details key={characterLoreId(entry)} className="illust-lore-entry">
-      <summary>{entry.title}<span className="field-help">{entry.keys.join(", ")}</span></summary>
-      <LoreContent entry={entry} />
-    </details>)}
+    {entries.map(entry => <LazyDetails
+      key={characterLoreId(entry)}
+      className="illust-lore-entry"
+      summary={<>{entry.title}<span className="field-help">{entry.keys.join(", ")}</span></>}
+    >{() => <LoreContent entry={entry} />}</LazyDetails>)}
   </section>;
 }
 

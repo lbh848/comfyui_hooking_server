@@ -1,5 +1,5 @@
 export type BotBatchRule = { action: "split_by" | "strip_suffix" | "strip_prefix" | "replace" | "strip"; separator?: string; take?: string | number; pattern?: string; from?: string; to?: string };
-export type BotBatchEntry = { file: File; name: string; action: "added" | "replaced" | "unchanged"; existingFilename?: string; preflightIndex: number };
+export type BotBatchEntry = { file: File; name: string; action?: "added" | "replaced" | "unchanged"; existingFilename?: string; preflightIndex?: number };
 export type BotBatchResult = { added: number; uploaded: number; replaced: number; skipped: number; errors: string[] };
 export type BotBatchProgress = { completed: number; total: number };
 export type BotBatchFile = { file: File; path: string };

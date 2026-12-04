@@ -138,46 +138,154 @@ export function IllustAutoBatch({ botName, characters, readOnly, initialIndices 
     setBusy(true); setRunning(true); setError(""); setMessage(""); setStopping(false); stop.current = false;
     let completed = 0, failed = 0;
     const appliedCharacters: string[] = [];
-    const states = targets.map(row => ({ row, selections: [] as Selection[], failed: false, applied: false }));
+    type RunState = { row: Row; selections: Selection[]; failed: boolean; applied: boolean };
+    const states: RunState[] = targets.map(row => ({ row, selections: [], failed: false, applied: false }));
     setResults(current => ({ ...current, ...Object.fromEntries(targets.map(row => [row.character, {}])) }));
     setStatuses(current => ({ ...current, ...Object.fromEntries(targets.map(row => [row.character, "대기 중"])) }));
-    try {
-      // Share one worker pool across characters and profiles; routed calls also
-      // share the provider gate with other LLM work and fallback requests.
-      await ComfyRepBatch.runLimited(states.flatMap(state => state.row.groups.map(group => async () => {
-        if (stop.current || state.failed) return;
-        const { row, selections } = state;
-        const body = { bot_name: botName, character: row.character, indices: searchedIndices, exclude_indices: searchedExcludes, fingerprint: row.fingerprint };
-        try {
-          setStatuses(current => ({ ...current, [row.character]: `대표 선택 중 · ${selections.length}/${row.groups.length} 완료` }));
-          const manual = group.fallback_first && group.candidates.find(candidate => candidate.filename === manualSelections[row.character]);
-          const selection: Selection = manual
-            ? { key: group.key, filename: manual.filename, reason: "전체 이미지에서 직접 선택했습니다." }
-            : await api.request("bot_mode/auto_batch", { ...body, operation: "select", key: group.key, prompt }) as Selection;
-          selections.push(selection);
-          setResults(current => ({ ...current, [row.character]: { ...current[row.character], [group.key]: selection } }));
-          if (stop.current || state.failed) return;
-          if (selections.length < row.groups.length) {
-            setStatuses(current => ({ ...current, [row.character]: `대표 선택 중 · ${selections.length}/${row.groups.length} 완료` }));
-            return;
-          }
-          setStatuses(current => ({ ...current, [row.character]: "카드와 대표 이미지 적용 중…" }));
-          const result = await api.request("bot_mode/action", { ...body, action: "auto_batch_apply", selections });
-          if (result.skipped?.length) throw new Error(result.skipped.map((item: IllustrationData) => item.reason).join(" · "));
-          completed++;
-          state.applied = true;
-          appliedCharacters.push(row.character);
-          setApplied(current => new Set([...current, row.character]));
-          setStatuses(current => ({ ...current, [row.character]: row.groups[0]?.fallback_first ? `적용 완료 · ${manualSelections[row.character] ? "직접 선택한 이미지" : "첫 번째 이미지"}` : `적용 완료 · 프로필 ${row.groups.length}개` }));
-        } catch (error) {
-          if (!state.failed) {
+
+    const localSelection = (row: Row, group: Group): Selection | null => {
+      if (group.fallback_first) {
+        const manual = group.candidates.find(candidate => candidate.filename === manualSelections[row.character]);
+        if (manual) return { key: group.key, filename: manual.filename, reason: "전체 이미지에서 직접 선택했습니다." };
+        if (group.candidates[0]) return { key: group.key, filename: group.candidates[0].filename, reason: "검색 색인에 맞는 후보가 없어 첫 번째 이미지를 선택했습니다." };
+        return null;
+      }
+      if (group.candidates.length === 1) {
+        return { key: group.key, filename: group.candidates[0].filename, reason: "후보가 한 장이므로 해당 이미지를 선택했습니다." };
+      }
+      return null;
+    };
+
+    const flushApplyBatch = async (batchStates: RunState[]) => {
+      if (!batchStates.length) return;
+      setStatuses(current => ({
+        ...current,
+        ...Object.fromEntries(batchStates.map(state => [state.row.character, "카드와 대표 이미지 일괄 적용 중…"])),
+      }));
+      try {
+        const result = await api.request("bot_mode/action", {
+          action: "auto_batch_apply",
+          bot_name: botName,
+          indices: searchedIndices,
+          exclude_indices: searchedExcludes,
+          characters: batchStates.map(state => ({
+            character: state.row.character,
+            fingerprint: state.row.fingerprint,
+            selections: state.selections,
+          })),
+        });
+        const errorByChar = new Map<string, string[]>();
+        for (const item of (result.character_errors || []) as IllustrationData[]) {
+          const name = String(item.character || "");
+          if (!name) continue;
+          errorByChar.set(name, [...(errorByChar.get(name) || []), String(item.error || "적용 실패")]);
+        }
+        for (const item of (result.skipped || []) as IllustrationData[]) {
+          const name = String(item.char_name || "");
+          if (!name) continue;
+          errorByChar.set(name, [...(errorByChar.get(name) || []), String(item.reason || "건너뜀")]);
+        }
+        const statusUpdates: Record<string, string> = {};
+        const newlyApplied: string[] = [];
+        for (const state of batchStates) {
+          const name = state.row.character;
+          const errs = errorByChar.get(name);
+          if (errs?.length) {
             state.failed = true;
             failed++;
-            setStatuses(current => ({ ...current, [row.character]: `실패: ${(error as Error).message}` }));
+            statusUpdates[name] = `실패: ${errs.join(" · ")}`;
+          } else {
+            state.applied = true;
+            completed++;
+            appliedCharacters.push(name);
+            newlyApplied.push(name);
+            statusUpdates[name] = state.row.groups[0]?.fallback_first
+              ? `적용 완료 · ${manualSelections[name] ? "직접 선택한 이미지" : "첫 번째 이미지"}`
+              : `적용 완료 · 프로필 ${state.row.groups.length}개`;
           }
         }
-        setProgress({ done: completed + failed, total: targets.length });
-      })), maxConcurrency);
+        if (newlyApplied.length) setApplied(current => new Set([...current, ...newlyApplied]));
+        setStatuses(current => ({ ...current, ...statusUpdates }));
+      } catch (applyError) {
+        const errMsg = applyError instanceof Error ? applyError.message : String(applyError);
+        const statusUpdates: Record<string, string> = {};
+        for (const state of batchStates) {
+          state.failed = true;
+          failed++;
+          statusUpdates[state.row.character] = `실패: ${errMsg}`;
+        }
+        setStatuses(current => ({ ...current, ...statusUpdates }));
+      }
+      setProgress({ done: completed + failed, total: targets.length });
+    };
+
+    try {
+      const instantStates: RunState[] = [];
+      const visionStates: RunState[] = [];
+      for (const state of states) {
+        const localAll = state.row.groups.map(group => localSelection(state.row, group));
+        if (localAll.every((sel): sel is Selection => sel !== null)) {
+          state.selections.push(...localAll);
+          instantStates.push(state);
+        } else {
+          visionStates.push(state);
+        }
+      }
+
+      if (instantStates.length) {
+        setResults(current => ({
+          ...current,
+          ...Object.fromEntries(instantStates.map(state => [
+            state.row.character,
+            Object.fromEntries(state.selections.map(sel => [sel.key, sel])),
+          ])),
+        }));
+        await flushApplyBatch(instantStates);
+      }
+
+      if (visionStates.length && !stop.current) {
+        const pendingApply: RunState[] = [];
+        let flushChain: Promise<void> = Promise.resolve();
+        const scheduleFlush = (force = false) => {
+          if (!pendingApply.length || (!force && pendingApply.length < 10)) return;
+          const chunk = pendingApply.splice(0, pendingApply.length);
+          flushChain = flushChain.then(() => flushApplyBatch(chunk));
+        };
+
+        // Share one worker pool across characters and profiles; routed calls also
+        // share the provider gate with other LLM work and fallback requests.
+        await ComfyRepBatch.runLimited(visionStates.flatMap(state => state.row.groups.map(group => async () => {
+          if (stop.current || state.failed) return;
+          const { row, selections } = state;
+          const body = { bot_name: botName, character: row.character, indices: searchedIndices, exclude_indices: searchedExcludes, fingerprint: row.fingerprint };
+          try {
+            setStatuses(current => ({ ...current, [row.character]: `대표 선택 중 · ${selections.length}/${row.groups.length} 완료` }));
+            const local = localSelection(row, group);
+            const selection: Selection = local
+              ?? await api.request("bot_mode/auto_batch", { ...body, operation: "select", key: group.key, prompt }) as Selection;
+            selections.push(selection);
+            setResults(current => ({ ...current, [row.character]: { ...current[row.character], [group.key]: selection } }));
+            if (stop.current || state.failed) return;
+            if (selections.length < row.groups.length) {
+              setStatuses(current => ({ ...current, [row.character]: `대표 선택 중 · ${selections.length}/${row.groups.length} 완료` }));
+              return;
+            }
+            setStatuses(current => ({ ...current, [row.character]: "일괄 적용 대기 중…" }));
+            pendingApply.push(state);
+            scheduleFlush(false);
+          } catch (error) {
+            if (!state.failed) {
+              state.failed = true;
+              failed++;
+              setStatuses(current => ({ ...current, [row.character]: `실패: ${(error as Error).message}` }));
+              setProgress({ done: completed + failed, total: targets.length });
+            }
+          }
+        })), maxConcurrency);
+        scheduleFlush(true);
+        await flushChain;
+      }
+
       if (stop.current) setStatuses(current => ({ ...current, ...Object.fromEntries(states
         .filter(state => !state.applied && !state.failed).map(state => [state.row.character, "중단됨 · 적용하지 않음"])) }));
       setMessage(`${completed}명 적용 완료${failed ? ` · ${failed}명 실패` : ""}${stop.current ? " · 중단됨" : ""}`);

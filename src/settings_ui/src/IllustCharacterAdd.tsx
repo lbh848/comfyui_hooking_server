@@ -8,6 +8,7 @@ import { useIllustrationAction, type IllustrationData } from "./illustration";
 import { useBotApi, useBotResource } from "./BotApiScope";
 import { WorkshopCharacterImport } from "./IllustWorkshopImport";
 import { readCharacterArchives } from "./characterArchiveReader";
+import { hashFilesInWorker } from "./fileHashReader";
 import { characterLoreId, extractLoreAssetInstructions, matchCharacterLore, type CharacterLoreEntry } from "./characterLore";
 import { CharacterLoreImport } from "./IllustCharacterLore";
 import type { ImportedGlobalNote } from "./charxImages";
@@ -170,8 +171,10 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
   const [page, setPage] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const selection = useRef<AbortController | null>(null);
+  const compareAbort = useRef<AbortController | null>(null);
+  const importAbort = useRef<AbortController | null>(null);
   const loreOperation = useRef<LoreOperation | null>(null);
-  const hashes = useRef(new WeakMap<File, Promise<string>>());
+  const hashes = useRef(new WeakMap<File, string>());
   const existingNames = useMemo(() => new Set(characters.map(character => character.name)), [characters]);
   const existingVisualCardNames = useMemo(() => new Set(
     characters
@@ -183,6 +186,8 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
 
   useEffect(() => () => {
     selection.current?.abort();
+    compareAbort.current?.abort();
+    importAbort.current?.abort();
     loreOperation.current?.controller.abort();
   }, []);
   useEffect(() => setPage(0), [rules, botName, collecting, charxAnalysisMode]);
@@ -218,11 +223,18 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
   }, [isLoreCharx, loreImageGroups, loreGroupAssignments, selectedMatchedChars, loreExcludedFileIndexes]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    let current = true;
-    let failed = false;
+    compareAbort.current?.abort();
+    compareAbort.current = null;
     setPreflightId(""); setError(""); setComparing(false); setProgress("");
     if (collecting) return;
+    const seenNewFiles = new Set<string>();
+    const classifyNewAction = (name: string, file: File, isExisting: boolean, entryError: string): BotBatchEntry["action"] | undefined => {
+      if (entryError || isExisting) return undefined;
+      const key = `${name}\u0000${file.name.toLowerCase()}`;
+      if (seenNewFiles.has(key)) return "replaced";
+      seenNewFiles.add(key);
+      return "added";
+    };
     let details: PreviewEntry[];
     if (isLoreCharx) {
       details = [];
@@ -234,7 +246,10 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
         const isExisting = existingNames.has(name);
         const entryError = !file.type.startsWith("image/") && !/\.(webp|png|jpe?g|gif|bmp|avif)$/i.test(file.name) ? "이미지 파일을 선택하세요."
           : isExisting ? "" : ComfyBotBatch.getStorageNameError(name, "캐릭터 이름");
-        details.push({ ...selected, name, isExisting, error: entryError, sourceIndex: index });
+        details.push({
+          ...selected, name, isExisting, error: entryError, sourceIndex: index,
+          action: classifyNewAction(name, file, isExisting, entryError),
+        });
       }
     } else {
       details = files.map(selected => {
@@ -244,55 +259,89 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
           const isExisting = existingNames.has(name);
           const entryError = !file.type.startsWith("image/") && !/\.(webp|png|jpe?g|gif|bmp|avif)$/i.test(file.name) ? "이미지 파일을 선택하세요."
             : isExisting ? "" : ComfyBotBatch.getStorageNameError(name, "캐릭터 이름");
-          return { ...selected, name, isExisting, error: entryError };
+          return {
+            ...selected, name, isExisting, error: entryError,
+            action: classifyNewAction(name, file, isExisting, entryError),
+          };
         } catch (ruleError) { return { ...selected, name: "", isExisting: false, error: `추출 규칙을 확인하세요: ${ruleError instanceof Error ? ruleError.message : String(ruleError)}` }; }
       });
     }
     setEntries(details);
-    const valid = details.filter(entry => !entry.error);
-    if (!valid.length) return;
-    setComparing(true); setProgress(`이미지 내용 읽는 중… 0/${valid.length.toLocaleString()}`);
-    const timer = window.setTimeout(() => { void (async () => {
-      try {
-        const items = new Array(valid.length);
-        let next = 0;
-        let completed = 0;
-        let lastProgress = 0;
-        const worker = async () => {
-          while (current && !failed && next < valid.length) {
-            const index = next++;
-            const entry = valid[index];
-            let hash = hashes.current.get(entry.file);
-            if (!hash) {
-              hash = ComfyBotBatch.fileSha256(entry.file).catch(hashError => { hashes.current.delete(entry.file); throw new Error(`${entry.path}: ${hashError instanceof Error ? hashError.message : String(hashError)}`); });
-              hashes.current.set(entry.file, hash);
-            }
-            items[index] = { character: entry.name, filename: entry.file.name, sha256: await hash };
-            completed++;
-            if (current && !failed && (completed === valid.length || Date.now() - lastProgress >= 100)) {
-              setProgress(`이미지 내용 읽는 중… ${completed.toLocaleString()}/${valid.length.toLocaleString()}`);
-              lastProgress = Date.now();
-            }
-          }
-        };
-        await Promise.all(Array.from({ length: Math.min(valid.length, 8) }, worker));
-        if (!current) return;
-        setProgress(`기존 이미지와 비교 중… ${valid.length.toLocaleString()}장`);
-        const data = await api.request("bot_mode/upload_preflight", { bot: botName, items }, controller.signal);
-        if (!current) return;
-        if (!data.preflight_id || !Array.isArray(data.items) || data.items.length !== valid.length || data.items.some((item: IllustrationData, index: number) => item.index !== index || item.character !== valid[index].name || item.source_filename !== valid[index].file.name || !["added", "replaced", "unchanged"].includes(item.action))) {
-          throw new Error("이미지 비교 결과가 선택 파일과 일치하지 않습니다. 다시 비교해 주세요.");
-        }
-        const compared = new Map(valid.map((entry, index) => [entry, { ...entry, action: data.items[index].action, existingFilename: data.items[index].filename, preflightIndex: index }]));
-        setEntries(details.map(entry => compared.get(entry) || entry));
-        setPreflightId(data.preflight_id);
-      } catch (preflightError) {
-        failed = true;
-        if (current) setError(preflightError instanceof Error ? preflightError.message : String(preflightError));
-      } finally { if (current) { setComparing(false); setProgress(""); } }
-    })(); }, 250);
-    return () => { current = false; window.clearTimeout(timer); controller.abort(); };
   }, [files, rules, existingNames, botName, revision, collecting, isLoreCharx, loreFileTargetByIndex]);
+
+  async function preflightExistingEntries(
+    targetEntries: PreviewEntry[],
+    signal: AbortSignal,
+    onStatus: (text: string) => void,
+  ): Promise<{ entries: PreviewEntry[]; preflightId: string }> {
+    const existingEntries = targetEntries.filter(entry => !entry.error && entry.isExisting);
+    if (!existingEntries.length) return { entries: targetEntries, preflightId: "" };
+    onStatus(`기존 캐릭터 이미지 내용 확인 중… 0/${existingEntries.length.toLocaleString()}`);
+    const digestList = await hashFilesInWorker(
+      existingEntries.map(entry => entry.file),
+      hashes.current,
+      signal,
+      (completed, total) => onStatus(`기존 캐릭터 이미지 내용 확인 중… ${completed.toLocaleString()}/${total.toLocaleString()}`),
+    );
+    signal.throwIfAborted();
+    onStatus(`기존 이미지와 비교 중… ${existingEntries.length.toLocaleString()}장`);
+    const items = existingEntries.map((entry, index) => ({
+      character: entry.name,
+      filename: entry.file.name,
+      sha256: digestList[index],
+    }));
+    const data = await api.request("bot_mode/upload_preflight", { bot: botName, items }, signal);
+    signal.throwIfAborted();
+    if (
+      !data.preflight_id
+      || !Array.isArray(data.items)
+      || data.items.length !== existingEntries.length
+      || data.items.some((item: IllustrationData, index: number) =>
+        item.index !== index
+        || item.character !== existingEntries[index].name
+        || item.source_filename !== existingEntries[index].file.name
+        || !["added", "replaced", "unchanged"].includes(item.action))
+    ) {
+      throw new Error("이미지 비교 결과가 선택 파일과 일치하지 않습니다. 다시 비교해 주세요.");
+    }
+    const compared = new Map(existingEntries.map((entry, index) => [
+      entry,
+      {
+        ...entry,
+        action: data.items[index].action as BotBatchEntry["action"],
+        existingFilename: data.items[index].filename as string,
+        preflightIndex: index,
+      },
+    ]));
+    return {
+      entries: targetEntries.map(entry => compared.get(entry) || entry),
+      preflightId: String(data.preflight_id),
+    };
+  }
+
+  async function compareExistingImages() {
+    if (busy || collecting || comparing || !entries.some(entry => !entry.error && entry.isExisting)) return;
+    compareAbort.current?.abort();
+    const controller = new AbortController();
+    compareAbort.current = controller;
+    setComparing(true); setError(""); setResult(null); setPreflightId("");
+    try {
+      const compared = await preflightExistingEntries(entries, controller.signal, setProgress);
+      if (compareAbort.current !== controller || controller.signal.aborted) return;
+      setEntries(compared.entries);
+      setPreflightId(compared.preflightId);
+    } catch (preflightError) {
+      if (compareAbort.current === controller && !controller.signal.aborted) {
+        setError(preflightError instanceof Error ? preflightError.message : String(preflightError));
+      }
+    } finally {
+      if (compareAbort.current === controller) {
+        compareAbort.current = null;
+        setComparing(false);
+        setProgress("");
+      }
+    }
+  }
 
   function updateRule(index: number, values: Partial<BotBatchRule>) {
     setResult(null); setPreflightId(""); setRules(current => current.map((rule, i) => i === index ? { ...rule, ...values } : rule));
@@ -496,22 +545,48 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
       onBusyChange(false);
     }
   }
-  function handleLoreGroupChange(groupId: number, nextCharacter: string) {
+  const handleLoreGroupChange = useCallback((groupId: number, nextCharacter: string) => {
     setResult(null); setPreflightId(""); setError(""); setLoreRegularImportDone(false);
     setLoreGroupAssignments(current => ({ ...current, [groupId]: nextCharacter }));
     if (nextCharacter) {
       setSelectedMatchedChars(current => current.includes(nextCharacter) ? current : [...current, nextCharacter]);
     }
-  }
-  function handleLoreNameTagChange(name: string, nextTag: string) {
+  }, []);
+  const handleLoreNameTagChange = useCallback((name: string, nextTag: string) => {
     setLoreRegularImportDone(false);
     setLoreCandidates(current => current.map(item => item.name === name
       ? { ...item, card: { ...item.card, name_tag: nextTag } }
       : item));
-  }
+  }, []);
+  const handleToggleMatched = useCallback((name: string, checked: boolean) => {
+    setResult(null); setPreflightId(""); setLoreRegularImportDone(false);
+    setSelectedMatchedChars(current => checked ? (current.includes(name) ? current : [...current, name]) : current.filter(value => value !== name));
+  }, []);
+  const handleToggleAllMatched = useCallback((checked: boolean) => {
+    setResult(null); setPreflightId(""); setLoreRegularImportDone(false);
+    setSelectedMatchedChars(checked ? matchedLoreCandidates.map(candidate => candidate.name) : []);
+  }, [matchedLoreCandidates]);
+  const handleSelectNewMatched = useCallback(() => {
+    setResult(null); setPreflightId(""); setLoreRegularImportDone(false);
+    setSelectedMatchedChars(matchedLoreCandidates.filter(candidate => !registeredLower.has(candidate.name.toLowerCase())).map(candidate => candidate.name));
+  }, [matchedLoreCandidates, registeredLower]);
+  const handleToggleImageless = useCallback((name: string, checked: boolean) => {
+    setSelectedImagelessNpcs(current => checked ? (current.includes(name) ? current : [...current, name]) : current.filter(value => value !== name));
+  }, []);
+  const handleToggleAllImageless = useCallback((checked: boolean) => {
+    setSelectedImagelessNpcs(checked
+      ? imagelessLoreCandidates.filter(candidate => !registeredLower.has(candidate.name.toLowerCase()) && !loreNpcResults.has(candidate.name)).map(candidate => candidate.name)
+      : []);
+  }, [imagelessLoreCandidates, registeredLower, loreNpcResults]);
+  const reclassifyRef = useRef(reclassifyLoreImages);
+  reclassifyRef.current = reclassifyLoreImages;
+  const handleReclassify = useCallback(() => { void reclassifyRef.current(); }, []);
+
   const invalid = useMemo(() => entries.filter(entry => entry.error), [entries]);
   const validationError = invalid.length ? `${invalid.length.toLocaleString()}개 파일의 캐릭터명을 확인하세요.${isLoreCharx ? "" : " 추출 규칙을 수정하면 일괄추가할 수 있습니다."} 첫 오류: ${invalid[0].path} — ${invalid[0].error}` : "";
   const orderedEntries = useMemo(() => [...entries.filter(entry => entry.error), ...entries.filter(entry => !entry.error)], [entries]);
+  const existingValidCount = useMemo(() => entries.filter(entry => !entry.error && entry.isExisting).length, [entries]);
+  const newValidCount = useMemo(() => entries.filter(entry => !entry.error && !entry.isExisting).length, [entries]);
   const excludeFile = useCallback((entry: PreviewEntry) => {
     if (busy || collecting) return;
     setResult(null); setPreflightId(""); setError("");
@@ -535,27 +610,32 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
   const pageCount = Math.max(1, Math.ceil(entries.length / 100));
   const currentPage = Math.min(page, pageCount - 1);
   const previewRows = useMemo(() => orderedEntries.slice(currentPage * 100, (currentPage + 1) * 100).map((entry, index) => <tr key={index}>
-    <td>{entry.file.name}</td><td>{entry.name || "(빈 이름)"}</td><td className={entry.error ? "field-error" : ""}>{entry.error || (entry.action === "unchanged" ? "동일 이미지 · 건너뜀" : entry.action === "replaced" ? "기존 이미지 교체" : entry.action === "added" ? entry.isExisting ? "이미지 추가" : "새 캐릭터 생성 · 이미지 추가" : comparing ? "내용 비교 중…" : error ? "비교 실패 · 다시 비교해 주세요" : "다시 비교 필요")}</td>
+    <td>{entry.file.name}</td><td>{entry.name || "(빈 이름)"}</td><td className={entry.error ? "field-error" : ""}>{entry.error || (entry.action === "unchanged" ? "동일 이미지 · 건너뜀" : entry.action === "replaced" ? "기존 이미지 교체" : entry.action === "added" ? entry.isExisting ? "이미지 추가" : "새 캐릭터 생성 · 이미지 추가" : comparing ? "기존 이미지 비교 중…" : error ? "비교 실패 · 다시 비교해 주세요" : "기존 캐릭터 · 추가 시 중복 확인")}</td>
     <td><button type="button" className="icon-button" disabled={busy || collecting} aria-label={`${entry.file.name} 가져오기 제외`} title="가져오기 제외"
       onClick={() => excludeFile(entry)}><X size={16} aria-hidden="true" /></button></td>
   </tr>), [orderedEntries, currentPage, comparing, error, busy, collecting, excludeFile]);
   const extractedCharacterNames = useMemo(() => [...new Set(entries.filter(entry => !entry.error).map(entry => entry.name))], [entries]);
-  const newNames = extractedCharacterNames.filter(name => !existingNames.has(name));
+  const newNames = useMemo(() => extractedCharacterNames.filter(name => !existingNames.has(name)), [extractedCharacterNames, existingNames]);
   const loreCharacterNames = useMemo(() => [...new Set([...existingNames, ...extractedCharacterNames])], [existingNames, extractedCharacterNames]);
-  const loreAssignments = useMemo(() => Object.fromEntries(loreEntries.map(entry => {
-    const id = characterLoreId(entry);
-    return [id, (loreOverrides[id] ?? matchCharacterLore(entry, loreCharacterNames)).filter(name => loreCharacterNames.includes(name))];
-  })), [loreEntries, loreOverrides, loreCharacterNames]);
+  const loreAssignments = useMemo(() => {
+    if (isLoreCharx) return {};
+    return Object.fromEntries(loreEntries.map(entry => {
+      const id = characterLoreId(entry);
+      return [id, (loreOverrides[id] ?? matchCharacterLore(entry, loreCharacterNames)).filter(name => loreCharacterNames.includes(name))];
+    }));
+  }, [isLoreCharx, loreEntries, loreOverrides, loreCharacterNames]);
+  const selectedMatchedSet = useMemo(() => new Set(selectedMatchedChars), [selectedMatchedChars]);
+  const selectedImagelessSet = useMemo(() => new Set(selectedImagelessNpcs), [selectedImagelessNpcs]);
   const checkedMatchedCharacters = useMemo(
-    () => matchedLoreCandidates.filter(candidate => selectedMatchedChars.includes(candidate.name)),
-    [matchedLoreCandidates, selectedMatchedChars],
+    () => matchedLoreCandidates.filter(candidate => selectedMatchedSet.has(candidate.name)),
+    [matchedLoreCandidates, selectedMatchedSet],
   );
   const pendingImagelessNpcs = useMemo(
     () => imagelessLoreCandidates.filter(candidate =>
-      selectedImagelessNpcs.includes(candidate.name)
+      selectedImagelessSet.has(candidate.name)
       && !registeredLower.has(candidate.name.toLowerCase())
       && !loreNpcResults.has(candidate.name)),
-    [imagelessLoreCandidates, selectedImagelessNpcs, registeredLower, loreNpcResults],
+    [imagelessLoreCandidates, selectedImagelessSet, registeredLower, loreNpcResults],
   );
   const loreImports = useMemo(() => {
     if (isLoreCharx) {
@@ -581,12 +661,11 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
   const ready = !comparing && !collecting && !busy && !error && !selectionError && !invalid.length &&
     (!globalNote || !!instructionResource.data && !instructionResource.error && !instructionError) &&
     (isLoreCharx
-      ? (hasLoreRegularWork ? (entries.length > 0 ? !!preflightId : true) : pendingImagelessNpcs.length > 0)
-      : (entries.length > 0 ? !!preflightId : loreImports.length > 0 || !!globalNote));
+      ? (hasLoreRegularWork || pendingImagelessNpcs.length > 0)
+      : (entries.length > 0 || loreImports.length > 0 || !!globalNote));
 
   async function importCharacters() {
     if (!ready) return;
-    const uploadCount = entries.filter(entry => entry.action !== "unchanged").length;
     if (isLoreCharx) {
       const operation: LoreOperation = { controller: new AbortController(), requestId: "" };
       loreOperation.current = operation;
@@ -596,9 +675,8 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
       const cardStep = Number(runRegular && loreCardPayloads.length > 0);
       const loreStep = Number(runRegular && loreImports.length > 0);
       const noteStep = Number(runRegular && !!globalNote);
-      const regularUploadSteps = runRegular && entries.length > 0 ? newNames.length + uploadCount : 0;
-      const totalSteps = archiveCount + regularUploadSteps + cardStep + loreStep + noteStep + pendingImagelessNpcs.length;
-      setImportProgress({ completed: 0, total: totalSteps });
+      let resolvedEntries = entries;
+      let resolvedPreflightId = preflightId;
       const nextResult: CharacterImportResult = result && !runRegular
         ? { ...result, errors: [...result.errors] }
         : { added: 0, uploaded: 0, replaced: 0, skipped: 0, errors: [], npcsCreated: 0, npcsFailed: 0, npcCancelled: false };
@@ -606,6 +684,17 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
       let npcsFailed = 0;
       let cancelled = false;
       try {
+        if (runRegular && resolvedEntries.some(entry => !entry.error && entry.isExisting && entry.preflightIndex == null)) {
+          const compared = await preflightExistingEntries(resolvedEntries, operation.controller.signal, setProgress);
+          resolvedEntries = compared.entries;
+          resolvedPreflightId = compared.preflightId;
+          setEntries(resolvedEntries);
+          setPreflightId(resolvedPreflightId);
+        }
+        const uploadCount = resolvedEntries.filter(entry => entry.action !== "unchanged").length;
+        const regularUploadSteps = runRegular && resolvedEntries.length > 0 ? newNames.length + uploadCount : 0;
+        const totalSteps = archiveCount + regularUploadSteps + cardStep + loreStep + noteStep + pendingImagelessNpcs.length;
+        setImportProgress({ completed: 0, total: totalSteps });
         if (!loreArchivesSaved) {
           await saveBotArchives(api, botName, botFiles, moduleFiles, loreEntries, (message, completed) => {
             setProgress(message); setImportProgress({ completed, total: totalSteps });
@@ -614,12 +703,15 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
         }
         let completedSteps = archiveCount;
         if (runRegular) {
-          if (entries.length > 0) {
+          if (resolvedEntries.length > 0) {
             const uploaded = await ComfyBotBatch.importCharacters({
               botName,
               names: newNames,
-              preflightId,
-              entries: entries.map(entry => ({ file: entry.file, name: entry.name, action: entry.action!, existingFilename: entry.existingFilename, preflightIndex: entry.preflightIndex! })),
+              preflightId: resolvedPreflightId,
+              entries: resolvedEntries.map(entry => ({
+                file: entry.file, name: entry.name, action: entry.action,
+                existingFilename: entry.existingFilename, preflightIndex: entry.preflightIndex,
+              })),
               request: api.request,
               onProgress: (message, batchProgress) => {
                 setProgress(message);
@@ -723,15 +815,30 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
 
     const archiveCount = sourceMode === "charx" ? botFiles.length + moduleFiles.length : 0;
     const metadataTotal = archiveCount + Number(loreImports.length > 0) + Number(!!globalNote);
-    const totalSteps = newNames.length + uploadCount + metadataTotal;
+    const controller = new AbortController();
+    importAbort.current = controller;
     onBusyChange(true); setResult(null); setError("");
-    setImportProgress({ completed: 0, total: totalSteps });
     try {
+      let resolvedEntries = entries;
+      let resolvedPreflightId = preflightId;
+      if (resolvedEntries.some(entry => !entry.error && entry.isExisting && entry.preflightIndex == null)) {
+        const compared = await preflightExistingEntries(resolvedEntries, controller.signal, setProgress);
+        resolvedEntries = compared.entries;
+        resolvedPreflightId = compared.preflightId;
+        setEntries(resolvedEntries);
+        setPreflightId(resolvedPreflightId);
+      }
+      const uploadCount = resolvedEntries.filter(entry => entry.action !== "unchanged").length;
+      const totalSteps = newNames.length + uploadCount + metadataTotal;
+      setImportProgress({ completed: 0, total: totalSteps });
       if (sourceMode === "charx") await saveBotArchives(api, botName, botFiles, moduleFiles, loreEntries, (message, completed) => {
         setProgress(message); setImportProgress({ completed, total: totalSteps });
-      });
-      const batchResult: CharacterImportResult = await ComfyBotBatch.importCharacters({ botName, names: newNames, preflightId,
-        entries: entries.map(entry => ({ file: entry.file, name: entry.name, action: entry.action!, existingFilename: entry.existingFilename, preflightIndex: entry.preflightIndex! })),
+      }, controller.signal);
+      const batchResult: CharacterImportResult = await ComfyBotBatch.importCharacters({ botName, names: newNames, preflightId: resolvedPreflightId,
+        entries: resolvedEntries.map(entry => ({
+          file: entry.file, name: entry.name, action: entry.action,
+          existingFilename: entry.existingFilename, preflightIndex: entry.preflightIndex,
+        })),
         request: api.request, onProgress: (message, batchProgress) => {
           setProgress(message);
           setImportProgress({ completed: batchProgress.completed + archiveCount, total: totalSteps });
@@ -754,8 +861,8 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
       } else if (globalNote) batchResult.errors.push("이미지·로어북 가져오기를 완료하지 못해 에셋·프로필 출력 지침을 저장하지 않았습니다.");
       setResult(batchResult); setPreflightId(""); onAdded();
       if (!batchResult.errors.length) onClose();
-    } catch (importError) { setError(importError instanceof Error ? importError.message : String(importError)); setPreflightId(""); onAdded(); }
-    finally { onBusyChange(false); setProgress(""); }
+    } catch (importError) { if (!controller.signal.aborted) setError(importError instanceof Error ? importError.message : String(importError)); setPreflightId(""); onAdded(); }
+    finally { importAbort.current = null; onBusyChange(false); setProgress(""); }
   }
 
   const scrollImportProgressIntoView = useCallback((node: HTMLParagraphElement | null) => {
@@ -849,24 +956,13 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
         disabled={busy || collecting}
         hasFiles={files.length > 0}
         onGroupChange={handleLoreGroupChange}
-        onToggleMatched={(name, checked) => {
-          setResult(null); setPreflightId(""); setLoreRegularImportDone(false);
-          setSelectedMatchedChars(current => checked ? (current.includes(name) ? current : [...current, name]) : current.filter(value => value !== name));
-        }}
-        onToggleAllMatched={checked => {
-          setResult(null); setPreflightId(""); setLoreRegularImportDone(false);
-          setSelectedMatchedChars(checked ? matchedLoreCandidates.map(candidate => candidate.name) : []);
-        }}
-        onToggleImageless={(name, checked) => {
-          setSelectedImagelessNpcs(current => checked ? (current.includes(name) ? current : [...current, name]) : current.filter(value => value !== name));
-        }}
-        onToggleAllImageless={checked => {
-          setSelectedImagelessNpcs(checked
-            ? imagelessLoreCandidates.filter(candidate => !registeredLower.has(candidate.name.toLowerCase()) && !loreNpcResults.has(candidate.name)).map(candidate => candidate.name)
-            : []);
-        }}
+        onToggleMatched={handleToggleMatched}
+        onToggleAllMatched={handleToggleAllMatched}
+        onSelectNewMatched={handleSelectNewMatched}
+        onToggleImageless={handleToggleImageless}
+        onToggleAllImageless={handleToggleAllImageless}
         onNameTagChange={handleLoreNameTagChange}
-        onReclassify={() => void reclassifyLoreImages()}
+        onReclassify={handleReclassify}
       />}
       <Panel title="추출 결과 미리보기" aside={<span className="badge">이미지 {entries.length.toLocaleString()}장</span>} className="illust-character-import-group">
         <div className="illust-form illust-character-import-body">
@@ -876,7 +972,13 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
         {!entries.length ? <p className="field-help">{isLoreCharx ? "일반 캐릭터로 가져올 매칭 이미지가 없습니다." : "파일을 선택하면 추출된 캐릭터명과 이미지 처리 방법이 표시됩니다."}</p> : <>
           <div className="illust-batch-preview"><table><thead><tr><th>파일명</th><th>캐릭터</th><th>처리</th><th>제외</th></tr></thead><tbody>{previewRows}</tbody></table></div>
           {pageCount > 1 && <div className="illust-actions"><button type="button" className="button secondary" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>이전</button><span className="field-help">총 {entries.length.toLocaleString()}개 · {currentPage + 1}/{pageCount}페이지</span><button type="button" className="button secondary" disabled={currentPage === pageCount - 1} onClick={() => setPage(currentPage + 1)}>다음</button></div>}
-          {!!preflightId && !result && <p className="field-help">비교 완료 · 새 캐릭터 {newNames.length.toLocaleString()}개 · 이미지 추가 {count("added").toLocaleString()}장 · 교체 {count("replaced").toLocaleString()}장 · 건너뜀 {count("unchanged").toLocaleString()}장</p>}
+          {!result && !invalid.length && (
+            existingValidCount === 0
+              ? <p className="field-help">새 캐릭터 {newNames.length.toLocaleString()}개 · 이미지 {newValidCount.toLocaleString()}장 (바로 일괄추가 가능)</p>
+              : preflightId
+                ? <p className="field-help">비교 완료 · 새 캐릭터 {newNames.length.toLocaleString()}개 · 이미지 추가 {count("added").toLocaleString()}장 · 교체 {count("replaced").toLocaleString()}장 · 건너뜀 {count("unchanged").toLocaleString()}장</p>
+                : <p className="field-help">{newValidCount > 0 ? `새 캐릭터 ${newNames.length.toLocaleString()}개 (${newValidCount.toLocaleString()}장) · ` : ""}기존 캐릭터 이미지 {existingValidCount.toLocaleString()}장 (일괄추가 시 중복 자동 확인 · 필요 시 미리 비교 가능)</p>
+          )}
         </>}
         </div>
       </Panel>
@@ -921,7 +1023,8 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
       </div>}
       <div className="illust-actions">
         {showPrimaryImportButton && <button type="button" className="button primary" disabled={!ready} onClick={() => void importCharacters()}><Plus size={14} />{primaryImportLabel}</button>}
-        {!!entries.length && !comparing && <button type="button" className="button secondary" disabled={busy || collecting} onClick={() => { setResult(null); setPreflightId(""); setLoreRegularImportDone(false); setRevision(value => value + 1); }}><RefreshCw size={14} />다시 비교</button>}
+        {existingValidCount > 0 && !comparing && <button type="button" className="button secondary" disabled={busy || collecting} onClick={() => void compareExistingImages()}><RefreshCw size={14} />{preflightId ? "다시 비교" : "기존 이미지 비교"}</button>}
+        {comparing && <button type="button" className="button danger" onClick={() => compareAbort.current?.abort()}><Square size={14} />비교 중지</button>}
         {loreOperation.current && <button type="button" className="button danger" disabled={loreStopping} onClick={() => void stopLoreOperation()}><Square size={14} />{loreStopping ? "중지 중…" : "중지"}</button>}
         <button type="button" className="button" disabled={busy} onClick={onClose}>{result ? "닫기" : "취소"}</button>
       </div>

@@ -15,6 +15,7 @@ from preset_locations import PRESET_LOCATIONS
 
 import asyncio
 import base64
+from collections import OrderedDict
 import contextvars
 from copy import deepcopy
 import hashlib
@@ -25,6 +26,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import threading
 import time
 import uuid
 import shutil
@@ -157,6 +159,50 @@ def validate_bot_storage_name(value, label: str = "이름") -> str | None:
     return validate_lora_storage_name(value, label) or None
 
 
+_IMAGE_HASH_CACHE: OrderedDict[str, tuple[int, int, int, int, str]] = OrderedDict()
+_IMAGE_HASH_CACHE_LOCK = threading.Lock()
+_IMAGE_HASH_CACHE_MAX_ENTRIES = 100_000
+
+
+def _image_hash_signature(stat_result: os.stat_result) -> tuple[int, int, int, int]:
+    return (
+        stat_result.st_ino,
+        stat_result.st_size,
+        stat_result.st_mtime_ns,
+        stat_result.st_ctime_ns,
+    )
+
+
+def _remember_image_hash(
+    path: str, digest: str, stat_result: os.stat_result | None = None
+) -> None:
+    try:
+        st = stat_result if stat_result is not None else os.stat(path)
+    except OSError:
+        return
+    key = os.path.normcase(os.path.abspath(path))
+    value = (*_image_hash_signature(st), digest)
+    with _IMAGE_HASH_CACHE_LOCK:
+        _IMAGE_HASH_CACHE[key] = value
+        _IMAGE_HASH_CACHE.move_to_end(key)
+        while len(_IMAGE_HASH_CACHE) > _IMAGE_HASH_CACHE_MAX_ENTRIES:
+            _IMAGE_HASH_CACHE.popitem(last=False)
+
+
+def _cached_sha256_file(path: str, stat_result: os.stat_result | None = None) -> str:
+    st = stat_result if stat_result is not None else os.stat(path)
+    key = os.path.normcase(os.path.abspath(path))
+    signature = _image_hash_signature(st)
+    with _IMAGE_HASH_CACHE_LOCK:
+        cached = _IMAGE_HASH_CACHE.get(key)
+        if cached is not None and cached[:4] == signature:
+            _IMAGE_HASH_CACHE.move_to_end(key)
+            return cached[4]
+    digest = _sha256_file(path)
+    _remember_image_hash(path, digest, st)
+    return digest
+
+
 def _sha256_file(path: str) -> str:
     """파일 전체 내용을 SHA-256으로 비교하되 큰 이미지도 한 번에 읽지 않는다."""
     digest = hashlib.sha256()
@@ -196,16 +242,19 @@ def _character_image_hashes(
     hashes: dict[str, str] = {}
     if not os.path.isdir(char_dir):
         return names, hashes
-    for existing_name in sorted(os.listdir(char_dir)):
-        existing_path = os.path.join(char_dir, existing_name)
-        if (
-            not os.path.isfile(existing_path)
-            or os.path.splitext(existing_name)[1].lower() not in IMAGE_EXTENSIONS
-        ):
+    with os.scandir(char_dir) as scan:
+        entries = sorted(scan, key=lambda item: item.name)
+    for entry in entries:
+        existing_name = entry.name
+        if os.path.splitext(existing_name)[1].lower() not in IMAGE_EXTENSIONS:
             continue
-        names.add(existing_name)
+        existing_path = entry.path
         try:
-            hashes[existing_name] = _sha256_file(existing_path)
+            if not entry.is_file():
+                continue
+            stat_result = entry.stat()
+            names.add(existing_name)
+            hashes[existing_name] = _cached_sha256_file(existing_path, stat_result)
         except Exception as hash_error:
             print(
                 f"[BOT_MODE] 이미지 중복 비교 파일 읽기 실패, 계속 진행: "
@@ -640,6 +689,22 @@ def _load_bot_data() -> dict:
         return cache.read(BOT_DATA_FILE, loader=_read_bot_data)
 
 
+_DEFAULT_LOAD_BOT_DATA = _load_bot_data
+
+
+def _load_bot_data_readonly() -> dict:
+    """Reload changed bot data and return a shared read-only snapshot."""
+    if _load_bot_data is not _DEFAULT_LOAD_BOT_DATA:
+        return _load_bot_data()
+    scope = _bot_scope.get()
+    cache = _bot_data_caches[scope]
+    from illustration_bot_distribution import bot_distributions
+    distribution = bot_distributions[scope]
+    with distribution.lock:
+        distribution.sync()
+        return cache.read_shared(BOT_DATA_FILE, loader=_read_bot_data)
+
+
 def _read_bot_data(path) -> dict:
     """Read and migrate bot data only on a cache miss."""
     if os.path.isfile(path):
@@ -647,8 +712,12 @@ def _read_bot_data(path) -> dict:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             # 마이그레이션이 같은 파일을 교체 저장하므로 Windows 읽기 핸들을 먼저 닫는다.
+            if not isinstance(data, dict):
+                raise ValueError("봇 데이터의 bots가 배열이 아닙니다")
             if "bots" not in data:
                 data["bots"] = []
+            if not isinstance(data.get("bots"), list):
+                raise ValueError("봇 데이터의 bots가 배열이 아닙니다")
             for key, value in DEFAULT_POSITIVE_RULES.items():
                 data.setdefault(key, list(value))
             if "system_prompt_presets" not in data:
@@ -674,9 +743,15 @@ def _read_bot_data(path) -> dict:
 def _save_bot_data(data: dict):
     """Save changed bot data with the shared 100-distinct-version policy."""
     from data_backups import BackupPolicy
-    prefix = _BOT_PATHS[_bot_scope.get()]["backup_prefix"]
+    from illustration_bot_distribution import bot_distributions
+    scope = _bot_scope.get()
+    prefix = _BOT_PATHS[scope]["backup_prefix"]
     policy = BackupPolicy(Path(ASSET_DATA_DIR) / "backups", prefix, prefix + "*")
-    write_json_atomic(Path(BOT_DATA_FILE), data, backup_policy=policy)
+    target = Path(BOT_DATA_FILE)
+    write_json_atomic(target, data, backup_policy=policy)
+    mark_synced = getattr(bot_distributions.get(scope), "mark_runtime_synced", None)
+    if callable(mark_synced):
+        mark_synced(data, target)
 
 
 def copy_default() -> dict:
@@ -694,7 +769,7 @@ def get_bot_asset_output_instruction(
     if not normalized_name:
         print("[ASSET_OUTPUT_INSTRUCTION] 조회 실패: 봇 이름이 비어 있습니다")
         return ""
-    root = _load_bot_data() if data is None else data
+    root = _load_bot_data_readonly() if data is None else data
     bot = next(
         (
             item for item in (root.get("bots") or [])
@@ -1609,24 +1684,34 @@ async def _generate_visual_profile_appearance_context(
     }
 
 
-def _npc_lifetime_data(character: dict) -> dict:
+def _npc_lifetime_data(character: dict, *, bot_name: str = "", lifetime_state: dict | None = None) -> dict:
     if character.get("npc_generated") is not True:
         return {}
-    from modes.illustration_npc import get_npc_lifetime
+    from modes.illustration_npc import get_npc_idle_calls, get_npc_lifetime
     return {
         "npc_generated": True,
         "npc_lifetime": get_npc_lifetime(),
-        "npc_idle_calls": int(character.get("npc_idle_calls", 0)),
+        "npc_idle_calls": get_npc_idle_calls(bot_name, character, state=lifetime_state),
         "npc_lifetime_locked": character.get("npc_lifetime_locked") is True,
     }
 
 
-def _character_card_data(root_character: dict, extra_character: dict | None) -> dict:
+def _character_card_data(
+    root_character: dict,
+    extra_character: dict | None,
+    *,
+    include_lore: bool = True,
+    bot_name: str = "",
+    lifetime_state: dict | None = None,
+) -> dict:
     character, source = effective_character_profiles(
         str(root_character.get("name") or ""), root_character, extra_character,
     )
-    character["imported_lore"] = deepcopy(root_character.get("imported_lore", []))
-    character.update(_npc_lifetime_data(root_character))
+    imported_lore = root_character.get("imported_lore") or []
+    character["imported_lore_count"] = len(imported_lore)
+    if include_lore:
+        character["imported_lore"] = deepcopy(imported_lore)
+    character.update(_npc_lifetime_data(root_character, bot_name=bot_name, lifetime_state=lifetime_state))
     return {"character": character, "source": source, "max_cards": MAX_VISUAL_CARDS}
 
 
@@ -1675,29 +1760,45 @@ class BotMode:
     def _get_bots(self, include_cards: bool):
         """Build the catalog response outside the queue's event loop."""
         try:
-            data = _load_bot_data()
-            # 각 캐릭터의 이미지 수도 함께 반환
-            for bot in data["bots"]:
+            from modes.illustration_npc import get_npc_idle_calls, load_npc_lifetime_state_readonly
+            raw = _load_bot_data_readonly()
+            lifetime_state = load_npc_lifetime_state_readonly()
+            bots_out = []
+            # 각 캐릭터의 이미지 수도 함께 반환하되 대용량 로어북 본문은 목록 응답에서 제외한다.
+            for bot in raw.get("bots", []):
                 extras = _load_lb_extra(bot["name"]) or [] if include_cards else []
                 if isinstance(extras, dict) and "edited" in extras:
                     extras = extras.get("edited") or []
                 extras_by_name = {str(item.get("name") or "").casefold(): item for item in extras if isinstance(item, dict)}
+                chars_out = []
                 for char in bot.get("characters", []):
+                    char_out = {key: value for key, value in char.items() if key != "imported_lore"}
+                    char_out["imported_lore_count"] = len(char.get("imported_lore") or [])
+                    if char.get("npc_generated") is True:
+                        char_out["npc_idle_calls"] = get_npc_idle_calls(bot["name"], char, state=lifetime_state)
                     char_dir = os.path.join(BOT_DIR, bot["name"], char["name"])
                     if os.path.isdir(char_dir):
                         images = [f for f in os.listdir(char_dir)
                                   if os.path.splitext(f)[1].lower() in IMAGE_EXTENSIONS]
-                        char["image_count"] = len(images)
+                        char_out["image_count"] = len(images)
                     else:
-                        char["image_count"] = 0
+                        char_out["image_count"] = 0
                     if include_cards:
                         try:
-                            char["card_data"] = _character_card_data(char, extras_by_name.get(str(char.get("name") or "").casefold()))
+                            char_out["card_data"] = _character_card_data(
+                                char,
+                                extras_by_name.get(str(char.get("name") or "").casefold()),
+                                include_lore=False,
+                                bot_name=bot["name"],
+                                lifetime_state=lifetime_state,
+                            )
                         except Exception as exc:
                             print(f"[CHARACTER_CARD:API] 조회 실패: bot={bot['name']!r}, character={char.get('name')!r}, error={exc}")
                             traceback.print_exc()
-                            char["card_data"] = {"error": str(exc)}
-            return _json_ok(data)
+                            char_out["card_data"] = {"error": str(exc)}
+                    chars_out.append(char_out)
+                bots_out.append({**bot, "characters": chars_out})
+            return _json_ok({**raw, "bots": bots_out})
         except Exception as e:
             print(f"[BOT_MODE] 봇 목록 조회 실패: {e}")
             traceback.print_exc()
@@ -1710,6 +1811,8 @@ class BotMode:
             body = await request.json()
             action = body.get("action", "")
             async with self._lock:
+                if action == "renew_npc_lifetime":
+                    return self._update_npc_lifetime(_load_bot_data_readonly(), body)
                 data = _load_bot_data()
 
                 if action == "add_bot":
@@ -1745,7 +1848,19 @@ class BotMode:
                 elif action == "bulk_set_main_rep":
                     return await self._bulk_set_main_rep(data, body)
                 elif action == "auto_batch_apply":
-                    from modes.bot_auto_batch import checked_row, apply_items
+                    from modes.bot_auto_batch import checked_row, checked_batch_items, apply_items
+                    if "characters" in body:
+                        items, character_errors = await asyncio.to_thread(checked_batch_items, data, Path(BOT_DIR), body)
+                        if not items:
+                            return _json_ok({"updated": [], "removed": [], "skipped": [], "character_errors": character_errors})
+                        response = await self._bulk_set_main_rep(
+                            data, {**body, "items": items, "mode": "push"}, include_bots=False,
+                        )
+                        if response.status >= 400:
+                            return response
+                        payload = json.loads(response.body)
+                        payload["character_errors"] = character_errors
+                        return _json_ok(payload)
                     row = await asyncio.to_thread(checked_row, data, Path(BOT_DIR), body)
                     items = apply_items(row, body.get("selections"))
                     return await self._bulk_set_main_rep(
@@ -1833,6 +1948,8 @@ class BotMode:
             traceback.print_exc()
 
         _save_bot_data(data)
+        from modes.illustration_npc import remove_bot_npc_lifetimes
+        remove_bot_npc_lifetimes(name)
         print(f"[BOT_MODE] 봇 삭제: {name}")
         return _json_ok({"bots": data["bots"]})
 
@@ -1905,11 +2022,12 @@ class BotMode:
                 return _json_error("수명 잠금 여부가 필요합니다.")
             character["npc_lifetime_locked"] = locked
             action_label = "수명 잠금" if locked else "수명 잠금 해제"
+            _save_bot_data(data)
         else:
-            character["npc_idle_calls"] = 0
+            from modes.illustration_npc import set_npc_idle_calls
+            set_npc_idle_calls(bot_name, character["name"], 0)
             action_label = "수명 갱신"
-        lifetime = _npc_lifetime_data(character)
-        _save_bot_data(data)
+        lifetime = _npc_lifetime_data(character, bot_name=bot_name)
         remaining = max(0, lifetime["npc_lifetime"] - lifetime["npc_idle_calls"])
         print(f"[BOT_MODE] 캐릭터 {action_label}: {bot_scope()}/{bot_name}/{character['name']} → {remaining}회")
         return _json_ok(lifetime)
@@ -1983,6 +2101,8 @@ class BotMode:
                     f"bot={bot_name!r}, entries={renamed_entries}"
                 )
         _save_bot_data(data)
+        from modes.illustration_npc import rename_npc_lifetime
+        rename_npc_lifetime(bot_name, old_name, new_name)
         print(f"[BOT_MODE] 캐릭터 이름 변경: {bot_name}/{old_name} → {new_name}")
         return _json_ok({"bots": data["bots"]})
 
@@ -2490,7 +2610,19 @@ class BotMode:
             "skipped": skipped,
         }
         if include_bots:
-            response["bots"] = data["bots"]
+            response["bots"] = [
+                {
+                    **item,
+                    "characters": [
+                        {
+                            **{k: v for k, v in char.items() if k != "imported_lore"},
+                            "imported_lore_count": len(char.get("imported_lore") or []),
+                        }
+                        for char in item.get("characters", [])
+                    ],
+                }
+                for item in data["bots"]
+            ]
         return _json_ok(response)
 
     async def handle_auto_batch(self, request):
@@ -2500,7 +2632,7 @@ class BotMode:
             if body.get("operation", "preview") == "preview":
                 from modes.llm_service import routing_primary_max_concurrency
                 def _run_preview():
-                    data = _load_bot_data()
+                    data = _load_bot_data_readonly()
                     return preview(data, str(body.get("bot_name") or ""), Path(BOT_DIR), body.get("indices"), body.get("characters"), body.get("exclude_indices"))
                 result = await asyncio.to_thread(_run_preview)
                 result["max_concurrency"] = routing_primary_max_concurrency(TASK_KEY)
@@ -2508,7 +2640,7 @@ class BotMode:
             if body.get("operation") != "select":
                 raise ValueError("자동 대표 설정 작업을 확인하세요.")
             def _load_checked_row():
-                data = _load_bot_data()
+                data = _load_bot_data_readonly()
                 return checked_row(data, Path(BOT_DIR), body)
             row = await asyncio.to_thread(_load_checked_row)
             group = next((group for group in row["groups"] if group["key"] == body.get("key")), None)
@@ -2548,7 +2680,7 @@ class BotMode:
                 print(f"[BOT_MODE] 캐릭터 폴더 없음: {char_dir}")
                 return _json_ok({"images": [], "folders": []})
 
-            data = _load_bot_data()
+            data = _load_bot_data_readonly()
             selected_target = None
             if visual_card_id:
                 selected_target = resolve_bot_visual_target(
@@ -3203,6 +3335,7 @@ class BotMode:
                         _backup_data_file_before_overwrite(prompt_path, "봇 이미지 프롬프트")
 
                     os.replace(temp_path, filepath)
+                    _remember_image_hash(filepath, upload_hash)
 
                     # 새 프롬프트가 전달된 경우에만 저장한다.
                     if prompt:
@@ -5528,9 +5661,13 @@ class BotMode:
 
     async def handle_get_character_cards(self, request):
         """GET card data converted to the illustration pipeline's internal shape."""
+        bot_name = request.query.get("bot_name", "").strip()
+        char_name = request.query.get("character", "").strip()
+        include_lore = request.query.get("include_lore", "1").strip() != "0"
+        return await asyncio.to_thread(self._get_character_cards, bot_name, char_name, include_lore)
+
+    def _get_character_cards(self, bot_name: str, char_name: str, include_lore: bool = True):
         try:
-            bot_name = request.query.get("bot_name", "").strip()
-            char_name = request.query.get("character", "").strip()
             if not bot_name or not char_name:
                 print(
                     f"[CHARACTER_CARD:API] 조회 입력 누락: "
@@ -5538,7 +5675,7 @@ class BotMode:
                 )
                 return _json_error("봇 이름과 캐릭터 이름이 필요합니다.")
 
-            data = _load_bot_data()
+            data = _load_bot_data_readonly()
             bot = next(
                 (item for item in data.get("bots", []) if item.get("name") == bot_name),
                 None,
@@ -5571,7 +5708,7 @@ class BotMode:
                 ),
                 None,
             )
-            return _json_ok(_character_card_data(root_character, extra_character))
+            return _json_ok(_character_card_data(root_character, extra_character, include_lore=include_lore, bot_name=bot_name))
         except Exception as e:
             print(f"[CHARACTER_CARD:API] 조회 실패: error={e}")
             traceback.print_exc()
@@ -5685,10 +5822,12 @@ class BotMode:
                                 else:
                                     root_character.pop("shared_character_negative", None)
                         saved_character = cards_to_character_profiles(canonical_name, stored_cards)
-                        saved_character["imported_lore"] = deepcopy(root_character.get("imported_lore", []))
+                        imported_lore = root_character.get("imported_lore", [])
+                        saved_character["imported_lore"] = deepcopy(imported_lore)
+                        saved_character["imported_lore_count"] = len(imported_lore)
                         saved_character["lb_extra_batch_locked"] = bool(root_character.get("lb_extra_batch_locked", False))
                         saved_character["shared_character_negative"] = str(root_character.get("shared_character_negative") or "").strip()
-                        saved_character.update(_npc_lifetime_data(root_character))
+                        saved_character.update(_npc_lifetime_data(root_character, bot_name=bot_name))
                         saved_characters.append(saved_character)
                     except VisualProfileValidationError as exc:
                         print(f"[CHARACTER_CARD:API] 카드 저장 건너뜀: bot={bot_name!r}, character={canonical_name!r}, error={exc}")

@@ -5,15 +5,22 @@ import asyncio
 from copy import deepcopy
 import io
 import hashlib
+import json
 import math
+import os
 import re
 from importlib import import_module
 from pathlib import Path
 import shutil
+import tempfile
+import threading
+import time
+import traceback
 import uuid
 
-from PIL import Image, PngImagePlugin
+from PIL import Image, ImageOps, PngImagePlugin
 
+from json_store import JsonFileCache, write_json_atomic
 from modes.bot_mode import BOT_GENDER_TAGS
 from modes.visual_profiles import (
     cards_to_character_profiles, normalize_tag_entries, store_visual_cards,
@@ -21,8 +28,167 @@ from modes.visual_profiles import (
 )
 
 NPC_LIFETIME = 30
+NPC_LIFETIME_STATE_FILENAME = ".npc_lifetimes.json"
 NPC_GENDER_TAGS = BOT_GENDER_TAGS
+NPC_FACE_DETECTOR_FILENAMES = ("face_yolov8n.pt", "face_yolov8m.pt")
+NPC_FACE_DETECT_CONF = 0.25
 _bot_locks: dict[str, asyncio.Lock] = {}
+_face_detector_lock = threading.RLock()
+_face_detector_cache: tuple[tuple[str, int, int], object] | None = None
+_lifetime_state_lock = threading.RLock()
+_lifetime_state_caches: dict[str, JsonFileCache] = {}
+
+
+def _lifetime_state_path(storage=None) -> Path:
+    storage = storage or import_module("modes.bot_mode")
+    return Path(storage.BOT_DIR) / NPC_LIFETIME_STATE_FILENAME
+
+
+def _lifetime_state_cache(path: Path) -> JsonFileCache:
+    key = str(path.resolve())
+    with _lifetime_state_lock:
+        cache = _lifetime_state_caches.get(key)
+        if cache is None:
+            cache = JsonFileCache()
+            _lifetime_state_caches[key] = cache
+        return cache
+
+
+def _normalize_lifetime_state(raw) -> dict:
+    bots = raw.get("bots") if isinstance(raw, dict) else None
+    if not isinstance(bots, dict):
+        return {"bots": {}}
+    normalized = {}
+    for bot_name, entry in bots.items():
+        if not isinstance(bot_name, str) or not bot_name or not isinstance(entry, dict):
+            continue
+        bot_out: dict = {}
+        if isinstance(entry.get("flows"), list):
+            bot_out["flows"] = [str(item) for item in entry["flows"] if item is not None][-64:]
+        raw_idle = entry.get("idle_calls")
+        if isinstance(raw_idle, dict):
+            idle_out = {}
+            for char_name, count in raw_idle.items():
+                if not isinstance(char_name, str) or not char_name:
+                    continue
+                try:
+                    idle_out[char_name] = max(0, int(count))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            if idle_out:
+                bot_out["idle_calls"] = idle_out
+        if bot_out:
+            normalized[bot_name] = bot_out
+    return {"bots": normalized}
+
+
+def load_npc_lifetime_state_readonly(storage=None) -> dict:
+    """Return cached read-only NPC lifetime tracking state for the active workshop scope."""
+    path = _lifetime_state_path(storage)
+    if not path.is_file():
+        return {"bots": {}}
+    try:
+        return _lifetime_state_cache(path).read_shared(
+            path,
+            loader=lambda p: _normalize_lifetime_state(json.loads(p.read_text(encoding="utf-8"))),
+        )
+    except Exception as exc:
+        print(f"[NPC] 수명 상태 파일 읽기 실패 — 기본값 사용: path={path}, error={exc}")
+        traceback.print_exc()
+        return {"bots": {}}
+
+
+def _save_lifetime_state(state: dict, storage=None) -> None:
+    path = _lifetime_state_path(storage)
+    write_json_atomic(path, _normalize_lifetime_state(state), backup_policy=None)
+
+
+def get_npc_idle_calls(bot_name: str, character: dict, *, storage=None, state: dict | None = None) -> int:
+    """Return effective idle flow count for an NPC (sidecar overrides legacy bot.json)."""
+    legacy = int(character.get("npc_idle_calls", 0))
+    name = str(character.get("name") or "").strip()
+    if not bot_name or not name:
+        return legacy
+    loaded = load_npc_lifetime_state_readonly(storage) if state is None else state
+    bot_state = (loaded.get("bots") or {}).get(bot_name)
+    if not isinstance(bot_state, dict):
+        return legacy
+    idle_calls = bot_state.get("idle_calls")
+    if not isinstance(idle_calls, dict):
+        return legacy
+    if name in idle_calls:
+        return int(idle_calls[name])
+    folded = name.casefold()
+    for key, value in idle_calls.items():
+        if key.casefold() == folded:
+            return int(value)
+    return legacy
+
+
+def set_npc_idle_calls(bot_name: str, char_name: str, count: int, *, storage=None) -> None:
+    if not bot_name or not char_name:
+        return
+    with _lifetime_state_lock:
+        state = deepcopy(load_npc_lifetime_state_readonly(storage))
+        bot_state = state["bots"].setdefault(bot_name, {})
+        idle_calls = bot_state.setdefault("idle_calls", {})
+        folded = char_name.casefold()
+        for existing_key in [key for key in idle_calls if key.casefold() == folded and key != char_name]:
+            idle_calls.pop(existing_key, None)
+        idle_calls[char_name] = max(0, int(count))
+        _save_lifetime_state(state, storage)
+
+
+def rename_npc_lifetime(bot_name: str, old_name: str, new_name: str, *, storage=None) -> None:
+    if not bot_name or not old_name or not new_name or old_name == new_name:
+        return
+    with _lifetime_state_lock:
+        state = deepcopy(load_npc_lifetime_state_readonly(storage))
+        bot_state = (state.get("bots") or {}).get(bot_name)
+        if not isinstance(bot_state, dict):
+            return
+        idle_calls = bot_state.get("idle_calls")
+        if not isinstance(idle_calls, dict):
+            return
+        matched = next((key for key in list(idle_calls) if key.casefold() == old_name.casefold()), None)
+        if matched is None:
+            return
+        value = idle_calls.pop(matched)
+        idle_calls[new_name] = value
+        _save_lifetime_state(state, storage)
+
+
+def remove_npc_lifetimes(bot_name: str, names: list[str], *, storage=None) -> None:
+    if not bot_name or not names:
+        return
+    removed = {str(name or "").strip().casefold() for name in names if str(name or "").strip()}
+    if not removed:
+        return
+    with _lifetime_state_lock:
+        state = deepcopy(load_npc_lifetime_state_readonly(storage))
+        bot_state = (state.get("bots") or {}).get(bot_name)
+        if not isinstance(bot_state, dict):
+            return
+        idle_calls = bot_state.get("idle_calls")
+        if not isinstance(idle_calls, dict):
+            return
+        changed = False
+        for key in list(idle_calls):
+            if key.casefold() in removed:
+                idle_calls.pop(key, None)
+                changed = True
+        if changed:
+            _save_lifetime_state(state, storage)
+
+
+def remove_bot_npc_lifetimes(bot_name: str, *, storage=None) -> None:
+    if not bot_name:
+        return
+    with _lifetime_state_lock:
+        state = deepcopy(load_npc_lifetime_state_readonly(storage))
+        if bot_name in (state.get("bots") or {}):
+            state["bots"].pop(bot_name, None)
+            _save_lifetime_state(state, storage)
 
 
 def get_npc_lifetime(toggles: dict | None = None) -> int:
@@ -700,38 +866,72 @@ async def advance_lifetimes(manager, bot_name: str, used_names: list[str], flow_
     npc_lifetime = get_npc_lifetime(toggles or {})
 
     async with manager._lock:
-        data = storage._load_bot_data()
-        bot = next((entry for entry in data["bots"] if entry["name"] == bot_name), None)
+        readonly_data = storage._load_bot_data_readonly()
+        bot = next((entry for entry in readonly_data["bots"] if entry["name"] == bot_name), None)
         if bot is None:
             raise ValueError(f"NPC 대상 봇을 찾을 수 없습니다: {bot_name}")
-        recent = list(bot.get("npc_lifetime_flows") or [])
-        if flow_id in recent:
-            return []
-        used = {name.casefold() for name in used_names}
-        expired = []
-        for character in bot.get("characters", []):
-            if character.get("npc_generated") is not True or character.get("npc_lifetime_locked") is True:
-                continue
-            idle = 0 if character["name"].casefold() in used else int(character.get("npc_idle_calls", 0)) + 1
-            character["npc_idle_calls"] = idle
-            if idle >= npc_lifetime:
-                expired.append(character["name"])
-        # Validate every deletion target before mutating storage.
-        paths = [_character_dir(storage, bot_name, name, input_files=input_files)
-                 for name in expired for input_files in (False, True)]
-        bot["characters"] = [character for character in bot.get("characters", []) if character["name"] not in expired]
-        if bot.get("persona_character_name") in expired:
-            bot["persona_character_name"] = ""
-        bot["npc_lifetime_flows"] = [*recent, flow_id][-64:]
-        portable = [entry for entry in _portable(storage, bot_name)
-                    if str(entry.get("name") or "").casefold() not in {name.casefold() for name in expired}]
-        if expired:
+        with _lifetime_state_lock:
+            state = deepcopy(load_npc_lifetime_state_readonly(storage))
+            had_bot_state = bot_name in (state.get("bots") or {})
+            bot_state = state["bots"].setdefault(bot_name, {})
+            recent = list(bot_state["flows"]) if "flows" in bot_state else list(bot.get("npc_lifetime_flows") or [])
+            if flow_id in recent:
+                return []
+            idle_calls = dict(bot_state.get("idle_calls") or {})
+            used = {name.casefold() for name in used_names}
+            expired = []
+            all_npc_names = set()
+            has_unlocked_npc = False
+            for character in bot.get("characters", []):
+                if character.get("npc_generated") is not True:
+                    continue
+                name = character["name"]
+                all_npc_names.add(name)
+                if character.get("npc_lifetime_locked") is True:
+                    continue
+                has_unlocked_npc = True
+                current_idle = get_npc_idle_calls(bot_name, character, storage=storage, state=state)
+                idle = 0 if name.casefold() in used else current_idle + 1
+                idle_calls[name] = idle
+                if idle >= npc_lifetime:
+                    expired.append(name)
+            expired_set = set(expired)
+            pruned_idle = {
+                name: count
+                for name, count in idle_calls.items()
+                if name in all_npc_names and name not in expired_set
+            }
+            if not expired:
+                if has_unlocked_npc or had_bot_state:
+                    bot_state["idle_calls"] = pruned_idle
+                    bot_state["flows"] = [*recent, flow_id][-64:]
+                    _save_lifetime_state(state, storage)
+                return []
+
+            # Validate every deletion target before mutating storage.
+            paths = [_character_dir(storage, bot_name, name, input_files=input_files)
+                     for name in expired for input_files in (False, True)]
+            data = storage._load_bot_data()
+            writable_bot = next((entry for entry in data["bots"] if entry["name"] == bot_name), None)
+            if writable_bot is None:
+                raise ValueError(f"NPC 대상 봇을 찾을 수 없습니다: {bot_name}")
+            writable_bot["characters"] = [
+                character for character in writable_bot.get("characters", [])
+                if character["name"] not in expired_set
+            ]
+            if writable_bot.get("persona_character_name") in expired_set:
+                writable_bot["persona_character_name"] = ""
+            portable = [entry for entry in _portable(storage, bot_name)
+                        if str(entry.get("name") or "").casefold() not in {name.casefold() for name in expired}]
             storage._save_lb_extra(bot_name, portable)
-        storage._save_bot_data(data)
-        for path in paths:
-            if path.is_dir():
-                shutil.rmtree(path)
-        return expired
+            storage._save_bot_data(data)
+            bot_state["idle_calls"] = pruned_idle
+            bot_state["flows"] = [*recent, flow_id][-64:]
+            _save_lifetime_state(state, storage)
+            for path in paths:
+                if path.is_dir():
+                    shutil.rmtree(path)
+            return expired
 
 
 async def generate_cards(*, manager, bot_name, candidates, prompts, past_text,
@@ -882,6 +1082,7 @@ async def generate_cards(*, manager, bot_name, candidates, prompts, past_text,
                     portable, _ = sync_primary_cards_to_portable_data(latest_bot, _portable(storage, bot_name))
                     storage._save_lb_extra(bot_name, portable)
                     storage._save_bot_data(data)
+                    set_npc_idle_calls(bot_name, root["name"], 0, storage=storage)
                     existing[root["name"].casefold()] = root
                     created.append(root["name"])
                 if prepare_character:
@@ -891,28 +1092,149 @@ async def generate_cards(*, manager, bot_name, candidates, prompts, past_text,
         return {"characters": profiles, "created": created, "output": output}
 
 
-def save_tracked_face(*, directory, source_filename, character_name, face_positions, settings,
-                      source_directory=None) -> bool:
-    """Save FACE using this representative's tracking, without detecting or changing it."""
-    storage = import_module("modes.bot_mode")
-    directory = Path(directory)
-    source_path = Path(source_directory or directory) / source_filename
-    top, bottom = float(settings.get("face_crop_top", 2.5)), float(settings.get("face_crop_bottom", 1.0))
-    if not all(math.isfinite(value) and .1 <= value <= 10 for value in (top, bottom)):
-        raise ValueError("NPC FACE 크롭 값은 0.1~10 범위여야 합니다.")
-    for position in face_positions:
+def _extract_face_position(face_positions, character_name: str) -> tuple[list[float], str] | None:
+    """Return the first valid normalized bbox and provenance source for ``character_name``."""
+    for position in face_positions or ():
         if not isinstance(position, dict) or position.get("name") != character_name:
             continue
         bbox = position.get("bbox")
         if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
             continue
         try:
-            bbox = [float(value) for value in bbox]
+            coords = [float(value) for value in bbox]
         except (TypeError, ValueError):
             continue
-        if (not all(math.isfinite(value) and 0 <= value <= 1 for value in bbox)
-                or bbox[0] >= bbox[2] or bbox[1] >= bbox[3]):
+        if (not all(math.isfinite(value) and 0 <= value <= 1 for value in coords)
+                or coords[0] >= coords[2] or coords[1] >= coords[3]):
             continue
+        source = str(position.get("source") or "").strip() or "representative_mask_tracking"
+        return coords, source
+    return None
+
+
+def _resolve_npc_face_detector_path() -> Path | None:
+    """Locate the local ultralytics face detector model, preferring face_yolov8n.pt."""
+    storage = import_module("modes.bot_mode")
+    candidate_dirs: list[Path] = []
+    comfy_input = Path(storage.comfy_input_root(storage.BASE_DIR))
+    candidate_dirs.append(comfy_input.parent / "models" / "ultralytics" / "bbox")
+    try:
+        from app_paths import data_root, resolve_install_path
+        candidate_dirs.append(data_root(storage.BASE_DIR) / "comfy" / "models" / "ultralytics" / "bbox")
+        config = storage.read_config(storage.application_config_path(storage.BASE_DIR))
+        configured_input = str((config or {}).get("comfy_input_dir") or "").strip()
+        if configured_input:
+            candidate_dirs.append(
+                resolve_install_path(configured_input, storage.BASE_DIR).parent
+                / "models" / "ultralytics" / "bbox"
+            )
+    except Exception:
+        pass
+    seen: set[Path] = set()
+    unique_dirs: list[Path] = []
+    for folder in candidate_dirs:
+        try:
+            resolved = folder.resolve()
+        except OSError:
+            resolved = folder
+        if resolved not in seen:
+            seen.add(resolved)
+            unique_dirs.append(resolved)
+    for filename in NPC_FACE_DETECTOR_FILENAMES:
+        for folder in unique_dirs:
+            candidate = folder / filename
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def detect_npc_face_positions(image_bytes: bytes, character_name: str) -> list[dict]:
+    """Detect the primary face on a finished NPC representative using CPU YOLO."""
+    global _face_detector_cache
+    if not image_bytes or not character_name:
+        return []
+    model_path = _resolve_npc_face_detector_path()
+    if model_path is None:
+        print(f"[NPC:FACE_DETECT] 얼굴 검출 모델(face_yolov8n.pt)을 찾을 수 없습니다: character={character_name}")
+        return []
+    started = time.perf_counter()
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as opened:
+            image = ImageOps.exif_transpose(opened).convert("RGB")
+        width, height = image.size
+        if width <= 0 or height <= 0:
+            return []
+        stat = model_path.stat()
+        stamp = (str(model_path), stat.st_mtime_ns, stat.st_size)
+        with _face_detector_lock:
+            if _face_detector_cache is None or _face_detector_cache[0] != stamp:
+                config_dir = Path(tempfile.gettempdir()) / "soya_face_detector"
+                config_dir.mkdir(parents=True, exist_ok=True)
+                os.environ.setdefault("YOLO_CONFIG_DIR", str(config_dir))
+                from ultralytics import YOLO
+                detector = YOLO(str(model_path)).to("cpu")
+                _face_detector_cache = (stamp, detector)
+                print(f"[NPC:FACE_DETECT] CPU 얼굴 검출기 로드 완료: {model_path}")
+            prediction = _face_detector_cache[1].predict(
+                image, device="cpu", imgsz=640, conf=NPC_FACE_DETECT_CONF, verbose=False,
+            )[0]
+        boxes = prediction.boxes
+        if boxes is None or len(boxes) == 0:
+            print(f"[NPC:FACE_DETECT] 검출된 얼굴 없음: character={character_name}, model={model_path.name}")
+            return []
+        xyxy_list = boxes.xyxy.cpu().numpy().tolist()
+        conf_list = boxes.conf.cpu().numpy().tolist()
+        best = None
+        for coords, raw_conf in zip(xyxy_list, conf_list):
+            conf = float(raw_conf)
+            x0 = max(0.0, min(1.0, float(coords[0]) / width))
+            y0 = max(0.0, min(1.0, float(coords[1]) / height))
+            x1 = max(0.0, min(1.0, float(coords[2]) / width))
+            y1 = max(0.0, min(1.0, float(coords[3]) / height))
+            if not all(math.isfinite(value) for value in (conf, x0, y0, x1, y1)) or x0 >= x1 or y0 >= y1:
+                continue
+            area = (x1 - x0) * (y1 - y0)
+            score = (conf, area)
+            if best is None or score > best[0]:
+                best = (score, [x0, y0, x1, y1], conf)
+        if best is None:
+            return []
+        _, bbox, best_conf = best
+        elapsed = time.perf_counter() - started
+        print(
+            f"[NPC:FACE_DETECT] 대표 이미지 얼굴 검출 완료: character={character_name}, "
+            f"model={model_path.name}, conf={best_conf:.3f}, "
+            f"bbox={[round(value, 4) for value in bbox]}, seconds={elapsed:.3f}"
+        )
+        return [{"name": character_name, "bbox": bbox, "source": "representative_face_detect"}]
+    except Exception as exc:
+        print(f"[NPC:FACE_DETECT] 얼굴 검출 실패: character={character_name}, error={type(exc).__name__}: {exc}")
+        traceback.print_exc()
+        return []
+
+
+async def ensure_npc_face_positions(image_bytes: bytes, character_name: str,
+                                    face_positions=None) -> list[dict]:
+    """Return existing valid tracked face positions, or detect one from the finished image."""
+    existing = list(face_positions or [])
+    if _extract_face_position(existing, character_name) is not None:
+        return existing
+    detected = await asyncio.to_thread(detect_npc_face_positions, image_bytes, character_name)
+    return detected or existing
+
+
+def save_tracked_face(*, directory, source_filename, character_name, face_positions, settings,
+                      source_directory=None) -> bool:
+    """Save FACE using this representative's tracked or detected face position."""
+    storage = import_module("modes.bot_mode")
+    directory = Path(directory)
+    source_path = Path(source_directory or directory) / source_filename
+    top, bottom = float(settings.get("face_crop_top", 2.5)), float(settings.get("face_crop_bottom", 1.0))
+    if not all(math.isfinite(value) and .1 <= value <= 10 for value in (top, bottom)):
+        raise ValueError("NPC FACE 크롭 값은 0.1~10 범위여야 합니다.")
+    extracted = _extract_face_position(face_positions, character_name)
+    if extracted is not None:
+        bbox, face_source = extracted
         with Image.open(source_path) as source:
             width, height = source.size
             x0, y0, x1, y1 = [value * (width if axis % 2 == 0 else height)
@@ -928,7 +1250,7 @@ def save_tracked_face(*, directory, source_filename, character_name, face_positi
         face.save(face_path, format="WEBP", lossless=True)
         (directory / "_face_image_prompt.json").unlink(missing_ok=True)
         storage.write_json_atomic(directory / "_face_image_source.json", {
-            "source": "representative_mask_tracking", "source_filename": source_filename,
+            "source": face_source, "source_filename": source_filename,
             "source_sha256": hashlib.sha256(source_path.read_bytes()).hexdigest(),
             "face_sha256": hashlib.sha256(face_path.read_bytes()).hexdigest(), "bbox": bbox, "crop": list(crop),
         })

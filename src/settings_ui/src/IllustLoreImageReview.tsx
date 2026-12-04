@@ -1,14 +1,16 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { Panel } from "./components";
-import { SearchableSelect } from "./SearchableSelect";
+import { LazyDetails, Panel } from "./components";
+import { SearchableSelect, type SearchableSelectItem } from "./SearchableSelect";
 import { IllustrationFeedback } from "./IllustBackups";
 import { CharacterImportedLore } from "./IllustCharacterLore";
 import { LoreNpcCardDetails, LoreNpcNameTagEditor } from "./IllustLoreNpcImport";
 import type { CharacterLoreEntry } from "./characterLore";
 import type { LoreImageGroup, LoreNpc } from "./loreNpcShared";
 
-export function IllustLoreImageReview({
+const UNMATCHED_PAGE_SIZE = 50;
+
+export const IllustLoreImageReview = memo(function IllustLoreImageReview({
   candidates,
   loreEntries,
   groups,
@@ -24,6 +26,7 @@ export function IllustLoreImageReview({
   onGroupChange,
   onToggleMatched,
   onToggleAllMatched,
+  onSelectNewMatched,
   onToggleImageless,
   onToggleAllImageless,
   onNameTagChange,
@@ -44,14 +47,27 @@ export function IllustLoreImageReview({
   onGroupChange: (groupId: number, character: string) => void;
   onToggleMatched: (name: string, checked: boolean) => void;
   onToggleAllMatched: (checked: boolean) => void;
+  onSelectNewMatched?: () => void;
   onToggleImageless: (name: string, checked: boolean) => void;
   onToggleAllImageless: (checked: boolean) => void;
   onNameTagChange: (name: string, nextTag: string) => void;
   onReclassify?: () => void;
 }) {
   const [search, setSearch] = useState("");
+  const [unmatchedPage, setUnmatchedPage] = useState(0);
   const needle = search.trim().toLowerCase();
   const registered = useMemo(() => new Set(Array.from(existingNames, name => name.toLowerCase())), [existingNames]);
+  const selectedMatchedSet = useMemo(() => new Set(selectedMatched), [selectedMatched]);
+  const selectedImagelessSet = useMemo(() => new Set(selectedImageless), [selectedImageless]);
+
+  const candidateSelectItems = useMemo<SearchableSelectItem[]>(() => [
+    { value: "", label: "미분류 (가져오지 않음)" },
+    ...candidates.map(candidate => ({
+      value: candidate.name,
+      label: `${candidate.name}${candidate.aliases.length ? ` (${candidate.aliases.slice(0, 2).join(", ")})` : ""}`,
+      search: candidate.aliases.join(" "),
+    })),
+  ], [candidates]);
 
   const activeCountByGroup = useMemo(() => new Map(groups.map(group => [
     group.id,
@@ -93,11 +109,13 @@ export function IllustLoreImageReview({
     [unmatchedGroups],
   );
 
-  const selectedMatchedCount = matchedCandidates.filter(candidate => selectedMatched.includes(candidate.name)).length;
+  const selectedMatchedCount = matchedCandidates.filter(candidate => selectedMatchedSet.has(candidate.name)).length;
+  const newMatchedCount = matchedCandidates.filter(candidate => !registered.has(candidate.name.toLowerCase())).length;
+  const existingMatchedCount = matchedCandidates.length - newMatchedCount;
   const selectableImageless = imagelessCandidates.filter(
     candidate => !registered.has(candidate.name.toLowerCase()) && !npcResults.has(candidate.name),
   );
-  const selectedImagelessCount = selectableImageless.filter(candidate => selectedImageless.includes(candidate.name)).length;
+  const selectedImagelessCount = selectableImageless.filter(candidate => selectedImagelessSet.has(candidate.name)).length;
 
   const matchesCandidate = (candidate: LoreNpc, assignedGroups: LoreImageGroup[]) => {
     if (!needle) return true;
@@ -119,6 +137,12 @@ export function IllustLoreImageReview({
   const visibleMatched = matchedCandidates.filter(candidate => matchesCandidate(candidate, groupsByCharacter.get(candidate.name) || []));
   const visibleUnmatched = unmatchedGroups.filter(matchesGroup);
   const visibleImageless = imagelessCandidates.filter(candidate => matchesCandidate(candidate, []));
+  const unmatchedPageCount = Math.max(1, Math.ceil(visibleUnmatched.length / UNMATCHED_PAGE_SIZE));
+  const currentUnmatchedPage = Math.min(unmatchedPage, unmatchedPageCount - 1);
+  const pagedUnmatched = visibleUnmatched.slice(
+    currentUnmatchedPage * UNMATCHED_PAGE_SIZE,
+    (currentUnmatchedPage + 1) * UNMATCHED_PAGE_SIZE,
+  );
 
   const renderGroupRow = (group: LoreImageGroup, currentCharacter: string) => {
     const activeCount = activeCountByGroup.get(group.id) || 0;
@@ -140,15 +164,9 @@ export function IllustLoreImageReview({
           aria-label={`${group.group} 묶음 대상 캐릭터`}
           value={currentCharacter}
           disabled={disabled}
-          onChange={event => onGroupChange(group.id, event.target.value)}
-        >
-          <option value="">미분류 (가져오지 않음)</option>
-          {candidates.map(candidate => (
-            <option key={candidate.name} value={candidate.name} data-search={candidate.aliases.join(" ")}>
-              {candidate.name}{candidate.aliases.length ? ` (${candidate.aliases.slice(0, 2).join(", ")})` : ""}
-            </option>
-          ))}
-        </SearchableSelect>
+          items={candidateSelectItems}
+          onValueChange={next => onGroupChange(group.id, next)}
+        />
       </label>
     </div>;
   };
@@ -161,7 +179,7 @@ export function IllustLoreImageReview({
     <div className="illust-form illust-character-import-body">
       <div className="illust-image-toolbar">
         <label className="field illust-lore-search">인물·이미지 묶음 검색
-          <input value={search} onChange={event => setSearch(event.target.value)} placeholder="이름, 별칭 또는 파일명" />
+          <input value={search} onChange={event => { setSearch(event.target.value); setUnmatchedPage(0); }} placeholder="이름, 별칭 또는 파일명" />
         </label>
         {hasFiles && candidates.length > 0 && onReclassify && (
           <button type="button" className="button secondary" disabled={disabled} onClick={onReclassify}>
@@ -177,6 +195,10 @@ export function IllustLoreImageReview({
             <span className="badge">{selectedMatchedCount}/{matchedCandidates.length}명 선택 · 이미지 {matchedImageCount.toLocaleString()}장</span>
           </h3>
           <div className="illust-actions">
+            {onSelectNewMatched && existingMatchedCount > 0 && newMatchedCount > 0 && (
+              <button type="button" className="button secondary small" disabled={disabled}
+                onClick={onSelectNewMatched}>새 캐릭터만 선택 ({newMatchedCount}명)</button>
+            )}
             <button type="button" className="button secondary small" disabled={disabled || selectedMatchedCount === matchedCandidates.length}
               onClick={() => onToggleAllMatched(true)}>모두 선택</button>
             <button type="button" className="button secondary small" disabled={disabled || selectedMatchedCount === 0}
@@ -189,7 +211,7 @@ export function IllustLoreImageReview({
             const { name } = candidate;
             const assignedGroups = groupsByCharacter.get(name) || [];
             const imageCount = assignedGroups.reduce((sum, group) => sum + (activeCountByGroup.get(group.id) || 0), 0);
-            const checked = selectedMatched.includes(name);
+            const checked = selectedMatchedSet.has(name);
             const isExisting = registered.has(name.toLowerCase());
             return <div className="illust-lore-entry" key={name}>
               <div className="illust-lore-candidate-head">
@@ -208,12 +230,14 @@ export function IllustLoreImageReview({
               {candidate.description && <p className="illust-lore-text">{candidate.description}</p>}
               <LoreNpcNameTagEditor candidate={candidate} disabled={disabled} onChange={nextTag => onNameTagChange(name, nextTag)} />
               <LoreNpcCardDetails card={candidate.card} />
-              <details className="illust-lore-entry">
-                <summary>배정된 이미지 묶음 {assignedGroups.length}개 · {imageCount.toLocaleString()}장</summary>
+              <LazyDetails
+                className="illust-lore-entry"
+                summary={`배정된 이미지 묶음 ${assignedGroups.length}개 · ${imageCount.toLocaleString()}장`}
+              >{() => (
                 <div className="illust-form illust-lore-content">
                   {assignedGroups.map(group => renderGroupRow(group, name))}
                 </div>
-              </details>
+              )}</LazyDetails>
               <CharacterImportedLore entries={candidate.entry_indexes.map(index => loreEntries[index]).filter(Boolean)} />
             </div>;
           })}
@@ -222,19 +246,29 @@ export function IllustLoreImageReview({
       </section>}
 
       {unmatchedGroups.length > 0 && <section className="illust-lore-connection-group" data-connected="false">
-        <details open={matchedCandidates.length === 0 || !!needle || undefined}>
-          <summary>
+        <LazyDetails
+          defaultOpen={matchedCandidates.length === 0}
+          forceOpen={matchedCandidates.length === 0 || !!needle}
+          summary={<>
             <strong>미분류 이미지 (가져오기 제외)</strong>{" "}
             <span className="badge">{unmatchedGroups.length}묶음 · {unmatchedFileCount.toLocaleString()}장</span>
-          </summary>
+          </>}
+        >{() => (
           <div className="illust-form illust-lore-content">
             <p className="field-help">배경·아이콘·비인물 이미지이거나 로어북 인물에 매칭되지 않은 이미지입니다. 필요한 묶음만 대상 캐릭터를 지정해 포함할 수 있습니다.</p>
             <div className="illust-lore-list">
-              {visibleUnmatched.map(group => renderGroupRow(group, ""))}
+              {pagedUnmatched.map(group => renderGroupRow(group, ""))}
               {!visibleUnmatched.length && <p className="field-help">검색 결과와 일치하는 미분류 묶음이 없습니다.</p>}
             </div>
+            {unmatchedPageCount > 1 && <div className="illust-actions">
+              <button type="button" className="button secondary small" disabled={currentUnmatchedPage === 0}
+                onClick={() => setUnmatchedPage(currentUnmatchedPage - 1)}>이전</button>
+              <span className="field-help">총 {visibleUnmatched.length.toLocaleString()}묶음 · {currentUnmatchedPage + 1}/{unmatchedPageCount}페이지</span>
+              <button type="button" className="button secondary small" disabled={currentUnmatchedPage >= unmatchedPageCount - 1}
+                onClick={() => setUnmatchedPage(currentUnmatchedPage + 1)}>다음</button>
+            </div>}
           </div>
-        </details>
+        )}</LazyDetails>
       </section>}
 
       {imagelessCandidates.length > 0 && <section className="illust-lore-connection-group" data-connected="true">
@@ -257,7 +291,7 @@ export function IllustLoreImageReview({
             const status = npcResults.get(name) || (registered.has(name.toLowerCase()) ? "이미 등록됨" : "");
             return <div className="illust-lore-entry" key={name}>
               <label className="illust-check">
-                <input type="checkbox" disabled={disabled || !!status} checked={!status && selectedImageless.includes(name)}
+                <input type="checkbox" disabled={disabled || !!status} checked={!status && selectedImagelessSet.has(name)}
                   onChange={event => onToggleImageless(name, event.target.checked)} />
                 <strong>{name}</strong>{status && <span>{status}</span>}
               </label>
@@ -274,4 +308,4 @@ export function IllustLoreImageReview({
       </section>}
     </div>
   </Panel>;
-}
+});

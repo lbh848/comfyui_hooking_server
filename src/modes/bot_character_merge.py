@@ -168,6 +168,8 @@ def manage_characters(data, body, *, merge=False):
             extra_saved = True
             storage._save_lb_extra(bot_name, {**extra, "edited": entries} if isinstance(extra, dict) else entries)
         storage._save_bot_data(data)
+        from modes.illustration_npc import remove_npc_lifetimes
+        remove_npc_lifetimes(bot_name, names, storage=storage)
     except Exception:
         if installed:
             shutil.rmtree(target_path)

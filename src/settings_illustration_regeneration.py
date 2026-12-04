@@ -20,7 +20,10 @@ from PIL import Image, PngImagePlugin
 from illustration_reference_assets import SNAPREF_SETTING_FIELDS
 from modes import illustration_context_pipeline as pipeline
 from modes import illustration_scene_pipeline as scene_pipeline
-from modes.illustration_npc import _character_dir, character_image_descriptor, is_generated_image, save_tracked_face
+from modes.illustration_npc import (
+    _character_dir, character_image_descriptor, ensure_npc_face_positions,
+    is_generated_image, save_tracked_face,
+)
 from modes.visual_profiles import effective_character_cards, store_visual_cards, tag_values
 from settings_illustration_prepare import _call
 import workflow_profiles
@@ -123,7 +126,10 @@ async def render_character_image(server, root, render_bot, snapshot, *, npc_gene
             raise RuntimeError(entry.get("error") or "생성한 대표 이미지가 없습니다.")
         prompt = descriptor["characters"][0]["positive"]
         info = (entry.get("_deferred_finalize") or {}).get("conversion_info") or {}
-        return {"image_bytes": pixels, "face_positions": deepcopy(info.get("face_positions") or []),
+        face_positions = deepcopy(info.get("face_positions") or [])
+        if npc_generated:
+            face_positions = await ensure_npc_face_positions(pixels, root["name"], face_positions)
+        return {"image_bytes": pixels, "face_positions": face_positions,
                 "prompt": prompt, "negative": negative}
     finally:
         server._discard_deferred_illustration_prompt(prompt_id, label)

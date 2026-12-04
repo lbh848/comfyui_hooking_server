@@ -40,10 +40,11 @@ class IllustrationBotDistribution:
         self.request_lock = asyncio.Lock()
         self._document_cache = JsonFileCache()
         self._runtime_cache = JsonFileCache()
+        self._document_revision_cache: tuple[tuple, str] | None = None
         self._synced_signature = None
 
-    def read(self) -> dict:
-        document = self._document_cache.read(self.path)
+    def _read_shared(self) -> dict:
+        document = self._document_cache.read_shared(self.path)
         if not isinstance(document, dict) or not isinstance(document.get("bots"), list):
             raise ValueError("배포 봇 파일을 확인하세요.")
         names = [bot["name"] for bot in document["bots"]]
@@ -52,6 +53,19 @@ class IllustrationBotDistribution:
         for name in names:
             self.directory(name)
         return document
+
+    def read(self) -> dict:
+        return deepcopy(self._read_shared())
+
+    def _document_revision(self) -> str:
+        signature = json_file_signature(self.path)
+        cached = self._document_revision_cache
+        if cached and cached[0] == signature:
+            return cached[1]
+        revision = self.revision(self._read_shared())
+        if json_file_signature(self.path) == signature:
+            self._document_revision_cache = (signature, revision)
+        return revision
 
     @staticmethod
     def revision(document: dict) -> str:
@@ -72,8 +86,27 @@ class IllustrationBotDistribution:
             raise ValueError("봇 파일 경로를 확인하세요.")
         return path
 
+    def _runtime_shared(self) -> dict:
+        return self._runtime_cache.read_shared(self.runtime_path) if self.runtime_path.exists() else {"bots": []}
+
     def _runtime(self) -> dict:
         return self._runtime_cache.read(self.runtime_path) if self.runtime_path.exists() else {"bots": []}
+
+    def mark_runtime_synced(self, data: dict, runtime_path: Path | str) -> None:
+        """Skip re-parsing runtime bot.json on the next sync when its distribution revision is unchanged."""
+        if not self.path.exists():
+            return
+        try:
+            if Path(runtime_path).resolve() != self.runtime_path.resolve():
+                return
+        except OSError:
+            return
+        with self.lock:
+            if isinstance(data, dict) and data.get("_distribution_revision") == self._document_revision():
+                self._synced_signature = (
+                    json_file_signature(self.path),
+                    json_file_signature(self.runtime_path),
+                )
 
     def _save_runtime(self, data: dict) -> None:
         # Reuse the engine's atomic writer and user-data backup policy.
@@ -94,12 +127,13 @@ class IllustrationBotDistribution:
             signature = (json_file_signature(self.path), json_file_signature(self.runtime_path))
             if signature == self._synced_signature:
                 return
-            document = self.read()
-            revision = self.revision(document)
-            data = self._runtime()
-            if data.get("_distribution_revision") == revision:
+            revision = self._document_revision()
+            shared_runtime = self._runtime_shared()
+            if shared_runtime.get("_distribution_revision") == revision:
                 self._synced_signature = signature
                 return
+            document = self.read()
+            data = deepcopy(shared_runtime)
             # Bot names are the engine's identities. An explicitly demoted
             # user bot must keep that identity even if an update ships it again.
             protected = set(data.get("_distribution_local_names", [])) & {bot["name"] for bot in data.get("bots", [])}
@@ -137,6 +171,7 @@ class IllustrationBotDistribution:
             self._mark(data, document)
             data.pop("files", None)
             self._save_runtime(data)
+            self._synced_signature = (json_file_signature(self.path), json_file_signature(self.runtime_path))
 
     @staticmethod
     def _sync_prompt_presets(data: dict, document: dict, names: set[str]) -> None:
@@ -176,7 +211,7 @@ class IllustrationBotDistribution:
 
     def view(self) -> dict:
         self.sync()
-        data = self._runtime()
+        data = self._runtime_shared()
         names = set(data.get("_distribution_bot_names", []))
         bots = [{"name": bot["name"], "scope": "builtin" if bot["name"] in names else "local"} for bot in data.get("bots", [])]
         return {"bots": bots, "revision": self.revision(bots)}

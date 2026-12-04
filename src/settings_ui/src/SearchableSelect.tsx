@@ -1,10 +1,37 @@
-import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type SelectHTMLAttributes } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type SelectHTMLAttributes } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronRight, Search, X } from "lucide-react";
 import "./searchable-select.css";
 
+export type SearchableSelectItem = {
+  value: string;
+  label: string;
+  search?: string;
+  group?: string;
+  disabled?: boolean;
+  hidden?: boolean;
+};
+
 type Option = { value: string; label: string; search: string; group: string; disabled: boolean; hidden: boolean; selected: boolean };
 type Position = { top: number; left: number; width: number; maxHeight: number; above: boolean };
+
+function optionsEqual(left: readonly Option[], right: readonly Option[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    const a = left[index];
+    const b = right[index];
+    if (
+      a.value !== b.value
+      || a.label !== b.label
+      || a.search !== b.search
+      || a.group !== b.group
+      || a.disabled !== b.disabled
+      || a.hidden !== b.hidden
+      || a.selected !== b.selected
+    ) return false;
+  }
+  return true;
+}
 
 function isCoarsePointer() {
   return typeof window !== "undefined" && !!window.matchMedia?.("(pointer: coarse)").matches;
@@ -17,7 +44,18 @@ function visibleBarRect(selector: string) {
 
 // Keep the native select as the source of truth for option groups, form validation,
 // fieldset locks and existing change handlers, including options rendered by components.
-export function SearchableSelect({ children, ...props }: SelectHTMLAttributes<HTMLSelectElement> & { "aria-label": string }) {
+// Callers with large repeated option lists may pass `items` + `onValueChange` to avoid
+// mounting hundreds of hidden <option> DOM nodes per row.
+export function SearchableSelect({
+  children,
+  items,
+  onValueChange,
+  ...props
+}: SelectHTMLAttributes<HTMLSelectElement> & {
+  "aria-label": string;
+  items?: readonly SearchableSelectItem[];
+  onValueChange?: (value: string) => void;
+}) {
   const id = useId();
   const native = useRef<HTMLSelectElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -27,7 +65,7 @@ export function SearchableSelect({ children, ...props }: SelectHTMLAttributes<HT
   const lastPointerType = useRef("");
   const shouldFocusSearch = useRef(false);
   const focusGuardUntil = useRef(0);
-  const [options, setOptions] = useState<Option[]>([]);
+  const [domOptions, setDomOptions] = useState<Option[]>([]);
   const [locked, setLocked] = useState(!!props.disabled);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -36,21 +74,61 @@ export function SearchableSelect({ children, ...props }: SelectHTMLAttributes<HT
   const [position, setPosition] = useState<Position | null>(null);
   const positioned = !!position;
   const label = props["aria-label"];
-  const needle = query.trim().toLocaleLowerCase();
-  const visible = options.map((option, index) => ({ ...option, index })).filter(option => !option.hidden && (!needle || `${option.label} ${option.search}`.toLocaleLowerCase().includes(needle)));
-  const enabled = visible.filter(option => !option.disabled && !collapsed.has(option.group));
+  const selectedValue = props.value !== undefined ? String(props.value) : "";
+
+  const itemOptions = useMemo<Option[] | null>(() => {
+    if (!items) return null;
+    return items.map(item => ({
+      value: item.value,
+      label: item.label,
+      search: item.search || "",
+      group: item.group || "",
+      disabled: !!item.disabled,
+      hidden: !!item.hidden,
+      selected: item.value === selectedValue,
+    }));
+  }, [items, selectedValue]);
+
+  const options = itemOptions ?? domOptions;
+  const selectedOption = useMemo(() => {
+    if (items) {
+      const matched = items.find(item => item.value === selectedValue);
+      return matched ? { value: matched.value, label: matched.label } : null;
+    }
+    const matched = domOptions.find(option => option.selected);
+    return matched ? { value: matched.value, label: matched.label } : null;
+  }, [items, selectedValue, domOptions]);
+
+  const needle = open ? query.trim().toLocaleLowerCase() : "";
+  const visible = useMemo(() => {
+    if (!open) return [] as Array<Option & { index: number }>;
+    return options
+      .map((option, index) => ({ ...option, index }))
+      .filter(option => !option.hidden && (!needle || `${option.label} ${option.search}`.toLocaleLowerCase().includes(needle)));
+  }, [open, options, needle]);
+  const enabled = useMemo(() => {
+    if (!open) return [] as Array<Option & { index: number }>;
+    return visible.filter(option => !option.disabled && !collapsed.has(option.group));
+  }, [open, visible, collapsed]);
   const activeIndex = enabled.some(option => option.index === active) ? active : enabled[0]?.index ?? -1;
-  const groups = [...new Set(visible.map(option => option.group))];
+  const groups = useMemo(() => (open ? [...new Set(visible.map(option => option.group))] : []), [open, visible]);
 
   useLayoutEffect(() => {
-    const select = native.current!;
+    if (items) return;
+    const select = native.current;
+    if (!select) return;
     const next = Array.from(select.options, option => ({ value: option.value, label: option.label, search: option.dataset.search || "",
       group: option.parentElement instanceof HTMLOptGroupElement ? option.parentElement.label : "",
       disabled: option.disabled || option.parentElement instanceof HTMLOptGroupElement && option.parentElement.disabled,
       hidden: option.hidden, selected: option.selected }));
-    setOptions(current => JSON.stringify(current) === JSON.stringify(next) ? current : next);
+    setDomOptions(current => optionsEqual(current, next) ? current : next);
+  }, [items, children, props.value, props.defaultValue]);
+
+  useLayoutEffect(() => {
+    const select = native.current;
+    if (!select) return;
     const disabled = select.matches(":disabled");
-    setLocked(disabled);
+    setLocked(current => current === disabled ? current : disabled);
     if (disabled) setOpen(false);
   });
 
@@ -69,8 +147,17 @@ export function SearchableSelect({ children, ...props }: SelectHTMLAttributes<HT
     setOpen(true);
   }
   function choose(index: number) {
-    const select = native.current, option = select?.options[index];
-    if (!select || select.matches(":disabled") || !option || options[index]?.disabled) return;
+    const select = native.current;
+    if (!select || select.matches(":disabled") || options[index]?.disabled) return;
+    if (items) {
+      const picked = options[index];
+      if (!picked) return;
+      close(true);
+      onValueChange?.(picked.value);
+      return;
+    }
+    const option = select.options[index];
+    if (!option) return;
     close(true);
     select.selectedIndex = index;
     select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -188,9 +275,12 @@ export function SearchableSelect({ children, ...props }: SelectHTMLAttributes<HT
         if (open && event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(true); }
         else if (["ArrowDown", "ArrowUp", "Enter", " "].includes(event.key)) { event.preventDefault(); show("", true); }
         else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) { event.preventDefault(); show(event.key, true); }
-      }}><span>{options.find(option => option.selected)?.label || "선택하세요"}</span><ChevronDown size={15} aria-hidden="true" /></button>
+      }}><span>{selectedOption?.label || "선택하세요"}</span><ChevronDown size={15} aria-hidden="true" /></button>
     <select {...props} ref={native} className="searchable-select-native" tabIndex={-1} aria-hidden="true"
-      onFocus={() => trigger.current?.focus({ preventScroll: true })} onInvalid={event => { props.onInvalid?.(event); event.preventDefault(); show(); }}>{children}</select>
+      onChange={items ? (event => onValueChange?.(event.target.value)) : props.onChange}
+      onFocus={() => trigger.current?.focus({ preventScroll: true })} onInvalid={event => { props.onInvalid?.(event); event.preventDefault(); show(); }}>
+      {items ? (selectedOption ? <option value={selectedOption.value}>{selectedOption.label}</option> : null) : children}
+    </select>
     {open && position && createPortal(<div ref={popup} id={`${id}-popup`} className="searchable-select-popup" role="dialog" aria-label={`${label} 선택`}
       onKeyDown={event => {
         if (event.nativeEvent.isComposing || event.keyCode === 229) return;

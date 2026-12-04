@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from "react";
 import { Plus, Sparkles, Square } from "lucide-react";
-import { Badge, Panel } from "./components";
+import { Badge, LazyDetails, Panel } from "./components";
 import { useBotApi } from "./BotApiScope";
 import { IllustrationFeedback } from "./IllustBackups";
 import { CharacterImportedLore } from "./IllustCharacterLore";
@@ -29,11 +29,11 @@ export function LoreBatchWarnings({ warnings }: { warnings: AnalysisWarning[] })
 }
 
 export function LoreNpcCardDetails({ card }: { card: LoreNpcCard }) {
-  return <details><summary>외형 카드</summary>
+  return <LazyDetails summary="외형 카드">{() => <>
     <p>{[card.gender_tag, ...card.appearance, ...card.default_outfit,
       ...card.face_tags, ...card.eye_tags].join(", ")}</p>
     {card.visual_context && <p>{card.visual_context}</p>}
-  </details>;
+  </>}</LazyDetails>;
 }
 
 export function LoreNpcNameTagEditor({ candidate, disabled, onChange }: {

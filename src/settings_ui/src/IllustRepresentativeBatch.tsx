@@ -53,7 +53,7 @@ export function IllustRepresentativeBatch({ botName, characters, readOnly, onClo
   async function loadRow(row: RepBatchRow, signal?: AbortSignal): Promise<RepBatchRow> {
     try {
       const [cards, images] = await Promise.all([
-        api.request(`bot_mode/character_cards?${query({ bot_name: botName, character: row.charName })}`, undefined, signal),
+        api.request(`bot_mode/character_cards?${query({ bot_name: botName, character: row.charName, include_lore: "0" })}`, undefined, signal),
         api.request(`bot_mode/images?${query({ bot: botName, character: row.charName })}`, undefined, signal),
       ]);
       return { ...row, profiles: ComfyRepBatch.profilesFromState(cards.character.profiles), baseOrder: images.images, maxCards: cards.max_cards, loaded: true, error: "" };

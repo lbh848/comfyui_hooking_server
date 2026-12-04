@@ -677,12 +677,18 @@ def _moss_reference_instruction(manga: bool, natural: bool) -> str:
             "The image model receives character reference images for every character whose name is supplied in "
             "the reference list, routed to each character's own region. For every referenced character, preserve "
             "the complete visible identity and current wardrobe from its selected Profile and state in its "
-            + reference_caption + ", including appearance, face_tags, eye_tags, eye_prompt and absolute_tags. "
+            + reference_caption + ", including appearance, face_tags, eye_tags, eye_prompt and absolute_tags"
+            "—EXCEPT Profile default clothing or hairstyle/length/drape traits superseded by tracked "
+            "`state.outfit`/`state.hair` or excluded by `character_negative` (keep inherent hair color from "
+            "Profile, but NEVER carry `long hair` or `straight hair` from Profile or a reference picture into "
+            "a full bun/updo or short cut, and NEVER carry a Profile default bun/ponytail into `hair down`). "
             "Reference images supplement those settings; they never authorize a shorter appearance summary, "
             "omission of "
-            + ("distinctive visible traits or a different outfit. Express all retained profile and wardrobe "
+            + ("non-superseded distinctive visible traits, a different outfit, or reverting a changed hairstyle "
+               "back to the reference picture's default hair. Express all retained profile and wardrobe "
                "traits in fluent natural-language English sentences without Danbooru tags or emphasis weights. "
-               if natural else "distinctive tags or a different outfit. ")
+               if natural else "non-superseded distinctive tags, a different outfit, or reverting a changed "
+               "hairstyle back to the reference picture's default hair. ")
             + "Do not write the character's identity name in the " + reference_caption + ". "
             "Do not add reference-picture numbering or markers to the text. "
             "Characters without a reference keep the ordinary instruction rules.",
@@ -922,12 +928,21 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                  "describing that character only in panel.instruction). "
                  "Use name for each actor and cross_panel_actors entry, copying the character's supplied "
                  "name verbatim; visibleNames lists those same character names. "
-                 + ("Unpack all supplied profile and state appearance/wardrobe tags into fluent "
+                 + ("Unpack every visible, NON-SUPERSEDED profile and state appearance/wardrobe tag into fluent "
                     "natural-language English sentences across page, panel, actor, cross_panel_actors "
-                    "and object descriptions—never copy raw Danbooru/booru tags, underscores, rating labels "
-                    "or emphasis weights; apply the system's dialogue length rule to speech. "
+                    "and object descriptions—`state.outfit` supersedes `profile.default_outfit`, and `state.hair` "
+                    "supersedes conflicting hairstyle, length, and drape tags in `profile.appearance` and "
+                    "`profile.face_tags` (keep only inherent hair color from Profile; for a full bun/updo without "
+                    "`long hair`/`half updo` in `state.hair`, describe ONLY the bun, inherent hair color, and bangs—"
+                    "NEVER write \"long <color> hair gathered/tied/in a bun\", even when Profile or reference pictures "
+                    "show long hair; for a short cut/bob cut, omit any stale `long hair` in `face_tags`). Never copy "
+                    "raw Danbooru/booru tags, underscores, rating labels or emphasis weights; apply the system's "
+                    "dialogue length rule to speech. "
                     if natural else
-                    "Keep character tags in actors; apply the system's dialogue length rule to speech. ")
+                    "Keep non-superseded character tags in actors (`state.outfit` supersedes `profile.default_outfit`, "
+                    "and `state.hair` supersedes conflicting hairstyle, length, and drape tags in `profile.appearance`/"
+                    "`profile.face_tags` while keeping inherent hair color—never emit `long hair` alongside a full "
+                    "bun/updo or short cut); apply the system's dialogue length rule to speech. ")
                  + "Write all captions and instructions in English, even when the source is Korean. "
                  "Only dialogue[].text uses the dialogue output language: "
                  + variable((toggles or {}).get("speak_language") or "한국어", "만화 대사 언어") + ". "
@@ -946,10 +961,15 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                  "figures (bust-up, waist-up, thigh-up, knee-up) down to the canvas bottom edge or behind an "
                  "explicit foreground occluder so limbs never terminate in empty mid-air, and keep full-body "
                  "characters' feet planted on the ground/floor. "
-                 + ("Unpack all supplied profile and state appearance/wardrobe tags into fluent "
+                 + ("Unpack every visible, NON-SUPERSEDED profile and state appearance/wardrobe tag into fluent "
                     "natural-language English sentences across summary.caption and every character or object "
-                    "item's caption—never copy raw Danbooru/booru tags, underscores, rating labels "
-                    "or emphasis weights. " if natural else "")
+                    "item's caption—`state.outfit` supersedes `profile.default_outfit`, and `state.hair` "
+                    "supersedes conflicting hairstyle, length, and drape tags in `profile.appearance` and "
+                    "`profile.face_tags` (keep only inherent hair color from Profile; for a full bun/updo without "
+                    "`long hair`/`half updo` in `state.hair`, describe ONLY the bun, inherent hair color, and bangs—"
+                    "NEVER write \"long <color> hair gathered/tied/in a bun\", even when Profile or reference pictures "
+                    "show long hair; for a short cut/bob cut, omit any stale `long hair` in `face_tags`). Never copy "
+                    "raw Danbooru/booru tags, underscores, rating labels or emphasis weights. " if natural else "")
                  + ("Also include the single keyvis object described above. " if keyvis_messages else "")
                  + "No prose outside the JSON.")
     if manga and (toggles or {}).get("nsfw"):
