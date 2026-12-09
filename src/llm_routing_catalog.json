@@ -76,6 +76,21 @@
   ],
   "tasks": [
     {
+      "key": "bot_helper",
+      "label": "봇 헬퍼",
+      "kind": "도구/비전 · 대화형",
+      "modality": "vision",
+      "group": "illustration_bot_creation",
+      "defaults": {
+        "primary": "llm1",
+        "fallback_target": "none",
+        "retry_delay_sec": 1,
+        "max_retries": 0,
+        "fallback_retry_delay_sec": 1,
+        "fallback_max_retries": 0
+      }
+    },
+    {
       "key": "lore_npc_generation",
       "label": "로어북 기반 NPC 생성",
       "kind": "텍스트/JSON",
@@ -699,7 +714,7 @@
     },
     {
       "key": "illustration_call2",
-      "label": "삽화·합성 삽화·만화 장면 묘사 (DETAIL / DETAIL-COMPOSITE / DETAIL-MANGA)",
+      "label": "삽화·합성 삽화·만화 장면 묘사 (DETAIL / DETAIL-COMPOSITE / DETAIL-MANGA / KEYVIS)",
       "kind": "텍스트 · 장면 배치 묘사",
       "modality": "text",
       "group": "illustration_pipeline",
@@ -723,6 +738,21 @@
         "fallback_target": "none",
         "retry_delay_sec": 1,
         "max_retries": 0,
+        "fallback_retry_delay_sec": 1,
+        "fallback_max_retries": 0
+      }
+    },
+    {
+      "key": "nai_compat_convert",
+      "label": "NAI → Comfy 프롬프트 변환",
+      "kind": "JSON · 텍스트",
+      "modality": "text",
+      "group": "illustration_pipeline",
+      "defaults": {
+        "primary": "llm1",
+        "fallback_target": "none",
+        "retry_delay_sec": 1,
+        "max_retries": 1,
         "fallback_retry_delay_sec": 1,
         "fallback_max_retries": 0
       }

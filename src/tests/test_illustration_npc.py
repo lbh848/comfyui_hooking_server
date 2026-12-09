@@ -151,7 +151,10 @@ class NpcGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["created"], ["Porter"])
         root = self.root()
         self.assertTrue(root["npc_lifetime_locked"])
-        self.assertEqual(root["imported_lore"], [lore])
+        from modes.character_lore import get_character_lore
+        self.assertEqual(get_character_lore("Story", root, storage=self.storage), [lore])
+        self.assertNotIn("imported_lore", root)
+        self.assertEqual(root["imported_lore_count"], 1)
         self.assertEqual(root["visual_cards"][0]["visual_context"], fields["visual_context"])
         self.assertTrue(root["visual_cards"][0]["rep_images"])
 

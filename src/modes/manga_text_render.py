@@ -253,25 +253,28 @@ def extract_text_items(
         if not text:
             continue
         bbox = item.get("bbox")
-        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
-            continue
-        try:
-            y0, x0, y1, x1 = (float(value) for value in bbox)
-        except (TypeError, ValueError):
-            continue
-        if not all(math.isfinite(value) for value in (y0, x0, y1, x1)):
-            continue
-        left, right = sorted((x0 + half_w, x1 + half_w))
-        top, bottom = sorted((y0 + half_h, y1 + half_h))
-        left, right = left * scale_x, right * scale_x
-        top, bottom = top * scale_y, bottom * scale_y
-        if right <= left or bottom <= top:
-            continue
+        pixel_bbox: Optional[list[float]] = None
+        if bbox is not None:
+            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                continue
+            try:
+                y0, x0, y1, x1 = (float(value) for value in bbox)
+            except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(value) for value in (y0, x0, y1, x1)):
+                continue
+            left, right = sorted((x0 + half_w, x1 + half_w))
+            top, bottom = sorted((y0 + half_h, y1 + half_h))
+            left, right = left * scale_x, right * scale_x
+            top, bottom = top * scale_y, bottom * scale_y
+            if right <= left or bottom <= top:
+                continue
+            pixel_bbox = [left, top, right, bottom]
         items.append({
             "index": len(items),
             "source_index": index,
             "text": text,
-            "bbox": [left, top, right, bottom],
+            "bbox": pixel_bbox,
             "caption": _text(item.get("caption")),
         })
     return items
@@ -355,14 +358,18 @@ def detect_text_boxes(
 def filter_text_boxes(
     boxes: Iterable[Iterable[float]],
     image_size: tuple[int, int],
+    *,
+    attention_boxes: Optional[list[list[float]]] = None,
 ) -> list[list[float]]:
     """작은 라벨·효과음 오검출을 크기/종횡비로 걸러낸다.
 
     페이지의 대사 줄 높이 중앙값을 기준으로 너무 작은 사각형(티슈 팩 라벨 등)을
     제거한다. 고정 임계값만 쓰면 작은 페이지에서 실제 대사까지 지울 수 있다.
+    ``attention_boxes`` 가 주어지면 어텐션이 지목한 말풍선 내부의 짧은 조각
+    (1~2글자·기호·하트 분리 조각 등)은 종횡비/높이 기준을 완화해 보존한다.
     """
     _, height = image_size
-    horizontal: list[tuple[float, float, float, float]] = []
+    parsed: list[tuple[float, float, float, float]] = []
     for box in boxes:
         try:
             x0, y0, x1, y1 = (float(value) for value in box)
@@ -370,21 +377,50 @@ def filter_text_boxes(
             continue
         if x1 <= x0 or y1 <= y0:
             continue
+        parsed.append((x0, y0, x1, y1))
+
+    def _inside_attention(x0: float, y0: float, x1: float, y1: float) -> bool:
+        if not attention_boxes:
+            return False
+        area = max(1.0, (x1 - x0) * (y1 - y0))
+        for ax0, ay0, ax1, ay1 in attention_boxes:
+            ix0 = max(x0, ax0 - 16.0)
+            iy0 = max(y0, ay0 - 16.0)
+            ix1 = min(x1, ax1 + 16.0)
+            iy1 = min(y1, ay1 + 16.0)
+            inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+            if inter / area >= 0.45:
+                return True
+        return False
+
+    horizontal: list[tuple[float, float, float, float]] = []
+    attn_kept: list[tuple[float, float, float, float]] = []
+    for x0, y0, x1, y1 in parsed:
         # 대사 한 줄은 폭이 높이보다 뚜렷하게 길다. 세로/정사각형 오검출을
         # 먼저 제외해야 큰 그림 박스가 중앙 높이를 끌어올려 실제 대사를 지우지 않는다.
-        if (x1 - x0) < (y1 - y0) * 1.4:
-            continue
-        horizontal.append((x0, y0, x1, y1))
-    if not horizontal:
+        if (x1 - x0) >= (y1 - y0) * 1.4:
+            horizontal.append((x0, y0, x1, y1))
+        elif _inside_attention(x0, y0, x1, y1) and (y1 - y0) >= 10.0 and (x1 - x0) >= 10.0:
+            attn_kept.append((x0, y0, x1, y1))
+
+    if not horizontal and not attn_kept:
         return []
-    heights = np.array([box[3] - box[1] for box in horizontal], dtype=np.float32)
+    heights = np.array(
+        [box[3] - box[1] for box in (horizontal or attn_kept)],
+        dtype=np.float32,
+    )
     median_height = float(np.median(heights))
     min_height = max(16.0, 0.010 * float(height), median_height * 0.45)
-    return [
+    attn_min_height = max(10.0, min_height * 0.55)
+    kept = [
         [x0, y0, x1, y1]
         for x0, y0, x1, y1 in horizontal
-        if (y1 - y0) >= min_height
+        if (y1 - y0) >= (attn_min_height if _inside_attention(x0, y0, x1, y1) else min_height)
     ]
+    for x0, y0, x1, y1 in attn_kept:
+        if (y1 - y0) >= attn_min_height:
+            kept.append([x0, y0, x1, y1])
+    return kept
 
 
 def _union(boxes: Iterable[Iterable[float]]) -> list[float]:
@@ -414,12 +450,15 @@ def assign_boxes_to_items(
     assigned: dict[int, list[list[float]]] = {}
     if not items:
         return assigned
-    centers = [_center(item["bbox"]) for item in items]
+    centers = [_center(item["bbox"]) if item.get("bbox") else None for item in items]
     for box in boxes:
         cx, cy = _center(box)
         best_index = -1
         best_distance = float("inf")
-        for index, (icx, icy) in enumerate(centers):
+        for index, center in enumerate(centers):
+            if center is None:
+                continue
+            icx, icy = center
             distance = math.hypot(cx - icx, cy - icy)
             if distance < best_distance:
                 best_distance = distance
@@ -492,6 +531,51 @@ def group_line_boxes(
     return blocks
 
 
+def _merge_blocks_by_attention(
+    blocks: list[dict],
+    attn_by_item: dict[int, list[dict]],
+) -> list[dict]:
+    """같은 아이템의 단독 어텐션 영역 안에 들어온 같은 말풍선 조각 블록을 하나로 합친다.
+
+    예: ``흐으응……♥ 조, 조운아……`` 처럼 하트/구두점 때문에 한 줄이 좌우 두 박스로
+    쪼개졌을 때 ``group_line_boxes`` 가 분리해 둔 오른쪽 조각을 같은 말풍선으로 묶는다.
+    """
+    if len(blocks) <= 1 or not attn_by_item:
+        return blocks
+    owner_groups: dict[int, list[int]] = {}
+    for bi, block in enumerate(blocks):
+        scores: list[tuple[float, float, int]] = []
+        for item_idx, cands in attn_by_item.items():
+            # 주 어텐션 컴포넌트만 기준으로 삼아 중복 말풍선까지 묶이지 않게 한다.
+            cov, strength, _mass, _dist = _attention_block_overlap(block["bbox"], cands[:1])
+            if cov >= 0.45 and strength >= 0.35:
+                scores.append((strength, cov, item_idx))
+        if not scores:
+            continue
+        scores.sort(reverse=True)
+        best_str, _best_cov, best_item = scores[0]
+        second_str = scores[1][0] if len(scores) > 1 else 0.0
+        if best_str - second_str >= 0.20:
+            owner_groups.setdefault(best_item, []).append(bi)
+
+    merged_indices: set[int] = set()
+    out: list[dict] = []
+    for bi, block in enumerate(blocks):
+        if bi in merged_indices:
+            continue
+        group = next((g for g in owner_groups.values() if bi in g), None)
+        if group is not None and len(group) > 1:
+            combined_boxes: list[list[float]] = []
+            for gi in group:
+                merged_indices.add(gi)
+                combined_boxes.extend(blocks[gi]["boxes"])
+            out.append({"bbox": _union(combined_boxes), "boxes": combined_boxes})
+        else:
+            merged_indices.add(bi)
+            out.append(block)
+    return out
+
+
 def recognize_text_blocks(image: Image.Image, blocks: list[dict], items: list[dict], settings: dict) -> list[dict]:
     """검출한 각 줄을 읽는다. 인식 실패/빈 결과도 기록해 좌표 추측을 막는다."""
     language = "korean" if any(
@@ -501,7 +585,10 @@ def recognize_text_blocks(image: Image.Image, blocks: list[dict], items: list[di
     recognized = []
     for block in blocks:
         texts, scores = [], []
-        for box in sorted(block["boxes"], key=_reading_order_key):
+        line_boxes = list(block["boxes"])
+        med_h = float(np.median([max(1.0, b[3] - b[1]) for b in line_boxes])) if line_boxes else 24.0
+        ordered_indices = _reading_order_indices(line_boxes, med_h * 0.65)
+        for box in (line_boxes[idx] for idx in ordered_indices):
             x0, y0, x1, y1 = box
             crop = image.crop((max(0, math.floor(x0)), max(0, math.floor(y0)),
                                min(image.width, math.ceil(x1)), min(image.height, math.ceil(y1))))
@@ -540,46 +627,237 @@ def _text_match_score(expected: str, actual: str) -> float:
     return (0.4 * ratio + 0.6 * decomposed) * coverage
 
 
+def _short_text_similarity(expected: str, actual: str) -> float:
+    """1~2글자 짧은 대사(예: '……윽.' vs '……육.')의 자모 유사도."""
+    if not expected or not actual:
+        return 0.0
+    if expected == actual:
+        return 1.0
+    return SequenceMatcher(
+        None,
+        unicodedata.normalize("NFD", expected),
+        unicodedata.normalize("NFD", actual),
+        autojunk=False,
+    ).ratio()
+
+
+def _resolve_item_attention_boxes(
+    text_positions: Optional[list[dict]],
+    items: list[dict],
+    image_size: Optional[tuple[int, int]],
+) -> dict[int, list[dict]]:
+    """정규화 ``text_positions`` 를 이미지 픽셀 좌표 기준 아이템별 후보 박스로 변환."""
+    if not text_positions or not items or not image_size:
+        return {}
+    width, height = float(image_size[0]), float(image_size[1])
+    if width <= 0.0 or height <= 0.0:
+        return {}
+
+    by_source: dict[int, dict] = {}
+    by_text_idx: dict[int, dict] = {}
+    for pos in text_positions:
+        if not isinstance(pos, dict):
+            continue
+        if isinstance(pos.get("source_index"), int):
+            by_source[pos["source_index"]] = pos
+        if isinstance(pos.get("text_index"), int):
+            by_text_idx[pos["text_index"]] = pos
+
+    resolved: dict[int, list[dict]] = {}
+    for item_index, item in enumerate(items):
+        pos = None
+        if isinstance(item.get("source_index"), int):
+            pos = by_source.get(item["source_index"])
+        if pos is None:
+            pos = by_text_idx.get(item.get("index", item_index))
+        if pos is None:
+            continue
+        raw_cands = pos.get("candidates")
+        if not isinstance(raw_cands, list) or not raw_cands:
+            raw_cands = [pos]
+        cands: list[dict] = []
+        for cand in raw_cands:
+            if not isinstance(cand, dict):
+                continue
+            box = cand.get("bbox")
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                continue
+            try:
+                nx0, ny0, nx1, ny1 = (float(v) for v in box)
+                peak = float(cand.get("peak", pos.get("peak", 0.0)))
+                mass = float(cand.get("mass", pos.get("mass", 0.0)))
+                rel_peak = float(cand.get("rel_peak", 1.0))
+            except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(v) for v in (nx0, ny0, nx1, ny1, peak, mass, rel_peak)):
+                continue
+            if nx1 <= nx0 or ny1 <= ny0 or peak < 0.012 or mass < 0.12:
+                continue
+            cands.append({
+                "bbox": [nx0 * width, ny0 * height, nx1 * width, ny1 * height],
+                "peak": peak,
+                "mass": mass,
+                "rel_peak": max(0.0, min(1.0, rel_peak)),
+            })
+        if cands:
+            cands.sort(key=lambda entry: entry["mass"], reverse=True)
+            resolved[item_index] = cands
+    return resolved
+
+
+def _attention_block_overlap(
+    block_bbox: list[float],
+    cand_boxes: list[dict],
+    *,
+    pad_px: float = 16.0,
+) -> tuple[float, float, float, float]:
+    """OCR 블록과 아이템 어텐션 후보들의 (최대 커버리지, 소유 강도, 질량, 최소 중심 거리)."""
+    bx0, by0, bx1, by1 = (float(v) for v in block_bbox)
+    b_area = max(1.0, (bx1 - bx0) * (by1 - by0))
+    bcx, bcy = (bx0 + bx1) * 0.5, (by0 + by1) * 0.5
+    primary_mass = max(0.25, float(cand_boxes[0]["mass"]))
+    best_cov = 0.0
+    best_strength = 0.0
+    best_mass = 0.0
+    min_dist = float("inf")
+    for cand in cand_boxes:
+        cx0, cy0, cx1, cy1 = cand["bbox"]
+        ccx, ccy = (cx0 + cx1) * 0.5, (cy0 + cy1) * 0.5
+        dist = math.hypot(bcx - ccx, bcy - ccy)
+        if dist < min_dist:
+            min_dist = dist
+        ix0 = max(bx0, cx0 - pad_px)
+        iy0 = max(by0, cy0 - pad_px)
+        ix1 = min(bx1, cx1 + pad_px)
+        iy1 = min(by1, cy1 + pad_px)
+        inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+        cov = inter / b_area
+        mass = float(cand["mass"])
+        rel_peak = float(cand["rel_peak"])
+        strength = cov * (0.55 + 0.45 * rel_peak) * (0.40 + 0.60 * min(1.0, mass / primary_mass))
+        if strength > best_strength or (strength == best_strength and cov > best_cov):
+            best_strength = strength
+            best_cov = cov
+            best_mass = mass
+    return best_cov, best_strength, best_mass, min_dist
+
+
 def match_blocks_to_items(
     blocks: list[dict],
     items: list[dict],
     max_distance: float,
+    *,
+    text_positions: Optional[list[dict]] = None,
+    image_size: Optional[tuple[int, int]] = None,
 ) -> dict[int, dict]:
-    """인식 내용으로 확신할 수 있는 대사만 1:1 배정한다. 좌표/순서만으로 채우지 않는다."""
+    """인식 내용과(제공 시) MOSS 텍스트 어텐션 위치를 결합해 대사를 1:1 배정한다."""
     if not blocks or not items:
         return {}
     expected_texts = [_matching_text(item["text"]) for item in items]
-    pairs: list[tuple[float, int, int]] = []
+    attn_by_item = _resolve_item_attention_boxes(text_positions, items, image_size)
+
+    attn_matrix: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+    if attn_by_item:
+        for block_index, block in enumerate(blocks):
+            for item_index, cands in attn_by_item.items():
+                attn_matrix[(block_index, item_index)] = _attention_block_overlap(
+                    block["bbox"], cands,
+                )
+
+    pairs: list[tuple[float, float, int, int]] = []
     for block_index, block in enumerate(blocks):
         confidence = float(block.get("recognition_score", 0.0))
-        if not math.isfinite(confidence) or confidence < 0.6:
-            continue
         actual = _matching_text(block.get("recognized_text", ""))
         bx, by = _center(block["bbox"])
         for item_index, item in enumerate(items):
-            score = _text_match_score(expected_texts[item_index], actual)
-            ix, iy = _center(item["bbox"])
-            near = math.hypot(bx - ix, by - iy) <= max_distance
-            if score < (0.62 if near else 0.70):
-                continue
-            pairs.append((score, block_index, item_index))
+            expected = expected_texts[item_index]
+            item_bbox = item.get("bbox")
+            box_near = (
+                math.hypot(bx - _center(item_bbox)[0], by - _center(item_bbox)[1]) <= max_distance
+                if item_bbox is not None
+                else False
+            )
+            has_item_attn = item_index in attn_by_item
+            if has_item_attn:
+                cov, strength, mass, attn_dist = attn_matrix[(block_index, item_index)]
+                primary_mass = float(attn_by_item[item_index][0]["mass"])
+                other_max_strength = max(
+                    (attn_matrix[(block_index, oi)][1] for oi in attn_by_item if oi != item_index),
+                    default=0.0,
+                )
+                attn_exclusive = (
+                    cov >= 0.40
+                    and strength >= 0.35
+                    and mass >= 0.18
+                    and (strength - other_max_strength) >= 0.20
+                )
+                near = (
+                    box_near
+                    or cov >= 0.20
+                    or attn_dist <= max_distance * 0.65
+                )
+            else:
+                cov = strength = mass = 0.0
+                primary_mass = 0.0
+                attn_exclusive = False
+                near = box_near
+
+            ocr_score = _text_match_score(expected, actual)
+            accepted_rank: Optional[float] = None
+            reported_score = ocr_score
+
+            if math.isfinite(confidence) and confidence >= 0.6:
+                if has_item_attn and cov < 0.10 and primary_mass >= 0.25:
+                    # 어텐션이 다른 위치에서 이 대사를 강하게 포착한 경우,
+                    # 겹치지 않는 블록(조각/중복/간판)은 높은 OCR 일치 시에만 약하게 허용.
+                    if ocr_score >= 0.72:
+                        accepted_rank = ocr_score - 0.12
+                elif ocr_score >= (0.62 if near else 0.70):
+                    accepted_rank = ocr_score + (0.18 * strength if has_item_attn else 0.0)
+
+            # 어텐션이 이 블록의 유일한 화자 대사임을 강하게 지목한 경우:
+            # 1~2글자 외마디('……윽.'→'……육.') 또는 심하게 깨진 글자도 완화된 기준으로 복구.
+            if accepted_rank is None and attn_exclusive and expected:
+                if len(expected) <= 2:
+                    if (
+                        (not math.isfinite(confidence) or confidence >= 0.15 or not actual)
+                        and len(actual) <= max(6, len(expected) * 3)
+                    ):
+                        short_sim = _short_text_similarity(expected, actual)
+                        accepted_rank = 0.62 + 0.20 * strength + 0.15 * short_sim
+                        reported_score = max(short_sim, min(0.95, 0.55 + 0.35 * strength))
+                elif math.isfinite(confidence) and confidence >= 0.25 and ocr_score >= 0.28:
+                    accepted_rank = ocr_score + 0.22 * strength
+                    reported_score = max(ocr_score, min(0.95, 0.5 * ocr_score + 0.45 * strength))
+                elif (
+                    strength >= 0.65
+                    and len(actual) >= 2
+                    and 0.25 <= (len(actual) / max(1, len(expected))) <= 2.5
+                    and ocr_score >= 0.15
+                ):
+                    accepted_rank = 0.52 + 0.22 * strength + 0.20 * ocr_score
+                    reported_score = max(ocr_score, min(0.90, 0.4 * ocr_score + 0.45 * strength))
+
+            if accepted_rank is not None:
+                pairs.append((accepted_rank, reported_score, block_index, item_index))
+
     pairs.sort(reverse=True)
     used_blocks: set[int] = set()
     used_items: set[int] = set()
     matched: dict[int, dict] = {}
-    for score, block_index, item_index in pairs:
+    for rank_score, reported_score, block_index, item_index in pairs:
         if block_index in used_blocks or item_index in used_items:
             continue
         # 비슷한 후보가 둘이면 선착순/좌표로 결정하지 않는다. 이미 사용한 후보도
         # 비교에 남겨, 애매했던 항목이 나중에 남은 말풍선으로 밀려가지 않게 한다.
-        competing = [other_score for other_score, other_block, other_item in pairs
+        competing = [other_rank for other_rank, _rep, other_block, other_item in pairs
                      if (other_block == block_index and other_item != item_index)
                      or (other_item == item_index and other_block != block_index)]
-        if competing and score - max(competing) < 0.08:
+        if competing and rank_score - max(competing) < 0.08:
             continue
         used_blocks.add(block_index)
         used_items.add(item_index)
-        matched[item_index] = {**blocks[block_index], "match_score": score}
+        matched[item_index] = {**blocks[block_index], "match_score": reported_score}
     return matched
 
 
@@ -642,8 +920,10 @@ def _detect_text_ink(
     stroke_ref_h: float,
     *,
     include_solid_dark: bool = True,
+    contrast_threshold: float = 30.0,
+    include_colored_symbols: bool = False,
 ) -> np.ndarray:
-    """국소 배경 밝기를 기준으로 글자 획만 검출한다.
+    """국소 배경 밝기를 기준으로 글자 획(및 선택적으로 컬러 기호 ♥ 등)을 검출한다.
 
     반투명 말풍선 뒤에 어두운 배경이 비쳐도 배경 음영을 잉크로 오인하지 않도록
     닫힘 연산으로 국소 배경 밝기를 복원한 뒤 대비가 큰 어두운 획만 고른다.
@@ -652,7 +932,7 @@ def _detect_text_ink(
     patch = arr[y0:y1, x0:x1].astype(np.float32)
     lum = patch @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
     if not _HAS_CV2:
-        return lum < bg_lum - 32.0
+        return lum < bg_lum - max(22.0, float(contrast_threshold))
     h_img, w_img = arr.shape[:2]
     kernel_size = max(11, min(25, int(round(stroke_ref_h * 0.45)) | 1))
     pad = kernel_size // 2 + 2
@@ -663,10 +943,18 @@ def _detect_text_ink(
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
     closed = cv2.morphologyEx(crop_lum, cv2.MORPH_CLOSE, kernel)
     local_bg = closed[y0 - py0:y1 - py0, x0 - px0:x1 - px0].astype(np.float32)
-    ink = (local_bg - lum) > 30.0
+    ink = (local_bg - lum) > float(contrast_threshold)
     if include_solid_dark:
         # 닫힘 커널보다 두꺼운 단색 어두운 블록도 놓치지 않는다.
         ink |= lum < bg_lum - 85.0
+    if include_colored_symbols:
+        # 반투명 배경의 넓은 색조는 무시하고, 분홍/빨강 하트(♥) 같은 작은 유채색 기호만
+        # 채도 top-hat 연산으로 잡아 지운다.
+        crop_sat = (crop.max(axis=2) - crop.min(axis=2)).astype(np.uint8)
+        opened_sat = cv2.morphologyEx(crop_sat, cv2.MORPH_OPEN, kernel)
+        sat_patch = crop_sat[y0 - py0:y1 - py0, x0 - px0:x1 - px0].astype(np.float32)
+        sat_bg = opened_sat[y0 - py0:y1 - py0, x0 - px0:x1 - px0].astype(np.float32)
+        ink |= (sat_patch - sat_bg) > 26.0
     return ink
 
 
@@ -860,25 +1148,61 @@ def _erase_in_place(
     inpaint_mask = np.zeros((h, w), dtype=np.uint8)
 
     for index, boxes in assigned.items():
-        for box in boxes:
+        region = (regions or {}).get(index)
+        erase_boxes = list(boxes)
+        # 말풍선 내부 마스크가 확인된 경우, OCR 박스에서 누락된 줄 조각·하트(♥)·구두점이
+        # 말풍선 안에 남지 않도록 말풍선 안전 내부 전체를 함께 스캔해 잔여 잉크를 지운다.
+        sweep_box = None
+        if _HAS_CV2 and region is not None and boxes:
+            (rx0, ry0), rmask = region
+            safe_rmask = cv2.erode(rmask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+            ys, xs = np.nonzero(safe_rmask > 0)
+            if len(ys) > 0:
+                sweep_box = [
+                    float(rx0 + int(xs.min())),
+                    float(ry0 + int(ys.min())),
+                    float(rx0 + int(xs.max()) + 1),
+                    float(ry0 + int(ys.max()) + 1),
+                ]
+        ref_line_h = max(
+            12.0,
+            float(np.median([max(12.0, float(b[3] - b[1])) for b in boxes])) if boxes else 24.0,
+        )
+        targets = [(b, False) for b in erase_boxes]
+        if sweep_box is not None:
+            targets.append((sweep_box, True))
+
+        for box, is_sweep in targets:
             bg, std = _background(arr, box, max(6, pad * 2))
             bg_lum = _luminance(bg)
-            x0 = max(0, int(math.floor(box[0])) - pad)
-            y0 = max(0, int(math.floor(box[1])) - pad)
-            x1 = min(w, int(math.ceil(box[2])) + pad)
-            y1 = min(h, int(math.ceil(box[3])) + pad)
+            box_pad = 0 if is_sweep else pad
+            x0 = max(0, int(math.floor(box[0])) - box_pad)
+            y0 = max(0, int(math.floor(box[1])) - box_pad)
+            x1 = min(w, int(math.ceil(box[2])) + box_pad)
+            y1 = min(h, int(math.ceil(box[3])) + box_pad)
             if x1 <= x0 or y1 <= y0:
                 continue
             ink = _detect_text_ink(
-                arr, (x0, y0, x1, y1), bg_lum, max(12.0, float(box[3] - box[1]))
+                arr,
+                (x0, y0, x1, y1),
+                bg_lum,
+                ref_line_h if is_sweep else max(12.0, float(box[3] - box[1])),
+                include_solid_dark=not is_sweep,
+                contrast_threshold=24.0 if is_sweep else 26.0,
+                include_colored_symbols=True,
             )
-            region = (regions or {}).get(index)
             allowed = _region_mask(region, (x0, y0, x1, y1)) > 0 if region is not None else None
+            if is_sweep and _HAS_CV2 and region is not None:
+                (rx0, ry0), rmask = region
+                safe_rmask = cv2.erode(rmask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+                allowed = _region_mask(((rx0, ry0), safe_rmask), (x0, y0, x1, y1)) > 0
             if allowed is not None:
                 ink &= allowed
-            if ink.mean() < 0.004:
+            if not is_sweep and ink.mean() < 0.004:
                 # 글자색이 배경보다 밝은 경우 등 — 박스(말풍선 내부) 전체를 대상으로 한다.
                 ink = np.ones_like(ink) if allowed is None else allowed.copy()
+            if is_sweep and not ink.any():
+                continue
             if mode == "flat":
                 use_flat = True
             elif mode == "inpaint":
@@ -886,11 +1210,12 @@ def _erase_in_place(
             else:
                 bg_std, bg_spread = _background_variation(arr, (x0, y0, x1, y1), ink, allowed)
                 use_flat = bg_lum > 150.0 and std < 6.0 and bg_std < 6.0 and bg_spread < 16.0
+            dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)) if _HAS_CV2 else None
             if use_flat:
                 if _HAS_CV2:
                     grown = cv2.dilate(
                         ink.astype(np.uint8) * 255,
-                        np.ones((5, 5), np.uint8),
+                        dil_kernel,
                         iterations=1,
                     )
                     ink = grown > 0
@@ -901,9 +1226,17 @@ def _erase_in_place(
                 local = np.zeros((h, w), dtype=np.uint8)
                 local[y0:y1, x0:x1][ink] = 255
                 if _HAS_CV2:
-                    grown = cv2.dilate(local, np.ones((5, 5), np.uint8), iterations=1)
+                    grown = cv2.dilate(local, dil_kernel, iterations=1)
                     if region is not None:
-                        grown &= _region_mask(region, (0, 0, w, h))
+                        clip_mask = (
+                            _region_mask(
+                                (region[0], cv2.erode(region[1], cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))),
+                                (0, 0, w, h),
+                            )
+                            if is_sweep
+                            else _region_mask(region, (0, 0, w, h))
+                        )
+                        grown &= clip_mask
                     inpaint_mask = np.maximum(inpaint_mask, grown)
                 else:
                     flat_targets.append(([x0, y0, x1, y1], ink))
@@ -1296,6 +1629,7 @@ def compose_manga_text(
     bot_name: str = "",
     detector: Optional[Callable] = None,
     recognizer: Optional[Callable] = None,
+    text_positions: Optional[list[dict]] = None,
 ) -> bytes:
     """제출 JSON 의 text 를 실제 글자 영역에 맞춰 다시 그린 PNG bytes 를 반환한다."""
     effective = normalize_manga_text_settings(settings)
@@ -1314,9 +1648,19 @@ def compose_manga_text(
             print(f"[MANGA_TEXT] 제출 JSON 에 텍스트 아이템이 없어 스킵: bot={bot_name!r}")
             return image_bytes
 
-        boxes = (detector or detect_text_boxes)(image, effective)
-        boxes = filter_text_boxes(boxes, image.size)
+        attn_by_item = _resolve_item_attention_boxes(text_positions, items, image.size)
+        attn_filter_boxes = [
+            cand["bbox"] for cands in attn_by_item.values() for cand in cands[:1]
+        ] if attn_by_item else None
+        raw_boxes = (detector or detect_text_boxes)(image, effective)
+        boxes = (
+            filter_text_boxes(raw_boxes, image.size, attention_boxes=attn_filter_boxes)
+            if attn_filter_boxes
+            else filter_text_boxes(raw_boxes, image.size)
+        )
         blocks = group_line_boxes(boxes)
+        if attn_by_item:
+            blocks = _merge_blocks_by_attention(blocks, attn_by_item)
         if not blocks:
             return image_bytes
         blocks = (recognizer or recognize_text_blocks)(image, blocks, items, effective)
@@ -1324,6 +1668,8 @@ def compose_manga_text(
             blocks,
             items,
             float(effective["match_max_distance"]),
+            text_positions=text_positions,
+            image_size=image.size,
         )
         # 원본에서 말풍선 내부/실제 잉크 폭을 찾는다. 지운 뒤에는 테두리와
         # 원래 글자를 구분할 수 없으므로 이 마스크를 지우기와 그리기에 공유한다.
@@ -1341,12 +1687,12 @@ def compose_manga_text(
                 print(
                     f"[MANGA_TEXT] item {index}: 매칭 실패(스킵), "
                     f"text_len={len(item['text'])}, json_bbox="
-                    f"{[round(v) for v in item['bbox']]}"
+                    f"{[round(v) for v in item['bbox']] if item.get('bbox') else None}"
                 )
                 continue
             candidate_area = (
                 list(item["bbox"])
-                if effective["write_area"] == "json_bbox"
+                if effective["write_area"] == "json_bbox" and item.get("bbox")
                 else refined[index][0]
             )
             safe_area = _safe_write_area(candidate_area, regions.get(index))

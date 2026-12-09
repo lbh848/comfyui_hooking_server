@@ -35,6 +35,9 @@ export function useIllustrationResource(path: string | null, keepPrevious = fals
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const reload = useCallback(() => setRevision(value => value + 1), []);
+  const mutate = useCallback((updater: (current: IllustrationData) => IllustrationData) => {
+    setLoaded(current => current ? { ...current, data: updater(current.data) } : current);
+  }, []);
   // Refresh in place so background jobs do not unmount image viewers or reset scroll.
   // A different resource still starts empty unless the caller opts into keepPrevious.
   const data = loaded && (keepPrevious || loaded.path === path) ? loaded.data : null;
@@ -47,7 +50,7 @@ export function useIllustrationResource(path: string | null, keepPrevious = fals
     }).catch(e => { if (!controller.signal.aborted) setError(e.message); });
     return () => controller.abort();
   }, [path, revision, request]);
-  return { data, error, reload };
+  return { data, error, reload, mutate };
 }
 
 export function useIllustrationAction() {

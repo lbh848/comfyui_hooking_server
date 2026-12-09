@@ -8,7 +8,7 @@ import { IllustrationReportModal, type IllustrationReportTarget } from "./Illust
 import { flowStatusLabels as labels, useFlowPoll, useIllustrationFlowHistory } from "./IllustrationFlowHistory";
 import { illustrationRequest, query, useIllustrationAction, type IllustrationData } from "./illustration";
 import { imageMaskNode, layoutNodes, nodePreviewKind, type FlowNode, type IllustrationFlow } from "./illustrationFlowLayout";
-import { IllustrationMaskLegend, IllustrationMaskOverlay, IllustrationPreviewImage } from "./IllustrationMaskPreview";
+import { buildMossMaskLegend, IllustrationMaskLegend, IllustrationMaskOverlay, IllustrationPreviewImage, MossAttentionPaperLinks } from "./IllustrationMaskPreview";
 import { usePageVisible } from "./ModalWorkspace";
 import "./illust-flow.css";
 
@@ -100,8 +100,8 @@ const FlowNodePreview = memo(function FlowNodePreview({ node, flow, maskNode, ma
   masks?: Record<string, MaskResult>; sizes?: PreviewSizes;
   onSize: (path: string, width: number, height: number) => void; onOpen: (id: string) => void;
 }) {
-  // MOSS has no generated mask to toggle; show its layout boxes immediately.
   const [showOverlay, setShowOverlay] = useState(() => !!node.moss_layout?.regions?.length);
+  const [showRegions, setShowRegions] = useState(() => !!node.moss_layout?.regions?.length);
   if (node.kind === "reference") {
     const heading = node.source_image_url ? "전처리 결과" : "레퍼런스 이미지";
     return <div className="illust-flow-preview"><strong>{heading}</strong>
@@ -129,11 +129,20 @@ const FlowNodePreview = memo(function FlowNodePreview({ node, flow, maskNode, ma
   // An explicitly empty mask_url records an intentional mask bypass.
   const recordedMask = Object.hasOwn(node, "mask_url");
   const layout = mossLayout || (node.mask_url || !recordedMask ? maskResult?.layout : null);
+  const isMossAttentionMask = !!(node.mask_url && (mossLayout || (Array.isArray(node.moss_mask_chars) && node.moss_mask_chars.length > 0)));
+  const separateMossToggles = !!(node.mask_url && mossLayout);
   const available = !!(node.mask_url || layout?.regions?.length || node.face_positions?.length);
   const toggle = !!(node.mask_url || (!recordedMask && maskNode) || mossLayout || node.face_positions?.length);
   return <div className="illust-flow-preview"><strong>{node.task_key === "illustration_visual_selection" ? "선택된 이미지" : "생성 이미지"}</strong>
-    {node.image_url ? <>{toggle && <div className="illust-mask-controls"><label title={maskResult?.error || "인물 영역 마스크와 얼굴 위치·캐릭터 이름을 겹쳐 표시합니다."}><input type="checkbox" checked={showOverlay} disabled={!available || !imageSize} onChange={event => setShowOverlay(event.target.checked)} aria-label={`${node.label} MASK & 얼굴 보이기`} />MASK & 얼굴 보이기</label></div>}
-      <IllustrationPreviewImage thumbnail path={node.image_url} alt={`${node.label} 생성 결과`} maskPath={node.mask_url} layout={layout} faces={node.face_positions} showMask={showOverlay} showFaces={showOverlay} onOpen={() => onOpen(node.id)} onSize={(width, height) => onSize(node.image_url, width, height)} />
+    {node.image_url ? <>{toggle && <div className="illust-mask-controls">
+      {separateMossToggles ? <>
+        <label title="MOSS 캐릭터 실루엣 어텐션 마스크를 겹쳐 표시합니다."><input type="checkbox" checked={showOverlay} disabled={!imageSize} onChange={event => setShowOverlay(event.target.checked)} aria-label={`${node.label} 실루엣 어텐션 보이기`} />실루엣 어텐션</label>
+        <label title="MOSS 컷·말풍선·오브젝트 BBox 영역을 겹쳐 표시합니다."><input type="checkbox" checked={showRegions} disabled={!imageSize} onChange={event => setShowRegions(event.target.checked)} aria-label={`${node.label} 영역 보이기`} />영역</label>
+      </> : isMossAttentionMask ? (
+        <label title="MOSS 캐릭터 실루엣 어텐션 마스크를 겹쳐 표시합니다."><input type="checkbox" checked={showOverlay} disabled={!imageSize} onChange={event => setShowOverlay(event.target.checked)} aria-label={`${node.label} 실루엣 어텐션 보이기`} />실루엣 어텐션</label>
+      ) : <label title={maskResult?.error || "인물 영역 마스크와 얼굴 위치·캐릭터 이름을 겹쳐 표시합니다."}><input type="checkbox" checked={showOverlay} disabled={!available || !imageSize} onChange={event => setShowOverlay(event.target.checked)} aria-label={`${node.label} MASK & 얼굴 보이기`} />MASK & 얼굴 보이기</label>}
+    </div>}
+      <IllustrationPreviewImage thumbnail path={node.image_url} alt={`${node.label} 생성 결과`} maskPath={node.mask_url} layout={layout} faces={node.face_positions} showMask={showOverlay} showFaces={showOverlay} showRegions={separateMossToggles ? showRegions : undefined} onOpen={() => onOpen(node.id)} onSize={(width, height) => onSize(node.image_url, width, height)} />
     </> : <span className="field-help">{node.error || "이미지 생성 대기"}</span>}
   </div>;
 });
@@ -208,7 +217,9 @@ const FlowNodeDetails = memo(function FlowNodeDetails({ runId, nodeId, initialNo
       {(node.image_url || node.mask_url) && <div className="illust-flow-detail-images">
         {node.source_image_url && <div><h3>원본 레퍼런스</h3><IllustrationPreviewImage path={node.source_image_url} alt="원본 레퍼런스" /></div>}
         {node.image_url && <div>{node.kind === "reference" && <h3>{node.source_image_url ? "전처리 결과" : "레퍼런스 이미지"}</h3>}<IllustrationPreviewImage path={node.image_url} alt={node.kind === "reference" ? (node.source_image_url ? "전처리 결과" : "레퍼런스 이미지") : "생성 이미지"} layout={node.moss_layout} showMask={!!node.moss_layout?.regions?.length} /></div>}
-        {node.mask_url && <IllustrationPreviewImage path={node.mask_url} alt="생성 마스크" />}
+        {node.mask_url && (Array.isArray(node.moss_mask_chars) && node.moss_mask_chars.length > 0
+          ? <div><IllustrationPreviewImage path={node.mask_url} alt="실루엣 어텐션" /><IllustrationMaskLegend layout={buildMossMaskLegend(node.moss_mask_chars)} /><MossAttentionPaperLinks /></div>
+          : <IllustrationPreviewImage path={node.mask_url} alt="생성 마스크" />)}
       </div>}
       {node.submitted_prompt && <IllustrationPrompt value={node.submitted_prompt} />}
       {fields.filter(([, value]) => value != null && value !== "" && (!Array.isArray(value) || value.length > 0)).map(([label, value]) => <FlowDetailSection key={label} label={label} value={value} defaultOpen={["입력", "출력", "오류"].includes(label)} />)}
@@ -226,7 +237,7 @@ const FlowGraph = memo(function FlowGraph({ flow, onOpen }: { flow: Illustration
   const layout = useMemo(() => layoutNodes(flow.nodes, "illustration"), [flow.nodes]);
   useEffect(() => { setSizes({}); viewport.current?.scrollTo(0, 0); }, [flow.id]);
   const onSize = useCallback((path: string, width: number, height: number) => setSizes(current => current[path]?.width === width && current[path]?.height === height ? current : { ...current, [path]: { width, height } }), []);
-  const columns = [...new Set([0, 1, 2, 3, 4, 5, 6, ...[...layout.positions.values()].map(position => position.depth)])].sort((a, b) => a - b);
+  const columns = layout.columns;
   const zoom = (amount: number) => setScale(current => Math.max(.2, Math.min(1.75, current + amount)));
   return <>
       <div className="illust-flow-toolbar"><div><strong>{flow.label || "삽화 생성"}</strong><span className="field-help">{new Date(flow.created_at * 1000).toLocaleString("ko-KR")} · {flow.nodes.length}개 노드</span></div>
@@ -237,15 +248,36 @@ const FlowGraph = memo(function FlowGraph({ flow, onOpen }: { flow: Illustration
       <div ref={viewport} className="illust-flow-viewport" tabIndex={0} role="region" aria-label="삽화 작업 흐름 그래프">
         <div style={{ width: layout.width * scale, height: layout.height * scale }} className="illust-flow-space"><div className="illust-flow-canvas" style={{ width: layout.width, height: layout.height, transform: `scale(${scale})` }}>
           <span className="illust-flow-direction">실행 순서 →</span>
-          {columns.map(depth => <section className="illust-flow-column" key={depth} style={{ left: 24 + depth * 290, height: layout.height - 56 }}><strong>{depth === 0 ? "요청" : depth <= 6 ? `STEP ${depth}` : "후속 처리"}</strong></section>)}
+          {columns.map(column => <section className="illust-flow-column" key={column.depth} style={{ left: 24 + column.depth * 290, height: layout.height - 56 }}><strong>{column.label}</strong></section>)}
           <svg className="illust-flow-edges" width={layout.width} height={layout.height} aria-hidden="true"><defs><marker id="illust-flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="context-stroke" /></marker></defs>
-            {flow.nodes.flatMap(node => (node.dependencies || []).map(id => {
-              const a = layout.positions.get(id), b = layout.positions.get(node.id);
-              if (!a || !b) return null;
-              const endX = a.depth === b.depth ? b.x + 222 : b.x;
-              const controlX = a.depth === b.depth ? b.x + 257 : b.x - 35;
-              return <path key={`${id}:${node.id}`} d={`M ${a.x + 222} ${a.y + 48} C ${a.x + 257} ${a.y + 48}, ${controlX} ${b.y + 48}, ${endX} ${b.y + 48}`} fill="none" stroke={colors[node.status] || colors.waiting} strokeWidth={1.8} strokeDasharray={node.status === "waiting" ? "5 5" : undefined} markerEnd="url(#illust-flow-arrow)" />;
-            }))}
+            {flow.nodes.flatMap(node => {
+              const edges = (node.dependencies || []).map(id => {
+                const a = layout.positions.get(id), b = layout.positions.get(node.id);
+                if (!a || !b) return null;
+                const endX = a.depth === b.depth ? b.x + 222 : b.x;
+                const controlX = a.depth === b.depth ? b.x + 257 : b.x - 35;
+                return <path key={`${id}:${node.id}`} d={`M ${a.x + 222} ${a.y + 48} C ${a.x + 257} ${a.y + 48}, ${controlX} ${b.y + 48}, ${endX} ${b.y + 48}`} fill="none" stroke={colors[node.status] || colors.waiting} strokeWidth={1.8} strokeDasharray={node.status === "waiting" ? "5 5" : undefined} markerEnd="url(#illust-flow-arrow)" />;
+              });
+              if (node.self_loop) {
+                const pos = layout.positions.get(node.id);
+                if (pos) {
+                  const boxH = nodePreviewKind(node) ? 360 : 98;
+                  const loopY = pos.y + boxH + 22;
+                  edges.push(
+                    <path
+                      key={`${node.id}:self-loop`}
+                      d={`M ${pos.x + 222} ${pos.y + 56} L ${pos.x + 240} ${pos.y + 56} L ${pos.x + 240} ${loopY} L ${pos.x - 18} ${loopY} L ${pos.x - 18} ${pos.y + 62} L ${pos.x} ${pos.y + 62}`}
+                      fill="none"
+                      stroke={colors[node.status] || colors.waiting}
+                      strokeWidth={1.8}
+                      strokeDasharray={node.status === "waiting" ? "5 5" : undefined}
+                      markerEnd="url(#illust-flow-arrow)"
+                    />,
+                  );
+                }
+              }
+              return edges;
+            })}
           </svg>
           {flow.nodes.map(node => {
             const position = layout.positions.get(node.id)!;

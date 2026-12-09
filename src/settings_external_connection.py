@@ -87,7 +87,7 @@ def register_external_connection(app, runtime, schema):
         response.headers.update({
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept",
             "Access-Control-Allow-Private-Network": "true",
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "no-store",

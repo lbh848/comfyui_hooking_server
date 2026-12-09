@@ -213,6 +213,11 @@ async def suggest_name_tag(body, *, dictionary=None, llm_caller=None) -> dict:
         raise ValueError("캐릭터 설명은 1000자 이하의 문자열이어야 합니다.")
     if description.strip():
         context["description"] = description.strip()
+    gender_tag = body.get("gender_tag", "")
+    if not isinstance(gender_tag, str) or len(gender_tag) > 80:
+        raise ValueError("성별 태그는 80자 이하의 문자열이어야 합니다.")
+    if gender_tag.strip():
+        context["gender_tag"] = gender_tag.strip()
     raw_work_hints = body.get("work_hints", "")
     if not isinstance(raw_work_hints, str) or len(raw_work_hints) > 600:
         raise ValueError("주요 등장 작품 힌트는 600자 이하의 문자열이어야 합니다.")
@@ -258,7 +263,14 @@ async def suggest_name_tag(body, *, dictionary=None, llm_caller=None) -> dict:
             "if work is empty, use description and optional work_hints as crossover disambiguation hints "
             "(without restricting valid matches exclusively to work_hints). Bot name is only a weak hint. "
             "Appearance alone cannot establish identity. Prefer the base character tag unless "
-            "card_label/appearance clearly requests a listed variant. Do not guess from popularity. "
+            "card_label/appearance clearly requests a listed variant. Check sex and species compatibility "
+            "using gender_tag, appearance, card_label and description: if the character's biological sex is "
+            "swapped relative to canon (genderbend/TS) or their species/body category is changed (such as a "
+            "humanized Pokemon gijinka or a canon human turned into an animal, furry or monster), select a "
+            "listed variant tag matching that depicted sex or form (such as (female) or (male)) if present; "
+            "otherwise choose 0 with none instead of an opposite-sex or incompatible-species canon tag. "
+            "Ordinary outfit changes, age shifts, or crossdressing/disguise without a biological sex or "
+            "species change still match the canon tag. Do not guess from popularity. "
             "For ambiguous short names use low confidence. If the explicit work conflicts, the character is original "
             "or no identity matches, choose 0 with none. Return only JSON "
             "{\"candidate_id\":1,\"confidence\":\"high\",\"reason\":\"한국어 설명\"}. "

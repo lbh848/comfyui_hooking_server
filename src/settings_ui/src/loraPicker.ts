@@ -35,8 +35,34 @@ export function groupBotLoras(items: PickerLora[]): BotLoraGroup[] {
     }));
 }
 export const defaultLoraTrigger = (item: PickerLora) => item.customTrigger?.trim() || item.trigger?.trim() || "";
-export const loraBase = (item: PickerLora) => /moss/i.test(item.family) ? "moss" : /sdxl|sd xl|ilxl|illustrious|pony|noobai/i.test(item.family) ? "sdxl" : "anima";
-export const incompatibleLora = (item: PickerLora, profile: string) => profile === "moss" ? loraBase(item) !== "moss" : loraBase(item) === "moss" || (profile === "ilxl" ? loraBase(item) !== "sdxl" : !["v3", "anima_ilxl"].includes(profile) && loraBase(item) === "sdxl");
+export type LoraBase = "anima" | "sdxl" | "moss";
+
+export function knownLoraBase(item: Pick<PickerLora, "family">): LoraBase | null {
+  const family = String(item.family || "").trim();
+  if (!family || /^(?:unknown|미확인|none|null)$/i.test(family)) return null;
+  if (/moss/i.test(family)) return "moss";
+  if (/sdxl|sd xl|ilxl|illustrious|pony|noobai/i.test(family)) return "sdxl";
+  if (/anima/i.test(family)) return "anima";
+  return null;
+}
+
+export function defaultProfileLoraBase(profile?: string): LoraBase {
+  if (profile === "moss") return "moss";
+  if (profile === "ilxl") return "sdxl";
+  return "anima";
+}
+
+export const loraBase = (item: Pick<PickerLora, "family">, profile?: string): LoraBase =>
+  knownLoraBase(item) ?? defaultProfileLoraBase(profile);
+
+export function incompatibleLora(item: Pick<PickerLora, "family">, profile: string): boolean {
+  const base = knownLoraBase(item);
+  if (base === null) return false;
+  if (profile === "moss") return base !== "moss";
+  if (base === "moss") return true;
+  if (profile === "ilxl") return base !== "sdxl";
+  return !["v3", "anima_ilxl"].includes(profile) && base === "sdxl";
+}
 
 export function selectedLoraPath(item: IllustrationData): string {
   const path = loraPath(item.lora_path);
@@ -44,11 +70,11 @@ export function selectedLoraPath(item: IllustrationData): string {
   return folder && !/^SOYA_CHAR_LORA\//i.test(path) ? `SOYA_CHAR_LORA/${folder}/${path}` : path;
 }
 
-export function selectedLora(item: PickerLora, character: boolean): IllustrationData {
+export function selectedLora(item: PickerLora, character: boolean, profile?: string): IllustrationData {
   // Library paths are relative to ComfyUI's loras folder, including managed categories.
   return { ...(character ? { source: "library" } : {}), lora_path: loraPath(item.path),
     [character ? "strength" : "str"]: Number.isFinite(item.weight) ? item.weight : 1,
-    BASE: loraBase(item), trigger: defaultLoraTrigger(item),
+    BASE: loraBase(item, profile), trigger: defaultLoraTrigger(item),
     ...(character && isInternalLora(item) ? { name: item.alias?.trim() || item.name, preview_url: item.thumbnail || "" } : {}) };
 }
 

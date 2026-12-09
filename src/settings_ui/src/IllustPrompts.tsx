@@ -17,7 +17,7 @@ import { useIllustrationModelSelection } from "./IllustrationModelSelection";
 const labels: Record<string, string> = {
   local_llm_load_after_generation: "생성이 끝나면, 공방-LLM 로드", image_model_load_at_detail: "DETAIL이 시작할 때 그림 모델 로드",
   illustration_model_family: "그림 모델",
-  illustration_output_mode: "출력 모드", original_asset_count: "원본 에셋 출력 장수",
+  illustration_output_mode: "출력 모드", simple_llm_call_mode: "심플 LLM 호출 모드", simple_cuts_per_llm: "심플 LLM당 출력 수", original_asset_count: "원본 에셋 출력 장수",
   moss_detail_prompt_mode: "MOSS DETAIL 작성 방식",
   moss_dialogue_repair_enabled: "말풍선 한국어 교정",
   manga_disable_bubbles: "말풍선 끄기",
@@ -39,7 +39,19 @@ for (const [suffix, text] of Object.entries({ enabled: "병렬 처리", max_conc
 }
 const choices: Record<string, [string, string][]> = {
   profile_resolve_mode: [["per_character", "캐릭터별 예측"], ["combined", "한번에 예측"]],
-  illustration_output_mode: [["illustration", "일반 삽화"], ["original_asset", "원본 에셋"], ["both", "일반 삽화 + 원본 에셋"], ["manga", "만화 삽화"], ["manga_both", "만화 삽화 + 원본 에셋"]],
+  illustration_output_mode: [
+    ["illustration", "일반 삽화"],
+    ["illustration_simple", "일반 삽화(심플)"],
+    ["original_asset", "원본 에셋"],
+    ["both", "일반 삽화 + 원본 에셋"],
+    ["manga", "만화 삽화"],
+    ["manga_simple", "일반 만화(심플)"],
+    ["manga_both", "만화 삽화 + 원본 에셋"],
+  ],
+  simple_llm_call_mode: [
+    ["single", "LLM 1회 호출"],
+    ["per_llm", "LLM당 출력 수 배당"],
+  ],
   moss_detail_prompt_mode: [["tags", "태그 방식 (기존)"], ["natural", "자연어 방식"]],
   scene_mode: [["manual", "지정 범위 적용"], ["auto", "범위 안에서 자동 선택"]], manga_scene_mode: [["manual", "지정 범위 적용"], ["auto", "범위 안에서 자동 선택"]],
   character_limit: [["1", "1"], ["2", "2"], ["3", "3"]],
@@ -76,7 +88,9 @@ const generationGroups: { id: string; title: string; description: string; sectio
   {
     id: "pipeline", title: "파이프라인", description: "출력 방식과 생성 단계의 사용 여부를 설정합니다.",
     sections: [
-      { title: "", keys: ["illustration_model_family", "illustration_output_mode", "moss_detail_prompt_mode", "moss_dialogue_repair_enabled", "nsfw", "overthinking_prevention_enabled", "manga_composition_hint_enabled", "manga_disable_bubbles", "profile_context_translate", "profile_resolve_mode", "outfit_enabled", "time_place_enabled", "call2_plan_enabled"] },
+      { title: "", keys: ["illustration_model_family", "illustration_output_mode"] },
+      { title: "심플 LLM 호출", keys: ["simple_llm_call_mode"], dependent: ["simple_cuts_per_llm"] },
+      { title: "", keys: ["moss_detail_prompt_mode", "moss_dialogue_repair_enabled", "nsfw", "overthinking_prevention_enabled", "manga_composition_hint_enabled", "manga_disable_bubbles", "profile_context_translate", "profile_resolve_mode", "outfit_enabled", "time_place_enabled", "call2_plan_enabled"] },
       { title: "NPC 생성", keys: ["npc_generation_enabled"], dependent: ["npc_lifetime"] },
       { title: "", keys: ["key_visual", "postprocess_enabled"] },
     ],
@@ -115,6 +129,8 @@ const generationTabs = Object.fromEntries(generationGroups.map(group => [group.i
 // 해당 생성 설정을 노출하지 않는다. DETAIL 설정은 그대로 유지한다.
 const emotionHiddenKeys = new Set([
   "illustration_model_family",
+  "simple_llm_call_mode",
+  "simple_cuts_per_llm",
   "moss_detail_prompt_mode",
   "moss_dialogue_repair_enabled",
   "manga_composition_hint_enabled",
@@ -170,12 +186,14 @@ for (const suffix of ["enabled", "remaining", "progress_enabled", "progress_thre
 const fieldHelp: Record<string, string> = {
   local_llm_load_after_generation: "삽화 작업이 끝나면, LLM 모델을 GPU에 올립니다.",
   image_model_load_at_detail: "detail이 시작하는 시점에서 그림 모델을 미리 GPU에 올립니다.\n초기 웜업 시간을 LLM 생성 시간에 가릴 수 있습니다.",
-  illustration_output_mode: "원본 에셋 장수는 에셋 선택 탭에서 설정합니다. 만화 삽화 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.",
+  illustration_output_mode: "원본 에셋 장수는 에셋 선택 탭에서 설정합니다. 심플 모드는 컷 마커를 기준으로 실시간 또는 1회 호출로 생성합니다. 만화 삽화·일반 만화(심플) 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.",
+  simple_llm_call_mode: "심플 모드에서 컷을 LLM에 전달하는 방식입니다. LLM 1회 호출은 응답이 끝날 때까지 모든 컷을 모아 LLM을 한 번만 호출합니다. LLM당 출력 수 배당은 아래에서 지정한 컷 수만큼 모일 때마다 나눠 호출합니다.",
+  simple_cuts_per_llm: "LLM당 출력 수 배당 모드에서 LLM 1회 호출당 처리할 컷(삽화·만화 페이지) 수입니다. 1이면 컷이 닫힐 때마다 즉시 1장씩 호출하고, 2 이상이면 지정한 수만큼 모일 때마다(응답 완료 시 남은 컷 포함) 한 번에 묶어 호출해 입력 토큰을 줄입니다.",
   moss_detail_prompt_mode: "MOSS 일반 삽화(DETAIL-MOSS)와 MOSS 만화(DETAIL-MANGA)의 묘사 방식을 선택합니다. 자연어 방식은 태그 대신 자연어 영어 문장으로 작성합니다.",
   moss_dialogue_repair_enabled: "항상 OFF로 고정됩니다. 말풍선 대사를 교정하지 않고 그대로 그립니다.",
   nsfw: "NSFW 및 물리 접촉 지침을 추가합니다. 호환성 지침은 항상 적용됩니다.",
   overthinking_prevention_enabled: "DETAIL·DETAIL-MOSS·DETAIL-MANGA의 LLM 시스템 프롬프트 맨 앞에 과도한 추론을 줄이는 지침을 추가합니다.",
-  manga_composition_hint_enabled: "만화 프롬프트의 기존 컷 구성 지침 아래에 3~5컷 배치 목록을 추가합니다.",
+  manga_composition_hint_enabled: "만화 프롬프트의 기존 컷 구성 지침 아래에 2~5컷 배치 목록을 추가합니다.",
   manga_disable_bubbles: "만화 출력에서 말풍선·텍스트를 제외합니다.",
   nsfw_asset_generation_enabled: "캐릭터의 NSFW 복장·감정 에셋을 생성합니다.",
   profile_context_translate: "다중 프로필 캐릭터의 등록 문맥을 영어로 미리 번역해 프로필 판정에 사용합니다. 끄면 번역 LLM 호출 없이 원문을 그대로 사용합니다.",
@@ -230,7 +248,7 @@ function ToggleField({ name, value, numeric, disabled, onChange, options: option
         {!options.some(([key]) => key === String(value)) && <option value={String(value)}>{String(value)}</option>}{options.map(([key, text, optionDisabled]) => <option key={key} value={key} disabled={optionDisabled}>{text}</option>)}
       </select> : typeof value === "boolean" ? <span className="illust-generation-switch">
         <input id={`generation-${name}`} name={name} aria-label={label} disabled={disabled} type="checkbox" role="switch" checked={value} onChange={event => onChange(event.target.checked, true)} /><span aria-hidden="true" className="illust-generation-switch-track" /><span className="illust-generation-state" aria-hidden="true">{value ? "ON" : "OFF"}</span>
-      </span> : numeric ? <input id={`generation-${name}`} name={name} aria-label={label} disabled={disabled} required type="number" min={name === "npc_lifetime" || name.includes("character_limit") ? 1 : 0} step={name.includes("percent") || name.includes("tps") ? "any" : 1} value={value} onChange={event => onChange(event.target.value === "" ? "" : Number(event.target.value))} />
+      </span> : numeric ? <input id={`generation-${name}`} name={name} aria-label={label} disabled={disabled} required type="number" min={name === "npc_lifetime" || name === "simple_cuts_per_llm" || name.includes("character_limit") ? 1 : 0} max={name === "simple_cuts_per_llm" ? 30 : undefined} step={name.includes("percent") || name.includes("tps") ? "any" : 1} value={value} onChange={event => onChange(event.target.value === "" ? "" : Number(event.target.value))} />
       : stacked ? <textarea id={`generation-${name}`} name={name} aria-label={label} disabled={disabled} rows={5} value={value ?? ""} onChange={event => onChange(event.target.value)} />
       : <input id={`generation-${name}`} name={name} aria-label={label} disabled={disabled} value={value ?? ""} onChange={event => onChange(event.target.value)} />}
     </div>
@@ -248,12 +266,14 @@ const acceptSaved = (current: IllustrationData | null, sent: IllustrationData, s
 
 function syncTogglesToModelFamily(current: IllustrationData | null, family: "moss" | "anima" | ""): IllustrationData | null {
   if (!current || !family) return current;
-  const revertManga = family !== "moss" && ["manga", "manga_both"].includes(current.illustration_output_mode);
+  const revertManga = family !== "moss" && ["manga", "manga_both", "manga_simple"].includes(current.illustration_output_mode);
   if (current.illustration_model_family === family && !revertManga) return current;
   return {
     ...current,
     illustration_model_family: family,
-    ...(revertManga ? { illustration_output_mode: "illustration" } : {}),
+    ...(revertManga
+      ? { illustration_output_mode: current.illustration_output_mode === "manga_simple" ? "illustration_simple" : "illustration" }
+      : {}),
   };
 }
 
@@ -384,32 +404,50 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
     // 만화 삽화 출력은 MOSS 그림 모델 전용이므로 ANIMA일 때는 선택할 수 없다.
     const outputModeOptions: ToggleOption[] = choices.illustration_output_mode.map(
       ([key, text]): ToggleOption => [key, text,
-        modelFamily === "anima" && ["manga", "manga_both"].includes(key)]);
+        modelFamily === "anima" && ["manga", "manga_both", "manga_simple"].includes(key)]);
     const retryPrefix = name.includes("_parallel_slow_retry_") ? name.split("_slow_retry_")[0] : "";
     const mossModel = modelFamily === "moss";
     if (name === "moss_detail_prompt_mode" && !mossModel) return null;
     // MOSS는 DETAIL-MOSS가 만든 bbox 객체 레이아웃을 그대로 쓰므로 V3 영역 마스크 설정을 제어하지 않는다.
     const maskKeys = ["single_char_mask_enabled", "single_char_mask_skip_enabled", "single_char_mask_skip_area_percent"];
     const maskLocked = mossModel && maskKeys.includes(name);
-    const mangaMode = ["manga", "manga_both"].includes(effectiveToggles.illustration_output_mode);
+    const mangaMode = ["manga", "manga_both", "manga_simple"].includes(effectiveToggles.illustration_output_mode);
+    const simpleMode = ["illustration_simple", "manga_simple"].includes(effectiveToggles.illustration_output_mode);
+    const simpleLlmCallMode = effectiveToggles.simple_llm_call_mode === "single" ? "single" : "per_llm";
+    if ((name === "simple_llm_call_mode" || name === "simple_cuts_per_llm") && !simpleMode) return null;
     if (["manga_composition_hint_enabled", "manga_disable_bubbles"].includes(name) && !mangaMode) return null;
     const postprocessLocked = scope === "illustration" && mangaMode && !!effectiveToggles.manga_disable_bubbles && name === "postprocess_enabled";
-    const planLocked = mangaMode && (name === "call2_plan_enabled" || (dependencies[name] || []).includes("call2_plan_enabled"));
-    const disabled = postprocessLocked || planLocked || maskLocked || name === "prompt_format" || (dependencies[name] || []).some(key => !effectiveToggles[key]) || !!retryPrefix && Number(effectiveToggles[`${retryPrefix}_max_concurrency`]) < 2
+    const planLocked = (mangaMode || simpleMode) && (name === "call2_plan_enabled" || (dependencies[name] || []).includes("call2_plan_enabled"));
+    const simpleCutsLocked = simpleMode && simpleLlmCallMode !== "per_llm" && name === "simple_cuts_per_llm";
+    const simpleTimePlaceLocked = simpleMode && name === "time_place_enabled";
+    const simpleProfileLocked = simpleMode && ["profile_context_translate", "profile_resolve_mode"].includes(name);
+    const disabled = postprocessLocked || planLocked || maskLocked || simpleCutsLocked || simpleTimePlaceLocked || simpleProfileLocked || name === "prompt_format" || (dependencies[name] || []).some(key => !effectiveToggles[key]) || !!retryPrefix && Number(effectiveToggles[`${retryPrefix}_max_concurrency`]) < 2
       || name === "original_asset_count" && !["original_asset", "both", "manga_both", "composite_both"].includes(effectiveToggles.illustration_output_mode)
       || name === "moss_dialogue_repair_enabled";
     const rawValue = name === "postprocess_enabled" ? config!.postprocess_enabled
       : name === "moss_detail_prompt_mode" ? (effectiveToggles[name] || "tags")
+      : name === "simple_llm_call_mode" ? simpleLlmCallMode
+      : name === "simple_cuts_per_llm" ? (effectiveToggles[name] ?? 1)
       : ["local_llm_load_after_generation", "image_model_load_at_detail", "nsfw_asset_generation_enabled", "overthinking_prevention_enabled", "npc_generation_deferred", "manga_disable_bubbles"].includes(name) ? effectiveToggles[name] ?? false : effectiveToggles[name];
     const animaCappedCharLimit = name === "character_limit" && !mossModel && Number(rawValue) > 3;
-    // Preserve the saved master switch so leaving manga releases this override.
-    const value = postprocessLocked || planLocked && name === "call2_plan_enabled" || name === "moss_dialogue_repair_enabled" || maskLocked && ["single_char_mask_enabled", "single_char_mask_skip_enabled"].includes(name) ? false
+    // Preserve the saved master switch so leaving manga/simple releases this override.
+    const value = postprocessLocked || planLocked && name === "call2_plan_enabled" || simpleTimePlaceLocked || simpleProfileLocked && name === "profile_context_translate" || name === "moss_dialogue_repair_enabled" || maskLocked && ["single_char_mask_enabled", "single_char_mask_skip_enabled"].includes(name) ? false
       : emotionOutputMode && rawValue === "composite_both" ? "composite"
       : animaCappedCharLimit ? 3 : rawValue;
-    return <ToggleField key={name} name={name} value={value} numeric={typeof savedToggles?.[name] === "number"} disabled={disabled}
+    return <ToggleField key={name} name={name} value={value} numeric={typeof savedToggles?.[name] === "number" || name === "simple_cuts_per_llm"} disabled={disabled}
       label={emotionAssetCount ? emotionAssetLabels[name] : undefined}
       options={emotionOutputMode ? emotionOutputChoices : name === "illustration_output_mode" ? outputModeOptions : name === "character_limit" && mossModel ? null : undefined}
-      help={postprocessLocked ? "말풍선 끄기가 켜진 만화 삽화에서는 POST PROCESS를 사용하지 않습니다. 일반 삽화로 전환하면 잠금이 해제됩니다." : planLocked && name === "call2_plan_enabled" ? "만화 삽화에서는 DETAIL-MANGA가 컷 구성과 대사를 직접 작성하므로 PLAN을 사용하지 않습니다." : maskLocked && name === "single_char_mask_enabled" ? "MOSS는 DETAIL-MOSS가 만든 bbox 객체 레이아웃을 그대로 사용하므로 영역 마스크를 쓰지 않습니다." : animaCappedCharLimit ? `ANIMA에서는 최대 3명까지 적용됩니다. (저장된 MOSS 설정값: ${rawValue}명)` : emotionOutputMode ? "감정 삽화 모드는 캐릭터의 복장과 감정 이미지를 생성합니다. 배경 합성 모드는 만들어진 캐릭터를 불러와 배경에 합성합니다." : emotionAssetCount ? emotionAssetHelp[name] : undefined}
+      help={postprocessLocked ? "말풍선 끄기가 켜진 만화 삽화에서는 POST PROCESS를 사용하지 않습니다. 일반 삽화로 전환하면 잠금이 해제됩니다."
+        : planLocked && name === "call2_plan_enabled" ? (simpleMode ? "심플 모드에서는 컷 마커를 기준으로 바로 추론하므로 PLAN을 사용하지 않습니다." : "만화 삽화에서는 DETAIL-MANGA가 컷 구성과 대사를 직접 작성하므로 PLAN을 사용하지 않습니다.")
+        : simpleTimePlaceLocked ? "심플 모드에서는 별도 TIME & PLACE 노드를 사용하지 않고 각 컷 원문에서 시간·장소·조명을 직접 판단합니다. 일반 모드로 전환하면 잠금이 해제됩니다."
+        : simpleProfileLocked ? "심플 모드에서는 별도 PROFILE-RESOLVE 노드를 실행하지 않고 등록된 기본 프로필을 직접 사용합니다. 일반 모드로 전환하면 잠금이 해제됩니다."
+        : simpleMode && name === "outfit_enabled" ? (simpleLlmCallMode === "single"
+          ? "심플 LLM 1회 호출 모드에서는 별도 SIMPLE-OUTFIT 노드로 전체 컷의 복장·헤어를 먼저 정리한 뒤 SIMPLE-CUT을 1회 호출합니다. 끄면 별도 OUTFIT 노드 없이 SIMPLE-CUT 1회 호출 안에서 복장·헤어와 전체 컷을 함께 처리합니다."
+          : "심플 모드에서는 경량 SIMPLE-OUTFIT 노드로 복장·헤어를 루프 피드백 추적하고, 뒷단 장면 묘사(SIMPLE-CUT)는 프로바이더 병렬 허용 수만큼 동시에 실행합니다. 끄면 별도 OUTFIT 노드 없이 각 호출의 첫 구간(outfit)이 닫히는 즉시 다음 호출로 복장·헤어를 넘겨 이어 추적합니다.")
+        : maskLocked && name === "single_char_mask_enabled" ? "MOSS는 DETAIL-MOSS가 만든 bbox 객체 레이아웃을 그대로 사용하므로 영역 마스크를 쓰지 않습니다."
+        : animaCappedCharLimit ? `ANIMA에서는 최대 3명까지 적용됩니다. (저장된 MOSS 설정값: ${rawValue}명)`
+        : emotionOutputMode ? "감정 삽화 모드는 캐릭터의 복장과 감정 이미지를 생성합니다. 배경 합성 모드는 만들어진 캐릭터를 불러와 배경에 합성합니다."
+        : emotionAssetCount ? emotionAssetHelp[name] : undefined}
       onChange={(value, immediate) => {
         setSaveDelay(immediate ? 0 : 600);
         if (name === "postprocess_enabled") setConfig(current => ({ ...current, postprocess_enabled: value }));
@@ -431,15 +469,29 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
           <p className="field-help">변경 사항은 자동 저장됩니다. 숫자·텍스트는 입력을 멈추거나 입력칸을 벗어나면 저장됩니다.</p>
           <IllustrationFeedback error={(scope === "illustration" ? modelSelection.resource.error : "") || autosave.error || autosave.inputError} />
           {autosave.error && <button type="button" className="button" disabled={autosave.busy || !!autosave.inputError} onClick={() => void autosave.retry()}>자동 저장 다시 시도</button>}
-          {scopeGenerationGroups.map(group => <div key={group.id} role="tabpanel" id={`illust-generation-panel-${group.id}`} aria-labelledby={`illust-generation-tab-${group.id}`} data-generation-tab={group.id} hidden={generationTab !== group.id} className="illust-generation-content">
-            <header className="illust-generation-heading"><h3>{group.title}</h3><p>{group.description}</p></header>
-            <div className="illust-generation-sections">{group.sections.map((section, index) => <fieldset key={index} className={`illust-generation-section${section.title ? "" : " plain"}${section.paired ? " paired" : ""}`} disabled={!!section.mode && section.mode !== (["manga", "manga_both"].includes(effectiveToggles.illustration_output_mode) ? "manga" : "illustration")}>
-              {section.title && <legend>{section.title}</legend>}
-              <div className="illust-fields">{section.keys.map(field)}</div>
-              {section.dependent && <div className="illust-generation-dependent"><div className="illust-fields">{section.dependent.map(field)}</div></div>}
-              {section.advanced && <div className="illust-generation-advanced"><h4>{section.advancedTitle}</h4><div className="illust-generation-dependent"><div className="illust-fields">{section.advanced.map(field)}</div></div></div>}
-            </fieldset>)}</div>
-          </div>)}
+          {scopeGenerationGroups.map(group => {
+            const visibleSections: { section: GenerationSection; keyFields: ReturnType<typeof field>[]; dependentFields: ReturnType<typeof field>[]; advancedFields: ReturnType<typeof field>[] }[] = [];
+            for (const section of group.sections) {
+              const keyFields = section.keys.map(field).filter(Boolean);
+              const dependentFields = (section.dependent || []).map(field).filter(Boolean);
+              const advancedFields = (section.advanced || []).map(field).filter(Boolean);
+              if (!keyFields.length && !dependentFields.length && !advancedFields.length) continue;
+              const plain = !section.title && !dependentFields.length && !advancedFields.length && !section.paired && !section.mode;
+              const prev = visibleSections[visibleSections.length - 1];
+              const prevPlain = prev && !prev.section.title && !prev.dependentFields.length && !prev.advancedFields.length && !prev.section.paired && !prev.section.mode;
+              if (plain && prevPlain) prev.keyFields.push(...keyFields);
+              else visibleSections.push({ section, keyFields, dependentFields, advancedFields });
+            }
+            return <div key={group.id} role="tabpanel" id={`illust-generation-panel-${group.id}`} aria-labelledby={`illust-generation-tab-${group.id}`} data-generation-tab={group.id} hidden={generationTab !== group.id} className="illust-generation-content">
+              <header className="illust-generation-heading"><h3>{group.title}</h3><p>{group.description}</p></header>
+              <div className="illust-generation-sections">{visibleSections.map(({ section, keyFields, dependentFields, advancedFields }, index) => <fieldset key={index} className={`illust-generation-section${section.title ? "" : " plain"}${section.paired ? " paired" : ""}`} disabled={!!section.mode && section.mode !== (["manga", "manga_both", "manga_simple"].includes(effectiveToggles.illustration_output_mode) ? "manga" : "illustration")}>
+                {section.title && <legend>{section.title}</legend>}
+                <div className="illust-fields">{keyFields}</div>
+                {dependentFields.length > 0 && <div className="illust-generation-dependent"><div className="illust-fields">{dependentFields}</div></div>}
+                {advancedFields.length > 0 && <div className="illust-generation-advanced"><h4>{section.advancedTitle}</h4><div className="illust-generation-dependent"><div className="illust-fields">{advancedFields}</div></div></div>}
+              </fieldset>)}</div>
+            </div>;
+          })}
         </fieldset>
     </form>
     <div className="illust-generation-postprocess" hidden={generationTab !== "postprocess"}>{postprocessVisited && <IllustPostprocess botName={botSelected} outputMode={effectiveToggles.illustration_output_mode} active={tab === "settings" && generationTab === "postprocess"} />}</div>

@@ -198,9 +198,286 @@ def active_run_ids_for_session(session_id: str) -> list[str]:
     return [
         run["id"]
         for run in _history.values()
-        if str(run.get("session_id") or "").strip() == normalized
+        if (
+            str(run.get("session_id") or "").strip() == normalized
+            or normalized in (run.get("_alias_session_ids") or ())
+        )
         and run.get("status") not in TERMINAL
     ]
+
+
+def _register_illustration_run(
+    label: str,
+    *,
+    workshop: str = "illustration",
+    session_id: str = "",
+    status: str = "waiting",
+    auto_open: bool | None = None,
+    extra: dict | None = None,
+) -> dict:
+    """Create and register one illustration flow run in its workshop history."""
+    global _latest
+    normalized_workshop = normalize_workshop(workshop)
+    normalized_session_id = str(session_id or "").strip()
+    now = time.time()
+    run = {
+        "id": uuid.uuid4().hex,
+        "kind": "illustration",
+        "label": str(label),
+        "status": status,
+        "cancel_requested": False,
+        "created_at": now,
+        "updated_at": now,
+        "revision": 0,
+        "nodes": {},
+        "_active_llm_tasks": set(),
+        "session_id": normalized_session_id,
+        "backup_names": [],
+        "workshop": normalized_workshop,
+    }
+    if auto_open is not None:
+        run["auto_open"] = bool(auto_open)
+    if extra:
+        run.update(extra)
+    run["group_label"] = (
+        normalized_session_id[:12]
+        if normalized_session_id
+        else f"flow_{run['id'][:8]}"
+    )
+    if normalized_workshop == "illustration":
+        _latest = run
+    _histories[normalized_workshop][run["id"]] = run
+    _history[run["id"]] = run
+    while len(_histories[normalized_workshop]) > HISTORY_LIMIT:
+        expired = next(iter(_histories[normalized_workshop]))
+        del _histories[normalized_workshop][expired]
+        _history.pop(expired, None)
+    return run
+
+
+def start_batch_run(
+    label: str,
+    *,
+    workshop: str = "illustration",
+    session_id: str = "",
+    task_key: str = "illustration_batch_redraw",
+    auto_open: bool = False,
+    input_data: dict | None = None,
+    summary: str = "",
+) -> tuple[dict, str]:
+    """Create one shared flow run with a single root request node for a batch of images."""
+    run = _register_illustration_run(
+        label,
+        workshop=workshop,
+        session_id=session_id,
+        status="waiting",
+        auto_open=auto_open,
+        extra={"_batch_enqueuing": True},
+    )
+    root_node_id = add_node(
+        run,
+        run["label"],
+        dependencies=(),
+        kind="request",
+        task_key=task_key,
+        executor="process",
+        layout_group=None,
+        status="waiting",
+        summary=summary or "배치 생성 대기",
+        input=serializable(input_data or {}),
+    )
+    run["_batch_root_node_id"] = root_node_id
+    return run, root_node_id
+
+
+def finish_batch_enqueue(run: dict | None) -> None:
+    """Finish batch enqueueing, discarding empty runs or syncing completed ones."""
+    global _latest
+    if not isinstance(run, dict) or not run.get("_batch_root_node_id"):
+        return
+    run["_batch_enqueuing"] = False
+    jobs = [node for node in run["nodes"].values() if node.get("kind") == "image"]
+    if not jobs:
+        workshop = run_workshop(run)
+        _histories[workshop].pop(run["id"], None)
+        _history.pop(run["id"], None)
+        _history_dirty.discard(run["id"])
+        if _latest is run:
+            _latest = next(reversed(list(_histories["illustration"].values())), None)
+        return
+    _sync_batch_run(run)
+
+
+def _sync_batch_run(run: dict) -> None:
+    """Keep a batch redraw flow's root node, status, and single result node in sync."""
+    batch_root_id = run.get("_batch_root_node_id")
+    if not batch_root_id:
+        return
+    jobs = [node for node in run["nodes"].values() if node.get("kind") == "image"]
+    root_node = run["nodes"].get(batch_root_id)
+    if any(node["status"] == "processing" for node in jobs):
+        if root_node is not None and root_node.get("status") == "waiting":
+            update(
+                run,
+                batch_root_id,
+                status="processing",
+                started_at=root_node.get("started_at") or time.time(),
+                summary=f"{len(jobs)}장 생성 진행 중",
+            )
+        if run["status"] == "waiting":
+            run["status"] = "processing"
+            changed(run)
+    if run.get("_batch_enqueuing") or run["status"] in TERMINAL or not jobs:
+        return
+    if any(node["status"] not in TERMINAL for node in jobs):
+        if (
+            run.get("cancel_requested")
+            and root_node is not None
+            and root_node.get("status") not in TERMINAL
+            and root_node.get("status") != "cancelling"
+        ):
+            update(run, batch_root_id, status="cancelling", summary="작업 중단 중")
+        return
+    completed_count = sum(node["status"] == "completed" for node in jobs)
+    failed_count = sum(node["status"] == "failed" for node in jobs)
+    cancelled_count = sum(node["status"] == "cancelled" for node in jobs)
+    if run.get("cancel_requested") or (cancelled_count and not failed_count):
+        status = "cancelled"
+    elif failed_count:
+        status = "failed"
+    else:
+        status = "completed"
+    now = time.time()
+    if root_node is not None and root_node.get("status") not in TERMINAL:
+        parts = [f"{completed_count}장 완료"]
+        if failed_count:
+            parts.append(f"{failed_count}장 실패")
+        if cancelled_count:
+            parts.append(f"{cancelled_count}장 취소")
+        update(
+            run,
+            batch_root_id,
+            status=status,
+            started_at=root_node.get("started_at") or run.get("created_at") or now,
+            ended_at=now,
+            summary=" · ".join(parts),
+            error=("사용자가 삽화 처리 흐름을 중단했습니다" if status == "cancelled" else ""),
+        )
+    delivery_nodes = {
+        key: value for key, value in run["nodes"].items()
+        if value.get("task_key") != "illustration_quality_inspection"
+        and value.get("kind") != "result"
+    }
+    depended = {dep for node in delivery_nodes.values() for dep in node["dependencies"]}
+    leaves = [node_id for node_id in delivery_nodes if node_id not in depended]
+    image_nodes = [
+        key for key, value in delivery_nodes.items()
+        if value.get("image_url")
+        and value.get("kind") != "reference"
+        and value.get("task_key") not in BACKGROUND_LLM_TYPES
+    ]
+    if not any(node.get("kind") == "result" for node in run["nodes"].values()):
+        add_node(
+            run,
+            "결과 반환",
+            dependencies=leaves,
+            status=status,
+            ended_at=now,
+            kind="result",
+            executor="process",
+            output={
+                "total": len(jobs),
+                "completed": completed_count,
+                "failed": failed_count,
+                "cancelled": cancelled_count,
+                "backup_names": list(run.get("backup_names") or []),
+            },
+            image_nodes=image_nodes,
+        )
+    run["status"] = status
+    changed(run)
+
+
+def ensure_simple_live_run(
+    session_id: str,
+    label: str,
+    *,
+    workshop: str = "illustration",
+    input_data: dict | None = None,
+) -> tuple[dict, str]:
+    """Create one unified chapter flow run for a live Simple Mode reply."""
+    normalized_session_id = str(session_id or "").strip()
+    run = _register_illustration_run(
+        str(label or f"심플 실시간 삽화 · {normalized_session_id[:12]}"),
+        workshop=workshop,
+        session_id=normalized_session_id,
+        status="processing",
+        extra={
+            "_alias_session_ids": {normalized_session_id} if normalized_session_id else set(),
+        },
+    )
+    root_node_id = add_node(
+        run,
+        run["label"],
+        dependencies=(),
+        kind="request",
+        task_key="illustration_llm_build",
+        executor="process",
+        layout_group=None,
+        status="processing",
+        started_at=run["created_at"],
+        summary="심플 실시간 생성 진행 중",
+        input=serializable(input_data or {"session_id": run["session_id"]}),
+    )
+    return run, root_node_id
+
+
+def bind_simple_live_session_id(
+    run: dict,
+    root_node_id: str,
+    *,
+    session_id: str,
+    label: str | None = None,
+    input_data: dict | None = None,
+) -> None:
+    """Bind a canonical Risu session ID onto an already-running Simple Mode flow."""
+    if not isinstance(run, dict):
+        return
+    normalized = str(session_id or "").strip()
+    if normalized:
+        aliases = run.setdefault("_alias_session_ids", set())
+        if run.get("session_id"):
+            aliases.add(str(run["session_id"]).strip())
+        aliases.add(normalized)
+        run["session_id"] = normalized
+        run["group_label"] = normalized[:12]
+    if label:
+        run["label"] = str(label)
+    node = run.get("nodes", {}).get(root_node_id)
+    if node is not None:
+        if label:
+            node["label"] = str(label)
+        if input_data is not None:
+            node["input"] = serializable(input_data)
+    changed(run)
+
+
+def cancel_simple_live_run(run: dict, reason: str = "사용자가 심플 실시간 삽화를 취소했습니다") -> None:
+    """Terminate an unattached Simple Mode flow run on live cancellation/reroll."""
+    if not isinstance(run, dict) or run.get("status") in TERMINAL:
+        return
+    now = time.time()
+    run["cancel_requested"] = True
+    for node_id, node in list(run.get("nodes", {}).items()):
+        if node.get("status") not in TERMINAL:
+            node.update(
+                status="cancelled",
+                ended_at=node.get("ended_at") or now,
+                error=reason,
+                output=_failure_output(node, reason, "작업 취소"),
+            )
+    run["status"] = "cancelled"
+    changed(run)
 
 
 def history(workshop="illustration"):
@@ -502,7 +779,11 @@ def snapshot(run=None, *, kind="illustration", workshop="illustration"):
         if moss_layout is not None:
             preview["moss_layout"] = moss_layout
         nodes.append(preview)
-    return {key: copy.deepcopy(value) for key, value in run.items() if key not in {"nodes", "publish_pending", "_active_llm_tasks", "_frontier", "_preview_thumbnails", "_ref_image_urls"}} | {
+    return {
+        key: copy.deepcopy(value)
+        for key, value in run.items()
+        if not key.startswith("_") and key not in {"nodes", "publish_pending"}
+    } | {
         "nodes": nodes,
     }
 
@@ -914,7 +1195,7 @@ async def fetch_comfy_dynamic_mask(outputs, fetch_image, *, port):
 
 
 async def record_comfy_dynamic_mask(outputs, fetch_image, *, port):
-    """Record tracked face positions and the final mask actually used by Comfy."""
+    """Record tracked face positions, MOSS mask channel labels, and the final mask actually used by Comfy."""
     for node_id, output in outputs.items():
         if "soya_face_positions" not in output:
             continue
@@ -927,6 +1208,20 @@ async def record_comfy_dynamic_mask(outputs, fetch_image, *, port):
         else:
             print(f"[ILLUST_FLOW:FACE] No active image node; positions not recorded: node={node_id}")
         break
+    moss_mask_chars = next(
+        (list(output["soya_moss_mask_chars"]) for output in outputs.values()
+         if isinstance(output, dict)
+         and isinstance(output.get("soya_moss_mask_chars"), list)
+         and output["soya_moss_mask_chars"]),
+        [],
+    )
+    if moss_mask_chars:
+        run = _run.get()
+        for image_node_id in _frontier.get():
+            node = run["nodes"].get(image_node_id) if run is not None else None
+            if node is not None and node.get("kind") == "image":
+                update(run, image_node_id, moss_mask_chars=moss_mask_chars)
+                break
     image_bytes = await fetch_comfy_dynamic_mask(outputs, fetch_image, port=port)
     if image_bytes:
         record_image_mask(image_bytes)
@@ -1382,10 +1677,38 @@ def queue_added(item):
         return
     is_root = run is None
     continuation = str((item.params or {}).get("illustration_flow_run_id") or "")
+    attach_root_node_id = str((item.params or {}).get("illustration_flow_attach_root_node_id") or "")
+    parent_node_id = str((item.params or {}).get("illustration_flow_parent_node_id") or "")
+    explicit_dependencies = None
     if is_root and continuation:
         previous = find_run(continuation)
-        if previous is not None and not previous.get("cancel_requested"):
+        if previous is not None and parent_node_id and parent_node_id in previous["nodes"]:
             run = previous
+            is_root = False
+            explicit_dependencies = (parent_node_id,)
+        elif previous is not None and not previous.get("cancel_requested"):
+            run = previous
+            if attach_root_node_id and attach_root_node_id in run["nodes"]:
+                params = item.params or {}
+                session_id = str(
+                    params.get("session_id")
+                    or (params.get("payload") or {}).get("session_id")
+                    or run.get("session_id")
+                    or ""
+                ).strip()
+                bind_simple_live_session_id(
+                    run,
+                    attach_root_node_id,
+                    session_id=session_id,
+                    label=item.label,
+                    input_data={
+                        k: params[k]
+                        for k in ("payload", "edit_body", "prompt_data", "provider", "scope", "session_id", "slots", "backup_name", "positive", "negative")
+                        if k in params
+                    },
+                )
+                item._illustration_flow = (run, attach_root_node_id, True)
+                return
             run["status"] = "waiting"
         else:
             print(f"[ILLUST_FLOW] 이전 수정 흐름 연결 불가; 새 흐름 시작: run={continuation}, item={item.id}")
@@ -1398,28 +1721,22 @@ def queue_added(item):
             params.get("workshop") or (params.get("payload") or {}).get("workshop")
             or _session_workshop(session_id)
         )
-        run = {"id": uuid.uuid4().hex, "kind": "illustration", "label": item.label, "status": "waiting",
-               "cancel_requested": False, "created_at": time.time(),
-               "updated_at": time.time(), "revision": 0, "nodes": {},
-               "_active_llm_tasks": set(), "session_id": session_id, "backup_names": [],
-               "workshop": workshop}
-        run["group_label"] = session_id[:12] if session_id else f"flow_{run['id'][:8]}"
-        if workshop == "illustration":
-            _latest = run
-        _histories[workshop][run["id"]] = run
-        _history[run["id"]] = run
-        while len(_histories[workshop]) > HISTORY_LIMIT:
-            expired = next(iter(_histories[workshop]))
-            del _histories[workshop][expired]
-            _history.pop(expired, None)
+        run = _register_illustration_run(
+            item.label,
+            workshop=workshop,
+            session_id=session_id,
+            status="waiting",
+        )
     # Manager edits are reviewed in the prompt editor; keep their graph available
     # without interrupting that review with an automatically opened dialog.
     if "edit_body" in (item.params or {}) or (item.params or {}).get("illustration_flow_auto_open") is False:
         run["auto_open"] = False
     provider = str((item.params or {}).get("provider") or "comfy").strip().lower()
     is_review = item.type in BACKGROUND_LLM_TYPES
-    dependencies = _frontier.get() if not is_root else tuple(
-        [next(reversed(run["nodes"]))] if run["nodes"] else []
+    dependencies = explicit_dependencies if explicit_dependencies is not None else (
+        _frontier.get() if not is_root else tuple(
+            [next(reversed(run["nodes"]))] if run["nodes"] else []
+        )
     )
     mask_context = (item.params or {}).get("illustration_multi_char")
     if item.type == "regenerate" and isinstance(mask_context, dict) and mask_context.get("enable"):
@@ -1430,6 +1747,7 @@ def queue_added(item):
         )
         dependencies = (mask_id,)
     executor = "llm" if is_review else ("process" if is_root and item.type != "regenerate" else ("comfy" if provider == "comfy" else "process"))
+    layout_order = (item.params or {}).get("illustration_flow_layout_order")
     node_id = add_node(
         run,
         item.label,
@@ -1441,6 +1759,7 @@ def queue_added(item):
         layout_group=(f"visual_correction_{item.id}" if item.type in {"illustration_visual_correction", "illustration_visual_selection"}
                       else "illustration_images" if item.type == "regenerate"
                       else None if is_root or is_review else "illustration_images"),
+        **({"layout_order": int(layout_order)} if layout_order is not None else {}),
         **({"prompt_id": item.params["prompt_id"]} if not is_root and item.params.get("prompt_id") else {}),
         **({"inspection_scope": item.params.get("scope", "")} if is_review else {}),
         input={
@@ -1542,6 +1861,8 @@ def queue_sync(items):
             )
             run["status"] = status
             changed(run)
+        elif run.get("_batch_root_node_id"):
+            _sync_batch_run(run)
         elif root and status == "cancelled" and run["status"] not in TERMINAL:
             run["status"] = status
             changed(run)
@@ -1575,6 +1896,8 @@ def queue_execution(fn):
         if root:
             run["status"] = "processing"
             changed(run)
+        elif run.get("_batch_root_node_id"):
+            _sync_batch_run(run)
         try:
             result = await fn(self, item)
             node = run["nodes"][node_id]
@@ -1629,6 +1952,8 @@ def queue_execution(fn):
                         update(run, result_node_id, final_result=final_result)
                 run["status"] = status
                 changed(run)
+            elif run.get("_batch_root_node_id"):
+                _sync_batch_run(run)
             return result
         except BaseException as exc:
             if getattr(item, "_comfy_requeue", False):
@@ -1653,6 +1978,8 @@ def queue_execution(fn):
             elif root:
                 run["status"] = status
                 changed(run)
+            elif run.get("_batch_root_node_id"):
+                _sync_batch_run(run)
             raise
         finally:
             item._illustration_flow_ends = list(_frontier.get())

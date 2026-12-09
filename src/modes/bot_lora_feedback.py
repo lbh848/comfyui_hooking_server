@@ -139,6 +139,7 @@ async def feedback_call(manager, item, task_key, prompt_name, content, *, inputs
             "input": messages, "output": raw, "status": "error" if failure else "ok",
             "error": event.get("reason") or event.get("error") or "",
             "prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0),
+            **({"cached_tokens": int(usage["cached_tokens"])} if usage.get("cached_tokens") is not None else {}),
             "elapsed": event.get("elapsed", time.time() - context.started_at),
         }
         _log_lighbd_history(record)

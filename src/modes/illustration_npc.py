@@ -21,7 +21,7 @@ import uuid
 from PIL import Image, ImageOps, PngImagePlugin
 
 from json_store import JsonFileCache, write_json_atomic
-from modes.bot_mode import BOT_GENDER_TAGS
+from modes.bot_mode import BOT_GENDER_TAGS, POKEMON_GENDER_TAG, normalize_bot_gender_tag
 from modes.visual_profiles import (
     cards_to_character_profiles, normalize_tag_entries, store_visual_cards,
     sync_primary_cards_to_portable_data, tag_values,
@@ -219,20 +219,29 @@ def character_image_descriptor(root: dict, *, emotion_tags=None) -> dict:
     expression so a new NPC representative is not rendered in a free pose.
     """
     card = root["visual_cards"][0]
-    animal = card["gender_tag"] == "animal"
-    camera = "solo, full body, animal focus, no humans, looking at viewer" if animal else "solo, cowboy shot, looking at viewer"
+    gender_tag = normalize_bot_gender_tag(card.get("gender_tag")) or card["gender_tag"]
+    if gender_tag == "animal":
+        camera = "solo, full body, animal focus, no humans, looking at viewer"
+    elif gender_tag == POKEMON_GENDER_TAG:
+        camera = "solo, full body, pokemon focus, no humans, looking at viewer"
+    else:
+        camera = "solo, cowboy shot, looking at viewer"
+    from modes.illust_prompt_builder import IllustPromptBuilder
+
     appearance = tag_values(card["appearance"])
     name = (card.get("image_name_tag") if card.get("use_image_name_tag") else "") or root["name"]
     if all(tag.casefold() != name.casefold() for tag in appearance):
         appearance.insert(0, name)
     tags = [
         card["gender_tag"], *appearance,
-        *tag_values(card["default_outfit"]), card.get("face_tags", ""), card.get("eye_tags", ""),
+        *tag_values(card["default_outfit"]),
+        card.get("face_tags", ""), card.get("eye_tags", ""), card.get("absolute_tags", ""),
         *(emotion_tags or []),
     ]
+    positive = IllustPromptBuilder.deduplicate_tag_string(", ".join(filter(None, tags)))
     return {"slot": -1, "kind": "npc", "camera": camera,
             "scene": "simple background, even lighting", "supplement": "",
-            "characters": [{"name": root["name"], "positive": ", ".join(filter(None, tags))}]}
+            "characters": [{"name": root["name"], "positive": positive}]}
 
 
 def character_tracking_context(root: dict) -> dict:
@@ -480,191 +489,6 @@ def match_registered_character(name: str, aliases: list[str], alias_index: dict 
     return canonical
 
 
-_BRIEF_SPAN_RE = re.compile(r"^\s*(C\d{3})\s*-\s*(C\d{3})\b", re.IGNORECASE)
-
-
-def _build_alias_mention_patterns(alias_index: dict) -> list[tuple[re.Pattern, frozenset[str]]]:
-    """Compile longest-first boundary patterns for registered names and card aliases."""
-    owners_by_folded: dict[str, set[str]] = {}
-    for canonical, strings in (alias_index.get("strings_by_canonical") or {}).items():
-        for raw in strings:
-            cleaned = str(raw or "").strip()
-            if len(cleaned) < 2:
-                continue
-            owners_by_folded.setdefault(cleaned.casefold(), set()).add(canonical)
-            if "_" in cleaned:
-                spaced = re.sub(r"\s+", " ", cleaned.replace("_", " ")).strip()
-                if len(spaced) >= 2:
-                    owners_by_folded.setdefault(spaced.casefold(), set()).add(canonical)
-            if not cleaned.isascii() and any(ch.isspace() for ch in cleaned):
-                compact = re.sub(r"\s+", "", cleaned)
-                if len(compact) >= 2:
-                    owners_by_folded.setdefault(compact.casefold(), set()).add(canonical)
-            parts = [part for part in re.split(r"[\s_]+", cleaned) if part]
-            if len(parts) == 2 and all(part.isascii() for part in parts):
-                reversed_name = f"{parts[1]} {parts[0]}"
-                owners_by_folded.setdefault(reversed_name.casefold(), set()).add(canonical)
-
-    compiled: list[tuple[re.Pattern, frozenset[str]]] = []
-    for pattern, owners in sorted(
-        owners_by_folded.items(),
-        key=lambda item: (-len(item[0]), item[0]),
-    ):
-        if pattern.isascii():
-            regex = re.compile(r"(?<![a-z0-9])" + re.escape(pattern) + r"(?![a-z0-9])")
-        elif "\uac00" <= pattern[0] <= "\ud7a3":
-            regex = re.compile(r"(?<![\uac00-\ud7a3])" + re.escape(pattern))
-        else:
-            regex = re.compile(re.escape(pattern))
-        compiled.append((regex, frozenset(owners)))
-    return compiled
-
-
-def _match_alias_mentions(
-    text: str,
-    patterns: list[tuple[re.Pattern, frozenset[str]]],
-) -> tuple[set[str], set[str]]:
-    """Find (unique_owner_hits, all_owner_hits) using longest-match span claiming."""
-    folded = str(text or "").casefold()
-    if not folded or not patterns:
-        return set(), set()
-    claimed = [False] * len(folded)
-    unique_hits: set[str] = set()
-    all_hits: set[str] = set()
-    for regex, owners in patterns:
-        for match in regex.finditer(folded):
-            start, end = match.start(), match.end()
-            if any(claimed[start:end]):
-                continue
-            for idx in range(start, end):
-                claimed[idx] = True
-            all_hits.update(owners)
-            if len(owners) == 1:
-                unique_hits.update(owners)
-    return unique_hits, all_hits
-
-
-def find_registered_alias_mentions(
-    text: str,
-    registered_names,
-    registered_aliases: dict[str, list[str]] | None = None,
-) -> tuple[set[str], set[str]]:
-    """Return (unique_hits, all_hits) of registered characters mentioned in text."""
-    alias_index = build_registered_alias_index(registered_names, registered_aliases)
-    return _match_alias_mentions(text, _build_alias_mention_patterns(alias_index))
-
-
-def _segment_span_text(brief: str, anchor: str, segments: dict | None) -> str:
-    if not isinstance(segments, dict) or not segments:
-        return ""
-    order = list(segments)
-    index_by_id = {segment_id: idx for idx, segment_id in enumerate(order)}
-    keys: list[str] = []
-    span_match = _BRIEF_SPAN_RE.match(brief)
-    if span_match:
-        start_id = span_match.group(1).upper()
-        end_id = span_match.group(2).upper()
-        if start_id in index_by_id and end_id in index_by_id:
-            start_idx, end_idx = index_by_id[start_id], index_by_id[end_id]
-            if start_idx <= end_idx:
-                keys = order[start_idx : end_idx + 1]
-    if not keys and anchor in index_by_id:
-        anchor_idx = index_by_id[anchor]
-        keys = order[max(0, anchor_idx - 2) : anchor_idx + 1]
-    parts: list[str] = []
-    for key in keys:
-        value = segments.get(key)
-        text = value.get("text") if isinstance(value, dict) else value
-        if isinstance(text, str) and text.strip():
-            parts.append(text.strip())
-    return "\n".join(parts)
-
-
-def find_scene_identity_mismatches(
-    raw_result: dict | None,
-    registered_names,
-    registered_aliases: dict[str, list[str]] | None = None,
-    *,
-    segments: dict | None = None,
-    persona_names=None,
-) -> list[dict]:
-    """Detect scenes where scene_brief names an omitted registered character while assigning an unmentioned one."""
-    if not isinstance(raw_result, dict) or not registered_names:
-        return []
-    scene_plan = raw_result.get("scene_plan")
-    if not isinstance(scene_plan, list) or not scene_plan:
-        return []
-
-    alias_index = build_registered_alias_index(registered_names, registered_aliases)
-    canonical_by_folded = alias_index["canonical_by_folded"]
-    patterns = _build_alias_mention_patterns(alias_index)
-    persona_folded = {
-        str(name or "").strip().casefold()
-        for name in (persona_names or ())
-        if str(name or "").strip()
-    }
-
-    top_chars: set[str] = set()
-    for item in raw_result.get("characters") or []:
-        raw_name = item if isinstance(item, str) else (item.get("name") if isinstance(item, dict) else "")
-        canonical = canonical_by_folded.get(str(raw_name or "").strip().casefold())
-        if canonical:
-            top_chars.add(canonical)
-
-    remapped_npcs: dict[str, str] = {}
-    for entry in raw_result.get("npc_candidates") or []:
-        if not isinstance(entry, dict):
-            continue
-        raw_name = str(entry.get("name") or "").strip()
-        if not raw_name:
-            continue
-        raw_aliases = _parse_candidate_aliases(entry, raw_name, repair=True)
-        matched = match_registered_character(raw_name, raw_aliases, alias_index)
-        if matched:
-            remapped_npcs[raw_name.casefold()] = matched
-            top_chars.add(matched)
-
-    mismatches: list[dict] = []
-    for scene in scene_plan:
-        if not isinstance(scene, dict):
-            continue
-        brief = str(scene.get("scene_brief") or "").strip()
-        raw_scene_chars = scene.get("characters")
-        if not brief or not isinstance(raw_scene_chars, list):
-            continue
-        scene_chars: set[str] = set()
-        for entry in raw_scene_chars:
-            if not isinstance(entry, str):
-                continue
-            folded = entry.strip().casefold()
-            canonical = remapped_npcs.get(folded) or canonical_by_folded.get(folded)
-            if canonical:
-                scene_chars.add(canonical)
-        if not scene_chars:
-            continue
-
-        brief_unique, brief_all = _match_alias_mentions(brief, patterns)
-        missing_named = sorted(brief_unique - top_chars - scene_chars)
-        if not missing_named:
-            continue
-
-        anchor = str(scene.get("anchor_segment") or "").strip().upper()
-        span_text = _segment_span_text(brief, anchor, segments)
-        _, span_all = _match_alias_mentions(span_text, patterns) if span_text else (set(), set())
-        unmentioned_assigned = sorted(
-            name for name in (scene_chars - brief_all - span_all)
-            if name.casefold() not in persona_folded
-        )
-        if unmentioned_assigned:
-            mismatches.append({
-                "anchor_segment": anchor,
-                "missing_named": missing_named,
-                "unmentioned_assigned": unmentioned_assigned,
-                "scene_brief": brief,
-            })
-    return mismatches
-
-
 def _merge_card_aliases(candidate_aliases, generated_aliases) -> list[str]:
     """Merge resolve-extracted aliases with optional aliases returned by NPC card generation."""
     combined: list[str] = []
@@ -780,10 +604,11 @@ def parse_cards(value, candidates, *, salvage=False, name_tag_candidates=None) -
             if not isinstance(entry, dict) or entry.get("name") not in expected:
                 raise ValueError("NPC generation returned an unrequested character")
             name = entry["name"]
-            if name in result or entry.get("gender_tag") not in NPC_GENDER_TAGS:
+            gender_tag = normalize_bot_gender_tag(entry.get("gender_tag"))
+            if name in result or gender_tag is None:
                 raise ValueError(f"NPC gender must be one of {NPC_GENDER_TAGS}: {name}")
             candidate = expected[name]
-            card = {"id": "card_1", "label": "카드 1", "gender_tag": entry["gender_tag"],
+            card = {"id": "card_1", "label": "카드 1", "gender_tag": gender_tag,
                     "aliases": _merge_card_aliases(candidate.get("aliases"), entry.get("aliases")),
                     "selection_guide": candidate["description"],
                     "visual_context": str(entry.get("visual_context") or "").strip(),
@@ -925,6 +750,8 @@ async def advance_lifetimes(manager, bot_name: str, used_names: list[str], flow_
                         if str(entry.get("name") or "").casefold() not in {name.casefold() for name in expired}]
             storage._save_lb_extra(bot_name, portable)
             storage._save_bot_data(data)
+            from modes.character_lore import remove_character_lore
+            remove_character_lore(bot_name, expired, storage=storage)
             bot_state["idle_calls"] = pruned_idle
             bot_state["flows"] = [*recent, flow_id][-64:]
             _save_lifetime_state(state, storage)
@@ -1077,7 +904,14 @@ async def generate_cards(*, manager, bot_name, candidates, prompts, past_text,
                     root.update(npc_generated=True, npc_idle_calls=0,
                                 npc_face_source="representative_mask_tracking")
                     if lore_by_character and root["name"] in lore_by_character:
-                        root.update(npc_lifetime_locked=True, imported_lore=lore_by_character[root["name"]])
+                        from modes.character_lore import set_character_lore
+                        lore_entries = list(lore_by_character[root["name"]] or [])
+                        root["npc_lifetime_locked"] = True
+                        set_character_lore(bot_name, root["name"], lore_entries, storage=storage)
+                        if lore_entries:
+                            root["imported_lore_count"] = len(lore_entries)
+                        else:
+                            root.pop("imported_lore_count", None)
                     latest_bot.setdefault("characters", []).append(root)
                     portable, _ = sync_primary_cards_to_portable_data(latest_bot, _portable(storage, bot_name))
                     storage._save_lb_extra(bot_name, portable)

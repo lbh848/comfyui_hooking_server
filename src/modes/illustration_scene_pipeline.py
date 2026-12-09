@@ -30,9 +30,9 @@ from modes.moss_prompt_contract import is_moss_natural_detail, select_detail_pro
 from modes.visual_profiles import profile_by_id, resolve_visual_base
 from manga_page_vocabulary import (
     ACTOR_PANEL_RELATION, BALLOON, BALLOON_TAIL, BOUNDARY_PHRASES,
-    INTERACTION_SPATIAL, PAGE_BOUNDARIES, PANEL_CAMERA_ANGLE, SHARED_DIVIDER_PREFIX,
+    PAGE_BOUNDARIES, PANEL_CAMERA_ANGLE, SHARED_DIVIDER_PREFIX,
     PANEL_CAMERA_DISTANCE, PANEL_EDGE, PANEL_FOCUS, PANEL_SHAPE, balloon_caption,
-    compile_interaction_clauses, describe_actor_visual, describe_speaker_target,
+    describe_actor_visual, describe_speaker_target,
     normalize_choice, panel_caption, resolve_balloon_tail,
 )
 
@@ -163,17 +163,26 @@ def profile_for_detail(name: str, base: dict, extra_reference: str,
                        visual_profiles: dict | None = None) -> dict:
     """Return selected rendering settings; image descriptions belong only to identification."""
     if base:
+        from modes.illust_prompt_builder import IllustPromptBuilder
+
         overrides = base.get("render_overrides") or {}
+        deduped = IllustPromptBuilder.deduplicate_character_profile_fields(
+            gender_tag=str(overrides.get("gender_tag") or ""),
+            appearance=deepcopy(base.get("appearance") or []),
+            face_tags=deepcopy(overrides.get("face_tags") or []),
+            eye_tags=deepcopy(overrides.get("eye_tags") or []),
+            absolute_tags=deepcopy(overrides.get("absolute_tags") or ""),
+        )
         return {
             "id": str(base.get("visual_profile_id") or ""),
             "name": str(base.get("visual_profile_name") or ""),
-            "appearance": deepcopy(base.get("appearance") or []),
+            "appearance": deduped["appearance"],
             "default_outfit": deepcopy(base.get("outfit") or []),
-            "gender_tag": str(overrides.get("gender_tag") or ""),
-            "face_tags": deepcopy(overrides.get("face_tags") or []),
-            "eye_tags": deepcopy(overrides.get("eye_tags") or []),
+            "gender_tag": deduped["gender_tag"],
+            "face_tags": deduped["face_tags"],
+            "eye_tags": deduped["eye_tags"],
             "eye_prompt": str(overrides.get("eye_prompt") or ""),
-            "absolute_tags": deepcopy(overrides.get("absolute_tags") or ""),
+            "absolute_tags": deduped["absolute_tags"],
             "character_negative": str(overrides.get("character_negative") or ""),
         }
     # Legacy low-level integrations with no registered cards still receive
@@ -787,60 +796,14 @@ def _manga_attach_note(panel: dict, panel_ids: dict[str, int] | None) -> str:
             + "; the artwork on both sides meets directly at that stroke.")
 
 
-_BEHIND_SEAT_INTERACTION_RE = re.compile(
-    r"\b(seat\s*back|over\s+(?:a|the)\s+seat|from\s+behind|behind\s+(?:a|the)\s+seat|"
-    r"over\s+(?:his|her|their)\s+shoulder|tap(?:ping|s)?\s+(?:his|her|the)\s+shoulder)\b",
-    re.IGNORECASE,
-)
-
-
-def _normalize_panel_interactions(panel: dict, number: int) -> list[dict]:
-    """Downgrade mis-tagged ``above_on_top`` to ``behind`` when leaning over a seat back."""
-    raw = panel.get("interactions")
-    if not isinstance(raw, list) or not raw:
-        return []
-    panel_text = str(panel.get("instruction") or "")
-    normalized: list[dict] = []
-    for entry in raw:
-        if not isinstance(entry, dict):
-            continue
-        spatial = str(entry.get("spatial") or "").strip().lower().replace("-", "_").replace(" ", "_")
-        if spatial == "above_on_top":
-            combined = " ".join(
-                str(part or "")
-                for part in (entry.get("action"), entry.get("contact"), entry.get("occludes"), panel_text)
-            )
-            if _BEHIND_SEAT_INTERACTION_RE.search(combined):
-                entry = {**entry, "spatial": "behind"}
-                print(
-                    f"[ILLUST_CONTEXT:DETAIL-MANGA] 좌석 너머 기대기 상호작용 spatial을 above_on_top -> behind 보정: "
-                    f"panel={number}"
-                )
-        normalized.append(entry)
-    return normalized
-
-
 def _manga_panel_item(number: int, panel: dict, width: int, height: int,
                       panel_ids: dict[str, int] | None = None, *,
-                      boundaries: str = "separated",
-                      interactions: list[dict] | None = None) -> dict | None:
+                      boundaries: str = "separated") -> dict | None:
     shape = normalize_choice(panel.get("shape"), PANEL_SHAPE, "regular", "shape")
     distance = normalize_choice(panel.get("camera_distance"), PANEL_CAMERA_DISTANCE,
                                 "medium", "camera_distance")
     angle = normalize_choice(panel.get("camera_angle"), PANEL_CAMERA_ANGLE,
                              "eye_level", "camera_angle")
-    if interactions is None:
-        interactions = _normalize_panel_interactions(panel, number)
-    if angle == "high_angle" and isinstance(interactions, list) and any(
-        isinstance(entry, dict)
-        and str(entry.get("spatial") or "").strip().lower().replace("-", "_").replace(" ", "_") == "above_on_top"
-        for entry in interactions
-    ):
-        print(
-            f"[ILLUST_CONTEXT:DETAIL-MANGA] above_on_top 패널의 high_angle을 side_view로 보정: "
-            f"panel={number}"
-        )
-        angle = "side_view"
     focus = normalize_choice(panel.get("focus"), PANEL_FOCUS, "deep_focus", "focus")
     if is_undecoded_base64_value(panel.get("instruction")):
         raise ValueError(f"DETAIL-MANGA panels[{number - 1}].instruction 값이 Base64 복호화되지 않았습니다")
@@ -990,7 +953,7 @@ def _relieve_layered_inset_actor_collisions(
             continue
         if shape == "borderless":
             for actor_index, actor in enumerate(panel.get("actors") or ()):
-                if not isinstance(actor, dict):
+                if not isinstance(actor, dict) or actor.get("bbox") is None:
                     continue
                 abox = _panel_contained_moss_bbox(
                     actor.get("bbox"), f"panels[{index}].actors[{actor_index}].bbox",
@@ -1094,6 +1057,8 @@ def _relieve_balloon_actor_head_overlap(
         bh = max(1, by1 - by0)
         spoken_len = len(str(dlg.get("text") or "").strip())
         for actor in actor_items:
+            if actor.get("bbox") is None:
+                continue
             ay0, ax0, ay1, ax1 = actor["bbox"]
             aw = max(1, ax1 - ax0)
             ah = max(1, ay1 - ay0)
@@ -1138,7 +1103,8 @@ def _relieve_balloon_actor_head_overlap(
 
 
 def _manga_actor_item(number: int, actor: dict, field: str, width: int, height: int,
-                      *, panel_bbox: list[int] | None = None) -> dict | None:
+                      *, panel_bbox: list[int] | None = None,
+                      natural: bool = False) -> dict | None:
     name = _manga_actor_name(actor.get("name") or actor.get("actorId"))
     if not name:
         raise ValueError(f"DETAIL-MANGA {field}.name이 비어 있습니다")
@@ -1146,16 +1112,23 @@ def _manga_actor_item(number: int, actor: dict, field: str, width: int, height: 
         actor.get("instruction"), f"{field}.instruction", required=False)
     if not instruction:
         raise ValueError(f"DETAIL-MANGA {field}.instruction이 비어 있습니다")
-    bbox = _panel_contained_moss_bbox(
-        actor.get("bbox"), f"{field}.bbox", width, height, panel_bbox, is_actor=True)
-    if bbox is None:
-        return None
+    if not natural:
+        from modes.illust_prompt_builder import IllustPromptBuilder
+        instruction = IllustPromptBuilder.deduplicate_tag_string(instruction)
+    raw_bbox = actor.get("bbox")
+    if raw_bbox is None:
+        bbox = None
+    else:
+        bbox = _panel_contained_moss_bbox(
+            raw_bbox, f"{field}.bbox", width, height, panel_bbox, is_actor=True)
+        if bbox is None:
+            return None
     ref = str(actor.get("ref") or "").strip().lower()
     return {
         "label": "character",
         "name": name,
         "caption": f"PANEL {number}. {instruction}",
-        "bbox": bbox,
+        **({"bbox": bbox} if bbox is not None else {}),
         **({"_ref": ref} if ref in REFERENCE_REFS else {}),
     }
 
@@ -1186,6 +1159,8 @@ def _manga_dialogue_item(
     *,
     panel_actors: list[dict] | None = None,
     panel_bbox: list[int] | None = None,
+    panel_shape: str = "regular",
+    excluded_boxes: list[list[int]] | None = None,
     camera_distance: str | None = None,
 ) -> dict | None:
     spoken = pipeline.multi_char_mask._prompt_text(
@@ -1237,13 +1212,16 @@ def _manga_dialogue_item(
         tail = "none"
         target = ""
     elif speaker_actor is not None:
-        tail = resolve_balloon_tail(
-            bbox,
-            speaker_actor["bbox"],
-            fallback_tail=raw_tail,
-            camera_distance=distance,
-            panel_bbox=panel_bbox,
-        )
+        if speaker_actor.get("bbox") is not None:
+            tail = resolve_balloon_tail(
+                bbox,
+                speaker_actor["bbox"],
+                fallback_tail=raw_tail,
+                camera_distance=distance,
+                panel_bbox=panel_bbox,
+            )
+        else:
+            tail = raw_tail
         target = describe_speaker_target(
             speaker_actor,
             actors,
@@ -1253,11 +1231,33 @@ def _manga_dialogue_item(
     else:
         tail = raw_tail
         target = ""
+    visible_names: list[str] = []
+    seen_visible: set[str] = set()
+    for actor in actors:
+        actor_name = str(actor.get("name") or "").strip()
+        if actor_name and actor_name.casefold() not in seen_visible:
+            seen_visible.add(actor_name.casefold())
+            visible_names.append(actor_name)
+    speaker_visible = speaker_actor is not None
+    effective_panel_bbox = list(panel_bbox) if panel_bbox is not None else [
+        -height // 2, -width // 2, height // 2, width // 2
+    ]
     return {
         "label": "text",
         "caption": f"PANEL {number}. {balloon_caption(balloon, tail, target=target)}",
         "text": spoken,
         "bbox": bbox,
+        "_dialogue_meta": {
+            "speaker": str(speaker_actor.get("name") or "").strip() if speaker_visible else "",
+            "speaker_raw": speaker,
+            "speaker_visible": speaker_visible,
+            "balloon": balloon,
+            "tail": tail,
+            "panel_bbox": effective_panel_bbox,
+            "panel_shape": str(panel_shape or "regular").strip().lower(),
+            "excluded_boxes": [list(box) for box in (excluded_boxes or []) if box],
+            "visible_names": visible_names,
+        },
     }
 
 
@@ -1311,7 +1311,8 @@ def _manga_shared_dividers(panels: list[dict], width: int, height: int) -> list[
     return dividers
 
 
-def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[list[dict], str]:
+def _flatten_layered_manga_page(layout: dict, width: int, height: int,
+                                *, natural: bool = False) -> tuple[list[dict], str]:
     """Flatten the model's layered page plan into MOSS items.
 
     Model-authored boxes are only clamped. Shared straight edges may receive
@@ -1382,12 +1383,19 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[
             entry.get("instruction"), f"cross_panel_actors[{index}].instruction", required=False)
         if not instruction:
             raise ValueError(f"DETAIL-MANGA cross_panel_actors[{index}].instruction이 비어 있습니다")
+        if not natural:
+            from modes.illust_prompt_builder import IllustPromptBuilder
+            instruction = IllustPromptBuilder.deduplicate_tag_string(instruction)
         relation = normalize_choice(entry.get("relation"), ACTOR_PANEL_RELATION,
                                     "breaks_border", "relation")
-        bbox = _moss_bbox(entry.get("bbox"), f"cross_panel_actors[{index}].bbox",
-                          width, height)
-        if bbox is None:
-            continue
+        raw_cross_bbox = entry.get("bbox")
+        if raw_cross_bbox is None:
+            bbox = None
+        else:
+            bbox = _moss_bbox(raw_cross_bbox, f"cross_panel_actors[{index}].bbox",
+                              width, height)
+            if bbox is None:
+                continue
         span_labels = [f"PANEL {panel_ids[panel_id]}" for panel_id in linked]
         span_text = (", ".join(span_labels[:-1]) + " and " + span_labels[-1]
                      if len(span_labels) > 1 else span_labels[0])
@@ -1408,7 +1416,7 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[
             "label": "character",
             "name": name,
             "caption": f"{lead} {instruction}",
-            "bbox": bbox,
+            **({"bbox": bbox} if bbox is not None else {}),
             **({"_ref": cross_ref} if cross_ref in REFERENCE_REFS else {}),
         })
         cross_names.add(key)
@@ -1435,15 +1443,16 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[
     }
     inset_boxes = list(inset_boxes_by_index.values())
     items: list[dict] = []
+    panel_records: list[tuple[int, str, list[int] | None, list[dict], object]] = []
+    has_panel_dialogue = False
     for index, panel in enumerate(panels):
         number = index + 1
         panel_shape = normalize_choice(panel.get("shape"), PANEL_SHAPE, "regular", "shape")
         panel_distance = normalize_choice(
             panel.get("camera_distance"), PANEL_CAMERA_DISTANCE, "medium", "camera_distance"
         )
-        panel_interactions = _normalize_panel_interactions(panel, number)
         panel_item = _manga_panel_item(number, panel, width, height, panel_ids,
-                                       boundaries=boundaries, interactions=panel_interactions)
+                                       boundaries=boundaries)
         panel_bbox = panel_item["bbox"] if panel_item is not None else None
         if panel_item is not None:
             for actor_visual in foreground_overlays.get(number, []):
@@ -1472,32 +1481,33 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[
                     continue
                 actor_item = _manga_actor_item(
                     number, actor, f"panels[{index}].actors[{actor_index}]", width, height,
-                    panel_bbox=panel_bbox)
+                    panel_bbox=panel_bbox, natural=natural)
                 if actor_item is not None:
                     parsed_actor_pairs.append((actor_item, str(actor.get("instruction") or "").strip()))
         for pair_idx, (actor_item, actor_instruction) in enumerate(parsed_actor_pairs):
-            sibling_boxes = [
-                other_item["bbox"]
-                for other_idx, (other_item, _) in enumerate(parsed_actor_pairs)
-                if other_idx != pair_idx
-            ]
-            actor_item["bbox"] = _ground_manga_actor_bbox(
-                actor_item["bbox"],
-                actor_instruction,
-                panel_shape=panel_shape,
-                panel_bbox=panel_bbox,
-                camera_distance=panel_distance,
-                inset_boxes=inset_boxes,
-                sibling_actor_boxes=sibling_boxes,
-                page_height=height,
-                panel_number=number,
-                name=actor_item["name"],
-            )
+            if actor_item.get("bbox") is not None:
+                sibling_boxes = [
+                    other_item["bbox"]
+                    for other_idx, (other_item, _) in enumerate(parsed_actor_pairs)
+                    if other_idx != pair_idx and other_item.get("bbox") is not None
+                ]
+                actor_item["bbox"] = _ground_manga_actor_bbox(
+                    actor_item["bbox"],
+                    actor_instruction,
+                    panel_shape=panel_shape,
+                    panel_bbox=panel_bbox,
+                    camera_distance=panel_distance,
+                    inset_boxes=inset_boxes,
+                    sibling_actor_boxes=sibling_boxes,
+                    page_height=height,
+                    panel_number=number,
+                    name=actor_item["name"],
+                )
             items.append(actor_item)
             panel_actor_items.append(actor_item)
             panel_actors.append({
                 "name": actor_item["name"],
-                "bbox": actor_item["bbox"],
+                "bbox": actor_item.get("bbox"),
                 "instruction": actor_instruction,
             })
             panel_actor_keys.add(actor_item["name"].casefold())
@@ -1505,34 +1515,6 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[
             if cross_actor["name"].casefold() not in panel_actor_keys:
                 panel_actors.append(cross_actor)
                 panel_actor_keys.add(cross_actor["name"].casefold())
-        if panel_item is not None and isinstance(panel_interactions, list) and panel_interactions:
-            interaction_clause = compile_interaction_clauses(
-                panel_interactions,
-                panel_actors,
-                panel_bbox=panel_bbox,
-                camera_distance=panel.get("camera_distance") or "medium",
-                existing_text=panel_item["caption"],
-            )
-            if interaction_clause:
-                panel_item["caption"] = f"{panel_item['caption']} {interaction_clause}".strip()
-            actors_by_key = {actor["name"].casefold(): actor for actor in panel_actors if actor.get("bbox")}
-            for entry in panel_interactions:
-                if not isinstance(entry, dict):
-                    continue
-                spatial = str(entry.get("spatial") or "").strip().lower().replace("-", "_").replace(" ", "_")
-                if spatial not in {"above_on_top", "straddling_on_top"}:
-                    continue
-                src_actor = actors_by_key.get(str(entry.get("source") or "").strip().casefold())
-                tgt_actor = actors_by_key.get(str(entry.get("target") or "").strip().casefold())
-                if src_actor and tgt_actor:
-                    sy0, sx0, sy1, sx1 = src_actor["bbox"]
-                    ty0, tx0, ty1, tx1 = tgt_actor["bbox"]
-                    if max(sx0, tx0) >= min(sx1, tx1):
-                        print(
-                            f"[ILLUST_CONTEXT:DETAIL-MANGA] 상하 배치 상호작용의 수평 겹침 없음: "
-                            f"panel={number}, spatial={spatial!r}, source={src_actor['name']!r}:{src_actor['bbox']}, "
-                            f"target={tgt_actor['name']!r}:{tgt_actor['bbox']}"
-                        )
         objects = panel.get("objects")
         if isinstance(objects, list):
             for object_index, obj in enumerate(objects):
@@ -1557,6 +1539,8 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[
                     height,
                     panel_actors=panel_actors,
                     panel_bbox=panel_bbox,
+                    panel_shape=panel_shape,
+                    excluded_boxes=inset_boxes if panel_shape == "borderless" else None,
                     camera_distance=panel.get("camera_distance"),
                 )
                 if dialogue_item is not None:
@@ -1574,6 +1558,14 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[
                                 break
                     items.append(dialogue_item)
                     panel_dialogue_items.append(dialogue_item)
+                    has_panel_dialogue = True
+        panel_records.append((
+            number,
+            panel_shape,
+            panel_bbox,
+            panel_actors,
+            panel.get("camera_distance"),
+        ))
         other_insets = [
             box for other_idx, box in inset_boxes_by_index.items()
             if other_idx != index
@@ -1590,9 +1582,60 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[
         if index in inset_boxes_by_index and panel_item is not None:
             inset_boxes_by_index[index] = panel_item["bbox"]
             inset_boxes = list(inset_boxes_by_index.values())
+    root_dialogues = layout.get("dialogue")
+    if isinstance(root_dialogues, list) and root_dialogues and not has_panel_dialogue and panel_records:
+        for dialogue_index, dialogue in enumerate(root_dialogues):
+            if not isinstance(dialogue, dict):
+                continue
+            raw_bbox = dialogue.get("bbox")
+            chosen = panel_records[0]
+            if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+                try:
+                    cy = (float(raw_bbox[0]) + float(raw_bbox[2])) / 2.0
+                    cx = (float(raw_bbox[1]) + float(raw_bbox[3])) / 2.0
+                except (TypeError, ValueError):
+                    cy = cx = None
+                if cy is not None and cx is not None:
+                    matching = [
+                        rec for rec in panel_records
+                        if rec[2] is not None
+                        and rec[2][0] <= cy <= rec[2][2]
+                        and rec[2][1] <= cx <= rec[2][3]
+                    ]
+                    if matching:
+                        # Prefer the smallest containing panel (e.g. an inset over the full-canvas borderless panel).
+                        chosen = min(
+                            matching,
+                            key=lambda rec: (rec[2][2] - rec[2][0]) * (rec[2][3] - rec[2][1]),
+                        )
+            rec_number, rec_shape, rec_bbox, rec_actors, rec_distance = chosen
+            dialogue_item = _manga_dialogue_item(
+                rec_number,
+                dialogue,
+                f"dialogue[{dialogue_index}]",
+                width,
+                height,
+                panel_actors=rec_actors,
+                panel_bbox=rec_bbox,
+                panel_shape=rec_shape,
+                excluded_boxes=inset_boxes if rec_shape == "borderless" else None,
+                camera_distance=rec_distance,
+            )
+            if dialogue_item is not None:
+                print(
+                    f"[ILLUST_CONTEXT:DETAIL-MANGA] 루트 dialogue를 패널로 복구: "
+                    f"panel={rec_number}, dialogue_index={dialogue_index}"
+                )
+                items.append(dialogue_item)
     if boundaries == "touching":
         items.extend(_manga_shared_dividers(panels, width, height))
     items.extend(cross_items)
+    # Refresh borderless panel inset exclusions after _relieve_balloon_actor_head_overlap
+    # may have nudged inset boxes.
+    for entry in items:
+        dmeta = entry.get("_dialogue_meta") if isinstance(entry, dict) else None
+        if isinstance(dmeta, dict) and dmeta.get("panel_shape") == "borderless":
+            dmeta["excluded_boxes"] = [list(box) for box in inset_boxes]
     if not caption:
         caption = next((str(item.get("caption") or "").strip() for item in items
                         if item.get("caption")), "")
@@ -1600,7 +1643,8 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int) -> tuple[
 
 
 def _parse_flat_moss_items(raw_items, width: int, height: int,
-                           multi_panel: bool, slot) -> list[dict]:
+                           multi_panel: bool, slot,
+                           *, natural: bool = False) -> list[dict]:
     """Parse the legacy flat DETAIL-MOSS ``items`` array."""
     parsed_items = []
     used_names = set()
@@ -1632,9 +1676,13 @@ def _parse_flat_moss_items(raw_items, width: int, height: int,
             continue
         if not text:
             raise ValueError(f"DETAIL-MOSS items[{index}] caption이 비어 있습니다")
-        bbox = _moss_bbox(raw_item.get("bbox"), f"items[{index}].bbox", width, height)
-        if bbox is None:
-            continue
+        raw_bbox = raw_item.get("bbox")
+        if label == "character" and raw_bbox is None:
+            bbox = None
+        else:
+            bbox = _moss_bbox(raw_bbox, f"items[{index}].bbox", width, height)
+            if bbox is None:
+                continue
         if label == "character":
             # DETAIL owns the depicted cast. Card/profile or candidate data is
             # supplied by the scene input; when neither exists the caption
@@ -1646,19 +1694,46 @@ def _parse_flat_moss_items(raw_items, width: int, height: int,
                       f"slot={slot}, name={name!r}")
                 continue
             used_names.add(key)
+            if not natural:
+                from modes.illust_prompt_builder import IllustPromptBuilder
+                marker = re.match(r"^\s*PANEL\s+\d+\.\s*", text, re.IGNORECASE)
+                if marker:
+                    text = text[:marker.end()] + IllustPromptBuilder.deduplicate_tag_string(text[marker.end():])
+                else:
+                    text = IllustPromptBuilder.deduplicate_tag_string(text)
         raw_ref = str(raw_item.get("ref") or "").strip().lower() if label == "character" else ""
         parsed_items.append({
             "label": label,
             **({"name": name} if name else {}),
             "caption": text,
-            "bbox": bbox,
+            **({"bbox": bbox} if bbox is not None else {}),
             **({"_ref": raw_ref} if raw_ref in REFERENCE_REFS else {}),
         })
     return parsed_items
 
 
+def _coerce_moss_image_size(value) -> dict:
+    """Normalize MOSS image_size from either ``{"width": W, "height": H}`` or ``[W, H]``."""
+    if isinstance(value, dict):
+        raw_w, raw_h = value.get("width"), value.get("height")
+    elif isinstance(value, (list, tuple)) and len(value) == 2:
+        raw_w, raw_h = value[0], value[1]
+    else:
+        return {}
+    if isinstance(raw_w, bool) or isinstance(raw_h, bool):
+        return {}
+    try:
+        width = int(raw_w or 0)
+        height = int(raw_h or 0)
+    except (TypeError, ValueError):
+        return {}
+    if width >= 16 and height >= 16:
+        return {"width": width, "height": height}
+    return {}
+
+
 def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
-                             kind: str = "scene") -> dict:
+                             kind: str = "scene", natural: bool = False) -> dict:
     """Parse one DETAIL-MOSS document: absolute centered yxyx items + captions."""
     if not isinstance(item, dict):
         raise ValueError("DETAIL-MOSS 장면이 object가 아닙니다")
@@ -1695,15 +1770,10 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
     # must not move absolute bboxes onto a different coordinate space. Key Visual
     # has no prepared scene: pick the canvas from its own cast size.
     image_size = {}
-    if multi_panel and isinstance(item.get("image_size"), dict):
-        candidate = item["image_size"]
-        try:
-            if int(candidate.get("width") or 0) >= 16 and int(candidate.get("height") or 0) >= 16:
-                image_size = candidate
-        except (TypeError, ValueError):
-            image_size = {}
+    if multi_panel:
+        image_size = _coerce_moss_image_size(item.get("image_size"))
     if not image_size:
-        image_size = scene.get("image_size") if isinstance(scene.get("image_size"), dict) else {}
+        image_size = _coerce_moss_image_size(scene.get("image_size"))
     if not image_size and isinstance(canvas_sizes, dict):
         if layered:
             character_count = sum(
@@ -1719,8 +1789,8 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
         size = canvas_sizes.get("group" if character_count >= 2 else "solo")
         if size:
             image_size = {"width": int(size[0]), "height": int(size[1])}
-    if not image_size and isinstance(item.get("image_size"), dict):
-        image_size = item["image_size"]
+    if not image_size:
+        image_size = _coerce_moss_image_size(item.get("image_size"))
     try:
         width = int(image_size.get("width") or 1024)
         height = int(image_size.get("height") or 1024)
@@ -1729,22 +1799,13 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
     if width < 16 or height < 16:
         raise ValueError(f"DETAIL-MOSS image_size 범위 오류: {width}x{height}")
     if layered:
-        parsed_items, layered_caption = _flatten_layered_manga_page(layout, width, height)
+        parsed_items, layered_caption = _flatten_layered_manga_page(
+            layout, width, height, natural=natural)
         if layered_caption:
             caption = layered_caption
     else:
-        parsed_items = _parse_flat_moss_items(raw_items, width, height, multi_panel, item["slot"])
-        scene_interactions = layout.get("interactions")
-        if isinstance(scene_interactions, list) and scene_interactions:
-            scene_actors = [
-                {"name": entry["name"], "bbox": entry["bbox"], "instruction": entry["caption"]}
-                for entry in parsed_items
-                if entry.get("label") == "character" and entry.get("name")
-            ]
-            interaction_clause = compile_interaction_clauses(
-                scene_interactions, scene_actors, existing_text=caption)
-            if interaction_clause:
-                caption = f"{caption} {interaction_clause}".strip() if caption else interaction_clause
+        parsed_items = _parse_flat_moss_items(
+            raw_items, width, height, multi_panel, item["slot"], natural=natural)
     if multi_panel and not layered:
         # Layered plans already choose each frame. Rewriting their shapes can
         # contradict shared-edge geometry and a deliberately repeated shot.
@@ -1764,12 +1825,29 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
     canvas = str(summary.get("canvas") or "").strip()
     if not multi_panel and canvas:
         summary_layout["canvas"] = canvas
+    dialogue_meta_list: list[dict] = []
+    text_idx = 0
+    for item_idx, entry in enumerate(parsed_items):
+        if not isinstance(entry, dict):
+            continue
+        raw_dmeta = entry.pop("_dialogue_meta", None)
+        if entry.get("label") == "text":
+            if isinstance(raw_dmeta, dict):
+                dialogue_meta_list.append({
+                    **raw_dmeta,
+                    "item_index": item_idx,
+                    "text_index": text_idx,
+                    "text": str(entry.get("text") or "").strip(),
+                    "balloon_bbox": list(entry.get("bbox") or []),
+                })
+            text_idx += 1
     moss_layout = {
         "summary": summary_layout,
         "items": parsed_items,
         "bbox_coord_space": "abs_centralized",
         "bbox_format": "yxyx",
         "image_size": {"width": width, "height": height},
+        **({"_dialogue_meta": dialogue_meta_list} if dialogue_meta_list else {}),
     }
     character_items = [entry for entry in parsed_items if entry["label"] == "character"]
     # Aggregate per-character LLM ref choice ("body" vs "face") across occurrences.
@@ -1827,9 +1905,10 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
 
 def _parse_detail_scene(item: dict, scene: dict, *, mask_inline: bool = False,
                         single_char_mask_enabled: bool = True, moss: bool = False,
+                        natural: bool = False,
                         diagnostics: list[str] | None = None) -> dict:
     if moss:
-        return _parse_detail_moss_scene(item, scene)
+        return _parse_detail_moss_scene(item, scene, natural=natural)
     # Registered character names cannot contain double quotes. Normalize only
     # identity fields, including shared manga cast and nested panel regions;
     # quoted dialogue and image-prompt text must retain their original content.
@@ -1975,6 +2054,12 @@ def _parse_detail_scene(item: dict, scene: dict, *, mask_inline: bool = False,
         else:
             print(f"[ILLUST_CONTEXT:CALL2-DETAIL] 명명된 인물이 없는 인라인 장면, 마스크 생략: slot={item['slot']}")
             layout, regions = None, []
+        from modes.illust_prompt_builder import IllustPromptBuilder
+        for region in regions:
+            if isinstance(region, dict) and region.get("character_prompt"):
+                region["character_prompt"] = IllustPromptBuilder.deduplicate_tag_string(
+                    region["character_prompt"]
+                )
         descriptor = {
             "kind": "scene", "slot": item["slot"],
             "camera": item["background_prompt"], "scene": item["composition_prompt"],
@@ -2065,6 +2150,9 @@ def _parse_detail_scene(item: dict, scene: dict, *, mask_inline: bool = False,
         character["name"] = original_name.strip().strip('\"“”').strip()
         if character["name"] != original_name:
             print(f"[ILLUST_CONTEXT:DETAIL] 캐릭터 이름 인용부호 정리: {original_name!r} -> {character['name']!r}")
+        if character["positive"]:
+            from modes.illust_prompt_builder import IllustPromptBuilder
+            character["positive"] = IllustPromptBuilder.deduplicate_tag_string(character["positive"])
         usable_characters.append(character)
     characters = [{key: character[key] for key in ("name", "positive", "negative", "position")}
                   for character in usable_characters]
@@ -2081,7 +2169,8 @@ def parse_detail_batch(text: str, scenes: list[dict], *, allow_partial: bool = F
                        slot_map: dict[str, int] | None = None,
                        streaming: bool = False, mask_inline: bool = False,
                        single_char_mask_enabled: bool = True, composite: bool = False,
-                       moss: bool = False, diagnostics: list[str] | None = None) -> list[dict]:
+                       moss: bool = False, natural: bool = False,
+                       diagnostics: list[str] | None = None) -> list[dict]:
     blocks = list(re.finditer(r"<lb[-_]xnai[^>]*>([\s\S]*?)</lb[-_]xnai>", text or "", re.I))
     if not streaming and len(blocks) != 1:
         print(f"[ILLUST_CONTEXT:CALL2-DETAIL] 배치 포장 복구: blocks={len(blocks)}, slots={[scene['slot'] for scene in scenes]}")
@@ -2198,7 +2287,7 @@ def parse_detail_batch(text: str, scenes: list[dict], *, allow_partial: bool = F
                 item, expected_by_slot[slot], backgrounds=backgrounds) if composite else
                 _parse_detail_scene(item, expected_by_slot[slot],
                     mask_inline=mask_inline, single_char_mask_enabled=single_char_mask_enabled,
-                    moss=moss, diagnostics=diagnostics))
+                    moss=moss, natural=natural, diagnostics=diagnostics))
             if slot in by_slot and descriptor != by_slot[slot]:
                 _fail("CALL2-DETAIL", "서로 다른 내용의 중복 slot", slot)
         except ValueError as exc:
@@ -2393,7 +2482,7 @@ async def build_from_context(
     """Build ordinary descriptors without semantic state/post-DETAIL rewriting."""
     p = pipeline
     toggles = p.merged_toggles(toggles, for_generation=True)
-    manga = toggles["illustration_output_mode"] in ("manga", "manga_both")
+    manga = toggles["illustration_output_mode"] in ("manga", "manga_both", "manga_simple")
     composite = illustration_composite.enabled(toggles)
     emotion = p.normalize_workshop(workshop) == "emotion"
     if composite:
@@ -3103,6 +3192,7 @@ async def build_from_context(
                 try:
                     results = parse_detail_batch(response, batch, allow_partial=True, slot_map=segment_slots,
                         mask_inline=mask_inline, composite=composite, moss=moss,
+                        natural=bool(moss and is_moss_natural_detail(toggles)),
                         single_char_mask_enabled=bool(toggles.get("single_char_mask_enabled", True)),
                         diagnostics=diagnostics)
                 except ValueError as exc:
@@ -3236,6 +3326,7 @@ async def build_from_context(
                     return
                 results = parse_detail_batch(stream_state["text"], batch, allow_partial=True, streaming=True, slot_map=segment_slots,
                     mask_inline=mask_inline, composite=composite, moss=moss,
+                    natural=bool(moss and is_moss_natural_detail(toggles)),
                     single_char_mask_enabled=bool(toggles.get("single_char_mask_enabled", True)))
             else:
                 results = value["descriptors"]

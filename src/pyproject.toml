@@ -54,3 +54,4 @@ dev = [
 # 의존성 오류를 내는 것을 막는다. 프로젝트 소유 테스트는 tests/ 에만 있다.
 testpaths = ["tests"]
 norecursedirs = ["comfy", "custom_nodes", ".venv", "node_modules"]
+addopts = ["-p", "no:cacheprovider"]

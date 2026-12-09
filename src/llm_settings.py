@@ -49,6 +49,13 @@ RETIRED_LLM_ROUTING_TASKS = {
     "illustration_multi_char_mask", "illustration_visual_correction", "illustration_visual_selection",
     "illustration_original_asset_recovery",
 }
+# Derived stages share their owning stage's model and retry policy while keeping
+# distinct task keys for execution history, queue priority, and flow inspection.
+DERIVED_LLM_ROUTING_TASKS = (
+    ("illustration_multi_char_mask", "illustration_call2"),
+    ("illustration_call2_keyvis", "illustration_call2"),
+    ("illustration_original_asset_recovery", "illustration_original_asset"),
+)
 
 
 def migrate_reasoning_preset(preset: str, model: str = "", service: str = "") -> str:
@@ -367,6 +374,10 @@ def migrate_document(value: dict, root: Path) -> dict:
     if isinstance(value["draft"].get("llmRouting"), dict):
         for task in RETIRED_LLM_ROUTING_TASKS:
             value["draft"]["llmRouting"].pop(task, None)
+        if "illustration_call2" in value["draft"]["llmRouting"] and "illustration_call2_keyvis" in value["draft"]["llmRouting"]:
+            value["draft"]["llmRouting"]["illustration_call2_keyvis"] = copy.deepcopy(
+                value["draft"]["llmRouting"]["illustration_call2"]
+            )
     if "llms" in value["draft"]:
         value["draft"]["llms"] = [normalize_llm_slot(slot) for slot in value["draft"]["llms"]]
         value = migrate_provider_urls(migrate_provider_services(value))
@@ -401,10 +412,7 @@ def runtime_config(document: dict) -> dict:
                    if key not in RETIRED_LLM_ROUTING_TASKS}
         # Derived stages share their owning stage's model and retry policy.
         # Keep distinct task keys for execution history and flow inspection.
-        for task, source_task in (
-            ("illustration_multi_char_mask", "illustration_call2"),
-            ("illustration_original_asset_recovery", "illustration_original_asset"),
-        ):
+        for task, source_task in DERIVED_LLM_ROUTING_TASKS:
             if source_task in routing:
                 routing[task] = copy.deepcopy(routing[source_task])
         result["llm_routing"] = routing

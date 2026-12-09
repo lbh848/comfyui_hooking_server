@@ -31,6 +31,13 @@ from comfy_installer.model_previews import PREVIEW_EXTENSIONS, preview_path
 from configuration import config_path, read_config
 from illustration_bot_distribution import bot_distribution
 from lora_paths import MANAGED_LORA_ROOT, resolve_lora_load_paths, validate_lora_storage_name
+from modes.character_lore import (
+    CHARACTER_LORE_FILENAME,
+    build_character_lore_store_payload,
+    get_character_lore,
+    load_bot_character_lore_readonly,
+    unpack_character_lore_store_payload,
+)
 from modes.illust_prompt_builder import IllustPromptBuilder
 from modes.lora_name_validation import validate_lora_project_name
 from modes.visual_profiles import (
@@ -423,6 +430,7 @@ class BotExportPlan:
     system_prompt_preset: dict
     word_replacements: dict | None
     lb_extra: list[dict]
+    character_lore: dict | None = None
     character_files: list[PlannedCharacterFile] = field(default_factory=list)
     lora_files: list[PlannedLoraFile] = field(default_factory=list)
     missing_loras: list[dict] = field(default_factory=list)
@@ -621,7 +629,7 @@ def build_bot_export_plan(
     token = bot_mode_module.set_bot_scope("illust")
     try:
         bot_distribution.sync()
-        bot_data = bot_mode_module._load_bot_data()
+        bot_data = bot_mode_module._load_bot_data_readonly()
         source_bot = next(
             (item for item in bot_data.get("bots", []) if item.get("name") == bot_name),
             None,
@@ -641,6 +649,8 @@ def build_bot_export_plan(
             for entry in extras_list
             if entry.get("name")
         }
+        lore_store = load_bot_character_lore_readonly(bot_name)
+        exported_lore_by_character: dict[str, list[dict]] = {}
 
         system_prompt_preset = _resolve_system_prompt_preset(source_bot, bot_data)
         exported_bot = {
@@ -777,8 +787,14 @@ def build_bot_export_plan(
             exported_char = {
                 key: deepcopy(value)
                 for key, value in raw_char.items()
-                if key not in EXCLUDED_CHARACTER_FIELDS
+                if key not in EXCLUDED_CHARACTER_FIELDS and key != "imported_lore"
             }
+            resolved_lore = get_character_lore(bot_name, raw_char, store=lore_store)
+            if resolved_lore:
+                exported_lore_by_character[char_name] = resolved_lore
+                exported_char["imported_lore_count"] = len(resolved_lore)
+            else:
+                exported_char.pop("imported_lore_count", None)
             cards, _ = effective_character_cards(
                 exported_char,
                 extras_by_name.get(char_name.casefold()),
@@ -850,6 +866,12 @@ def build_bot_export_plan(
         char_file_bytes = sum(item.size for item in all_character_files)
         lora_bytes = sum(item.total_bytes for item in lora_files)
 
+        character_lore_payload = (
+            build_character_lore_store_payload(exported_lore_by_character)
+            if exported_lore_by_character
+            else None
+        )
+
         return BotExportPlan(
             bot_name=bot_name,
             include_loras=include_loras,
@@ -859,6 +881,7 @@ def build_bot_export_plan(
             system_prompt_preset=system_prompt_preset,
             word_replacements=word_replacements,
             lb_extra=synchronized_extra,
+            character_lore=character_lore_payload,
             character_files=all_character_files,
             lora_files=lora_files,
             missing_loras=list(missing_loras_by_key.values()),
@@ -959,6 +982,8 @@ def write_bot_export_zip(plan: BotExportPlan, destination: Path) -> dict:
 
             write_json("bot.json", plan.bot_payload)
             write_json("lb_extra.json", plan.lb_extra)
+            if plan.character_lore is not None:
+                write_json("character_lore.json", plan.character_lore)
             if plan.word_replacements is not None:
                 write_json("word_replacements.json", plan.word_replacements)
 
@@ -977,6 +1002,7 @@ def write_bot_export_zip(plan: BotExportPlan, destination: Path) -> dict:
                 "loras": lora_manifest_entries,
                 "has_word_replacements": plan.word_replacements is not None,
                 "has_lb_extra": True,
+                "has_character_lore": plan.character_lore is not None,
             }
             write_json("manifest.json", manifest)
 
@@ -1807,13 +1833,32 @@ def commit_bot_import(
                 dropped_lora_count += 1
                 return None
 
+            imported_lore_by_cf: dict[str, list[dict]] = {}
+            if "character_lore.json" in entries:
+                raw_lore_store = _read_zip_json(archive, "character_lore.json")
+                for lore_char, lore_entries in unpack_character_lore_store_payload(raw_lore_store).items():
+                    if lore_entries:
+                        imported_lore_by_cf[lore_char.casefold()] = lore_entries
+            staged_lore_by_character: dict[str, list[dict]] = {}
+
             for raw_char in bot_doc["characters"]:
                 char = {
                     key: deepcopy(value)
                     for key, value in raw_char.items()
-                    if key not in EXCLUDED_CHARACTER_FIELDS
+                    if key not in EXCLUDED_CHARACTER_FIELDS and key != "imported_lore"
                 }
                 cname = char["name"]
+                inline_lore = raw_char.get("imported_lore")
+                resolved_lore = (
+                    [entry for entry in inline_lore if isinstance(entry, dict)]
+                    if isinstance(inline_lore, list)
+                    else imported_lore_by_cf.get(cname.casefold(), [])
+                )
+                if resolved_lore:
+                    staged_lore_by_character[cname] = resolved_lore
+                    char["imported_lore_count"] = len(resolved_lore)
+                else:
+                    char.pop("imported_lore_count", None)
                 char_stage_dir = staged_bot_dir / cname
                 cards, _ = effective_character_cards(char, extra_by_name.get(cname.casefold()))
                 for card in cards:
@@ -1853,6 +1898,15 @@ def commit_bot_import(
                 json.dumps(synchronized_extra, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            if staged_lore_by_character:
+                (staged_bot_dir / CHARACTER_LORE_FILENAME).write_text(
+                    json.dumps(
+                        build_character_lore_store_payload(staged_lore_by_character),
+                        ensure_ascii=False,
+                        indent=2,
+                    ) + "\n",
+                    encoding="utf-8",
+                )
 
             bot_data = bot_mode_module._load_bot_data()
             preset_info = manifest.get("system_prompt_preset") if isinstance(manifest.get("system_prompt_preset"), dict) else {}

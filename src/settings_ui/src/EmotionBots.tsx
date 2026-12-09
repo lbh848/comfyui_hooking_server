@@ -259,7 +259,7 @@ export function EmotionBots({ botSelected, addedBot, onBotSelected, onCatalogCha
     if (locked) return;
     await action.run(async () => {
       if (target.level === "character") {
-        await api.request("bot_mode/action", { action: "remove_character", bot_name: botName, char_name: target.name });
+        await api.request("bot_mode/action", { action: "remove_character", bot_name: botName, char_name: target.name, include_bots: false });
         if (character === target.name) resetPath();
       } else if (target.level === "profile") {
         await api.request("bot_mode/emotion_profiles", { action: "remove", bot: botName, character, profile: target.name });

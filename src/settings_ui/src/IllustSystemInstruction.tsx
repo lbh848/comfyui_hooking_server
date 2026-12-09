@@ -11,6 +11,7 @@ const genres = ["", "secondary_bot", "secondary_bot_crossover", ...standardGenre
 const instructionValue = (value: IllustrationData | null) => JSON.stringify(value && [
   value.scope, value.preset, value.text, value.genre || "", value.genre_work_title || "",
   value.genre_crossover_background || "", value.genre_crossover_works || "",
+  value.npc_generation_instruction || "",
 ]);
 export const customSystemInstructionTitle = (botName: string) => `${botName} · 커스텀 시스템 지침`;
 
@@ -52,6 +53,7 @@ export function CustomSystemInstruction({ botName, readOnly, onClose }: {
         genre: sent.genre || "", genre_work_title: sent.genre_work_title || "",
         genre_crossover_background: sent.genre_crossover_background || "",
         genre_crossover_works: sent.genre_crossover_works || "",
+        npc_generation_instruction: sent.npc_generation_instruction || "",
         edit_builtin: builtin && !locked, bind_only: locked, builtin_unlock_token: builtinUnlockToken });
       setBase(sent);
       // Refresh the picker cache without replacing text typed during the request.
@@ -105,6 +107,7 @@ export function CustomSystemInstruction({ botName, readOnly, onClose }: {
           genre: draft.genre || "", genre_work_title: draft.genre_work_title || "",
           genre_crossover_background: draft.genre_crossover_background || "",
           genre_crossover_works: draft.genre_crossover_works || "",
+          npc_generation_instruction: draft.npc_generation_instruction || "",
           builtin_unlock_token: builtinUnlockToken });
     if (operation === "unlock") {
       if (!result.builtin_unlock_token) throw new Error("배포 잠금 해제를 지원하려면 프로그램을 다시 시작하세요.");
@@ -180,6 +183,8 @@ export function CustomSystemInstruction({ botName, readOnly, onClose }: {
           <p className="field-help">비워 두면 자유 크로스오버로 동작하며 원문과 커스텀 시스템 지침을 따릅니다. 입력한 배경 장르와 주요 등장 작품은 배경 참고와 동명이인 판별 힌트로만 사용하며, 배경 프롬프트에 작품명 태그를 강제로 넣지 않습니다.</p>
         </>}
         {(customGenre || !genres.includes(draft.genre || "")) && <label className="field">사용자 지정 장르<input value={draft.genre || ""} onChange={event => setDraft({ ...draft, genre: event.target.value })} /></label>}
+        <label className="field">NPC 생성 지침 · 선택 사항<textarea rows={4} spellCheck={false} value={draft.npc_generation_instruction || ""} placeholder="예: 모든 등장인물은 TS(여성)으로 생성, 기본 복장은 옷을 입지 않은 상태(nude)" onChange={event => setDraft({ ...draft, npc_generation_instruction: event.target.value })} /></label>
+        <p className="field-help">로어북 기반 NPC 생성과 삽화 생성 중 미등록 인물 자동 생성에 적용되는 이 봇 전용 지침입니다. TS·종족 변경·기본 복장 등 원작과 다른 설정이 있으면 적어 주세요. 비워 두면 기본 규칙으로 생성합니다.</p>
         <IllustrationFeedback {...action} />
         <IllustrationFeedback error={autosave.error || (dirty ? autosave.inputError : "")} />
         {autosave.error && <div className="illust-actions"><button type="button" className="button" disabled={autosave.busy} onClick={() => void autosave.retry()}><RefreshCw size={14} />저장 다시 시도</button></div>}

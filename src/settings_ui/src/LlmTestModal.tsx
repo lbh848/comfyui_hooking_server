@@ -7,9 +7,9 @@ type TestImage = { name: string; mime: string; b64: string; size: number };
 type TestResult = {
   phase: "idle" | "running" | "done" | "error" | "cancelled";
   text: string; error: string; elapsed: number;
-  tokens: number | null; promptTokens: number | null; ttft: number | null; tps: number | null;
+  tokens: number | null; promptTokens: number | null; cachedTokens: number | null; ttft: number | null; tps: number | null;
 };
-const emptyResult: TestResult = { phase: "idle", text: "", error: "", elapsed: 0, tokens: null, promptTokens: null, ttft: null, tps: null };
+const emptyResult: TestResult = { phase: "idle", text: "", error: "", elapsed: 0, tokens: null, promptTokens: null, cachedTokens: null, ttft: null, tps: null };
 
 function readImage(file: File): Promise<TestImage> {
   return new Promise((resolve, reject) => {
@@ -81,7 +81,7 @@ export function LlmTestModal({ slot, provider, isSaved, revision, onClose }: {
             } else if (event.type === "done") {
               terminal = true;
               setResult((value) => ({ ...value, phase: "done", text: event.text, elapsed: event.elapsed,
-                tokens: event.completion_tokens ?? null, promptTokens: event.prompt_tokens ?? null, ttft: event.ttft ?? value.ttft, tps: event.tps ?? null }));
+                tokens: event.completion_tokens ?? null, promptTokens: event.prompt_tokens ?? null, cachedTokens: event.cached_tokens ?? null, ttft: event.ttft ?? value.ttft, tps: event.tps ?? null }));
             } else if (event.type === "error") {
               terminal = true;
               setResult((value) => ({ ...value, phase: "error", error: event.error || "LLM 테스트에 실패했습니다." }));
@@ -127,7 +127,7 @@ export function LlmTestModal({ slot, provider, isSaved, revision, onClose }: {
       </div>
       {!!images.length && <ul className="llm-test-images">{images.map((image, index) => <li key={`${index}-${image.name}`}><span>{image.name}</span><button type="button" className="icon-button" aria-label={`${image.name} 제외`} disabled={running} onClick={() => setImages((value) => value.filter((_, item) => item !== index))}><X size={14} /></button></li>)}</ul>}
       {(missing || imageError) && <p className="llm-field-error" role="status">{missing || imageError}</p>}
-      <div className="llm-test-stats"><span role="status">{{ idle: "대기", running: "응답 중…", done: "완료", error: "실패", cancelled: "중지됨" }[result.phase]}</span><span>경과 {result.elapsed.toFixed(1)}초</span><span>입력 {result.promptTokens ?? "—"} · 출력 {result.tokens ?? "—"} 토큰</span><span>첫 응답 {result.ttft === null ? "—" : `${result.ttft.toFixed(2)}초`}</span><span>{result.tps === null ? "—" : result.tps.toFixed(1)} 토큰/초</span></div>
+      <div className="llm-test-stats"><span role="status">{{ idle: "대기", running: "응답 중…", done: "완료", error: "실패", cancelled: "중지됨" }[result.phase]}</span><span>경과 {result.elapsed.toFixed(1)}초</span><span>입력 {result.promptTokens ?? "—"}{result.cachedTokens != null ? ` · 캐시 ${result.cachedTokens}` : ""} · 출력 {result.tokens ?? "—"} 토큰</span><span>첫 응답 {result.ttft === null ? "—" : `${result.ttft.toFixed(2)}초`}</span><span>{result.tps === null ? "—" : result.tps.toFixed(1)} 토큰/초</span></div>
       <pre className="llm-test-output" aria-label="테스트 응답" tabIndex={0}>{result.text || (running ? "응답을 기다리고 있습니다." : "테스트 응답이 여기에 표시됩니다.")}</pre>
       {result.error && <p className="llm-field-error" role="alert">{result.error}</p>}
     </form>

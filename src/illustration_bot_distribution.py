@@ -92,16 +92,17 @@ class IllustrationBotDistribution:
     def _runtime(self) -> dict:
         return self._runtime_cache.read(self.runtime_path) if self.runtime_path.exists() else {"bots": []}
 
-    def mark_runtime_synced(self, data: dict, runtime_path: Path | str) -> None:
-        """Skip re-parsing runtime bot.json on the next sync when its distribution revision is unchanged."""
-        if not self.path.exists():
-            return
+    def mark_runtime_synced(self, data: dict, runtime_path: Path | str, *, copy: bool = True) -> None:
+        """Skip re-parsing runtime bot.json on the next read/sync when just saved."""
         try:
             if Path(runtime_path).resolve() != self.runtime_path.resolve():
                 return
         except OSError:
             return
         with self.lock:
+            self._runtime_cache.seed(self.runtime_path, data, copy=copy)
+            if not self.path.exists():
+                return
             if isinstance(data, dict) and data.get("_distribution_revision") == self._document_revision():
                 self._synced_signature = (
                     json_file_signature(self.path),
@@ -221,14 +222,28 @@ class IllustrationBotDistribution:
             raise ValueError("배포 봇은 읽기 전용입니다. 배포 풀기로 잠금을 해제하세요.")
 
     def _capture(self, document: dict, data: dict, name: str) -> None:
+        from modes.character_lore import get_character_lore, load_bot_character_lore_readonly
+        from modes.bot_mode import reset_bot_scope, set_bot_scope
         bot = next((deepcopy(bot) for bot in data["bots"] if bot["name"] == name), None)
         document["bots"] = [item for item in document["bots"] if item["name"] != name]
         document.setdefault("files", {}).pop(name, None)
         if bot is None:
             return
         bot.pop("distribution_scope", None)
-        for character in bot.get("characters", []):
-            character.pop("image_count", None)
+        token = set_bot_scope(self.scope)
+        try:
+            lore_store = load_bot_character_lore_readonly(name)
+            for character in bot.get("characters", []):
+                character.pop("image_count", None)
+                lore = get_character_lore(name, character, store=lore_store)
+                if lore:
+                    character["imported_lore"] = lore
+                    character["imported_lore_count"] = len(lore)
+                else:
+                    character.pop("imported_lore", None)
+                    character.pop("imported_lore_count", None)
+        finally:
+            reset_bot_scope(token)
         # Give each shipped bot its own prompt so editing a shared user preset
         # cannot change a locked distribution bot.
         if bot.get("preset_scope", "local") == "local":
@@ -335,8 +350,13 @@ def _distribution_for(request: web.Request) -> IllustrationBotDistribution:
 async def handle_bot_distribution(request: web.Request) -> web.Response:
     try:
         distribution = _distribution_for(request)
+        body = await request.json() if request.method == "POST" else None
         async with distribution.request_lock:
-            result = distribution.change(await request.json()) if request.method == "POST" else distribution.view()
+            result = (
+                await asyncio.to_thread(distribution.change, body)
+                if body is not None
+                else await asyncio.to_thread(distribution.view)
+            )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     except (ValueError, KeyError, TypeError, OSError) as exc:
         return web.json_response({"error": str(exc)}, status=400)
@@ -347,8 +367,10 @@ async def _handle_bot_distribution_write(request: web.Request, body, handler):
     try:
         distribution = _distribution_for(request)
         async with distribution.request_lock:
-            distribution.sync()
-            data = distribution._runtime()
+            def _load_distribution_runtime() -> dict:
+                distribution.sync()
+                return distribution._runtime_shared()
+            data = await asyncio.to_thread(_load_distribution_runtime)
             names = set(data.get("_distribution_bot_names", []))
             name = body.get("bot_name") or body.get("bot") or (body.get("name") if body.get("action") in {"add_bot", "remove_bot"} else "")
             affected = {name} & names
@@ -368,10 +390,11 @@ async def _handle_bot_distribution_write(request: web.Request, body, handler):
             # LLM runs so its cancellation request can reach the queue immediately.
             if request.path not in {"/api/bot_mode/suggest_name_tag", "/api/bot_mode/character_lore_auto_link", "/api/bot_mode/lore_npcs/analyze", "/api/bot_mode/lore_npcs/generate", "/api/bot_mode/lore_npcs/classify_images", "/api/bot_mode/auto_batch", "/api/bot_mode/character_cards/suggest_metadata", "/api/bot_mode/character_cards/suggest_metadata/cancel"}:
                 response = await handler(request)
-                result = json.loads(response.body) if isinstance(response, web.Response) and response.content_type == "application/json" else {}
-                if response.status < 400 and not result.get("error") and result.get("success") is not False:
-                    for name in affected:
-                        distribution.publish(name)
+                if affected and isinstance(response, web.Response) and response.status < 400:
+                    result = json.loads(response.body) if response.content_type == "application/json" else {}
+                    if not result.get("error") and result.get("success") is not False:
+                        for bot_name in affected:
+                            await asyncio.to_thread(distribution.publish, bot_name)
                 return response
         return await handler(request)
     except (ValueError, KeyError, TypeError, OSError) as exc:
@@ -388,6 +411,12 @@ async def bot_distribution_middleware(request: web.Request, handler):
         or request.path.startswith("/api/bot_mode/postprocess_")
         or request.path.startswith("/api/bot_mode/export/")
         or request.path.startswith("/api/bot_mode/import/")
+        or request.path in {
+            "/api/bot_mode/helper/chat",
+            "/api/bot_mode/helper/cancel",
+            "/api/bot_mode/helper/settings",
+            "/api/bot_mode/helper/reset",
+        }
     ):
         return await handler(request)
     try:

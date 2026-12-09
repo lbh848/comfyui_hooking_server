@@ -100,7 +100,7 @@ export function IllustBotGenerationSettings({ botName, readOnly, onDirtyChange, 
   const capabilities = config.data.capabilities || {};
   const mangaPageSizes = config.data.manga_page_sizes;
   const presetTags = tags.data;
-  const manga = ["manga", "manga_both"].includes(toggles.data.toggles.illustration_output_mode);
+  const manga = ["manga", "manga_both", "manga_simple"].includes(toggles.data.toggles.illustration_output_mode);
   const target = profile === "solo" ? "group" : "solo";
   const update = (generationMode: GenerationMode, key: Profile, field: string, value: unknown) => { if (!readOnly) setDraft(current => current && ({
     ...current, [generationMode]: { ...current[generationMode], [key]: { ...current[generationMode][key], [field]: value } },
@@ -339,8 +339,8 @@ function MangaSizeSeedFields({ value, pageSizes, readOnly, locked = false, updat
   </fieldset>;
 }
 
-function GenerationPresetEditor({ field, selected, readOnly, onClose, onSaved, onBusyChange }: {
-  field: typeof presetFields[number]; selected: string; readOnly: boolean; onClose: () => void; onSaved: (name: string) => void; onBusyChange: (busy: boolean) => void;
+export function GenerationPresetEditor({ field, selected, readOnly, onClose, onSaved, onBusyChange }: {
+  field: { key: string; label: string; category: string }; selected: string; readOnly: boolean; onClose: () => void; onSaved: (name: string) => void; onBusyChange: (busy: boolean) => void;
 }) {
   const [catalog, setCatalog] = useState<PresetCatalog | null>(null);
   const [revision, setRevision] = useState(0);

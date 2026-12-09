@@ -309,10 +309,17 @@ def _load_valid_record_locked(
 
 def _find_recent_record_locked(
     bot_name: str,
+    *,
+    workshop: str = "",
 ) -> tuple[dict | None, str, tuple[int, int, int, int] | None]:
     """Return the most recently modified record for ``bot_name`` without loading older records."""
     if not bot_name:
         return None, "", None
+    target_workshop = (
+        ("emotion" if str(workshop or "").strip().lower() == "emotion" else "illustration")
+        if str(workshop or "").strip()
+        else ""
+    )
     _ensure_dirs()
     candidates = []
     try:
@@ -342,6 +349,10 @@ def _find_recent_record_locked(
             continue
         if record_bot and record_bot != bot_name:
             continue
+        if target_workshop:
+            record_workshop = str((record.get("source") or {}).get("workshop") or "illustration").strip().lower()
+            if record_workshop != target_workshop:
+                continue
         return record, path, signature
     return None, "", None
 

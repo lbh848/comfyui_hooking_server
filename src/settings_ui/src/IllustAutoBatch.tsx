@@ -301,7 +301,7 @@ export function IllustAutoBatch({ botName, characters, readOnly, initialIndices 
     const character = deleteTarget;
     setBusy(true); setDeleteError("");
     try {
-      await api.request("bot_mode/action", { action: "remove_character", bot_name: botName, char_name: character });
+      await api.request("bot_mode/action", { action: "remove_character", bot_name: botName, char_name: character, include_bots: false });
       setDeletedCharacters(current => new Set([...current, character]));
       setRows(current => current.filter(row => row.character !== character));
       setSelected(current => { const next = new Set(current); next.delete(character); return next; });

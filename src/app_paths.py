@@ -37,15 +37,22 @@ WORKFLOW_FILENAMES = {
     "style_lora_training_workflow_source_paths.sdxl": "배포_공방_LoRA학습_스타일_ILXL_V1_1.json",
     "style_lora_training_workflow_source_paths.moss": "배포_공방_LoRA학습_스타일_MOSS_V2_0.json",
     "workflow_pack_extra_paths.anima_rgba_asset": "배포_공방_ANIMA_V4_투명배경.json",
+    "workflow_pack_extra_paths.illustration_anima_rgba": "배포_공방_삽화_ANIMA_V4_투명배경.json",
     "workflow_pack_extra_paths.illustration_dual_vae": "배포_공방_삽화_DUAL_VAE_V1.json",
     "workflow_pack_extra_paths.illustration_moss_4step": "배포_공방_삽화_MOSS_4STEP_V1.json",
+    "workflow_pack_extra_paths.illustration_moss_4step_v1_1": "배포_공방_삽화_MOSS_4STEP_V1_1.json",
+    "workflow_pack_extra_paths.illustration_moss_4step_rgba": "배포_공방_삽화_MOSS_4STEP_투명배경_V1.json",
+    "workflow_pack_extra_paths.illustration_moss_4step_rgba_v1_1": "배포_공방_삽화_MOSS_4STEP_투명배경_V1_1.json",
     "workflow_pack_extra_paths.illustration_moss_8step": "배포_공방_삽화_MOSS_8STEP_V1.json",
     "workflow_pack_extra_paths.asset_moss_4step": "배포_공방_에셋_MOSS_4STEP_V1.json",
+    "workflow_pack_extra_paths.asset_moss_4step_v1_1": "배포_공방_에셋_MOSS_4STEP_V1_1.json",
     "workflow_pack_extra_paths.asset_moss_4step_rgba": "배포_공방_에셋_MOSS_4STEP_투명배경_V1.json",
+    "workflow_pack_extra_paths.asset_moss_4step_rgba_v1_1": "배포_공방_에셋_MOSS_4STEP_투명배경_V1_1.json",
     "workflow_pack_extra_paths.asset_moss_8step": "배포_공방_에셋_MOSS_8STEP_V1.json",
     "workflow_pack_extra_paths.asset_moss_50step": "배포_공방_에셋_MOSS_50STEP_V1.json",
     "workflow_pack_extra_paths.bg_asset_moss_8step": "배포_공방_배경_MOSS_8STEP_V1.json",
     "workflow_pack_extra_paths.bg_asset_moss_4step": "배포_공방_배경_MOSS_4STEP_V1.json",
+    "workflow_pack_extra_paths.bg_asset_moss_4step_v1_1": "배포_공방_배경_MOSS_4STEP_V1_1.json",
     "workflow_pack_extra_paths.lora_training_anima_v2": "배포_공방_LoRA학습_캐릭터_ANIMA_V2_0.json",
     "workflow_pack_extra_paths.lora_training_anima_v2_1": "배포_공방_LoRA학습_캐릭터_ANIMA_V2_1.json",
     "workflow_pack_extra_paths.style_lora_training_anima_v2": "배포_공방_LoRA학습_스타일_ANIMA_V2_0.json",
@@ -143,7 +150,7 @@ def resolve_app_paths(config: dict, project_root: str | Path = SOURCE_DIR) -> di
             for key, value in config.items() if key in defaults}
 
 
-def initialize_layout(project_root: str | Path = SOURCE_DIR) -> None:
+def initialize_layout(project_root: str | Path = SOURCE_DIR, *, run_preset_backups: bool = True) -> None:
     """Create writable roots and seed missing defaults without replacing edits."""
     source = Path(project_root).resolve()
     config_root(source).mkdir(parents=True, exist_ok=True)
@@ -168,8 +175,9 @@ def initialize_layout(project_root: str | Path = SOURCE_DIR) -> None:
                     shutil.copyfileobj(input_file, output)
             except FileExistsError:
                 pass
-    from data_backups import backup_presets
-    backup_presets(source)
+    if run_preset_backups:
+        from data_backups import backup_presets
+        backup_presets(source)
 
 
 if __name__ == "__main__":

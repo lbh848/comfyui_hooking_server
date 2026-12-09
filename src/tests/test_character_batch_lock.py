@@ -38,7 +38,11 @@ class CharacterBatchLockTests(unittest.IsolatedAsyncioTestCase):
             {"name": "Bob", "gender_tag": "1boy"},
         ]}]}
         self.path.write_text(json.dumps(self.initial), encoding="utf-8")
-        for target, value in (("ASSET_DATA_DIR", self.temporary.name), ("BOT_DATA_FILE", str(self.path))):
+        for target, value in (
+            ("ASSET_DATA_DIR", self.temporary.name),
+            ("BOT_DATA_FILE", str(self.path)),
+            ("BOT_DIR", str(Path(self.temporary.name) / "bot")),
+        ):
             patcher = patch.object(self.module, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -55,7 +59,11 @@ class CharacterBatchLockTests(unittest.IsolatedAsyncioTestCase):
         return self.read()["bots"][0]["characters"][0]
 
     def profiles(self):
-        return self.module._character_card_data(self.root(), None)["character"]
+        return self.module._character_card_data(self.root(), None, bot_name="TestBot")["character"]
+
+    def lore(self, name="Alice"):
+        from modes.character_lore import get_character_lore
+        return get_character_lore("TestBot", name, storage=self.module)
 
     def request(self, body):
         return SimpleNamespace(json=AsyncMock(return_value=body))
@@ -78,18 +86,22 @@ class CharacterBatchLockTests(unittest.IsolatedAsyncioTestCase):
         body = {"action": "import_character_lore", "bot_name": "TestBot", "characters": [{"character": "alice", "entries": [entry]}]}
         response = await self.manager.handle_bot_action(self.request(body))
         self.assertEqual(response.status, 200)
-        self.assertEqual(self.root()["imported_lore"], [entry])
+        self.assertEqual(self.lore("Alice"), [entry])
+        self.assertEqual(self.lore("Bob"), [])
+        self.assertNotIn("imported_lore", self.root())
+        self.assertEqual(self.root()["imported_lore_count"], 1)
         self.assertNotIn("imported_lore", self.read()["bots"][0]["characters"][1])
         self.assertEqual(self.profiles()["imported_lore"], [entry])
         entry["content"] = "Updated source text"
         await self.manager.handle_bot_action(self.request(body))
-        self.assertEqual(self.root()["imported_lore"], [entry])
+        self.assertEqual(self.lore("Alice"), [entry])
         edited = deepcopy(base)
         edited["profiles"][1]["label"] = "Changed card"
         response = await self.save(base, edited)
         self.assertEqual(response.status, 200)
         self.assertEqual(json.loads(response.body)["character"]["imported_lore"], [entry])
-        self.assertEqual(self.root()["imported_lore"], [entry])
+        self.assertEqual(self.lore("Alice"), [entry])
+        self.assertNotIn("imported_lore", self.root())
         self.assertTrue(all("imported_lore" not in card for card in self.root()["visual_cards"]))
 
     async def test_invalid_lore_target_does_not_partially_save(self):
@@ -106,16 +118,19 @@ class CharacterBatchLockTests(unittest.IsolatedAsyncioTestCase):
         response = await self.manager.handle_bot_action(self.request({**action,
             "characters": [{"character": "Alice", "base": [], "entries": [entry]}]}))
         self.assertEqual(response.status, 200)
-        self.assertEqual(self.root()["imported_lore"], [entry])
+        self.assertEqual(self.lore("Alice"), [entry])
+        self.assertNotIn("imported_lore", self.root())
         updated = {**entry, "content": "Revised condition"}
         response = await self.manager.handle_bot_action(self.request({**action,
             "characters": [{"character": "Alice", "base": [entry], "entries": [updated]}]}))
         self.assertEqual(response.status, 200)
-        self.assertEqual(self.root()["imported_lore"], [updated])
+        self.assertEqual(self.lore("Alice"), [updated])
         response = await self.manager.handle_bot_action(self.request({**action,
             "characters": [{"character": "Alice", "base": [updated], "entries": []}]}))
         self.assertEqual(response.status, 200)
-        self.assertEqual(self.root()["imported_lore"], [])
+        self.assertEqual(self.lore("Alice"), [])
+        self.assertNotIn("imported_lore", self.root())
+        self.assertNotIn("imported_lore_count", self.root())
         self.assertEqual(self.root()["visual_cards"], self.initial["bots"][0]["characters"][0]["visual_cards"])
         self.assertEqual(self.read()["bots"][0]["characters"][1], self.initial["bots"][0]["characters"][1])
 

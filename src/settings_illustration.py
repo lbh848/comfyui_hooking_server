@@ -18,7 +18,7 @@ API_PREFIX = "/api/illust"
 # Keep the worker's public surface explicit. Never expose /api/config or arbitrary
 # server routes (credentials, filesystem actions, and other applications).
 READ_PATHS = {
-    "bot_mode/lore", "bot_mode/archive",
+    "bot_mode/lore", "bot_mode/archive", "bot_mode/helper/session",
     "bot_mode/regenerate_image", "bot_mode/regenerate_emotion_outfit", "bot_mode/regenerate_emotion_image",
     "bot_mode/generate_emotion_images", "bot_mode/generate_profile_outfits",
     "backups", "backups/filters", "reschedule", "illustration/config", "asset_mode/tags",
@@ -40,6 +40,7 @@ READ_PATHS = {
     "postprocess/settings", "postprocess/fonts", "postprocess/face_devices", "illustration/workflow", "illustration/sampling-options", "illustration/presets",
     "illustration/background-presets", "illustration/background-bots", "illustration/background-cards",
     "llm_edit_prompt_template",
+    "nai-compat/settings", "nai-compat/generation-presets", "nai-compat/history",
 }
 WRITE_PATHS = {
     "bot_mode/lore_npcs/analyze", "bot_mode/lore_npcs/create", "illustration/lore_npcs/cancel",
@@ -48,6 +49,8 @@ WRITE_PATHS = {
     "bot_mode/archive",
     "bot_mode/export/preview", "bot_mode/export/prepare",
     "bot_mode/import/inspect", "bot_mode/import/commit", "bot_mode/import/discard",
+    "bot_mode/helper/chat", "bot_mode/helper/cancel", "bot_mode/helper/settings",
+    "bot_mode/helper/apply", "bot_mode/helper/rollback", "bot_mode/helper/reset",
     "bot_mode/suggest_name_tag",
     "bot_mode/auto_batch",
     "bot_mode/regenerate_image", "bot_mode/regenerate_emotion_outfit", "bot_mode/regenerate_emotion_image",
@@ -76,8 +79,9 @@ WRITE_PATHS = {
     "illustration/style-ref/upload", "illustration/style-ref/import",
     "illustration/background-presets", "illustration/background-bots", "illustration/background-cards",
     "llm_edit_prompt_template",
+    "nai-compat/settings", "nai-compat/generation-presets", "nai-compat/test-convert", "nai-compat/history/clear",
 }
-MEDIA_PATTERN = r"/api/(?:backup_(?:image|poster|raw)/[^/]+|bot_mode/image/[^/]+/[^/]+/[^/]+|bot_mode/emotion_image|bot_mode/archive|bot_mode/export/download/[A-Za-z0-9_-]+|illustration/background-image|illustration/style-ref/image/[a-f0-9]{24}\.png)"
+MEDIA_PATTERN = r"/api/(?:backup_(?:image|poster|raw)/[^/]+|bot_mode/image/[^/]+/[^/]+/[^/]+|bot_mode/emotion_image|bot_mode/archive|bot_mode/helper/image|bot_mode/export/download/[A-Za-z0-9_-]+|illustration/background-image|illustration/style-ref/image/[a-f0-9]{24}\.png|nai-compat/history/nai-[a-f0-9]{12}/image)"
 
 
 def illustration_media_path(path: str) -> bool:
@@ -137,6 +141,7 @@ FORWARDED_EVENTS = frozenset({
     "asset_generation_completed",
     "qwen_edit_completed",
     "tag_analysis_progress",
+    "nai_compat_activity",
 })
 
 

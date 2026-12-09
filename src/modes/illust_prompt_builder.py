@@ -408,7 +408,7 @@ class IllustPromptBuilder:
                 continue
             updated_segments[seg_idx] = insert_name + ", " + seg
 
-        # 매칭된 캐릭터의 absolute_tags 주입 (이미 있으면 스킵)
+        # 매칭된 캐릭터의 absolute_tags 주입 (이미 있으면 스킵, 가중치 변형은 중복 대신 승격)
         if characters:
             for seg_idx, name in assignment.items():
                 card_name = card_name_by_candidate[name]
@@ -417,21 +417,42 @@ class IllustPromptBuilder:
                 if not char_data:
                     continue
                 abs_raw = char_data.get("absolute_tags", "") or ""
-                abs_tags = [t.strip() for t in abs_raw.split(",") if t.strip()]
+                abs_tags = IllustPromptBuilder.deduplicate_tag_list(
+                    IllustPromptBuilder._split_top_level_tags(abs_raw)
+                )
                 if not abs_tags:
                     continue
                 seg = updated_segments[seg_idx]
-                seg_lower = seg.lower()
+                seg_tags = IllustPromptBuilder.deduplicate_tag_list(
+                    IllustPromptBuilder._split_top_level_tags(seg)
+                )
+                key_to_index = {
+                    IllustPromptBuilder._tag_identity_key(tag): idx
+                    for idx, tag in enumerate(seg_tags)
+                    if IllustPromptBuilder._tag_identity_key(tag)
+                }
+                seg_lower = re.sub(r"\\([()])", r"\1", seg).lower()
                 to_insert = []
                 for tag in abs_tags:
-                    pattern = r'(?<![a-zA-Z0-9_])' + re.escape(tag.lower()) + r'(?![a-zA-Z0-9_])'
+                    tag_key = IllustPromptBuilder._tag_identity_key(tag)
+                    if tag_key and tag_key in key_to_index:
+                        existing_idx = key_to_index[tag_key]
+                        seg_tags[existing_idx] = IllustPromptBuilder._prefer_tag_variant(
+                            seg_tags[existing_idx], tag
+                        )
+                        continue
+                    unescaped_tag = re.sub(r"\\([()])", r"\1", tag).lower()
+                    pattern = r'(?<![a-zA-Z0-9_])' + re.escape(unescaped_tag) + r'(?![a-zA-Z0-9_])'
                     if re.search(pattern, seg_lower):
                         continue
                     to_insert.append(tag)
                 if to_insert:
-                    updated_segments[seg_idx] = ", ".join(to_insert) + ", " + seg
+                    seg_tags = to_insert + seg_tags
                     print(f"[ILLUST_NAME_INSERT] absolute_tags 삽입: "
                           f"char={name}, tags={to_insert}")
+                updated_segments[seg_idx] = ", ".join(
+                    IllustPromptBuilder.deduplicate_tag_list(seg_tags)
+                )
 
         return updated_segments
 
@@ -537,6 +558,30 @@ class IllustPromptBuilder:
         return tags
 
     @staticmethod
+    def _has_matching_outer_parens(text: str) -> bool:
+        """Return True when ``text`` is wrapped in a single balanced ``(...)`` pair."""
+        if len(text) < 2 or not text.startswith("(") or not text.endswith(")"):
+            return False
+        depth = 0
+        escaped = False
+        for index, char in enumerate(text):
+            if escaped:
+                escaped = False
+                continue
+            if char == "\\":
+                escaped = True
+                continue
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0 and index < len(text) - 1:
+                    return False
+                if depth < 0:
+                    return False
+        return depth == 0
+
+    @staticmethod
     def _top_level_tag_core(tag: str) -> str:
         """단일 최상위 태그의 단순 괄호/가중치를 벗긴 비교용 이름."""
         core = str(tag or "").strip()
@@ -544,11 +589,211 @@ class IllustPromptBuilder:
             r"\(\s*(?P<tag>.+?)\s*:\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*\)",
             core,
         )
-        if weighted:
+        if weighted and IllustPromptBuilder._has_matching_outer_parens(core):
             return weighted.group("tag").strip().casefold()
-        if core.startswith("(") and core.endswith(")"):
+        if IllustPromptBuilder._has_matching_outer_parens(core):
             return core[1:-1].strip().casefold()
         return core.casefold()
+
+    @staticmethod
+    def _is_weighted_tag(tag: str) -> bool:
+        """Return True when a top-level tag has explicit emphasis syntax such as ``(tag:1.2)``."""
+        core = str(tag or "").strip()
+        if (
+            re.fullmatch(
+                r"\(\s*.+?\s*:\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*\)",
+                core,
+            )
+            and IllustPromptBuilder._has_matching_outer_parens(core)
+        ):
+            return True
+        if IllustPromptBuilder._has_matching_outer_parens(core):
+            return True
+        return core.startswith("[") and core.endswith("]") and not core.endswith("\\]")
+
+    @staticmethod
+    def _tag_identity_key(tag: str) -> str:
+        """Canonical tag identity ignoring outer emphasis weights/parens, escaped parens, underscores, and extra whitespace."""
+        core = str(tag or "").strip()
+        while core:
+            weighted = re.fullmatch(
+                r"\(\s*(?P<tag>.+?)\s*:\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*\)",
+                core,
+            )
+            if weighted and IllustPromptBuilder._has_matching_outer_parens(core):
+                core = weighted.group("tag").strip()
+                continue
+            if IllustPromptBuilder._has_matching_outer_parens(core):
+                core = core[1:-1].strip()
+                continue
+            if core.startswith("[") and core.endswith("]") and not core.endswith("\\]"):
+                core = core[1:-1].strip()
+                continue
+            break
+        core = re.sub(r"\\([()])", r"\1", core)
+        core = core.replace("_", " ")
+        core = re.sub(r"\s+", " ", core).strip()
+        return core.casefold()
+
+    @staticmethod
+    def _prefer_tag_variant(existing: str, candidate: str) -> str:
+        """When two tags share the same canonical identity, prefer weighted or escaped-paren syntax."""
+        existing_weighted = IllustPromptBuilder._is_weighted_tag(existing)
+        candidate_weighted = IllustPromptBuilder._is_weighted_tag(candidate)
+        if candidate_weighted and not existing_weighted:
+            return candidate
+        if existing_weighted and not candidate_weighted:
+            return existing
+        existing_escaped = ("\\(" in existing or "\\)" in existing)
+        candidate_escaped = ("\\(" in candidate or "\\)" in candidate)
+        if candidate_escaped and not existing_escaped:
+            return candidate
+        return existing
+
+    @staticmethod
+    def deduplicate_tag_list(tags: list[str] | tuple[str, ...]) -> list[str]:
+        """Deduplicate tags in order, preserving explicit weights and Comfy-escaped parens."""
+        result: list[str] = []
+        index_by_key: dict[str, int] = {}
+        for raw in tags or []:
+            tag = str(raw or "").strip()
+            if not tag:
+                continue
+            key = IllustPromptBuilder._tag_identity_key(tag)
+            if not key:
+                continue
+            existing_index = index_by_key.get(key)
+            if existing_index is None:
+                index_by_key[key] = len(result)
+                result.append(tag)
+            else:
+                result[existing_index] = IllustPromptBuilder._prefer_tag_variant(
+                    result[existing_index], tag
+                )
+        return result
+
+    @staticmethod
+    def deduplicate_tag_string(text: str, *, per_segment: bool = False) -> str:
+        """Deduplicate comma-separated tags (optionally per ``|``-separated character segment)."""
+        source = str(text or "")
+        if not source.strip():
+            return source.strip()
+        if per_segment and "|" in source:
+            segments = [
+                ", ".join(
+                    IllustPromptBuilder.deduplicate_tag_list(
+                        IllustPromptBuilder._split_top_level_tags(segment)
+                    )
+                )
+                for segment in source.split("|")
+            ]
+            return " | ".join(segments)
+        return ", ".join(
+            IllustPromptBuilder.deduplicate_tag_list(
+                IllustPromptBuilder._split_top_level_tags(source)
+            )
+        )
+
+    @staticmethod
+    def deduplicate_character_profile_fields(
+        *,
+        gender_tag: str = "",
+        appearance: list | str = (),
+        face_tags: list | str = "",
+        eye_tags: list | str = "",
+        absolute_tags: list | str = "",
+    ) -> dict:
+        """Deduplicate overlapping identity tags across character card fields for LLM input.
+
+        The card editor syncs face/eye/absolute tags into ``appearance`` so single-field
+        consumers see the complete character appearance. Sending every field verbatim to an
+        LLM repeats those same tags two or three times and causes duplicated prompt output.
+
+        Each unique tag is kept once in its most specific semantic field:
+        ``gender_tag`` > ``absolute_tags`` > ``eye_tags`` > ``face_tags`` > ``appearance``.
+        Weighted or escaped-paren variants from lower-priority fields are promoted to the
+        owning field (except ``gender_tag``) so user weights are preserved without duplication.
+        """
+        def parse_field(value) -> tuple[bool, list[tuple[str, object]]]:
+            if isinstance(value, list):
+                items: list[tuple[str, object]] = []
+                for entry in value:
+                    if isinstance(entry, dict):
+                        tag = str(entry.get("tag") or "").strip()
+                        if tag:
+                            items.append((tag, dict(entry)))
+                    else:
+                        tag = str(entry or "").strip()
+                        if tag:
+                            items.append((tag, tag))
+                return True, items
+            text = str(value or "").strip()
+            tags = IllustPromptBuilder._split_top_level_tags(text) if text else []
+            return False, [(tag, tag) for tag in tags]
+
+        def update_entry(entry: object, new_tag: str) -> object:
+            if isinstance(entry, dict):
+                return {**entry, "tag": new_tag}
+            return new_tag
+
+        gender_str = str(gender_tag or "").strip()
+        owned_keys: set[str] = set()
+        if gender_str:
+            whole_gender_key = IllustPromptBuilder._tag_identity_key(gender_str)
+            if whole_gender_key:
+                owned_keys.add(whole_gender_key)
+            for part in IllustPromptBuilder._split_top_level_tags(gender_str):
+                part_key = IllustPromptBuilder._tag_identity_key(part)
+                if part_key:
+                    owned_keys.add(part_key)
+
+        field_order = (
+            ("absolute_tags", absolute_tags),
+            ("eye_tags", eye_tags),
+            ("face_tags", face_tags),
+            ("appearance", appearance),
+        )
+        parsed = {name: parse_field(raw) for name, raw in field_order}
+        kept_entries: dict[str, list[tuple[str, object]]] = {name: [] for name, _ in field_order}
+        owner_slot: dict[str, tuple[str, int]] = {}
+
+        for name, _ in field_order:
+            _, items = parsed[name]
+            for tag, entry in items:
+                tag_key = IllustPromptBuilder._tag_identity_key(tag)
+                if not tag_key:
+                    continue
+                if tag_key in owned_keys:
+                    continue
+                # Also skip compound entries whose comma-separated parts are all already owned.
+                sub_parts = IllustPromptBuilder._split_top_level_tags(tag)
+                if len(sub_parts) > 1:
+                    sub_keys = [IllustPromptBuilder._tag_identity_key(part) for part in sub_parts]
+                    if sub_keys and all(sk in owned_keys or sk in owner_slot for sk in sub_keys):
+                        continue
+                existing = owner_slot.get(tag_key)
+                if existing is not None:
+                    owner_field, owner_index = existing
+                    prev_tag, prev_entry = kept_entries[owner_field][owner_index]
+                    preferred = IllustPromptBuilder._prefer_tag_variant(prev_tag, tag)
+                    if preferred != prev_tag:
+                        kept_entries[owner_field][owner_index] = (
+                            preferred,
+                            update_entry(prev_entry, preferred),
+                        )
+                    continue
+                owner_slot[tag_key] = (name, len(kept_entries[name]))
+                kept_entries[name].append((tag, entry))
+
+        result: dict[str, object] = {"gender_tag": gender_str}
+        for name, _ in field_order:
+            is_list, _ = parsed[name]
+            entries = kept_entries[name]
+            if is_list:
+                result[name] = [entry for _, entry in entries]
+            else:
+                result[name] = ", ".join(tag for tag, _ in entries)
+        return result
 
     @staticmethod
     def remove_active_trigger_tags(
@@ -968,15 +1213,21 @@ class IllustPromptBuilder:
         # NAME 기반 CHAR 식별 태그는 캐릭터/얼굴 매핑용 원본 ``char``에는
         # 유지하되, 모델별 렌더링 본문에서는 이미 맨 앞에 놓인 활성 트리거와
         # 정확히 같은 독립 태그만 제거한다.
-        anima_render_char = self.remove_active_trigger_tags(
-            global_render_char,
-            anima_trigger_clean,
-            context="ANIMA CHAR",
+        anima_render_char = self.deduplicate_tag_string(
+            self.remove_active_trigger_tags(
+                global_render_char,
+                anima_trigger_clean,
+                context="ANIMA CHAR",
+            ),
+            per_segment=True,
         )
-        sdxl_render_char = self.remove_active_trigger_tags(
-            global_render_char,
-            sdxl_trigger_clean,
-            context="SDXL CHAR",
+        sdxl_render_char = self.deduplicate_tag_string(
+            self.remove_active_trigger_tags(
+                global_render_char,
+                sdxl_trigger_clean,
+                context="SDXL CHAR",
+            ),
+            per_segment=True,
         )
 
         # Count the selected cast, never the anonymous fragment or narrative.
@@ -1272,12 +1523,17 @@ class IllustPromptBuilder:
                     for index, (name, info) in enumerate(zip(ordered_names, char_inform))
                 ]
                 for index, name in enumerate(ordered_names):
-                    if name not in person_types:
-                        continue  # Missing type was logged above; preserve usable text.
-                    local_tags = [tag for tag in self._split_top_level_tags(render_char_inform[index])
-                                  if not count_tag_pattern.fullmatch(self._top_level_tag_core(tag))
-                                  and self._top_level_tag_core(tag) not in {"girl", "boy", "other"}]
-                    render_char_inform[index] = ", ".join([f"1{person_types[name]}", *local_tags])
+                    if name in person_types:
+                        local_tags = [tag for tag in self._split_top_level_tags(render_char_inform[index])
+                                      if not count_tag_pattern.fullmatch(self._top_level_tag_core(tag))
+                                      and self._top_level_tag_core(tag) not in {"girl", "boy", "other"}]
+                        render_char_inform[index] = ", ".join(
+                            self.deduplicate_tag_list([f"1{person_types[name]}", *local_tags])
+                        )
+                    else:
+                        render_char_inform[index] = self.deduplicate_tag_string(
+                            render_char_inform[index]
+                        )
                 print(f"[ILLUST_COUNT] 영역용 인원수 조립: "
                       f"counts={[(name, person_types.get(name)) for name in ordered_names]!r}")
                 if any(not info for info in render_char_inform):
@@ -1512,8 +1768,25 @@ class IllustPromptBuilder:
                     "CHAR": char_name
                 })
                 continue
-            face_tags = char_data.get("face_tags", "")
-            eye_tags = char_data.get("eye_tags", "")
+            raw_face_tags = char_data.get("face_tags", "")
+            raw_eye_tags = char_data.get("eye_tags", "")
+            gender_tag = str(char_data.get("gender_tag", "") or "").strip()
+
+            # Face Detailer concatenates FACE_TAGS + EYE_TAGS + POSITIVE.
+            # Deduplicate overlapping tags between gender/face/eye first so the
+            # same eye or gender tag is never emitted twice while Eye Detailer
+            # keeps every EYE_TAGS entry.
+            deduped_face_eye = IllustPromptBuilder.deduplicate_character_profile_fields(
+                gender_tag=gender_tag,
+                face_tags=raw_face_tags,
+                eye_tags=raw_eye_tags,
+            )
+            eye_tags = str(deduped_face_eye["eye_tags"] or "")
+            face_body = str(deduped_face_eye["face_tags"] or "")
+            if gender_tag:
+                face_tags = f"{gender_tag}, {face_body}" if face_body else gender_tag
+            else:
+                face_tags = face_body
 
             # 트리거 워드 수집 (face_loras에서 BASE별)
             anima_triggers = []
@@ -1531,7 +1804,9 @@ class IllustPromptBuilder:
             filtered_positive = ""
             if raw_segment:
                 # 세그먼트를 개별 태그로 분리
-                raw_tags = [t.strip() for t in raw_segment.split(",") if t.strip()]
+                raw_tags = IllustPromptBuilder.deduplicate_tag_list(
+                    IllustPromptBuilder._split_top_level_tags(raw_segment)
+                )
                 # 화이트리스트가 비어있으면 전체 태그 사용, 있으면 매칭된 태그만 사용
                 if whitelist:
                     whitelisted = [t for t in raw_tags
@@ -1539,26 +1814,28 @@ class IllustPromptBuilder:
                 else:
                     whitelisted = raw_tags
 
-                # 블랙리스트: 사용자 설정 + FACE_TAGS + EYE_TAGS
-                face_tag_list = [t.strip() for t in face_tags.split(",") if t.strip()]
-                eye_tag_list = [t.strip() for t in eye_tags.split(",") if t.strip()]
+                # 블랙리스트: 사용자 설정 + FACE_TAGS(gender 포함) + EYE_TAGS
+                face_tag_list = IllustPromptBuilder._split_top_level_tags(face_tags)
+                eye_tag_list = IllustPromptBuilder._split_top_level_tags(eye_tags)
                 auto_blacklist = blacklist + face_tag_list + eye_tag_list
+                covered_keys = {
+                    IllustPromptBuilder._tag_identity_key(t)
+                    for t in (*face_tag_list, *eye_tag_list)
+                    if IllustPromptBuilder._tag_identity_key(t)
+                }
 
-                filtered_tags = [t for t in whitelisted
-                                 if not IllustPromptBuilder._match_tag_pattern(t, auto_blacklist)]
-                filtered_positive = IllustPromptBuilder.remove_active_trigger_tags(
-                    ", ".join(filtered_tags),
-                    anima_triggers + sdxl_triggers,
-                    context=f"CHAR_FACE_TAG_INFORM[{char_name}]",
+                filtered_tags = [
+                    t for t in whitelisted
+                    if not IllustPromptBuilder._match_tag_pattern(t, auto_blacklist)
+                    and IllustPromptBuilder._tag_identity_key(t) not in covered_keys
+                ]
+                filtered_positive = IllustPromptBuilder.deduplicate_tag_string(
+                    IllustPromptBuilder.remove_active_trigger_tags(
+                        ", ".join(filtered_tags),
+                        anima_triggers + sdxl_triggers,
+                        context=f"CHAR_FACE_TAG_INFORM[{char_name}]",
+                    )
                 )
-
-            # FACE_TAGS 맨 앞에 gender_tag 보장
-            gender_tag = char_data.get("gender_tag", "")
-            if gender_tag:
-                face_tag_list = [t.strip() for t in face_tags.split(",") if t.strip()]
-                gender_tags = {t.strip().casefold() for t in gender_tag.split(",") if t.strip()}
-                face_tag_list = [t for t in face_tag_list if t.casefold() not in gender_tags]
-                face_tags = gender_tag + ", " + ", ".join(face_tag_list) if face_tag_list else gender_tag
 
             items.append({
                 "FACE_TAGS": face_tags,

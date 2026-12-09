@@ -170,11 +170,14 @@ def clamp_centered_bbox(value, image_width: int, image_height: int) -> list[int]
 
 
 def drop_empty_moss_boxes(moss: dict, image_width: int, image_height: int) -> dict:
-    """Drop items whose clamped centered bbox collapses to zero width or height."""
-    if (not isinstance(moss, dict)
-            or moss.get("bbox_coord_space") != MOSS_BBOX_COORD_SPACE
-            or not isinstance(moss.get("items"), list)):
+    """Drop items whose clamped centered bbox collapses to zero width or height.
+
+    Character items intentionally omitting ``bbox`` (attention-routed layouts)
+    are preserved intact.
+    """
+    if not isinstance(moss, dict) or not isinstance(moss.get("items"), list):
         return moss
+    has_coord_space = moss.get("bbox_coord_space") == MOSS_BBOX_COORD_SPACE
     size = moss.get("image_size") if isinstance(moss.get("image_size"), dict) else {}
     try:
         width = max(16, int(size.get("width") or image_width or 1024))
@@ -185,7 +188,17 @@ def drop_empty_moss_boxes(moss: dict, image_width: int, image_height: int) -> di
     for entry in moss["items"]:
         if not isinstance(entry, dict):
             continue
-        bbox = clamp_centered_bbox(entry.get("bbox"), width, height)
+        label = _text(entry.get("label")).lower()
+        raw_bbox = entry.get("bbox")
+        if label in {"character", "text"} and raw_bbox is None:
+            if label == "text" and not _text(entry.get("text")):
+                continue
+            kept.append({k: v for k, v in entry.items() if k != "bbox"})
+            continue
+        if not has_coord_space:
+            kept.append(dict(entry))
+            continue
+        bbox = clamp_centered_bbox(raw_bbox, width, height)
         if bbox is None:
             continue
         kept.append({**entry, "bbox": bbox})
@@ -247,14 +260,18 @@ def _absolute_moss_layout(layout: dict, image_width: int, image_height: int) -> 
     if canvas:
         summary_out["canvas"] = canvas
     items = []
+    has_bbox = False
     for entry in layout.get("items") or []:
         if not isinstance(entry, dict):
             continue
         label = _text(entry.get("label")).lower()
         if label not in {"character", "object", "text"}:
             continue
-        bbox = clamp_centered_bbox(entry.get("bbox"), image_width, image_height)
-        if bbox is None:
+        raw_bbox = entry.get("bbox")
+        bbox = None if raw_bbox is None else clamp_centered_bbox(raw_bbox, image_width, image_height)
+        if bbox is None and not (label in {"character", "text"} and raw_bbox is None):
+            continue
+        if label == "text" and not _text(entry.get("text")):
             continue
         item = {"label": label, "caption": _text(entry.get("caption"))}
         name = _text(entry.get("name"))
@@ -266,17 +283,21 @@ def _absolute_moss_layout(layout: dict, image_width: int, image_height: int) -> 
             item["text"] = _text(entry.get("text"))
             if "palette" in entry:
                 item["palette"] = entry["palette"]
-        item["bbox"] = bbox
+        if bbox is not None:
+            item["bbox"] = bbox
+            has_bbox = True
         items.append(item)
     if not items:
         return {"summary": summary_out}
-    return {
+    result = {
         "summary": summary_out,
         "items": items,
-        "bbox_coord_space": MOSS_BBOX_COORD_SPACE,
-        "bbox_format": MOSS_BBOX_FORMAT,
         "image_size": {"width": image_width, "height": image_height},
     }
+    if has_bbox:
+        result["bbox_coord_space"] = MOSS_BBOX_COORD_SPACE
+        result["bbox_format"] = MOSS_BBOX_FORMAT
+    return result
 
 
 class MossNpcPromptBuilder:
@@ -312,8 +333,10 @@ def build_moss_layout(layout, positive: str = "", *, fields: dict | None = None,
     if single_subject:
         return MossNpcPromptBuilder.build_layout(positive, fields=fields)
     if (isinstance(layout, dict)
-            and layout.get("bbox_coord_space") == MOSS_BBOX_COORD_SPACE
-            and isinstance(layout.get("items"), list)):
+            and isinstance(layout.get("items"), list)
+            and (layout.get("bbox_coord_space") == MOSS_BBOX_COORD_SPACE
+                 or any(isinstance(entry, dict) and _text(entry.get("label")).lower() == "character"
+                        for entry in layout["items"]))):
         size = layout.get("image_size") if isinstance(layout.get("image_size"), dict) else {}
         try:
             width = int(size.get("width") or image_width or 1024)
@@ -602,9 +625,14 @@ def build_moss_hiresfix(fields: dict, settings: dict, *,
 def build_controller(*, model="", clip="", vae="", width=1024, height=1024,
                      batch_size=1, seed=0, negative="", sampling=None,
                      lora_list=None, lora_filter="", clip_device="gpu",
-                     sequential_offload=False, hiresfix=None, nag=None) -> dict:
+                     sequential_offload=False, hiresfix=None, nag=None,
+                     character_routing=None) -> dict:
     """Build the workflow controller object shared by every MOSS V2 wrapper."""
-    from illustration_json import normalize_clip_device, normalize_nag_settings
+    from illustration_json import (
+        normalize_clip_device,
+        normalize_moss_character_routing,
+        normalize_nag_settings,
+    )
 
     loras = list(lora_list or [])
     controller = {
@@ -620,6 +648,7 @@ def build_controller(*, model="", clip="", vae="", width=1024, height=1024,
         "sampling": dict(sampling or {}),
         "sequential_offload": sequential_offload is True,
         "nag": normalize_nag_settings(nag, family="moss"),
+        "character_routing": normalize_moss_character_routing(character_routing),
         "loras": {
             "activate": bool(loras),
             "list": loras,
@@ -678,7 +707,117 @@ def apply_character_card_names(moss: dict, characters: list,
         prefix = caption[:marker.end()] if marker else ""
         item[caption_key] = prefix + IllustPromptBuilder._apply_assigned_character_identity_tags(
             [caption[len(prefix):]], {0: name}, {name: card_name}, [card])[0]
+    raw_dmeta = rendered.get("_dialogue_meta")
+    if isinstance(raw_dmeta, list):
+        def _resolve_card_name(raw_name: str) -> str:
+            cleaned = _text(raw_name).strip('\"“”').strip()
+            if not cleaned:
+                return ""
+            matched_names = IllustPromptBuilder.detect_characters_from_name(
+                cleaned, card_names, character_aliases)
+            return matched_names[0] if len(matched_names) == 1 else cleaned
+
+        for entry in raw_dmeta:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("speaker"):
+                entry["speaker"] = _resolve_card_name(entry["speaker"])
+            if entry.get("speaker_raw"):
+                entry["speaker_raw"] = _resolve_card_name(entry["speaker_raw"])
+            if isinstance(entry.get("visible_names"), list):
+                entry["visible_names"] = [
+                    resolved for n in entry["visible_names"]
+                    if (resolved := _resolve_card_name(n))
+                ]
     return rendered
+
+
+def _centered_yxyx_to_norm_xyxy(box, image_width: int, image_height: int) -> list[float] | None:
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return None
+    try:
+        y0, x0, y1, x1 = (float(v) for v in box)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (y0, x0, y1, x1)):
+        return None
+    w = max(16.0, float(image_width))
+    h = max(16.0, float(image_height))
+    nx0, nx1 = sorted((max(0.0, min(1.0, (x0 + w / 2.0) / w)),
+                       max(0.0, min(1.0, (x1 + w / 2.0) / w))))
+    ny0, ny1 = sorted((max(0.0, min(1.0, (y0 + h / 2.0) / h)),
+                       max(0.0, min(1.0, (y1 + h / 2.0) / h))))
+    if nx1 <= nx0 or ny1 <= ny0:
+        return None
+    return [round(nx0, 5), round(ny0, 5), round(nx1, 5), round(ny1, 5)]
+
+
+def extract_dialogue_meta(source_layout, moss: dict, image_width: int, image_height: int) -> list[dict]:
+    """Build normalized ``workflow.dialogue_meta`` entries aligned to ``moss['items']``."""
+    raw_list = source_layout.get("_dialogue_meta") if isinstance(source_layout, dict) else None
+    if not isinstance(raw_list, list) or not raw_list:
+        return []
+    moss_items = moss.get("items") if isinstance(moss, dict) and isinstance(moss.get("items"), list) else []
+    text_entries: list[tuple[int, int, dict]] = []
+    t_idx = 0
+    for idx, item in enumerate(moss_items):
+        if isinstance(item, dict) and _text(item.get("label")).lower() == "text" and _text(item.get("text")):
+            text_entries.append((idx, t_idx, item))
+            t_idx += 1
+    if not text_entries:
+        return []
+
+    by_text_idx = {
+        int(entry["text_index"]): entry
+        for entry in raw_list
+        if isinstance(entry, dict) and isinstance(entry.get("text_index"), int)
+    }
+    used_raw: set[int] = set()
+    out: list[dict] = []
+    for item_index, text_index, item in text_entries:
+        meta = by_text_idx.get(text_index)
+        if meta is None or id(meta) in used_raw:
+            item_txt = _text(item.get("text"))
+            meta = next(
+                (
+                    entry for entry in raw_list
+                    if isinstance(entry, dict)
+                    and id(entry) not in used_raw
+                    and _text(entry.get("text")) == item_txt
+                ),
+                None,
+            )
+        if meta is None:
+            continue
+        used_raw.add(id(meta))
+        balloon_box = _centered_yxyx_to_norm_xyxy(item.get("bbox"), image_width, image_height)
+        if balloon_box is None:
+            balloon_box = _centered_yxyx_to_norm_xyxy(meta.get("balloon_bbox"), image_width, image_height)
+        if balloon_box is None:
+            continue
+        panel_box = _centered_yxyx_to_norm_xyxy(meta.get("panel_bbox"), image_width, image_height) or [0.0, 0.0, 1.0, 1.0]
+        excluded = [
+            box for raw_ex in (meta.get("excluded_boxes") or [])
+            if (box := _centered_yxyx_to_norm_xyxy(raw_ex, image_width, image_height)) is not None
+        ]
+        entry_out = {
+            "item_index": item_index,
+            "text_index": text_index,
+            "speaker": _text(meta.get("speaker")),
+            "speaker_raw": _text(meta.get("speaker_raw")),
+            "speaker_visible": bool(meta.get("speaker_visible")),
+            "balloon": _text(meta.get("balloon")) or "oval",
+            "tail": _text(meta.get("tail")) or "none",
+            "panel_bbox": panel_box,
+            "panel_shape": _text(meta.get("panel_shape")) or "regular",
+            "excluded_boxes": excluded,
+            "visible_names": [_text(n) for n in (meta.get("visible_names") or []) if _text(n)],
+            "balloon_bbox": balloon_box,
+        }
+        if isinstance(meta.get("speaker_item_index"), int):
+            entry_out["speaker_item_index"] = int(meta["speaker_item_index"])
+        out.append(entry_out)
+    return out
 
 
 def add_character_lora_triggers(moss: dict, loras: dict) -> None:
@@ -805,6 +944,30 @@ def _moss_render_panel_captions(moss: dict) -> dict:
     return rendered
 
 
+def strip_character_bboxes(moss: dict) -> dict:
+    """Remove ``bbox`` from ``label == 'character'`` items for attention routing.
+
+    Manga panel (``object``) and speech-balloon (``text``) bboxes are kept intact.
+    When no remaining item carries a bbox, ``bbox_coord_space`` and ``bbox_format``
+    are removed as well.
+    """
+    if not isinstance(moss, dict) or not isinstance(moss.get("items"), list):
+        return moss
+    out = copy.deepcopy(moss)
+    has_any_bbox = False
+    for item in out["items"]:
+        if not isinstance(item, dict):
+            continue
+        if _text(item.get("label")).lower() == "character":
+            item.pop("bbox", None)
+        elif isinstance(item.get("bbox"), (list, tuple)) and len(item["bbox"]) == 4:
+            has_any_bbox = True
+    if not has_any_bbox:
+        out.pop("bbox_coord_space", None)
+        out.pop("bbox_format", None)
+    return out
+
+
 class MossPromptBuilder:
     """Assembles the MOSS document from a layout and a workflow controller."""
 
@@ -825,7 +988,10 @@ class MossPromptBuilder:
             present = {tag.strip().casefold() for tag in negative.split(",")}
             additions = [tag for tag in SHARED_DIVIDER_NEGATIVE if tag.casefold() not in present]
             workflow["negative"] = ", ".join(part for part in (negative, ", ".join(additions)) if part)
-        return {"moss": _moss_render_panel_captions(moss), "workflow": workflow}
+        rendered = _moss_render_panel_captions(moss)
+        if str(workflow.get("character_routing") or "").strip().lower() == "attention":
+            rendered = strip_character_bboxes(rendered)
+        return {"moss": rendered, "workflow": workflow}
 
     @staticmethod
     def dumps(document: dict) -> str:

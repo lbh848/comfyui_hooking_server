@@ -1647,11 +1647,10 @@ td .badge {
   max-height: calc(100dvh - 48px);
   padding: 0;
   color: var(--ink);
-  box-shadow: 0 20px 90px #5f3d5740;
+  box-shadow: 0 12px 32px #5f3d572e;
 }
 .modal::backdrop {
-  background: #49334545;
-  backdrop-filter: blur(3px);
+  background: #49334566;
 }
 .modal-content {
   padding: 24px;

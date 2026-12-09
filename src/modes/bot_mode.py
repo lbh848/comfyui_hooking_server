@@ -112,6 +112,19 @@ BOT_DIR = _ScopedBotPath("dir")
 BOT_DATA_FILE = _ScopedBotPath("data_file")
 ASSET_DIR = os.path.join(data_root(BASE_DIR), "asset")
 
+
+class _ModuleStorageProxy:
+    """Expose this module's globals even when loaded outside sys.modules."""
+
+    def __getattr__(self, name: str):
+        try:
+            return globals()[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+_THIS_STORAGE = _ModuleStorageProxy()
+
 # ─── 시스템 프롬프트 프리셋 — 배포자료 builtin (git 추적) ───
 # Builtin presets are read-only until explicitly unlocked for this editor session.
 # local(asset_data/bot.json 의 system_prompt_presets): 이 PC 전용·편집가능. gitignore.
@@ -146,10 +159,24 @@ DEFAULT_BOT_DATA = {
 }
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+POKEMON_GENDER_TAG = r"pokemon \(creature\)"
 BOT_GENDER_TAGS = (
     "1girl", "1boy", "1male", "animal", "1girl, furry", "1boy, furry",
-    "futanari", "monster", "monster girl",
+    "futanari", "monster", "monster girl", POKEMON_GENDER_TAG,
 )
+_BOT_GENDER_TAG_ALIASES = {
+    "pokemon (creature)": POKEMON_GENDER_TAG,
+}
+
+
+def normalize_bot_gender_tag(value) -> str | None:
+    """Return the canonical gender_tag from BOT_GENDER_TAGS, or None if invalid."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if cleaned in BOT_GENDER_TAGS:
+        return cleaned
+    return _BOT_GENDER_TAG_ALIASES.get(cleaned.casefold())
 FACE_CROP_FOLDER_NAME = "FACE CROP"
 ASSET_OUTPUT_INSTRUCTION_MAX_CHARS = 120_000
 
@@ -545,11 +572,17 @@ def _migrate_solo_group(data: dict):
             changed_card_fields = set()
             # gender_tag 기본값 보정 — 드롭박스 표시 기본값(1girl)과 일치. 비어 있으면 1girl 로 채운다.
             gt = (char.get("gender_tag") or "").strip()
-            if gt not in BOT_GENDER_TAGS:
+            normalized_gt = normalize_bot_gender_tag(gt)
+            if not normalized_gt:
                 char["gender_tag"] = "1girl"
                 changed_card_fields.add("gender_tag")
                 changed = True
                 print(f"[BOT_MODE] 마이그레이션: gender_tag 기본값(1girl) 적용 ({bot['name']}/{char['name']})")
+            elif normalized_gt != gt:
+                char["gender_tag"] = normalized_gt
+                changed_card_fields.add("gender_tag")
+                changed = True
+                print(f"[BOT_MODE] 마이그레이션: gender_tag 정규화 ({bot['name']}/{char['name']}: {gt} → {normalized_gt})")
             sync_root_fields_to_primary_card(char, changed_card_fields)
     if changed:
         _save_bot_data(data)
@@ -729,6 +762,9 @@ def _read_bot_data(path) -> dict:
             _migrate_system_prompt_preset(data)
             # solo/group 프로필 마이그레이션
             _migrate_solo_group(data)
+            # 중복 로어북을 봇별 사이드카로 분리 마이그레이션
+            if _migrate_character_lore_sidecar(data):
+                _save_bot_data(data)
             return data
         except Exception as e:
             print(f"[BOT_MODE] bot.json 로드/마이그레이션 실패 — 기존 파일 보존: path={BOT_DATA_FILE}, error={e}")
@@ -740,18 +776,33 @@ def _read_bot_data(path) -> dict:
     return data
 
 
+def _migrate_character_lore_sidecar(data: dict) -> bool:
+    from modes.character_lore import extract_bot_inline_lore
+    storage = _THIS_STORAGE
+    changed = False
+    for bot in data.get("bots", []):
+        if extract_bot_inline_lore(bot, storage=storage):
+            changed = True
+    return changed
+
+
 def _save_bot_data(data: dict):
     """Save changed bot data with the shared 100-distinct-version policy."""
     from data_backups import BackupPolicy
     from illustration_bot_distribution import bot_distributions
+    _migrate_character_lore_sidecar(data)
     scope = _bot_scope.get()
     prefix = _BOT_PATHS[scope]["backup_prefix"]
     policy = BackupPolicy(Path(ASSET_DATA_DIR) / "backups", prefix, prefix + "*")
     target = Path(BOT_DATA_FILE)
     write_json_atomic(target, data, backup_policy=policy)
+    snapshot = _bot_data_caches[scope].seed(target, data)
     mark_synced = getattr(bot_distributions.get(scope), "mark_runtime_synced", None)
     if callable(mark_synced):
-        mark_synced(data, target)
+        try:
+            mark_synced(snapshot if snapshot is not None else data, target, copy=snapshot is None)
+        except TypeError:
+            mark_synced(snapshot if snapshot is not None else data, target)
 
 
 def copy_default() -> dict:
@@ -1033,7 +1084,7 @@ Include confirmed personal names, surname and given-name variants, nicknames and
 Exclude generic retrieval topics, shared category or gemstone fragments, regex, other people's names, outfit/state command suffixes, filenames, image commands and markup. Do not invent translations or nicknames. Deduplicate; use at most 32 aliases of at most 160 characters each.
 
 4. Choose exactly one allowed gender_tag for the character as depicted on each requested card.
-Read the linked lorebook first. Use character-wide facts for cards that share them and form-specific facts for cards that depict a different form. When lore is missing or inconclusive, use the available source document and card evidence to choose the best-fitting tag. Briefly explain the basis for the choice in evidence.
+Read the linked lorebook first. Use character-wide facts for cards that share them and form-specific facts for cards that depict a different form. When lore is missing or inconclusive, use the available source document and card evidence to choose the best-fitting tag. Use animal for a non-anthropomorphic animal regardless of biological sex, and use pokemon \\(creature\\) for a Pokemon creature regardless of biological sex (including naturally humanoid Pokemon species, unless the card specifically depicts a humanized gijinka form; human characters such as Pokemon trainers still use 1girl, 1boy, or 1male). Use furry options only for anthropomorphic characters, and monster or monster girl when established by the source. Briefly explain the basis for the choice in evidence.
 
 5. Keep review information separate from selection conditions.
 selection_guide must work without consulting any other document. Put source citations, missing information, and uncertainty only in evidence. Missing background or an unexplained reason for an outfit is not itself a selection problem. evidence should briefly identify the source facts supporting the choice and any unresolved distinction that could change it.
@@ -1172,13 +1223,13 @@ def _normalize_visual_guide_llm_result(
             confidence = "low"
 
         target = expected[target_key]
-        gender_tag = raw.get("gender_tag")
+        gender_tag = normalize_bot_gender_tag(raw.get("gender_tag"))
         normalized_by_key[target_key] = {
             "character": target["character"],
             "profile_id": str(target["profile"].get("id") or ""),
             "aliases": clean_aliases,
             "selection_guide": selection_guide,
-            "gender_tag": gender_tag if gender_tag in BOT_GENDER_TAGS else None,
+            "gender_tag": gender_tag,
             "evidence": evidence,
             "confidence": confidence,
         }
@@ -1297,7 +1348,7 @@ def _log_visual_guide_llm_history(
             "output": output if isinstance(output, str) else str(output or ""),
             "completion_tokens": int(token_usage.get("completion_tokens") or 0),
             **{key: token_usage[key] for key in (
-                "reasoning_tokens", "reasoning_chars", "reasoning_text",
+                "cached_tokens", "reasoning_tokens", "reasoning_chars", "reasoning_text",
                 "reasoning_tokens_estimated", "tokens_estimated",
             ) if key in token_usage},
             "prompt_tokens": int(token_usage.get("prompt_tokens") or 0),
@@ -1696,6 +1747,38 @@ def _npc_lifetime_data(character: dict, *, bot_name: str = "", lifetime_state: d
     }
 
 
+def _public_character(
+    char: dict,
+    *,
+    bot_name: str = "",
+    lore_store: dict | None = None,
+) -> dict:
+    from modes.character_lore import get_character_lore_count
+    storage = _THIS_STORAGE
+    char_out = {key: value for key, value in char.items() if key != "imported_lore"}
+    char_out["imported_lore_count"] = get_character_lore_count(
+        bot_name, char, storage=storage, store=lore_store,
+    )
+    return char_out
+
+
+def _public_bots(bots: list[dict]) -> list[dict]:
+    from modes.character_lore import load_bot_character_lore_readonly
+    storage = _THIS_STORAGE
+    result = []
+    for item in bots:
+        bot_name = str(item.get("name") or "")
+        lore_store = load_bot_character_lore_readonly(bot_name, storage=storage) if bot_name else None
+        result.append({
+            **item,
+            "characters": [
+                _public_character(char, bot_name=bot_name, lore_store=lore_store)
+                for char in item.get("characters", [])
+            ],
+        })
+    return result
+
+
 def _character_card_data(
     root_character: dict,
     extra_character: dict | None,
@@ -1703,16 +1786,63 @@ def _character_card_data(
     include_lore: bool = True,
     bot_name: str = "",
     lifetime_state: dict | None = None,
+    lore_store: dict | None = None,
 ) -> dict:
+    from modes.character_lore import get_character_lore, get_character_lore_count
+    storage = _THIS_STORAGE
     character, source = effective_character_profiles(
         str(root_character.get("name") or ""), root_character, extra_character,
     )
-    imported_lore = root_character.get("imported_lore") or []
-    character["imported_lore_count"] = len(imported_lore)
     if include_lore:
-        character["imported_lore"] = deepcopy(imported_lore)
+        imported_lore = get_character_lore(bot_name, root_character, storage=storage, store=lore_store)
+        character["imported_lore_count"] = len(imported_lore)
+        character["imported_lore"] = imported_lore
+    else:
+        character["imported_lore_count"] = get_character_lore_count(
+            bot_name, root_character, storage=storage, store=lore_store,
+        )
     character.update(_npc_lifetime_data(root_character, bot_name=bot_name, lifetime_state=lifetime_state))
     return {"character": character, "source": source, "max_cards": MAX_VISUAL_CARDS}
+
+
+_BOT_IMAGE_THUMB_CACHE: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+_BOT_IMAGE_THUMB_CACHE_MAX = 512
+_BOT_IMAGE_THUMB_CACHE_LOCK = threading.Lock()
+_BOT_IMAGE_THUMB_MAX_DIM = 96
+
+
+def _bot_image_thumbnail_webp(filepath: str, mtime_ns: int, size: int) -> bytes | None:
+    """Encode and cache a lightweight WebP thumbnail for small list icons."""
+    key = (filepath, mtime_ns, size)
+    with _BOT_IMAGE_THUMB_CACHE_LOCK:
+        cached = _BOT_IMAGE_THUMB_CACHE.get(key)
+        if cached is not None:
+            _BOT_IMAGE_THUMB_CACHE.move_to_end(key)
+            return cached
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(filepath) as opened:
+            thumb = ImageOps.exif_transpose(opened)
+            thumb.thumbnail((_BOT_IMAGE_THUMB_MAX_DIM, _BOT_IMAGE_THUMB_MAX_DIM), Image.Resampling.LANCZOS)
+            thumb = thumb.convert(
+                "RGBA"
+                if "A" in thumb.getbands() or "transparency" in thumb.info
+                else "RGB"
+            )
+            thumb.info.clear()
+            out = BytesIO()
+            thumb.save(out, format="WEBP", quality=78, method=2)
+            encoded = out.getvalue()
+    except Exception:
+        return None
+    if encoded:
+        with _BOT_IMAGE_THUMB_CACHE_LOCK:
+            _BOT_IMAGE_THUMB_CACHE[key] = encoded
+            _BOT_IMAGE_THUMB_CACHE.move_to_end(key)
+            while len(_BOT_IMAGE_THUMB_CACHE) > _BOT_IMAGE_THUMB_CACHE_MAX:
+                _BOT_IMAGE_THUMB_CACHE.popitem(last=False)
+    return encoded
 
 
 class BotMode:
@@ -1760,20 +1890,22 @@ class BotMode:
     def _get_bots(self, include_cards: bool):
         """Build the catalog response outside the queue's event loop."""
         try:
+            from modes.character_lore import load_bot_character_lore_readonly
             from modes.illustration_npc import get_npc_idle_calls, load_npc_lifetime_state_readonly
+            storage = _THIS_STORAGE
             raw = _load_bot_data_readonly()
             lifetime_state = load_npc_lifetime_state_readonly()
             bots_out = []
             # 각 캐릭터의 이미지 수도 함께 반환하되 대용량 로어북 본문은 목록 응답에서 제외한다.
             for bot in raw.get("bots", []):
+                lore_store = load_bot_character_lore_readonly(bot["name"], storage=storage)
                 extras = _load_lb_extra(bot["name"]) or [] if include_cards else []
                 if isinstance(extras, dict) and "edited" in extras:
                     extras = extras.get("edited") or []
                 extras_by_name = {str(item.get("name") or "").casefold(): item for item in extras if isinstance(item, dict)}
                 chars_out = []
                 for char in bot.get("characters", []):
-                    char_out = {key: value for key, value in char.items() if key != "imported_lore"}
-                    char_out["imported_lore_count"] = len(char.get("imported_lore") or [])
+                    char_out = _public_character(char, bot_name=bot["name"], lore_store=lore_store)
                     if char.get("npc_generated") is True:
                         char_out["npc_idle_calls"] = get_npc_idle_calls(bot["name"], char, state=lifetime_state)
                     char_dir = os.path.join(BOT_DIR, bot["name"], char["name"])
@@ -1791,6 +1923,7 @@ class BotMode:
                                 include_lore=False,
                                 bot_name=bot["name"],
                                 lifetime_state=lifetime_state,
+                                lore_store=lore_store,
                             )
                         except Exception as exc:
                             print(f"[CHARACTER_CARD:API] 조회 실패: bot={bot['name']!r}, character={char.get('name')!r}, error={exc}")
@@ -1812,8 +1945,8 @@ class BotMode:
             action = body.get("action", "")
             async with self._lock:
                 if action == "renew_npc_lifetime":
-                    return self._update_npc_lifetime(_load_bot_data_readonly(), body)
-                data = _load_bot_data()
+                    return self._update_npc_lifetime(await asyncio.to_thread(_load_bot_data_readonly), body)
+                data = await asyncio.to_thread(_load_bot_data)
 
                 if action == "add_bot":
                     return await self._add_bot(data, body)
@@ -1826,14 +1959,21 @@ class BotMode:
                     bot = next((item for item in data.get("bots", []) if item.get("name") == body.get("bot_name")), None)
                     if bot is None:
                         return _json_error("봇을 찾을 수 없습니다.", 404)
-                    result = import_character_lore(bot, body.get("characters"), replace=action == "save_character_lore")
-                    _save_bot_data(data)
+                    storage = _THIS_STORAGE
+                    result = await asyncio.to_thread(
+                        import_character_lore, bot, body.get("characters"),
+                        replace=action == "save_character_lore", storage=storage,
+                    )
+                    await asyncio.to_thread(_save_bot_data, data)
                     return _json_ok(result)
                 elif action == "remove_character":
                     return await self._remove_character(data, body)
                 elif action in {"merge_characters", "remove_characters"}:
                     from modes.bot_character_merge import manage_characters
-                    result = await asyncio.to_thread(manage_characters, data, body, merge=action == "merge_characters")
+                    result = await asyncio.to_thread(
+                        manage_characters, data, body,
+                        merge=action == "merge_characters", storage=_THIS_STORAGE,
+                    )
                     return _json_ok(result)
                 elif action == "rename_character":
                     return await self._rename_character(data, body)
@@ -1908,7 +2048,7 @@ class BotMode:
         os.makedirs(os.path.join(BOT_DIR, name), exist_ok=True)
         _save_bot_data(data)
         print(f"[BOT_MODE] 봇 추가: {name}")
-        return _json_ok({"bots": data["bots"]})
+        return _json_ok({"bots": _public_bots(data["bots"])})
 
     async def _remove_bot(self, data, body):
         name = body.get("name", "").strip()
@@ -1948,10 +2088,12 @@ class BotMode:
             traceback.print_exc()
 
         _save_bot_data(data)
+        from modes.character_lore import invalidate_character_lore_cache
         from modes.illustration_npc import remove_bot_npc_lifetimes
+        invalidate_character_lore_cache(name, storage=_THIS_STORAGE)
         remove_bot_npc_lifetimes(name)
         print(f"[BOT_MODE] 봇 삭제: {name}")
-        return _json_ok({"bots": data["bots"]})
+        return _json_ok({"bots": _public_bots(data["bots"])})
 
 
     async def _add_character(self, data, body):
@@ -1995,11 +2137,14 @@ class BotMode:
             print(f"[BOT_MODE] 캐릭터 추가 완료: bot={bot_name!r}, count={len(added)} · 일괄 저장 1회")
         else:
             print(f"[BOT_MODE] 추가된 캐릭터 없어 저장 건너뜀: bot={bot_name!r}, errors={errors!r}")
-        return _json_ok({"bots": data["bots"], "added": added, "errors": errors})
+        return _json_ok({"bots": _public_bots(data["bots"]), "added": added, "errors": errors})
 
     async def _remove_character(self, data, body):
         from modes.bot_character_merge import manage_characters
-        result = await asyncio.to_thread(manage_characters, data, {**body, "char_names": [body.get("char_name", "")]})
+        result = await asyncio.to_thread(
+            manage_characters, data, {**body, "char_names": [body.get("char_name", "")]},
+            storage=_THIS_STORAGE,
+        )
         return _json_ok(result)
 
     def _update_npc_lifetime(self, data, body):
@@ -2101,10 +2246,12 @@ class BotMode:
                     f"bot={bot_name!r}, entries={renamed_entries}"
                 )
         _save_bot_data(data)
+        from modes.character_lore import rename_character_lore
         from modes.illustration_npc import rename_npc_lifetime
+        rename_character_lore(bot_name, old_name, new_name, storage=_THIS_STORAGE)
         rename_npc_lifetime(bot_name, old_name, new_name)
         print(f"[BOT_MODE] 캐릭터 이름 변경: {bot_name}/{old_name} → {new_name}")
-        return _json_ok({"bots": data["bots"]})
+        return _json_ok({"bots": _public_bots(data["bots"])})
 
     async def _update_eye_prompt(self, data, body):
         bot_name = body.get("bot_name", "").strip()
@@ -2122,7 +2269,7 @@ class BotMode:
         sync_root_fields_to_primary_card(char, {"eye_prompt"})
         _save_bot_data(data)
         print(f"[BOT_MODE] 눈 프롬프트 업데이트: {bot_name}/{char_name}")
-        return _json_ok({"bots": data["bots"]})
+        return _json_ok({"bots": _public_bots(data["bots"])})
 
     async def _update_char_negative(self, data, body):
         bot_name = body.get("bot_name", "").strip()
@@ -2140,7 +2287,7 @@ class BotMode:
         sync_root_fields_to_primary_card(char, {"character_negative"})
         _save_bot_data(data)
         print(f"[BOT_MODE] 캐릭터 부정 프롬프트 업데이트: {bot_name}/{char_name}")
-        return _json_ok({"bots": data["bots"]})
+        return _json_ok({"bots": _public_bots(data["bots"])})
 
     async def _update_char_face_tags(self, data, body):
         bot_name = body.get("bot_name", "").strip()
@@ -2188,7 +2335,7 @@ class BotMode:
             f"[BOT_MODE] 캐릭터 태그 설정 업데이트: {bot_name}/{char_name}, "
             f"use_image_name_tag={char.get('use_image_name_tag', False)}"
         )
-        return _json_ok({"bots": data["bots"]})
+        return _json_ok({"bots": _public_bots(data["bots"])})
 
     async def _update_char_loras(self, data, body):
         bot_name = body.get("bot_name", "").strip()
@@ -2210,7 +2357,7 @@ class BotMode:
         sync_root_fields_to_primary_card(char, {key})
         _save_bot_data(data)
         print(f"[BOT_MODE] 캐릭터 LoRA 업데이트: {bot_name}/{char_name} [{profile}] ({len(loras)}개)")
-        return _json_ok({"bots": data["bots"]})
+        return _json_ok({"bots": _public_bots(data["bots"])})
 
     async def _update_char_face_loras(self, data, body):
         bot_name = body.get("bot_name", "").strip()
@@ -2228,14 +2375,12 @@ class BotMode:
         sync_root_fields_to_primary_card(char, {"face_loras"})
         _save_bot_data(data)
         print(f"[BOT_MODE] 캐릭터 얼굴 LoRA 업데이트: {bot_name}/{char_name} ({len(face_loras)}개)")
-        return _json_ok({"bots": data["bots"]})
+        return _json_ok({"bots": _public_bots(data["bots"])})
 
     async def _update_char_gender_tag(self, data, body):
         bot_name = body.get("bot_name", "").strip()
         char_name = body.get("char_name", "").strip()
-        gender_tag = body.get("gender_tag", "1girl")
-        if gender_tag not in BOT_GENDER_TAGS:
-            gender_tag = "1girl"
+        gender_tag = normalize_bot_gender_tag(body.get("gender_tag", "1girl")) or "1girl"
         if not bot_name or not char_name:
             return _json_error("봇 또는 캐릭터 이름이 비어있습니다.")
         bot = next((b for b in data["bots"] if b["name"] == bot_name), None)
@@ -2248,7 +2393,7 @@ class BotMode:
         sync_root_fields_to_primary_card(char, {"gender_tag"})
         _save_bot_data(data)
         print(f"[BOT_MODE] 캐릭터 성별 태그 업데이트: {bot_name}/{char_name} → {gender_tag}")
-        return _json_ok({"bots": data["bots"]})
+        return _json_ok({"bots": _public_bots(data["bots"])})
 
     async def _update_persona_character(self, data, body):
         """Set or clear the one canonical user-persona character for a bot."""
@@ -2293,7 +2438,7 @@ class BotMode:
                 f"bot={bot_name!r}, character={canonical_name!r}"
             )
             return _json_ok({
-                "bots": data["bots"],
+                "bots": _public_bots(data["bots"]),
                 "previous_persona_character_name": previous_name,
                 "persona_character_name": canonical_name,
             })
@@ -2305,7 +2450,7 @@ class BotMode:
             f"previous={previous_name!r}, current={canonical_name!r}"
         )
         return _json_ok({
-            "bots": data["bots"],
+            "bots": _public_bots(data["bots"]),
             "previous_persona_character_name": previous_name,
             "persona_character_name": canonical_name,
         })
@@ -2339,7 +2484,7 @@ class BotMode:
             char.pop("rep_images", None)
         sync_root_fields_to_primary_card(char, {"rep_images"})
         _save_bot_data(data)
-        return _json_ok({"bots": data["bots"]})
+        return _json_ok({"bots": _public_bots(data["bots"])})
 
     async def _reorder_rep_images(self, data, body):
         bot_name = body.get("bot_name", "").strip()
@@ -2366,7 +2511,7 @@ class BotMode:
         sync_root_fields_to_primary_card(char, {"rep_images"})
         _save_bot_data(data)
         print(f"[BOT_MODE] 대표 이미지 순서 변경: {bot_name}/{char_name}/{filename} {direction}")
-        return _json_ok({"bots": data["bots"]})
+        return _json_ok({"bots": _public_bots(data["bots"])})
 
     async def _bulk_set_main_rep(self, data, body, *, include_bots: bool = True):
         """캐릭터 카드별 메인 대표 지정과 새 카드 생성을 한 번에 저장한다.
@@ -2610,19 +2755,7 @@ class BotMode:
             "skipped": skipped,
         }
         if include_bots:
-            response["bots"] = [
-                {
-                    **item,
-                    "characters": [
-                        {
-                            **{k: v for k, v in char.items() if k != "imported_lore"},
-                            "imported_lore_count": len(char.get("imported_lore") or []),
-                        }
-                        for char in item.get("characters", [])
-                    ],
-                }
-                for item in data["bots"]
-            ]
+            response["bots"] = _public_bots(data["bots"])
         return _json_ok(response)
 
     async def handle_auto_batch(self, request):
@@ -2905,14 +3038,24 @@ class BotMode:
             return _json_error("파일을 찾을 수 없습니다.", status=404)
 
         import mimetypes as mt
+        cache_control = (
+            "private, max-age=31536000, immutable"
+            if request.query.get("v") == str(stat.st_mtime_ns)
+            else "no-store"
+        )
+        if request.query.get("thumbnail") == "1":
+            thumb_bytes = await asyncio.to_thread(
+                _bot_image_thumbnail_webp, filepath, stat.st_mtime_ns, stat.st_size
+            )
+            if thumb_bytes:
+                return web.Response(
+                    body=thumb_bytes,
+                    headers={"Content-Type": "image/webp", "Cache-Control": cache_control},
+                )
         content_type = mt.guess_type(filepath)[0] or "image/webp"
         headers = {
             "Content-Type": content_type,
-            "Cache-Control": (
-                "private, max-age=31536000, immutable"
-                if request.query.get("v") == str(stat.st_mtime_ns)
-                else "no-store"
-            ),
+            "Cache-Control": cache_control,
         }
         return web.FileResponse(filepath, headers=headers)
 
@@ -3131,7 +3274,7 @@ class BotMode:
         error = validate_bot_storage_name(bot_name, "봇 이름")
         if error:
             raise ValueError(error)
-        bot = next((bot for bot in _load_bot_data().get("bots", []) if bot.get("name") == bot_name), None)
+        bot = next((bot for bot in _load_bot_data_readonly().get("bots", []) if bot.get("name") == bot_name), None)
         if bot is None:
             raise ValueError("봇을 찾을 수 없습니다.")
         return bot, BotArchiveStore(Path(BOT_DIR) / bot_name)
@@ -3148,12 +3291,60 @@ class BotMode:
             traceback.print_exc()
             return _json_error("로어북 자동 연결에 실패했습니다. LLM 로그를 확인하세요.", 500)
 
+    def _get_character_lore(self, bot_name: str, *, summary: bool = False):
+        from modes.character_lore import (
+            get_character_lore,
+            load_bot_character_lore_readonly,
+            summarize_lore_entry,
+        )
+        storage = _THIS_STORAGE
+        bot, store = self._bot_archive_store(bot_name)
+        lore_store = load_bot_character_lore_readonly(bot["name"], storage=storage)
+        archives = store.list()
+        summary_entries = None
+        if summary:
+            archives = [
+                {
+                    **archive,
+                    "lore_entries": [
+                        summarize_lore_entry(entry)
+                        for entry in (archive.get("lore_entries") or [])
+                        if isinstance(entry, dict)
+                    ],
+                }
+                for archive in archives
+            ]
+            summary_entries = {
+                ref: summarize_lore_entry(entry)
+                for ref, entry in (lore_store.get("entries") or {}).items()
+                if isinstance(entry, dict)
+            }
+        return _json_ok({
+            "archives": archives,
+            "characters": [
+                {
+                    "name": character["name"],
+                    "entries": get_character_lore(
+                        bot["name"],
+                        character,
+                        storage=storage,
+                        store=lore_store,
+                        include_content=not summary,
+                        summary_entries=summary_entries,
+                    ),
+                }
+                for character in bot.get("characters", [])
+            ],
+        })
+
     async def handle_get_character_lore(self, request):
         try:
-            bot, store = self._bot_archive_store(request.query.get("bot_name", ""))
-            return _json_ok({"archives": store.list(), "characters": [
-                {"name": character["name"], "entries": character.get("imported_lore", [])}
-                for character in bot.get("characters", [])]})
+            summary = request.query.get("summary") in {"1", "true", "yes"}
+            return await asyncio.to_thread(
+                self._get_character_lore,
+                request.query.get("bot_name", ""),
+                summary=summary,
+            )
         except (ValueError, OSError) as exc:
             return _json_error(str(exc))
 
@@ -5636,7 +5827,7 @@ class BotMode:
                 )
                 return _json_error("이식용 평면 데이터는 배열이어야 합니다.")
 
-            data = _load_bot_data()
+            data = _load_bot_data_readonly()
             bot = next(
                 (item for item in data.get("bots", []) if item.get("name") == bot_name),
                 None,
@@ -5821,9 +6012,10 @@ class BotMode:
                                     root_character["shared_character_negative"] = submitted_shared_neg
                                 else:
                                     root_character.pop("shared_character_negative", None)
+                        from modes.character_lore import get_character_lore
                         saved_character = cards_to_character_profiles(canonical_name, stored_cards)
-                        imported_lore = root_character.get("imported_lore", [])
-                        saved_character["imported_lore"] = deepcopy(imported_lore)
+                        imported_lore = get_character_lore(bot_name, root_character, storage=_THIS_STORAGE)
+                        saved_character["imported_lore"] = imported_lore
                         saved_character["imported_lore_count"] = len(imported_lore)
                         saved_character["lb_extra_batch_locked"] = bool(root_character.get("lb_extra_batch_locked", False))
                         saved_character["shared_character_negative"] = str(root_character.get("shared_character_negative") or "").strip()
@@ -5856,7 +6048,7 @@ class BotMode:
                     **({"characters": saved_characters, "errors": errors} if batch else {"character": saved_characters[0]}),
                     "portable_data": synchronized,
                     "max_cards": MAX_VISUAL_CARDS,
-                    "bots": data["bots"],
+                    "bots": _public_bots(data["bots"]),
                 })
         except VisualProfileValidationError as e:
             print(f"[CHARACTER_CARD:API] 저장 검증 실패: error={e}")
@@ -5886,7 +6078,7 @@ class BotMode:
                     f"bot={bot_name!r}, value={requested_targets!r}"
                 )
                 return _json_error("자동 작성할 캐릭터 카드를 하나 이상 선택하세요.")
-            data = _load_bot_data()
+            data = _load_bot_data_readonly()
             bot = next(
                 (item for item in data.get("bots", []) if item.get("name") == bot_name),
                 None,
@@ -5906,6 +6098,8 @@ class BotMode:
                     "현재 봇의 에셋 출력 지침이 비어 있어 선택 기준을 만들 수 없습니다."
                 )
 
+            from modes.character_lore import get_character_lore, load_bot_character_lore_readonly
+            lore_store = load_bot_character_lore_readonly(bot_name, storage=_THIS_STORAGE)
             lb_extra = _load_lb_extra(bot_name) or []
             if isinstance(lb_extra, dict) and "edited" in lb_extra:
                 lb_extra = lb_extra.get("edited") or []
@@ -6002,7 +6196,7 @@ class BotMode:
                     "routing_profiles": list(
                         character_profiles.get("profiles") or []
                     ),
-                    "imported_lore": root_character.get("imported_lore") or [],
+                    "imported_lore": get_character_lore(bot_name, root_character, storage=_THIS_STORAGE, store=lore_store),
                 })
 
             from modes import llm_prompt_edit
@@ -7177,9 +7371,12 @@ class BotMode:
                 character = str(raw.get("character") or "").strip()
                 profile_id = str(raw.get("profile_id") or "").strip()
                 selection_guide = str(raw.get("selection_guide") or "").strip()
-                gender_tag = raw.get("gender_tag")
-                if gender_tag is not None and gender_tag not in BOT_GENDER_TAGS:
-                    return _json_error(f"items[{index}]의 성별 태그를 확인하세요.")
+                raw_gender_tag = raw.get("gender_tag")
+                gender_tag = None
+                if raw_gender_tag is not None:
+                    gender_tag = normalize_bot_gender_tag(raw_gender_tag)
+                    if gender_tag is None:
+                        return _json_error(f"items[{index}]의 성별 태그를 확인하세요.")
                 visual_context = None
                 if "visual_context" in raw:
                     raw_visual_context = raw.get("visual_context")
@@ -7433,7 +7630,7 @@ class BotMode:
                     "saved": bool(changed_targets),
                     "applied": len(changed_targets),
                     "skipped": len(normalized_items) - len(changed_targets),
-                    "bots": data["bots"],
+                    "bots": _public_bots(data["bots"]),
                 })
         except VisualProfileValidationError as e:
             print(f"[VISUAL_GUIDE:APPLY] 카드 검증 실패: error={e}")
@@ -7454,7 +7651,7 @@ class BotMode:
             bot_name = str(request.query.get("bot_name") or "").strip()
             if not bot_name:
                 return _json_error("봇 이름이 비어있습니다.")
-            data = _load_bot_data()
+            data = _load_bot_data_readonly()
             bot = next(
                 (item for item in data.get("bots", []) if item.get("name") == bot_name),
                 None,
@@ -7561,6 +7758,7 @@ class BotMode:
                 "genre_work_title": str(bot.get("genre_work_title") or ""),
                 "genre_crossover_background": str(bot.get("genre_crossover_background") or ""),
                 "genre_crossover_works": str(bot.get("genre_crossover_works") or ""),
+                "npc_generation_instruction": str(bot.get("npc_generation_instruction") or ""),
                 "preset": preset,
                 "scope": scope,
                 "builtin_presets": builtin,     # 배포자료(잠금)
@@ -7635,6 +7833,13 @@ class BotMode:
             genre_crossover_works = str(
                 body.get("genre_crossover_works", bot.get("genre_crossover_works")) or ""
             ).strip()
+            raw_npc_generation_instruction = body.get(
+                "npc_generation_instruction",
+                bot.get("npc_generation_instruction"),
+            )
+            if raw_npc_generation_instruction is not None and not isinstance(raw_npc_generation_instruction, str):
+                return _json_error("NPC 생성 지침은 텍스트로 입력하세요.")
+            npc_generation_instruction = str(raw_npc_generation_instruction or "").strip()
             if genre == "secondary_bot" and not genre_work_title:
                 return _json_error("2차봇의 작품명을 입력하세요.")
 
@@ -7659,6 +7864,8 @@ class BotMode:
                     bot["genre_crossover_background"] = genre_crossover_background
                 if "genre_crossover_works" in body:
                     bot["genre_crossover_works"] = genre_crossover_works
+                if "npc_generation_instruction" in body:
+                    bot["npc_generation_instruction"] = npc_generation_instruction
                 bot["system_prompt_preset"] = preset_name
                 bot["preset_scope"] = "builtin"
                 _save_bot_data(data)
@@ -7678,6 +7885,8 @@ class BotMode:
                 bot["genre_crossover_background"] = genre_crossover_background
             if "genre_crossover_works" in body:
                 bot["genre_crossover_works"] = genre_crossover_works
+            if "npc_generation_instruction" in body:
+                bot["npc_generation_instruction"] = npc_generation_instruction
             if "system_prompt_presets" not in data:
                 data["system_prompt_presets"] = {}
             data["system_prompt_presets"][preset_name] = text  # local 프리셋 덮어쓰기
@@ -8386,7 +8595,7 @@ class BotDataPatcher:
             if not bot_name:
                 return _json_error("봇 이름이 비어있습니다.")
 
-            data = _load_bot_data()
+            data = _load_bot_data_readonly()
             bot = next((b for b in data["bots"] if b["name"] == bot_name), None)
             if not bot:
                 return _json_error(f"봇을 찾을 수 없습니다: {bot_name}")
@@ -8802,16 +9011,23 @@ def _save_lb_extra_refine_custom(text: str, use_custom: bool) -> None:
 
 
 def _build_tag_refinement_messages(
-    rendered: str, character: dict, visual_card_id: str = "", *, face_only: bool = False,
+    rendered: str,
+    character: dict,
+    visual_card_id: str = "",
+    *,
+    face_only: bool = False,
+    bot_name: str = "",
 ) -> list[dict]:
     """Share lore grounding across individual, batch and preparation refinement."""
+    from modes.character_lore import get_character_lore
     role = "classifier" if face_only else "refiner"
     messages = [
         {"role": "system", "content": f"You are a precise tag {role}. Follow the user's instructions exactly and respond in strict JSON."},
         {"role": "user", "content": rendered},
     ]
+    imported_lore = get_character_lore(bot_name, character, storage=_THIS_STORAGE) if bot_name else (character.get("imported_lore") or [])
     lore_text = format_character_lore([
-        entry for entry in character.get("imported_lore") or []
+        entry for entry in imported_lore
         if isinstance(entry, dict) and entry.get("enabled", True)
         and str(entry.get("content") or "").strip()
     ])
@@ -9166,7 +9382,7 @@ async def run_auto_classify_face_tags(
         img_b64 = base64.b64encode(img_bytes).decode("ascii")
 
         messages = _build_tag_refinement_messages(
-            rendered, char, target["visual_card_id"], face_only=True,
+            rendered, char, target["visual_card_id"], face_only=True, bot_name=bot_name,
         )
 
         prompt_id = f"auto_face_tag:{char_name}:{target['visual_card_id']}"
@@ -9594,6 +9810,7 @@ async def run_lb_extra_refine(
             "input": history_input,
             "output": str(output or ""),
             "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            **({"cached_tokens": int(usage["cached_tokens"])} if usage.get("cached_tokens") is not None else {}),
             "completion_tokens": int(usage.get("completion_tokens") or 0),
             "elapsed": round(float(elapsed or 0.0), 3),
             "tps": float(tps or 0.0),
@@ -9719,7 +9936,7 @@ async def run_lb_extra_refine(
             return _preflight_failure(f"대표 이미지 읽기 실패: {e}")
         img_b64 = base64.b64encode(img_bytes).decode("ascii")
 
-        messages = _build_tag_refinement_messages(rendered, char, selected_card_id)
+        messages = _build_tag_refinement_messages(rendered, char, selected_card_id, bot_name=bot_name)
 
         print(f"[BOT_MODE] lb_extra_refine 호출: bot={bot_name} char={char_name} "
               f"card={selected_card_id or '(root)'} image={rep0} service={service} "

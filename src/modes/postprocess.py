@@ -2871,7 +2871,7 @@ def get_postprocess_mode(config: dict, *, output_mode: str | None = None) -> str
         output_mode = (config.get("illustration_context_toggles") or {}).get(
             "illustration_output_mode", "illustration"
         )
-    return "manga_text" if str(output_mode).strip().lower() in ("manga", "manga_both") else "subtitle"
+    return "manga_text" if str(output_mode).strip().lower() in ("manga", "manga_both", "manga_simple") else "subtitle"
 
 
 def get_postprocess_config(config: dict) -> dict:

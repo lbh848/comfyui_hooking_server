@@ -37,6 +37,7 @@ PRESET_LOCATIONS = {
     "emotion_model": PresetLocation("src/presets/emotion_model_presets.json", "config/emotion_model_presets.json"),
     "illustration_generation": PresetLocation("src/presets/illustration_generation_presets.json", "config/illustration_generation_presets.json"),
     "emotion_generation": PresetLocation("src/presets/emotion_generation_presets.json", "config/emotion_generation_presets.json"),
+    "nai_compat_generation": PresetLocation("src/presets/nai_compat_generation_presets.json", "config/nai_compat_generation_presets.json"),
     "illustration_bot": PresetLocation("src/defaults/illustration/bot.json", "data/asset_data/bot.json"),
     "emotion_bot": PresetLocation("src/defaults/emotion/bot.json", "data/asset_data/emotion_bot.json"),
     "bot_system_prompt": PresetLocation("src/prompts/bot_system_prompt/presets.json", "data/asset_data/bot.json"),

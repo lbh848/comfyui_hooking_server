@@ -11,8 +11,9 @@ import { IllustCharacterMerge } from "./IllustCharacterMerge";
 
 type Mode = "protect" | "push";
 
-export function IllustRepresentativeBatch({ botName, characters, readOnly, onClose, onChanged }: {
+export function IllustRepresentativeBatch({ botName, characters, readOnly, onClose, onChanged, onCharactersDeleted }: {
   botName: string; characters: IllustrationData[]; readOnly: boolean; onClose: () => void; onChanged: () => void;
+  onCharactersDeleted?: (removedNames: string[]) => void;
 }) {
   const api = useBotApi();
   const initialCharacters = useRef(characters);
@@ -248,13 +249,15 @@ export function IllustRepresentativeBatch({ botName, characters, readOnly, onClo
       </div>
       {autoBatch && <div className="illust-rep-batch-tab-panel" role="tabpanel" id={`${tabsId}-panel-auto`} aria-labelledby={`${tabsId}-tab-auto`} hidden={view !== "auto"}>
         <IllustAutoBatch key={autoBatch.characters.map(character => character.name).join("|") + ":" + autoBatch.indices} botName={botName} characters={autoBatch.characters} initialIndices={autoBatch.indices} readOnly={readOnly} onClose={onClose} onBusyChange={setAutoBusy} onChanged={({ deletedCharacter, appliedCharacters }) => {
-          onChanged();
           if (deletedCharacter) {
             initialCharacters.current = initialCharacters.current.filter(character => character.name !== deletedCharacter);
             pendingReloadRef.current.delete(deletedCharacter);
             setRows(current => current.filter(row => row.charName !== deletedCharacter));
+            if (onCharactersDeleted) onCharactersDeleted([deletedCharacter]);
+            else onChanged();
             return;
           }
+          onChanged();
           if (appliedCharacters?.length) {
             for (const name of appliedCharacters) pendingReloadRef.current.add(name);
             setReloadRevision(value => value + 1);
@@ -264,15 +267,20 @@ export function IllustRepresentativeBatch({ botName, characters, readOnly, onClo
       {api.scope === "illust" && <div className="illust-rep-batch-tab-panel" role="tabpanel" id={`${tabsId}-panel-merge`} aria-labelledby={`${tabsId}-tab-merge`} hidden={view !== "merge"}>
         <IllustCharacterMerge botName={botName} rows={rows} readOnly={readOnly} onBusyChange={setMergeBusy} onChanged={async result => {
           const removed = new Set<string>(result.removed);
-          initialCharacters.current = result.bots.find((bot: IllustrationData) => bot.name === botName)?.characters || initialCharacters.current.filter(character => !removed.has(character.name));
+          initialCharacters.current = result.bots?.find((bot: IllustrationData) => bot.name === botName)?.characters || initialCharacters.current.filter(character => !removed.has(character.name));
+          for (const name of removed) pendingReloadRef.current.delete(name);
           setRows(current => current.filter(row => !removed.has(row.charName)));
           setAutoBatch(null);
           const target = rows.find(row => row.charName === result.target_char_name);
           if (target) {
             const loaded = await loadRow(target);
             setRows(current => current.map(row => row.charName === target.charName ? loaded : row));
+            onChanged();
+          } else if (onCharactersDeleted) {
+            onCharactersDeleted(result.removed);
+          } else {
+            onChanged();
           }
-          onChanged();
         }} />
       </div>}
     </Modal>
@@ -312,6 +320,6 @@ export function IllustRepresentativeBatch({ botName, characters, readOnly, onClo
     </Modal>}
     {preview && <Modal title={preview.filename} onClose={() => setPreview(null)} backgroundable={false} closeOnBackdrop showHeader={false} className="illust-lightbox-modal"><figure><figcaption title={preview.filename}>{preview.filename}</figcaption><img className="illust-asset-preview" src={api.media(preview.url)} alt={preview.filename} /></figure></Modal>}
     {confirmation && <Modal title="대표 이미지 중복 확인" onClose={() => setConfirmation(null)} backgroundable={false}><div className="illust-form"><p>같은 대표 이미지가 여러 카드에 중복 설정됩니다.</p>{confirmation.plan.duplicateGroups.map(group => <p className="illust-text" key={group}>{group}</p>)}<div className="illust-actions"><button className="button" onClick={() => setConfirmation(null)}>취소</button><button className="button primary" onClick={() => void apply(confirmation.plan, confirmation.mode)}>이대로 적용</button></div></div></Modal>}
-    {deleteTarget && <Modal title="캐릭터 삭제" onClose={() => setDeleteTarget("")} closeDisabled={busy} backgroundable={false}><div className="illust-form"><p>{deleteTarget}의 캐릭터 정보와 모든 이미지를 삭제합니다.</p><IllustrationFeedback error={error} /><div className="illust-actions"><button className="button" disabled={busy} onClick={() => setDeleteTarget("")}>취소</button><button className="button danger" disabled={busy || readOnly} onClick={() => { setBusy(true); setError(""); void api.request("bot_mode/action", { action: "remove_character", bot_name: botName, char_name: deleteTarget }).then(() => { setRows(current => current.filter(row => row.charName !== deleteTarget)); setDeleteTarget(""); onChanged(); }).catch(error => setError(error.message)).finally(() => setBusy(false)); }}>삭제 확인</button></div></div></Modal>}
+    {deleteTarget && <Modal title="캐릭터 삭제" onClose={() => setDeleteTarget("")} closeDisabled={busy} backgroundable={false}><div className="illust-form"><p>{deleteTarget}의 캐릭터 정보와 모든 이미지를 삭제합니다.</p><IllustrationFeedback error={error} /><div className="illust-actions"><button className="button" disabled={busy} onClick={() => setDeleteTarget("")}>취소</button><button className="button danger" disabled={busy || readOnly} onClick={() => { const removedName = deleteTarget; setBusy(true); setError(""); void api.request("bot_mode/action", { action: "remove_character", bot_name: botName, char_name: removedName, include_bots: false }).then(() => { initialCharacters.current = initialCharacters.current.filter(character => character.name !== removedName); pendingReloadRef.current.delete(removedName); setRows(current => current.filter(row => row.charName !== removedName)); setDeleteTarget(""); if (onCharactersDeleted) onCharactersDeleted([removedName]); else onChanged(); }).catch(error => setError(error.message)).finally(() => setBusy(false)); }}>{busy ? "삭제 중…" : "삭제 확인"}</button></div></div></Modal>}
   </>;
 }

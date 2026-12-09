@@ -23,7 +23,7 @@ const options: Record<string, [string, string][]> = { font_weight: [["300", "Lig
 
 export function IllustPostprocess({ botName, active, outputMode }: { botName: string; active: boolean; outputMode: string }) {
   const [data, setData] = useState<IllustrationData | null>(null); const [baseline, setBaseline] = useState<IllustrationData | null>(null); const [error, setError] = useState(""); const [revision, setRevision] = useState(0);
-  const mode = ["manga", "manga_both"].includes(outputMode) ? "manga_text" : "subtitle";
+  const mode = ["manga", "manga_both", "manga_simple"].includes(outputMode) ? "manga_text" : "subtitle";
   const action = useIllustrationAction();
   const fonts = useIllustrationResource("postprocess/fonts");
   useEffect(() => {

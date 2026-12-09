@@ -1,0 +1,3679 @@
+"""Interactive LLM Helper for Illustration Bot Settings.
+
+Strictly limited to user-editable bot configuration:
+- Character cards & tags (appearance, default_outfit, face_tags, eye_tags,
+  absolute_tags, character_negative, shared_character_negative, gender_tag,
+  label, aliases, selection_guide, visual_context, adding profile cards)
+- Character lorebook linking, unlinking, cleanup, editing, and creation
+  (reading uploaded bot/module archives read-only)
+- Matching-based rules (per-bot word rules and global POSITIVE rules),
+  including full rule-matching diagnostics backed by word_rules and
+  IllustPromptBuilder
+- On-demand visual inspection of character representative/face images via skill
+- Read-only diagnostics on recent bot generation backups and bot instructions
+
+Never reads or modifies source code, arbitrary filesystem paths, or shell state.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
+import importlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import threading
+import traceback
+from typing import Any
+from urllib.parse import quote, urlencode
+import uuid
+
+from aiohttp import web
+from PIL import Image
+
+from app_paths import SOURCE_DIR, data_root
+from json_store import write_json_atomic
+from llm_settings import SLOT_IDS
+
+BOT_HELPER_TASK_KEY = "bot_helper"
+MAX_AGENT_STEPS = 10
+MAX_HISTORY_TURNS = 40
+MAX_CONTEXT_TURNS = 14
+MAX_SNAPSHOTS = 20
+MAX_UPLOAD_IMAGES = 6
+MAX_FOCUS_BACKUPS = 6
+MAX_UPLOAD_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_UPLOAD_TOTAL_BYTES = 36 * 1024 * 1024
+UPLOAD_IMAGE_FORMATS = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
+
+WORD_RULE_TYPE_LABELS = {
+    "weight_clamp": "가중치 클램프",
+    "replace": "치환",
+    "remove": "제거",
+    "weight": "가중치 조정",
+    "insert": "삽입",
+    "character_alias": "캐릭터 찾기",
+    "char_eye_remove": "캐릭터 눈 제거",
+    "char_eye_replace": "캐릭터 눈 치환",
+    "char_face_remove": "캐릭터 얼굴 제거",
+    "char_face_replace": "캐릭터 얼굴 치환",
+}
+VALID_WORD_RULE_TYPES = frozenset(WORD_RULE_TYPE_LABELS)
+
+SKILL_LABELS = {
+    "list_characters": "캐릭터 목록·상태 조회",
+    "get_character_cards": "캐릭터 카드·태그 조회",
+    "inspect_character_images": "대표·얼굴 이미지 열람",
+    "list_lore_status": "로어북·아카이브 현황 조회",
+    "search_lore": "로어북 검색",
+    "get_lore_entries": "로어북 본문 읽기",
+    "search_danbooru_tags": "Danbooru 태그 사전 검색",
+    "get_matching_rules": "매칭 기반 규칙 조회",
+    "diagnose_matching_rules": "매칭 규칙 시뮬레이션·진단",
+    "list_recent_generations": "최근 삽화 백업 목록 조회",
+    "inspect_backup": "삽화 백업 이미지·프롬프트 열람",
+    "get_bot_instructions": "봇 지침 참고 조회",
+}
+
+TAG_FIELD_LABELS = {
+    "appearance": "외모",
+    "default_outfit": "기본 복장",
+    "face_tags": "얼굴",
+    "eye_tags": "눈",
+    "absolute_tags": "절대",
+    "character_negative": "부정 (카드 전용)",
+    "shared_character_negative": "캐릭터 공통 부정 태그",
+}
+
+META_FIELD_LABELS = {
+    "label": "카드 이름",
+    "gender_tag": "성별 태그",
+    "aliases": "작중 별칭",
+    "selection_guide": "자연어 선택 기준",
+    "visual_context": "대표 이미지 외형 참고",
+}
+
+_HELPER_LOCK = threading.RLock()
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _helper_root() -> Path:
+    return data_root(SOURCE_DIR) / "bot_helper"
+
+
+def _bot_hash(bot_name: str) -> str:
+    return hashlib.sha256(bot_name.encode("utf-8")).hexdigest()
+
+
+def _session_path(bot_name: str) -> Path:
+    return _helper_root() / f"{_bot_hash(bot_name)}.json"
+
+
+def _uploads_dir(bot_name: str) -> Path:
+    return _helper_root() / "uploads" / _bot_hash(bot_name)
+
+
+# ─── Tag Normalization & Sync (Mirrors IllustTagEditing.tsx) ──────────────
+
+def _has_matching_outer_parens(text: str) -> bool:
+    if len(text) < 2 or not text.startswith("(") or not text.endswith(")"):
+        return False
+    depth = 0
+    escaped = False
+    for index, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and index < len(text) - 1:
+                return False
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def _is_weighted_tag(tag: str) -> bool:
+    core = tag.strip()
+    if re.fullmatch(r"\(\s*.+?\s*:\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*\)", core) and _has_matching_outer_parens(core):
+        return True
+    if _has_matching_outer_parens(core):
+        return True
+    return core.startswith("[") and core.endswith("]") and not core.endswith("\\]")
+
+
+def _tag_identity_key(tag: str) -> str:
+    core = str(tag or "").strip()
+    while core:
+        weighted = re.fullmatch(r"\(\s*(.+?)\s*:\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*\)", core)
+        if weighted and _has_matching_outer_parens(core):
+            core = weighted.group(1).strip()
+            continue
+        if _has_matching_outer_parens(core):
+            core = core[1:-1].strip()
+            continue
+        if core.startswith("[") and core.endswith("]") and not core.endswith("\\]"):
+            core = core[1:-1].strip()
+            continue
+        break
+    core = re.sub(r"\\([()])", r"\1", core)
+    return re.sub(r"\s+", " ", core.replace("_", " ")).strip().lower()
+
+
+def _prefer_tag_variant(existing: str, candidate: str) -> str:
+    if _is_weighted_tag(candidate) and not _is_weighted_tag(existing):
+        return candidate
+    if _is_weighted_tag(existing) and not _is_weighted_tag(candidate):
+        return existing
+    if ("\\(" in candidate or "\\)" in candidate) and not ("\\(" in existing or "\\)" in existing):
+        return candidate
+    return existing
+
+
+def _split_top_level_tags(text: str) -> list[str]:
+    from modes.word_rules import _split_top_level_tags as split_tags
+    return split_tags(str(text or ""))
+
+
+def _tag_dict_info(tag: str) -> tuple[str, str]:
+    try:
+        from modes.tag_classifier import _classify_tag
+        _group, subcat, desc = _classify_tag(tag)
+        return str(subcat or ""), str(desc or "")
+    except Exception:
+        return "", ""
+
+
+def _enrich_tag_entry(entry: dict) -> dict:
+    tag = str(entry.get("tag") or "").strip()
+    sub = str(entry.get("sub") or "").strip()
+    desc = str(entry.get("desc") or "").strip()
+    if tag and (not desc or not sub):
+        lookup_sub, lookup_desc = _tag_dict_info(tag)
+        if not sub and lookup_sub:
+            sub = lookup_sub
+        if not desc and lookup_desc:
+            desc = lookup_desc
+    out = {"tag": tag}
+    if sub:
+        out["sub"] = sub
+    if desc:
+        out["desc"] = desc
+    return out
+
+
+def _normalize_tag_list(value: Any, known: list[dict] | None = None) -> list[dict]:
+    known_by_key: dict[str, dict] = {}
+    known_by_id: dict[str, dict] = {}
+    for item in known or []:
+        if not isinstance(item, dict):
+            continue
+        tag = str(item.get("tag") or "").strip()
+        if not tag:
+            continue
+        known_by_key[tag.lower()] = item
+        tid = _tag_identity_key(tag)
+        if tid:
+            known_by_id[tid] = item
+
+    if value is None:
+        raw_items = []
+    elif isinstance(value, str):
+        raw_items = _split_top_level_tags(value)
+    elif isinstance(value, list):
+        raw_items = value
+    else:
+        raw_items = []
+
+    result: list[dict] = []
+    index_by_id: dict[str, int] = {}
+    for raw in raw_items:
+        if isinstance(raw, dict):
+            tag = str(raw.get("tag") or "").strip()
+            base_item = dict(raw)
+        else:
+            tag = str(raw or "").strip()
+            base_item = {"tag": tag}
+        tid = _tag_identity_key(tag)
+        if not tag or not tid:
+            continue
+        matched = known_by_key.get(tag.lower()) or known_by_id.get(tid) or {}
+        merged = {
+            "tag": tag,
+            "sub": str(base_item.get("sub") or matched.get("sub") or "").strip(),
+            "desc": str(base_item.get("desc") or matched.get("desc") or "").strip(),
+        }
+        if tid not in index_by_id:
+            index_by_id[tid] = len(result)
+            result.append({k: v for k, v in merged.items() if v or k == "tag"})
+        else:
+            idx = index_by_id[tid]
+            prev = result[idx]
+            preferred = _prefer_tag_variant(prev["tag"], merged["tag"])
+            combined = {
+                "tag": preferred,
+                "sub": merged["sub"] or prev.get("sub", ""),
+                "desc": merged["desc"] or prev.get("desc", ""),
+            }
+            result[idx] = {k: v for k, v in combined.items() if v or k == "tag"}
+    return result
+
+
+def _is_gender_tag(tag: str, gender: str) -> bool:
+    if not str(gender or "").strip():
+        return False
+    target = _tag_identity_key(tag)
+    if target == _tag_identity_key(gender):
+        return True
+    return any(_tag_identity_key(part) == target for part in _split_top_level_tags(gender))
+
+
+def _without_gender(entries: list[dict], gender: str) -> list[dict]:
+    return [item for item in entries if not _is_gender_tag(item["tag"], gender)]
+
+
+def _sync_character_appearance(next_fields: dict[str, str], prev_fields: dict[str, str]) -> dict[str, str]:
+    """Mirror IllustTagEditing.tsx syncCharacterAppearance."""
+    face_fields = ("face_tags", "eye_tags", "absolute_tags")
+    if all(next_fields.get(name, "") == prev_fields.get(name, "") for name in face_fields):
+        return next_fields
+    before_entries = _normalize_tag_list(", ".join(prev_fields.get(name, "") for name in face_fields))
+    after_entries = _normalize_tag_list(", ".join(next_fields.get(name, "") for name in face_fields))
+    before_by_id = {_tag_identity_key(item["tag"]): item["tag"] for item in before_entries}
+    after_by_id = {_tag_identity_key(item["tag"]): item for item in after_entries}
+
+    updated: list[dict] = []
+    present_ids: set[str] = set()
+    for item in _normalize_tag_list(next_fields.get("appearance", "")):
+        tid = _tag_identity_key(item["tag"])
+        if not tid:
+            continue
+        next_face = after_by_id.get(tid)
+        prev_face_tag = before_by_id.get(tid)
+        if not next_face:
+            if prev_face_tag is not None:
+                continue
+            if tid not in present_ids:
+                present_ids.add(tid)
+                updated.append(item)
+            continue
+        changed_in_face = prev_face_tag is None or prev_face_tag.lower() != next_face["tag"].lower()
+        chosen = next_face if changed_in_face else item
+        if tid not in present_ids:
+            present_ids.add(tid)
+            updated.append(chosen)
+
+    for item in after_entries:
+        tid = _tag_identity_key(item["tag"])
+        if not tid or tid in present_ids:
+            continue
+        if before_by_id.get(tid) is None or before_by_id.get(tid, "").lower() != item["tag"].lower():
+            present_ids.add(tid)
+            updated.append(item)
+
+    return {**next_fields, "appearance": ", ".join(item["tag"] for item in updated)}
+
+
+def _apply_tag_delta(
+    current_entries: list[dict],
+    spec: Any,
+    *,
+    known: list[dict] | None = None,
+    exclude_add_keys: set[str] | None = None,
+    exclude_remove_keys: set[str] | None = None,
+) -> list[dict]:
+    """Apply either {set: [...]} or {add: [...], remove: [...]} or a list/string to a tag list."""
+    exclude_add = exclude_add_keys or set()
+    exclude_remove = exclude_remove_keys or set()
+    if isinstance(spec, dict) and "set" in spec:
+        desired = _normalize_tag_list(spec["set"], known)
+        current_ids = {_tag_identity_key(item["tag"]) for item in current_entries}
+        desired_ids = {_tag_identity_key(item["tag"]) for item in desired}
+        out: list[dict] = []
+        # Keep items that were going to be removed if excluded from removal.
+        for item in current_entries:
+            tid = _tag_identity_key(item["tag"])
+            if tid in desired_ids or tid in exclude_remove:
+                out.append(item)
+        out_ids = {_tag_identity_key(item["tag"]) for item in out}
+        for item in desired:
+            tid = _tag_identity_key(item["tag"])
+            if tid not in out_ids:
+                if tid not in current_ids and tid in exclude_add:
+                    continue
+                out.append(item)
+                out_ids.add(tid)
+        # Preserve desired ordering for tags present in desired when no overrides blocked them.
+        if not exclude_add and not exclude_remove:
+            return desired
+        return _normalize_tag_list(out, known)
+
+    if isinstance(spec, (list, str)):
+        return _apply_tag_delta(
+            current_entries,
+            {"set": spec},
+            known=known,
+            exclude_add_keys=exclude_add,
+            exclude_remove_keys=exclude_remove,
+        )
+
+    if not isinstance(spec, dict):
+        return list(current_entries)
+
+    remove_list = _normalize_tag_list(spec.get("remove") or [], known)
+    remove_ids = {
+        _tag_identity_key(item["tag"])
+        for item in remove_list
+        if _tag_identity_key(item["tag"]) not in exclude_remove
+    }
+    add_list = _normalize_tag_list(spec.get("add") or [], known)
+    add_filtered = [
+        item for item in add_list
+        if _tag_identity_key(item["tag"]) not in exclude_add
+    ]
+    kept = [item for item in current_entries if _tag_identity_key(item["tag"]) not in remove_ids]
+    return _normalize_tag_list([*kept, *add_filtered], known)
+
+
+def _diff_tag_entries(before: list[dict], after: list[dict]) -> dict:
+    before_map = {_tag_identity_key(item["tag"]): item for item in before if _tag_identity_key(item["tag"])}
+    after_map = {_tag_identity_key(item["tag"]): item for item in after if _tag_identity_key(item["tag"])}
+    added = [_enrich_tag_entry(item) for tid, item in after_map.items() if tid not in before_map]
+    removed = [_enrich_tag_entry(item) for tid, item in before_map.items() if tid not in after_map]
+    changed_variant = [
+        _enrich_tag_entry(item)
+        for tid, item in after_map.items()
+        if tid in before_map and before_map[tid]["tag"] != item["tag"]
+    ]
+    for item in changed_variant:
+        added.append(item)
+        removed.append(_enrich_tag_entry(before_map[_tag_identity_key(item["tag"])]))
+    kept_count = sum(1 for tid in after_map if tid in before_map and before_map[tid]["tag"] == after_map[tid]["tag"])
+    return {
+        "added": added,
+        "removed": removed,
+        "kept_count": kept_count,
+        "before_count": len(before_map),
+        "after_count": len(after_map),
+        "before_text": ", ".join(item["tag"] for item in before),
+        "after_text": ", ".join(item["tag"] for item in after),
+        "changed": bool(added or removed),
+    }
+
+
+# ─── Bot Data & Rule Helpers ─────────────────────────────────────────────
+
+def _bot_mode_module():
+    return importlib.import_module("modes.bot_mode")
+
+
+def _load_bot_context(bot_mode_obj, bot_name: str) -> tuple[dict, dict]:
+    bm = _bot_mode_module()
+    data = bm._load_bot_data_readonly()
+    bot = next((item for item in data.get("bots", []) if item.get("name") == bot_name), None)
+    if bot is None:
+        raise ValueError(f"봇을 찾을 수 없습니다: {bot_name}")
+    return data, bot
+
+
+def _find_character(bot: dict, char_name: str) -> dict | None:
+    needle = str(char_name or "").strip().casefold()
+    if not needle:
+        return None
+    for item in bot.get("characters", []):
+        if str(item.get("name") or "").strip().casefold() == needle:
+            return item
+    return None
+
+
+def _get_character_card_view(bot_name: str, char_name: str, *, include_lore: bool = False) -> dict:
+    bm = _bot_mode_module()
+    data = bm._load_bot_data_readonly()
+    bot = next((item for item in data.get("bots", []) if item.get("name") == bot_name), None)
+    if bot is None:
+        raise ValueError(f"봇을 찾을 수 없습니다: {bot_name}")
+    root_char = _find_character(bot, char_name)
+    if root_char is None:
+        raise ValueError(f"캐릭터를 찾을 수 없습니다: {char_name}")
+    lb_extra = bm._load_lb_extra(bot_name) or []
+    if isinstance(lb_extra, dict) and "edited" in lb_extra:
+        lb_extra = lb_extra.get("edited") or []
+    extra_char = next(
+        (
+            item for item in lb_extra
+            if isinstance(item, dict)
+            and str(item.get("name") or "").casefold() == str(root_char.get("name") or "").casefold()
+        ),
+        None,
+    )
+    return bm._character_card_data(root_char, extra_char, include_lore=include_lore, bot_name=bot_name)
+
+
+def _resolve_profile(profiles: list[dict], profile_ref: Any) -> tuple[int, dict]:
+    if not profiles:
+        raise ValueError("프로필 카드가 없습니다.")
+    if profile_ref is None or profile_ref == "":
+        return 0, profiles[0]
+    if isinstance(profile_ref, int):
+        idx = profile_ref - 1 if profile_ref >= 1 else 0
+        if 0 <= idx < len(profiles):
+            return idx, profiles[idx]
+    ref_str = str(profile_ref).strip()
+    for idx, profile in enumerate(profiles):
+        if str(profile.get("id") or "").strip() == ref_str:
+            return idx, profile
+    ref_cf = ref_str.casefold()
+    for idx, profile in enumerate(profiles):
+        if str(profile.get("label") or "").strip().casefold() == ref_cf:
+            return idx, profile
+    if ref_str.isdigit():
+        idx = int(ref_str) - 1
+        if 0 <= idx < len(profiles):
+            return idx, profiles[idx]
+    raise ValueError(f"프로필 카드를 찾을 수 없습니다: {profile_ref}")
+
+
+def _read_image_prompt(image_dir: str, filename: str) -> str:
+    base = os.path.splitext(filename)[0]
+    prompt_path = os.path.join(image_dir, f"{base}_prompt.json")
+    if os.path.isfile(prompt_path):
+        try:
+            with open(prompt_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return str(data.get("prompt") or "")
+        except Exception:
+            return ""
+    return ""
+
+
+def _character_thumbnail_url(bot_name: str, char_name: str, profile: dict) -> str:
+    rep_images = (profile.get("render_overrides") or {}).get("rep_images") or []
+    if not rep_images:
+        return ""
+    fname = str(rep_images[0] or "").strip()
+    if not fname:
+        return ""
+    return f"/api/bot_mode/image/{quote(bot_name, safe='')}/{quote(char_name, safe='')}/{quote(fname, safe='')}"
+
+
+def _encode_image_file(path: Path, max_dim: int = 1024) -> tuple[str, str]:
+    """Read an image file, downscale if huge, and return (base64_str, mime)."""
+    with Image.open(path) as img:
+        img = img.convert("RGB")
+        if max(img.size) > max_dim:
+            img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="WEBP", quality=85)
+        return base64.b64encode(buf.getvalue()).decode("ascii"), "image/webp"
+
+
+def _clean_backup_name(raw_name: Any) -> str:
+    """Sanitize a backup base name and reject path traversal."""
+    name = str(raw_name or "").strip()
+    if not name or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        return ""
+    if os.path.basename(name) != name:
+        return ""
+    for ext in (".webp", ".avif", ".png", ".jpg", ".jpeg"):
+        if name.lower().endswith(ext):
+            name = name[:-len(ext)]
+            break
+    return name
+
+
+def _extract_backup_characters(info: dict) -> list[str]:
+    """Collect deduplicated character names recorded on an illustration backup."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        name = str(raw or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            out.append(name)
+
+    if not isinstance(info, dict):
+        return out
+    final_res = info.get("llm_final_result")
+    if isinstance(final_res, dict):
+        for item in final_res.get("character_names") or []:
+            _add(item)
+        vis_res = final_res.get("visual_states")
+        if isinstance(vis_res, dict):
+            for key in vis_res.keys():
+                _add(key)
+    vis = info.get("illustration_visual_states")
+    if isinstance(vis, dict):
+        for key in vis.keys():
+            _add(key)
+    for item in info.get("moss_mask_chars") or []:
+        _add(item)
+    conv = info.get("conversion_info")
+    if isinstance(conv, dict):
+        for pos in conv.get("face_positions") or []:
+            if isinstance(pos, dict):
+                _add(pos.get("name"))
+    for key in ("characters", "detected_characters"):
+        for item in info.get(key) or []:
+            _add(item)
+    return out
+
+
+def _read_backup_diagnostic(
+    backup_name: Any,
+    *,
+    include_image: bool = False,
+    include_full_prompts: bool = True,
+) -> tuple[dict | None, dict | None]:
+    """Read an illustration backup's metadata, prompts, and optional vision image."""
+    base = _clean_backup_name(backup_name)
+    if not base:
+        return None, None
+    import server as srv
+
+    backup_dir = srv.find_backup_dir(base)
+    if not backup_dir or not os.path.isdir(backup_dir):
+        return None, None
+    allowed_root = Path(backup_dir).resolve()
+
+    def _safe_file(candidate: str) -> Path | None:
+        if not candidate:
+            return None
+        try:
+            resolved = Path(candidate).resolve()
+            resolved.relative_to(allowed_root)
+        except (OSError, ValueError):
+            return None
+        return resolved if resolved.is_file() else None
+
+    img_path: Path | None = None
+    img_ext = ""
+    for ext in (".webp", ".avif", ".png"):
+        found = _safe_file(srv.find_backup_file(base, ext))
+        if found is not None:
+            img_path = found
+            img_ext = ext
+            break
+
+    info_path = _safe_file(srv.find_backup_file(base, "_info.json"))
+    prompt_path = _safe_file(srv.find_backup_file(base, ".json")) or _safe_file(srv.find_backup_file(base, ".txt"))
+    if img_path is None and info_path is None and prompt_path is None:
+        return None, None
+
+    info = srv._read_backup_info_for_scan(backup_dir, base) or {}
+    mtime = 0.0
+    file_size = 0
+    for probe in (img_path, info_path, prompt_path):
+        if probe is not None:
+            try:
+                st = probe.stat()
+                mtime = st.st_mtime
+                if probe == img_path:
+                    file_size = st.st_size
+                break
+            except OSError:
+                pass
+
+    characters = _extract_backup_characters(info)
+    visual_states_raw = (
+        info.get("illustration_visual_states")
+        or ((info.get("llm_final_result") or {}).get("visual_states") if isinstance(info.get("llm_final_result"), dict) else None)
+        or {}
+    )
+    visual_states = {}
+    if isinstance(visual_states_raw, dict):
+        for char_key, st_val in visual_states_raw.items():
+            if isinstance(st_val, dict):
+                visual_states[str(char_key)] = str(st_val.get("visual_profile_id") or "")
+            elif st_val:
+                visual_states[str(char_key)] = str(st_val)
+
+    raw_llm_output = ""
+    final_res = info.get("llm_final_result")
+    if isinstance(final_res, dict) and final_res.get("raw_positive"):
+        raw_llm_output = str(final_res.get("raw_positive") or "")
+
+    positive, negative = ("", "")
+    if prompt_path is not None:
+        positive, negative = srv._extract_prompts_from_backup(str(prompt_path))
+        if not raw_llm_output and prompt_path.suffix.lower() == ".json":
+            try:
+                pdoc = json.loads(prompt_path.read_text(encoding="utf-8"))
+                if isinstance(pdoc, dict):
+                    raw_llm_output = str(pdoc.get("raw_prompt") or pdoc.get("llm_raw") or "")
+            except Exception:
+                pass
+
+    enhanced_positive = ""
+    if include_full_prompts:
+        enh_path = _safe_file(srv.find_backup_file(base, "_enhanced.txt"))
+        if enh_path is not None:
+            try:
+                enhanced_positive = enh_path.read_text(encoding="utf-8")
+            except Exception:
+                enhanced_positive = ""
+
+    raw_limit = 4200 if include_full_prompts else 1600
+    pos_limit = 4500 if include_full_prompts else 1500
+    neg_limit = 1000 if include_full_prompts else 500
+
+    quoted_base = quote(base, safe="")
+    ver = f"?v=2-{mtime}-{file_size}" if mtime and file_size else ""
+    thumb_ver = f"&v=1-{mtime}-{file_size}" if mtime and file_size else ""
+    diagnostic: dict[str, Any] = {
+        "backup_name": base,
+        "bot_name": str(info.get("bot_name") or ""),
+        "created_at": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat() if mtime else "",
+        "gen_method": str(info.get("gen_method") or info.get("provider_mode") or ""),
+        "flow_run_id": str(info.get("illustration_flow_run_id") or ""),
+        "characters": characters,
+        "visual_states": visual_states,
+        "raw_llm_output": raw_llm_output[:raw_limit],
+        "positive": str(positive or "")[:pos_limit],
+        "negative": str(negative or "")[:neg_limit],
+        "thumbnail_url": f"/api/backup_poster/{quoted_base}?thumbnail=1{thumb_ver}",
+        "image_url": f"/api/backup_image/{quote(base + img_ext, safe='')}{ver}" if img_ext else "",
+    }
+    if enhanced_positive:
+        diagnostic["enhanced_positive"] = enhanced_positive[:1500]
+
+    vision_item = None
+    if include_image and img_path is not None:
+        poster_path = _safe_file(srv.find_backup_asset(base, os.path.join("_posters", f"{base}.webp")))
+        candidates = [poster_path, img_path] if (img_ext == ".avif" and poster_path is not None) else [img_path, poster_path]
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            try:
+                b64, mime = _encode_image_file(candidate)
+                char_note = f" · characters: {', '.join(characters)}" if characters else ""
+                vision_item = {
+                    "b64": b64,
+                    "mime": mime,
+                    "label": f"Illustration backup: {base}{char_note}",
+                }
+                break
+            except Exception:
+                continue
+
+    return diagnostic, vision_item
+
+
+def _resolve_attached_backups(raw_backups: Any) -> list[dict]:
+    """Validate and resolve user-selected backups for chat history display."""
+    if not isinstance(raw_backups, list):
+        return []
+    resolved: list[dict] = []
+    seen: set[str] = set()
+    for item in raw_backups[:MAX_FOCUS_BACKUPS]:
+        raw_name = item.get("name") if isinstance(item, dict) else item
+        base = _clean_backup_name(raw_name)
+        if not base or base in seen:
+            continue
+        seen.add(base)
+        diag, _ = _read_backup_diagnostic(base, include_image=False, include_full_prompts=False)
+        if diag is None:
+            continue
+        resolved.append({
+            "name": diag["backup_name"],
+            "thumbnail_url": diag["thumbnail_url"],
+            "image_url": diag["image_url"] or diag["thumbnail_url"],
+            "characters": diag["characters"],
+            "bot_name": diag["bot_name"],
+            "created_at": diag["created_at"],
+        })
+    return resolved
+
+
+def _validate_uploaded_images(uploaded_files: list[tuple[str, bytes]]) -> list[tuple[str, str, bytes]]:
+    if not uploaded_files:
+        return []
+    if len(uploaded_files) > MAX_UPLOAD_IMAGES:
+        raise ValueError(f"이미지는 한 번에 최대 {MAX_UPLOAD_IMAGES}장까지 첨부할 수 있습니다.")
+    validated = []
+    total_bytes = 0
+    for index, (filename, data) in enumerate(uploaded_files, start=1):
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            raise ValueError("비어 있는 이미지 파일은 첨부할 수 없습니다.")
+        raw = bytes(data)
+        if len(raw) > MAX_UPLOAD_IMAGE_BYTES:
+            raise ValueError("이미지 한 장은 12MB를 넘을 수 없습니다.")
+        total_bytes += len(raw)
+        if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
+            raise ValueError("첨부한 이미지의 전체 크기는 36MB를 넘을 수 없습니다.")
+        try:
+            with Image.open(io.BytesIO(raw)) as opened:
+                fmt = (opened.format or "").upper()
+                if fmt not in UPLOAD_IMAGE_FORMATS:
+                    raise ValueError("PNG, JPEG, WebP 이미지 파일을 선택하세요.")
+                opened.load()
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError("이미지 파일을 읽을 수 없습니다.") from exc
+        ext = UPLOAD_IMAGE_FORMATS[fmt]
+        clean_name = Path(str(filename or "").replace("\\", "/")).name.strip()[:200] or f"image-{index}{ext}"
+        validated.append((clean_name, ext, raw))
+    return validated
+
+
+# ─── Matching Rules Diagnosis Engine (Reuses word_rules & IllustPromptBuilder) ─
+
+def diagnose_matching_rules(bot_name: str, args: dict) -> dict:
+    """Trace per-bot word rules and global POSITIVE rules against sample input."""
+    bm = _bot_mode_module()
+    from modes import word_rules as wr
+    from modes.illust_prompt_builder import IllustPromptBuilder
+
+    data = bm._load_bot_data_readonly()
+    bot = next((item for item in data.get("bots", []) if item.get("name") == bot_name), None)
+    if bot is None:
+        raise ValueError(f"봇을 찾을 수 없습니다: {bot_name}")
+
+    rules_doc = bm._load_word_replacements(bot_name)
+    all_rules = wr.normalize_word_rules(rules_doc.get("rules", []))
+    whitelist = list(data.get("positive_whitelist") or [])
+    blacklist = list(data.get("positive_blacklist") or [])
+    bot_char_names = [str(c.get("name") or "").strip() for c in bot.get("characters", []) if str(c.get("name") or "").strip()]
+    canonical_map = {name.casefold(): name for name in bot_char_names}
+
+    sample_prompt = str(args.get("sample_prompt") or "").strip()
+    raw_prompt = str(args.get("raw_prompt") or "").strip()
+    char_section = str(args.get("char_section") or "").strip()
+    focus_rule_id = str(args.get("focus_rule_id") or "").strip()
+    input_chars = [str(c).strip() for c in (args.get("character_names") or []) if str(c).strip()]
+    detected_count = args.get("detected_character_count")
+    if detected_count is None:
+        detected_count = len(input_chars) if input_chars else None
+    else:
+        try:
+            detected_count = int(detected_count)
+        except (TypeError, ValueError):
+            detected_count = None
+
+    # 1. Character alias validation & trace
+    alias_map = wr.build_character_alias_map(all_rules, bot_char_names)
+    alias_diagnostics = []
+    seen_alias_sources: dict[str, str] = {}
+    for idx, rule in enumerate(all_rules):
+        if (rule.get("type") or "replace").strip().lower() != "character_alias":
+            continue
+        source = str(rule.get("source") or "").strip()
+        target = str(rule.get("target") or "").strip()
+        enabled = bool(rule.get("enabled", True))
+        reasons = []
+        if not enabled:
+            reasons.append("rule is disabled (enabled=false)")
+        if not source or not target:
+            reasons.append("source or target is empty")
+        elif target.casefold() not in canonical_map:
+            reasons.append(f"target character card {target!r} does not exist in bot")
+        elif source.casefold() in canonical_map:
+            reasons.append(f"source {source!r} collides with existing character card name")
+        elif source.casefold() in seen_alias_sources:
+            reasons.append(f"duplicate source already mapped to {seen_alias_sources[source.casefold()]!r}")
+        else:
+            seen_alias_sources[source.casefold()] = canonical_map[target.casefold()]
+        alias_diagnostics.append({
+            "index": idx + 1,
+            "id": rule.get("id", ""),
+            "source": source,
+            "target": target,
+            "active": enabled and not reasons,
+            "reasons": reasons,
+        })
+
+    # 2. Step-by-step word rule trace
+    target_text = raw_prompt or sample_prompt
+    is_raw = bool(raw_prompt and wr._SECTION_MARKER_RE.search(raw_prompt))
+    working_text = target_text
+    rule_traces = []
+
+    for idx, rule in enumerate(all_rules):
+        rule_id = str(rule.get("id") or f"rule_{idx + 1}")
+        rule_type = (rule.get("type") or "replace").strip().lower()
+        enabled = rule.get("enabled", True) is not False
+        single_only = rule.get("single_character_only") is True
+
+        trace: dict[str, Any] = {
+            "index": idx + 1,
+            "id": rule_id,
+            "type": rule_type,
+            "type_label": WORD_RULE_TYPE_LABELS.get(rule_type, rule_type),
+            "enabled": enabled,
+            "single_character_only": single_only,
+            "matched": False,
+            "reason": "",
+        }
+
+        if focus_rule_id and rule_id != focus_rule_id and rule_type != "weight_clamp":
+            # Still execute earlier rules so later state is accurate, but record full details anyway.
+            pass
+
+        if not enabled:
+            trace["reason"] = "Rule is disabled (enabled=false)."
+            rule_traces.append(trace)
+            continue
+
+        if single_only and detected_count != 1:
+            trace["reason"] = (
+                f"Skipped because single_character_only=true and detected_character_count={detected_count!r} (must be 1)."
+            )
+            rule_traces.append(trace)
+            continue
+
+        if rule_type == "character_alias":
+            match_diag = next((d for d in alias_diagnostics if d["id"] == rule_id and d["index"] == idx + 1), None)
+            if match_diag and not match_diag["active"]:
+                trace["reason"] = "; ".join(match_diag["reasons"])
+            else:
+                src = str(rule.get("source") or "").strip()
+                hit = any(c.casefold() == src.casefold() for c in input_chars)
+                trace["matched"] = hit
+                trace["reason"] = (
+                    f"Mapped input character {src!r} -> {alias_map.get(src.casefold())!r}."
+                    if hit else f"Valid alias ({src!r} -> {rule.get('target')!r}), not triggered by input character_names."
+                )
+            rule_traces.append(trace)
+            continue
+
+        if not working_text:
+            trace["reason"] = "No sample_prompt or raw_prompt provided to test."
+            rule_traces.append(trace)
+            continue
+
+        if rule_type == "weight_clamp":
+            after = wr.apply_weight_clamp(working_text, [rule])
+            trace["matched"] = after != working_text
+            trace["reason"] = (
+                f"Clamped explicit weights to ±{rule.get('clamp_value')}."
+                if trace["matched"] else f"No explicit weights exceeded ±{rule.get('clamp_value')}."
+            )
+            working_text = after
+            rule_traces.append(trace)
+            continue
+
+        if rule_type == "replace":
+            source = str(rule.get("source") or "").strip()
+            target = str(rule.get("target") or "").strip()
+            if not source:
+                trace["reason"] = "source is empty."
+            else:
+                if is_raw:
+                    after, count = wr.apply_raw_prompt_rules(working_text, [rule])
+                    matched = count > 0
+                else:
+                    after, count = wr.apply_replacement_rules(working_text, [rule])
+                    matched = count > 0
+                trace["matched"] = matched
+                if matched:
+                    trace["reason"] = f"Replaced {source!r} -> {target!r}."
+                    working_text = after
+                else:
+                    if is_raw and re.search(re.escape(source), working_text, re.IGNORECASE):
+                        trace["reason"] = (
+                            f"Found {source!r} in RAW text, but outside replaceable sections "
+                            "(only SETUP/CHAR/SUPPLEMENT/NAME and SPEAK speaker prefix before ':')."
+                        )
+                    else:
+                        trace["reason"] = f"Substring {source!r} not found (case-insensitive)."
+            rule_traces.append(trace)
+            continue
+
+        if rule_type == "remove":
+            trigger = str(rule.get("trigger") or "").strip()
+            pattern = str(rule.get("pattern") or "").strip()
+            if not pattern:
+                trace["reason"] = "pattern is empty."
+            else:
+                # Check exclude explicitly for clear explanation
+                excluded_terms = []
+                raw_exc = rule.get("exclude")
+                terms = [raw_exc] if isinstance(raw_exc, str) else (list(raw_exc) if isinstance(raw_exc, list) else [])
+                for t in terms:
+                    cleaned = str(t or "").strip()
+                    if cleaned and re.search(re.escape(cleaned), working_text, re.IGNORECASE):
+                        excluded_terms.append(cleaned)
+                if is_raw:
+                    after, count = wr.apply_raw_prompt_rules(working_text, [rule])
+                    matched = count > 0
+                else:
+                    after, matched = wr.apply_remove_rule(working_text, rule)
+                trace["matched"] = matched
+                if matched:
+                    trace["reason"] = f"Removed segment(s) matching {pattern!r}."
+                    working_text = after
+                elif excluded_terms:
+                    trace["reason"] = f"Suppressed by exclude term(s): {excluded_terms!r}."
+                elif trigger and not re.search(re.escape(trigger), working_text, re.IGNORECASE):
+                    trace["reason"] = f"Trigger {trigger!r} not found in text."
+                else:
+                    parts = pattern.split("*")
+                    rx = re.compile(".*".join(re.escape(p) for p in parts), re.IGNORECASE)
+                    segments = [s.strip() for s in re.split(r"[\r\n,]+", working_text) if s.strip()]
+                    partial_hits = [s for s in segments if rx.search(s) and not rx.fullmatch(s)][:5]
+                    if partial_hits:
+                        trace["reason"] = (
+                            f"Pattern {pattern!r} requires fullmatch on a comma-separated tag; "
+                            f"near-miss segments: {partial_hits!r}."
+                        )
+                    else:
+                        trace["reason"] = f"No comma-separated tag matched pattern {pattern!r} (or only trigger matched with remove_trigger=false)."
+            rule_traces.append(trace)
+            continue
+
+        if rule_type == "weight":
+            source = str(rule.get("source") or "").strip()
+            remove_w = bool(rule.get("remove_weight", False))
+            weight_val = str(rule.get("weight", "")).strip()
+            if not source:
+                trace["reason"] = "source is empty."
+            elif not remove_w and not wr._WEIGHT_VALUE_RE.fullmatch(weight_val):
+                trace["reason"] = f"weight {weight_val!r} is not a valid number."
+            else:
+                if is_raw:
+                    after, count = wr.apply_raw_prompt_rules(working_text, [rule])
+                    matched = count > 0
+                else:
+                    after, matched = wr.apply_weight_rule(working_text, rule)
+                trace["matched"] = matched
+                if matched:
+                    trace["reason"] = f"Adjusted weight for {source!r}."
+                    working_text = after
+                else:
+                    trace["reason"] = (
+                        f"Exact comma-separated tag {source!r} not found (or already had target weight)."
+                    )
+            rule_traces.append(trace)
+            continue
+
+        if rule_type == "insert":
+            word = str(rule.get("word") or rule.get("source") or "").strip()
+            if not word:
+                trace["reason"] = "word is empty."
+            else:
+                already = wr._word_present_in_region(working_text, word)
+                trace["matched"] = not already
+                trace["reason"] = (
+                    f"Skipped because tag {word!r} is already present in prompt."
+                    if already else f"Will insert {word!r} after quality tags during final prompt assembly."
+                )
+            rule_traces.append(trace)
+            continue
+
+        if rule_type in wr._CHAR_TAG_OVERRIDE_MAP:
+            trigger = str(rule.get("trigger") or "").strip()
+            field_key, action_kind, _label = wr._CHAR_TAG_OVERRIDE_MAP[rule_type]
+            if not trigger:
+                trace["reason"] = "trigger is empty."
+            elif wr._is_excluded(working_text, rule):
+                trace["reason"] = f"Suppressed by exclude list: {rule.get('exclude')!r}."
+            elif not re.search(re.escape(trigger), working_text, re.IGNORECASE):
+                trace["reason"] = f"Trigger {trigger!r} not found in prompt."
+            else:
+                trace["matched"] = True
+                trace["reason"] = (
+                    f"Triggered by {trigger!r}: overrides detected characters' {field_key} "
+                    + ("to empty string." if action_kind == "remove" else f"to {rule.get('target', '')!r}.")
+                )
+            rule_traces.append(trace)
+            continue
+
+        trace["reason"] = f"Unknown rule type: {rule_type!r}"
+        rule_traces.append(trace)
+
+    # 3. POSITIVE whitelist/blacklist diagnosis
+    positive_diagnosis = None
+    pos_source = char_section or (sample_prompt if not is_raw else "")
+    if pos_source:
+        raw_tags = IllustPromptBuilder.deduplicate_tag_list(
+            IllustPromptBuilder._split_top_level_tags(pos_source)
+        )
+        # Collect face/eye tags if character_names given
+        face_eye_keys: set[str] = set()
+        for cname in input_chars:
+            ch = _find_character(bot, cname)
+            if not ch:
+                continue
+            try:
+                view = _get_character_card_view(bot_name, ch["name"], include_lore=False)
+                p0 = (view.get("character", {}).get("profiles") or [{}])[0]
+                ro = p0.get("render_overrides") or {}
+                for field_val in (ro.get("gender_tag", ""), ro.get("face_tags", ""), ro.get("eye_tags", "")):
+                    for t in IllustPromptBuilder._split_top_level_tags(str(field_val or "")):
+                        k = IllustPromptBuilder._tag_identity_key(t)
+                        if k:
+                            face_eye_keys.add(k)
+            except Exception:
+                pass
+        tag_results = []
+        for tag in raw_tags:
+            in_white = (not whitelist) or IllustPromptBuilder._match_tag_pattern(tag, whitelist)
+            in_black = bool(blacklist) and IllustPromptBuilder._match_tag_pattern(tag, blacklist)
+            in_face_eye = IllustPromptBuilder._tag_identity_key(tag) in face_eye_keys
+            if not in_white:
+                status, reason = "excluded", "did not match any positive_whitelist pattern"
+            elif in_black:
+                status, reason = "excluded", "matched positive_blacklist pattern"
+            elif in_face_eye:
+                status, reason = "excluded", "already covered by character face_tags / eye_tags / gender_tag"
+            else:
+                status, reason = "kept", "passed whitelist and blacklist"
+            tag_results.append({"tag": tag, "status": status, "reason": reason})
+        positive_diagnosis = {
+            "whitelist_count": len(whitelist),
+            "blacklist_count": len(blacklist),
+            "kept_tags": [r["tag"] for r in tag_results if r["status"] == "kept"],
+            "excluded_tags": [r for r in tag_results if r["status"] == "excluded"],
+        }
+
+    if focus_rule_id:
+        focused = [r for r in rule_traces if r["id"] == focus_rule_id]
+    else:
+        focused = None
+
+    return {
+        "bot_name": bot_name,
+        "detected_character_count": detected_count,
+        "input_prompt": target_text[:2000],
+        "transformed_prompt": working_text[:2000],
+        "prompt_changed": working_text != target_text,
+        "alias_map": alias_map,
+        "alias_diagnostics": alias_diagnostics,
+        "rule_traces": rule_traces,
+        "focused_rule": focused,
+        "positive_rules_diagnosis": positive_diagnosis,
+    }
+
+
+# ─── Skills Execution ────────────────────────────────────────────────────
+
+def _execute_skill(
+    bot_mode_obj,
+    bot_name: str,
+    tool_name: str,
+    args: dict,
+    *,
+    vision_queue: list[dict],
+) -> tuple[dict, str]:
+    """Execute one read-only / diagnostic helper skill. Returns (result_dict, short_summary)."""
+    bm = _bot_mode_module()
+    from modes.bot_archives import BotArchiveStore
+    from modes.character_lore import get_character_lore, load_bot_character_lore_readonly
+
+    args = args if isinstance(args, dict) else {}
+
+    if tool_name == "list_characters":
+        _data, bot = _load_bot_context(bot_mode_obj, bot_name)
+        lore_store = load_bot_character_lore_readonly(bot_name, storage=bm._THIS_STORAGE)
+        lb_extra = bm._load_lb_extra(bot_name) or []
+        if isinstance(lb_extra, dict) and "edited" in lb_extra:
+            lb_extra = lb_extra.get("edited") or []
+        extra_by_cf = {
+            str(e.get("name") or "").casefold(): e
+            for e in lb_extra if isinstance(e, dict)
+        }
+        status_filter = str(args.get("filter") or "").strip().lower()
+        items = []
+        for ch in bot.get("characters", []):
+            cname = str(ch.get("name") or "")
+            card_view = bm._character_card_data(ch, extra_by_cf.get(cname.casefold()), include_lore=False, bot_name=bot_name)
+            char_obj = card_view.get("character") or {}
+            profiles = char_obj.get("profiles") or []
+            lore_entries = get_character_lore(bot_name, ch, storage=bm._THIS_STORAGE, store=lore_store)
+            p_summaries = []
+            for idx, p in enumerate(profiles):
+                ro = p.get("render_overrides") or {}
+                p_summaries.append({
+                    "index": idx + 1,
+                    "id": p.get("id", ""),
+                    "label": p.get("label", ""),
+                    "gender_tag": ro.get("gender_tag") or "1girl",
+                    "rep_count": len(ro.get("rep_images") or []),
+                    "appearance_count": len(p.get("appearance") or []),
+                    "outfit_count": len(p.get("default_outfit") or []),
+                    "has_face_tags": bool(str(ro.get("face_tags") or "").strip()),
+                    "has_eye_tags": bool(str(ro.get("eye_tags") or "").strip()),
+                    "has_selection_guide": bool(str(p.get("selection_guide") or "").strip()),
+                    "aliases_count": len(p.get("aliases") or []),
+                })
+            entry = {
+                "name": cname,
+                "profile_count": len(profiles),
+                "lore_count": len(lore_entries),
+                "has_shared_negative": bool(str(char_obj.get("shared_character_negative") or "").strip()),
+                "npc_generated": ch.get("npc_generated") is True,
+                "lb_extra_batch_locked": bool(ch.get("lb_extra_batch_locked", False)),
+                "profiles": p_summaries,
+            }
+            if status_filter == "no_lore" and entry["lore_count"] > 0:
+                continue
+            if status_filter == "no_appearance" and all(p["appearance_count"] > 0 for p in p_summaries):
+                continue
+            if status_filter == "no_face" and all(p["has_face_tags"] for p in p_summaries):
+                continue
+            if status_filter == "no_guide" and all(p["has_selection_guide"] for p in p_summaries):
+                continue
+            items.append(entry)
+        return {"bot_name": bot_name, "count": len(items), "characters": items}, f"캐릭터 {len(items)}명 현황 조회"
+
+    if tool_name == "get_character_cards":
+        names = args.get("characters") or args.get("character") or []
+        if isinstance(names, str):
+            names = [names]
+        names = [str(n).strip() for n in names if str(n).strip()][:8]
+        if not names:
+            raise ValueError("조회할 캐릭터 이름(characters)을 지정하세요.")
+        results = []
+        for cname in names:
+            view = _get_character_card_view(bot_name, cname, include_lore=False)
+            char_obj = view["character"]
+            canonical = char_obj["name"]
+            char_dir = os.path.join(bm.BOT_DIR, bot_name, canonical)
+            enriched_profiles = []
+            for idx, p in enumerate(char_obj.get("profiles") or []):
+                ro = p.get("render_overrides") or {}
+                rep_images = list(ro.get("rep_images") or [])
+                rep_prompts = {}
+                for fname in rep_images[:3]:
+                    prompt_txt = _read_image_prompt(char_dir, fname)
+                    if prompt_txt:
+                        rep_prompts[fname] = prompt_txt
+                face_prompt = ""
+                has_face_image = False
+                try:
+                    artifact_dir = bm.bot_visual_artifact_dir(bot_name, canonical, p.get("id", ""))
+                    if os.path.isfile(os.path.join(artifact_dir, "_face_image.webp")):
+                        has_face_image = True
+                        face_prompt = _read_image_prompt(artifact_dir, "_face_image.webp")
+                except Exception:
+                    pass
+                enriched_profiles.append({
+                    "index": idx + 1,
+                    "id": p.get("id", ""),
+                    "label": p.get("label", ""),
+                    "aliases": list(p.get("aliases") or []),
+                    "selection_guide": p.get("selection_guide") or "",
+                    "visual_context": p.get("visual_context") or "",
+                    "gender_tag": ro.get("gender_tag") or "1girl",
+                    "appearance": [item["tag"] for item in (p.get("appearance") or []) if isinstance(item, dict) and item.get("tag")],
+                    "default_outfit": [item["tag"] for item in (p.get("default_outfit") or []) if isinstance(item, dict) and item.get("tag")],
+                    "face_tags": ro.get("face_tags") or "",
+                    "eye_tags": ro.get("eye_tags") or "",
+                    "absolute_tags": ro.get("absolute_tags") or "",
+                    "character_negative": ro.get("character_negative") or "",
+                    "rep_images": rep_images,
+                    "rep_image_prompts": rep_prompts,
+                    "has_face_image": has_face_image,
+                    "face_image_prompt": face_prompt,
+                })
+            results.append({
+                "name": canonical,
+                "shared_character_negative": char_obj.get("shared_character_negative") or "",
+                "imported_lore_count": char_obj.get("imported_lore_count", 0),
+                "profiles": enriched_profiles,
+            })
+        return {"characters": results}, f"{', '.join(r['name'] for r in results)} 카드 상세 조회"
+
+    if tool_name == "inspect_character_images":
+        char_name = str(args.get("character") or "").strip()
+        if not char_name:
+            raise ValueError("이미지를 볼 캐릭터 이름(character)이 필요합니다.")
+        view = _get_character_card_view(bot_name, char_name, include_lore=False)
+        char_obj = view["character"]
+        canonical = char_obj["name"]
+        p_idx, profile = _resolve_profile(char_obj.get("profiles") or [], args.get("profile_id") or args.get("profile_index"))
+        which = str(args.get("which") or "both").strip().lower()
+        max_images = max(1, min(4, int(args.get("max_images") or 3)))
+        char_dir = Path(bm.BOT_DIR) / bot_name / canonical
+        loaded = []
+
+        if which in {"rep", "both"}:
+            for rep_i, fname in enumerate((profile.get("render_overrides") or {}).get("rep_images") or []):
+                if len(loaded) >= max_images:
+                    break
+                if "/" in fname or "\\" in fname or ".." in fname:
+                    continue
+                img_path = (char_dir / fname).resolve()
+                try:
+                    img_path.relative_to(char_dir.resolve())
+                except ValueError:
+                    continue
+                if img_path.is_file():
+                    b64, mime = _encode_image_file(img_path)
+                    label = f"{canonical} · {profile.get('label')} · 대표 이미지 {rep_i + 1} ({fname})"
+                    vision_queue.append({"b64": b64, "mime": mime, "label": label})
+                    loaded.append({
+                        "kind": "rep",
+                        "filename": fname,
+                        "label": label,
+                        "saved_prompt": _read_image_prompt(str(char_dir), fname),
+                    })
+
+        if which in {"face", "both"} and len(loaded) < max_images:
+            try:
+                artifact_dir = Path(bm.bot_visual_artifact_dir(bot_name, canonical, profile.get("id", "")))
+                face_path = artifact_dir / "_face_image.webp"
+                if face_path.is_file():
+                    b64, mime = _encode_image_file(face_path)
+                    label = f"{canonical} · {profile.get('label')} · 얼굴 이미지"
+                    vision_queue.append({"b64": b64, "mime": mime, "label": label})
+                    loaded.append({
+                        "kind": "face",
+                        "filename": "_face_image.webp",
+                        "label": label,
+                        "saved_prompt": _read_image_prompt(str(artifact_dir), "_face_image.webp"),
+                    })
+            except Exception:
+                pass
+
+        if not loaded:
+            return {
+                "character": canonical,
+                "profile_id": profile.get("id"),
+                "loaded_count": 0,
+                "note": "No representative or face images found for this profile.",
+            }, f"{canonical} ({profile.get('label')}) 이미지 없음"
+        return {
+            "character": canonical,
+            "profile_id": profile.get("id"),
+            "profile_index": p_idx + 1,
+            "loaded_count": len(loaded),
+            "images": loaded,
+            "note": "These images are attached directly to your next reasoning turn in the exact order listed.",
+        }, f"{canonical} ({profile.get('label')}) 이미지 {len(loaded)}장 열람"
+
+    if tool_name == "list_lore_status":
+        _data, bot = _load_bot_context(bot_mode_obj, bot_name)
+        store = BotArchiveStore(Path(bm.BOT_DIR) / bot_name)
+        archives = store.list()
+        lore_store = load_bot_character_lore_readonly(bot_name, storage=bm._THIS_STORAGE)
+        char_status = []
+        linked_ids: set[tuple[str, str]] = set()
+        for ch in bot.get("characters", []):
+            entries = get_character_lore(bot_name, ch, storage=bm._THIS_STORAGE, store=lore_store)
+            for e in entries:
+                linked_ids.add((e["source"], e["entry_id"]))
+            char_status.append({
+                "character": ch["name"],
+                "lore_count": len(entries),
+                "entries": [
+                    {
+                        "source": e["source"],
+                        "entry_id": e["entry_id"],
+                        "title": e["title"],
+                        "keys": e["keys"],
+                        "enabled": e["enabled"],
+                        "content_chars": len(e.get("content") or ""),
+                    }
+                    for e in entries
+                ],
+            })
+        archive_summaries = []
+        total_archive_entries = 0
+        unlinked_archive_entries = 0
+        for arc in archives:
+            arc_entries = arc.get("lore_entries") or []
+            total_archive_entries += len(arc_entries)
+            unlinked = sum(1 for e in arc_entries if (e["source"], e["entry_id"]) not in linked_ids)
+            unlinked_archive_entries += unlinked
+            archive_summaries.append({
+                "id": arc.get("id"),
+                "filename": arc.get("filename"),
+                "kind": arc.get("kind"),
+                "entry_count": len(arc_entries),
+                "unlinked_count": unlinked,
+            })
+        return {
+            "archives": archive_summaries,
+            "total_archive_entries": total_archive_entries,
+            "unlinked_archive_entries": unlinked_archive_entries,
+            "characters": char_status,
+        }, f"아카이브 {len(archives)}개 · 로어북 {total_archive_entries}개 현황 조회"
+
+    if tool_name == "search_lore":
+        _data, bot = _load_bot_context(bot_mode_obj, bot_name)
+        store = BotArchiveStore(Path(bm.BOT_DIR) / bot_name)
+        archives = store.list()
+        lore_store = load_bot_character_lore_readonly(bot_name, storage=bm._THIS_STORAGE)
+        query_str = str(args.get("query") or "").strip().lower()
+        unlinked_only = bool(args.get("unlinked_only", False))
+        limit = max(1, min(40, int(args.get("limit") or 20)))
+
+        linked_map: dict[tuple[str, str], list[str]] = {}
+        all_entries: dict[tuple[str, str], dict] = {}
+        for arc in archives:
+            for e in arc.get("lore_entries") or []:
+                all_entries[(e["source"], e["entry_id"])] = e
+        for ch in bot.get("characters", []):
+            for e in get_character_lore(bot_name, ch, storage=bm._THIS_STORAGE, store=lore_store):
+                key = (e["source"], e["entry_id"])
+                linked_map.setdefault(key, []).append(ch["name"])
+                if key not in all_entries:
+                    all_entries[key] = e
+
+        matches = []
+        for key, e in all_entries.items():
+            linked = linked_map.get(key, [])
+            if unlinked_only and linked:
+                continue
+            haystack = " ".join([
+                str(e.get("title") or ""),
+                " ".join(e.get("keys") or []),
+                " ".join(e.get("secondary_keys") or []),
+                str(e.get("content") or ""),
+                str(e.get("source") or ""),
+            ]).lower()
+            if query_str and query_str not in haystack:
+                continue
+            content = str(e.get("content") or "")
+            snippet = content[:220] + ("…" if len(content) > 220 else "")
+            if query_str and query_str in content.lower():
+                pos = content.lower().index(query_str)
+                start = max(0, pos - 80)
+                end = min(len(content), pos + len(query_str) + 140)
+                snippet = ("…" if start > 0 else "") + content[start:end] + ("…" if end < len(content) else "")
+            matches.append({
+                "source": e["source"],
+                "entry_id": e["entry_id"],
+                "title": e["title"],
+                "keys": e.get("keys") or [],
+                "secondary_keys": e.get("secondary_keys") or [],
+                "linked_characters": linked,
+                "content_chars": len(content),
+                "snippet": snippet,
+            })
+            if len(matches) >= limit:
+                break
+        label = f"로어북 검색 ({query_str or '전체'}) · {len(matches)}건"
+        return {"count": len(matches), "entries": matches}, label
+
+    if tool_name == "get_lore_entries":
+        _data, bot = _load_bot_context(bot_mode_obj, bot_name)
+        store = BotArchiveStore(Path(bm.BOT_DIR) / bot_name)
+        archives = store.list()
+        lore_store = load_bot_character_lore_readonly(bot_name, storage=bm._THIS_STORAGE)
+        archive_map = {
+            (e["source"], e["entry_id"]): e
+            for arc in archives for e in (arc.get("lore_entries") or [])
+        }
+        char_name = str(args.get("character") or "").strip()
+        refs = args.get("entries") or []
+        max_chars = max(1000, min(16000, int(args.get("max_content_chars") or 5000)))
+        out = []
+
+        if char_name:
+            ch = _find_character(bot, char_name)
+            if ch is None:
+                raise ValueError(f"캐릭터를 찾을 수 없습니다: {char_name}")
+            for e in get_character_lore(bot_name, ch, storage=bm._THIS_STORAGE, store=lore_store):
+                content = str(e.get("content") or "")
+                out.append({
+                    **e,
+                    "content": content[:max_chars],
+                    "truncated": len(content) > max_chars,
+                })
+        elif isinstance(refs, list) and refs:
+            char_entry_map: dict[tuple[str, str], dict] = {}
+            for ch in bot.get("characters", []):
+                for e in get_character_lore(bot_name, ch, storage=bm._THIS_STORAGE, store=lore_store):
+                    char_entry_map[(e["source"], e["entry_id"])] = e
+            for ref in refs[:12]:
+                if not isinstance(ref, dict):
+                    continue
+                src = str(ref.get("source") or "").strip()
+                eid = str(ref.get("entry_id") or "").strip()
+                e = char_entry_map.get((src, eid)) or archive_map.get((src, eid))
+                if not e and eid:
+                    e = next((v for (s, i), v in {**archive_map, **char_entry_map}.items() if i == eid), None)
+                if e:
+                    content = str(e.get("content") or "")
+                    out.append({
+                        **e,
+                        "content": content[:max_chars],
+                        "truncated": len(content) > max_chars,
+                    })
+        else:
+            raise ValueError("character 또는 entries 목록을 지정하세요.")
+        return {"count": len(out), "entries": out}, f"로어북 본문 {len(out)}건 읽기"
+
+    if tool_name == "search_danbooru_tags":
+        from modes.autocomplete_service import search_tags
+        query_str = str(args.get("query") or "").strip()
+        if not query_str:
+            raise ValueError("검색어(query)를 입력하세요.")
+        limit = max(1, min(30, int(args.get("limit") or 15)))
+        rows = search_tags(query_str, limit=limit)
+        enriched = []
+        for row in rows:
+            name = str(row.get("name") or "")
+            sub, desc = _tag_dict_info(name)
+            enriched.append({
+                "tag": name,
+                "subcategory": sub,
+                "description": row.get("description") or desc,
+            })
+        return {"query": query_str, "count": len(enriched), "tags": enriched}, f"태그 사전 검색 ({query_str}) · {len(enriched)}건"
+
+    if tool_name == "get_matching_rules":
+        data, _bot = _load_bot_context(bot_mode_obj, bot_name)
+        word_rules_doc = bm._load_word_replacements(bot_name)
+        return {
+            "bot_name": bot_name,
+            "word_rules": word_rules_doc.get("rules", []),
+            "positive_rules": {
+                "scope": "global (all bots)",
+                "positive_whitelist": list(data.get("positive_whitelist") or []),
+                "positive_blacklist": list(data.get("positive_blacklist") or []),
+            },
+        }, f"매칭 기반 규칙 조회 ({len(word_rules_doc.get('rules', []))}개)"
+
+    if tool_name == "diagnose_matching_rules":
+        res = diagnose_matching_rules(bot_name, args)
+        matched_count = sum(1 for t in res["rule_traces"] if t["matched"])
+        return res, f"매칭 규칙 시뮬레이션 · {matched_count}/{len(res['rule_traces'])}개 발동"
+
+    if tool_name == "list_recent_generations":
+        limit = max(1, min(12, int(args.get("limit") or 6)))
+        flow_run_id = str(args.get("flow_run_id") or "").strip()
+        import server as srv
+        backup_dir = srv.get_backup_base_dir("")
+        recent_sessions = []
+        try:
+            for run in srv.illustration_flow.history(workshop="illustration")[:8]:
+                bnames = list(run.get("backup_names") or [])
+                if not bnames:
+                    continue
+                recent_sessions.append({
+                    "id": run.get("id") or "",
+                    "group_label": run.get("group_label") or "",
+                    "label": run.get("label") or "",
+                    "status": run.get("status") or "",
+                    "backup_count": len(bnames),
+                    "backup_names": bnames[:12],
+                })
+        except Exception:
+            pass
+
+        ordered_names: list[str] = []
+        if flow_run_id:
+            try:
+                run = srv.illustration_flow.find_run(flow_run_id)
+                if run:
+                    ordered_names = list(reversed(list(run.get("backup_names") or [])))
+            except Exception:
+                ordered_names = []
+        else:
+            cache = srv._ensure_backup_filter_cache(backup_dir)
+            name_to_bot = cache.get("name_to_bot") or {}
+            all_files = []
+            if os.path.isdir(backup_dir):
+                with os.scandir(backup_dir) as it:
+                    for entry in it:
+                        if not entry.is_file():
+                            continue
+                        ext = os.path.splitext(entry.name)[1].lower()
+                        if ext not in {".webp", ".avif"}:
+                            continue
+                        try:
+                            all_files.append((entry.stat().st_mtime, os.path.splitext(entry.name)[0]))
+                        except OSError:
+                            continue
+            all_files.sort(reverse=True)
+            scanned_uncached = 0
+            for _mtime, base in all_files:
+                if len(ordered_names) >= limit:
+                    break
+                if base in name_to_bot:
+                    if name_to_bot[base] == bot_name:
+                        ordered_names.append(base)
+                elif scanned_uncached < 80:
+                    scanned_uncached += 1
+                    info = srv._read_backup_info_for_scan(backup_dir, base) or {}
+                    if str(info.get("bot_name") or "") == bot_name:
+                        ordered_names.append(base)
+
+        items = []
+        for base in ordered_names[:limit]:
+            diag, _ = _read_backup_diagnostic(base, include_image=False, include_full_prompts=False)
+            if diag is None:
+                continue
+            items.append({
+                "backup_name": diag["backup_name"],
+                "bot_name": diag["bot_name"],
+                "created_at": diag["created_at"],
+                "gen_method": diag["gen_method"],
+                "flow_run_id": diag["flow_run_id"],
+                "characters": diag["characters"],
+                "visual_states": diag["visual_states"],
+                "raw_llm_output": diag["raw_llm_output"],
+                "positive_snippet": diag["positive"],
+                "negative_snippet": diag["negative"],
+            })
+        return {
+            "bot_name": bot_name,
+            "flow_run_id": flow_run_id,
+            "count": len(items),
+            "recent_sessions": recent_sessions,
+            "generations": items,
+        }, f"최근 삽화 백업 {len(items)}건 조회"
+
+    if tool_name == "inspect_backup":
+        raw_names = args.get("backup_names")
+        if isinstance(raw_names, str):
+            names_list = [raw_names]
+        elif isinstance(raw_names, list):
+            names_list = list(raw_names)
+        else:
+            single = args.get("backup_name")
+            names_list = [single] if single else []
+        if not names_list:
+            raise ValueError("열람할 백업 이름(backup_names)이 필요합니다.")
+        include_image = bool(args.get("include_image", True))
+        inspected = []
+        loaded_images = 0
+        for raw_name in names_list[:4]:
+            diag, vis = _read_backup_diagnostic(
+                raw_name,
+                include_image=include_image,
+                include_full_prompts=True,
+            )
+            if diag is None:
+                inspected.append({"backup_name": str(raw_name), "found": False})
+                continue
+            has_img = False
+            if vis is not None:
+                vision_queue.append(vis)
+                loaded_images += 1
+                has_img = True
+            inspected.append({
+                "found": True,
+                "backup_name": diag["backup_name"],
+                "bot_name": diag["bot_name"],
+                "created_at": diag["created_at"],
+                "gen_method": diag["gen_method"],
+                "flow_run_id": diag["flow_run_id"],
+                "characters": diag["characters"],
+                "visual_states": diag["visual_states"],
+                "raw_llm_output": diag["raw_llm_output"],
+                "positive": diag["positive"],
+                "negative": diag["negative"],
+                "enhanced_positive": diag.get("enhanced_positive", ""),
+                "image_attached": has_img,
+            })
+        return {
+            "count": len(inspected),
+            "loaded_images": loaded_images,
+            "backups": inspected,
+            "note": (
+                "Loaded backup images are attached directly to your next reasoning turn in the exact order listed."
+                if loaded_images
+                else "Text diagnostics loaded without image attachments."
+            ),
+        }, f"삽화 백업 {len(inspected)}건 열람" + (f" (이미지 {loaded_images}장)" if loaded_images else "")
+
+    if tool_name == "get_bot_instructions":
+        data, bot = _load_bot_context(bot_mode_obj, bot_name)
+        asset_instruction = str(bot.get("asset_output_instruction") or "")
+        preset_name = str(bot.get("system_prompt_preset") or "")
+        preset_scope = str(bot.get("preset_scope") or "local")
+        local_presets = data.get("system_prompt_presets") or {}
+        sys_text = ""
+        if preset_scope == "local" and preset_name in local_presets:
+            sys_text = str(local_presets.get(preset_name) or "")
+        return {
+            "bot_name": bot_name,
+            "genre": bot.get("genre") or "",
+            "genre_work_title": bot.get("genre_work_title") or "",
+            "system_prompt_preset": preset_name,
+            "system_prompt_scope": preset_scope,
+            "system_prompt_text": sys_text[:4000],
+            "asset_output_instruction": asset_instruction[:4000],
+        }, "봇 지침 참고 조회"
+
+    raise ValueError(f"지원하지 않는 스킬입니다: {tool_name}")
+
+
+# ─── Operation Normalization, Preview Diffing, Apply & Rollback ──────────
+
+def _normalize_word_rule_entry(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("규칙 항목은 객체여야 합니다.")
+    rule_type = str(raw.get("type") or "replace").strip().lower()
+    if rule_type not in VALID_WORD_RULE_TYPES:
+        raise ValueError(f"지원하지 않는 단어 기반 규칙 타입입니다: {rule_type}")
+    cleaned = deepcopy(raw)
+    cleaned["type"] = rule_type
+    cleaned["enabled"] = bool(cleaned.get("enabled", True))
+    if rule_type == "weight_clamp":
+        cleaned["id"] = "weight_clamp"
+        val = float(cleaned.get("clamp_value", 1.1))
+        if not 0.1 <= val <= 5.0:
+            raise ValueError("클램프 수치는 0.1~5 사이여야 합니다.")
+        cleaned["clamp_value"] = val
+        return cleaned
+    if not str(cleaned.get("id") or "").strip():
+        cleaned["id"] = uuid.uuid4().hex[:12]
+    if "exclude" in cleaned:
+        raw_ex = cleaned["exclude"]
+        ex_list = [raw_ex] if isinstance(raw_ex, str) else (list(raw_ex) if isinstance(raw_ex, list) else [])
+        cleaned["exclude"] = [str(item).strip() for item in ex_list if str(item).strip()]
+    if rule_type in {"replace", "remove", "weight", "insert", "char_eye_remove", "char_eye_replace", "char_face_remove", "char_face_replace"}:
+        cleaned["single_character_only"] = bool(cleaned.get("single_character_only", False))
+    return cleaned
+
+
+def _summarize_word_rule(rule: dict) -> str:
+    rtype = str(rule.get("type") or "replace").strip().lower()
+    label = WORD_RULE_TYPE_LABELS.get(rtype, rtype)
+    off = " [꺼짐]" if rule.get("enabled") is False else ""
+    single = " · 1인전용" if rule.get("single_character_only") else ""
+    if rtype == "weight_clamp":
+        return f"{label}: ±{rule.get('clamp_value', 1.1)}{off}"
+    if rtype == "replace":
+        return f"{label}: '{rule.get('source', '')}' → '{rule.get('target', '')}'{single}{off}"
+    if rtype == "remove":
+        trig = f"감지 '{rule.get('trigger')}' 시 " if rule.get("trigger") else "항상 "
+        exc = f" (예외: {', '.join(rule.get('exclude') or [])})" if rule.get("exclude") else ""
+        return f"{label}: {trig}패턴 '{rule.get('pattern', '')}'{exc}{single}{off}"
+    if rtype == "weight":
+        act = "가중치 제거" if rule.get("remove_weight") else f"가중치 {rule.get('weight', '')}"
+        return f"{label}: '{rule.get('source', '')}' → {act}{single}{off}"
+    if rtype == "insert":
+        return f"{label}: '{rule.get('word') or rule.get('source', '')}'{single}{off}"
+    if rtype == "character_alias":
+        return f"{label}: '{rule.get('source', '')}' → {rule.get('target', '')}{off}"
+    if rtype in {"char_eye_remove", "char_face_remove"}:
+        return f"{label}: 감지 '{rule.get('trigger', '')}'{single}{off}"
+    if rtype in {"char_eye_replace", "char_face_replace"}:
+        return f"{label}: 감지 '{rule.get('trigger', '')}' → '{rule.get('target', '')}'{single}{off}"
+    return f"{label}{off}"
+
+
+def _build_operation_preview(bot_mode_obj, bot_name: str, raw_op: dict, index: int) -> dict:
+    """Validate one proposed operation against live bot data and compute rich UI diff."""
+    bm = _bot_mode_module()
+    from modes.bot_archives import BotArchiveStore
+    from modes.character_lore import get_character_lore, load_bot_character_lore_readonly, normalize_character_lore
+
+    op_id = f"op_{index}_{uuid.uuid4().hex[:6]}"
+    kind = str(raw_op.get("kind") or raw_op.get("type") or "").strip()
+    reason = str(raw_op.get("reason") or "").strip()
+    op = deepcopy(raw_op)
+    op["id"] = op_id
+    op["kind"] = kind
+    op["reason"] = reason
+    warnings: list[str] = []
+
+    try:
+        data, bot = _load_bot_context(bot_mode_obj, bot_name)
+
+        if kind == "update_character_card":
+            char_name = str(op.get("character") or "").strip()
+            view = _get_character_card_view(bot_name, char_name, include_lore=False)
+            char_obj = view["character"]
+            canonical = char_obj["name"]
+            p_idx, profile = _resolve_profile(char_obj.get("profiles") or [], op.get("profile_id") or op.get("profile_index"))
+            ro = {**(char_obj["profiles"][0].get("render_overrides") or {}), **(profile.get("render_overrides") or {})}
+            old_gender = str(ro.get("gender_tag") or "1girl")
+            new_gender = old_gender
+            if "gender_tag" in op and op["gender_tag"] is not None:
+                norm_gender = bm.normalize_bot_gender_tag(op["gender_tag"])
+                if norm_gender is None:
+                    raise ValueError(f"허용되지 않는 성별 태그입니다: {op['gender_tag']!r}")
+                new_gender = norm_gender
+
+            known = [*(profile.get("appearance") or []), *(profile.get("default_outfit") or [])]
+            old_face = _without_gender(_normalize_tag_list(ro.get("face_tags") or "", known), old_gender)
+            old_eye = _normalize_tag_list(ro.get("eye_tags") or "", known)
+            old_abs = _normalize_tag_list(ro.get("absolute_tags") or "", known)
+            old_app = _without_gender(_normalize_tag_list(profile.get("appearance") or [], known), old_gender)
+            old_outfit = _normalize_tag_list(profile.get("default_outfit") or [], known)
+            old_neg = _normalize_tag_list(ro.get("character_negative") or "", known)
+
+            new_face = _without_gender(_apply_tag_delta(old_face, op.get("face_tags"), known=known), new_gender) if "face_tags" in op else old_face
+            new_eye = _apply_tag_delta(old_eye, op.get("eye_tags"), known=known) if "eye_tags" in op else old_eye
+            new_abs = _apply_tag_delta(old_abs, op.get("absolute_tags"), known=known) if "absolute_tags" in op else old_abs
+            new_app = _without_gender(_apply_tag_delta(old_app, op.get("appearance"), known=known), new_gender) if "appearance" in op else old_app
+            new_outfit = _apply_tag_delta(old_outfit, op.get("default_outfit"), known=known) if "default_outfit" in op else old_outfit
+            new_neg = _apply_tag_delta(old_neg, op.get("character_negative"), known=known) if "character_negative" in op else old_neg
+
+            # Auto-sync appearance when face/eye/absolute changed (same rule as CharacterEditor)
+            prev_map = {
+                "appearance": ", ".join(x["tag"] for x in old_app),
+                "face_tags": ", ".join(x["tag"] for x in old_face),
+                "eye_tags": ", ".join(x["tag"] for x in old_eye),
+                "absolute_tags": ", ".join(x["tag"] for x in old_abs),
+            }
+            next_map = {
+                "appearance": ", ".join(x["tag"] for x in new_app),
+                "face_tags": ", ".join(x["tag"] for x in new_face),
+                "eye_tags": ", ".join(x["tag"] for x in new_eye),
+                "absolute_tags": ", ".join(x["tag"] for x in new_abs),
+            }
+            synced_map = _sync_character_appearance(next_map, prev_map)
+            new_app = _without_gender(_normalize_tag_list(synced_map["appearance"], known), new_gender)
+
+            tag_diffs = {}
+            for field_name, before_list, after_list in (
+                ("appearance", old_app, new_app),
+                ("default_outfit", old_outfit, new_outfit),
+                ("face_tags", old_face, new_face),
+                ("eye_tags", old_eye, new_eye),
+                ("absolute_tags", old_abs, new_abs),
+                ("character_negative", old_neg, new_neg),
+            ):
+                diff = _diff_tag_entries(before_list, after_list)
+                if diff["changed"]:
+                    tag_diffs[field_name] = {**diff, "label": TAG_FIELD_LABELS[field_name]}
+
+            meta_diffs = []
+            if "label" in op and str(op["label"] or "").strip() and str(op["label"]).strip() != str(profile.get("label") or "").strip():
+                meta_diffs.append({"field": "label", "label": META_FIELD_LABELS["label"], "before": profile.get("label") or "", "after": str(op["label"]).strip()})
+            if new_gender != old_gender:
+                meta_diffs.append({"field": "gender_tag", "label": META_FIELD_LABELS["gender_tag"], "before": old_gender, "after": new_gender})
+            if any(k in op for k in ("aliases", "aliases_add", "aliases_remove")):
+                old_aliases = [str(a).strip() for a in (profile.get("aliases") or []) if str(a).strip()]
+                if "aliases" in op and isinstance(op["aliases"], list):
+                    new_aliases = list(dict.fromkeys(str(a).strip() for a in op["aliases"] if str(a).strip()))
+                else:
+                    rem = {str(a).strip().casefold() for a in (op.get("aliases_remove") or []) if str(a).strip()}
+                    kept_a = [a for a in old_aliases if a.casefold() not in rem]
+                    add_a = [str(a).strip() for a in (op.get("aliases_add") or []) if str(a).strip()]
+                    new_aliases = list(dict.fromkeys([*kept_a, *add_a]))
+                if new_aliases != old_aliases:
+                    meta_diffs.append({"field": "aliases", "label": META_FIELD_LABELS["aliases"], "before": ", ".join(old_aliases) or "없음", "after": ", ".join(new_aliases) or "없음"})
+            for text_field in ("selection_guide", "visual_context"):
+                if text_field in op and op[text_field] is not None:
+                    before_txt = str(profile.get(text_field) or "").strip()
+                    after_txt = str(op[text_field] or "").strip()
+                    if after_txt != before_txt:
+                        meta_diffs.append({"field": text_field, "label": META_FIELD_LABELS[text_field], "before": before_txt, "after": after_txt})
+
+            if not tag_diffs and not meta_diffs:
+                warnings.append("실제 변경되는 항목이 없습니다.")
+
+            op["character"] = canonical
+            op["profile_id"] = profile["id"]
+            return {
+                **op,
+                "valid": bool(tag_diffs or meta_diffs),
+                "warnings": warnings,
+                "title": f"{canonical} · {profile.get('label') or f'카드 {p_idx + 1}'} 수정",
+                "badge": "캐릭터 카드",
+                "thumbnail_url": _character_thumbnail_url(bot_name, canonical, profile),
+                "preview": {
+                    "character": canonical,
+                    "profile_id": profile["id"],
+                    "profile_label": profile.get("label") or f"카드 {p_idx + 1}",
+                    "profile_index": p_idx + 1,
+                    "tag_diffs": tag_diffs,
+                    "meta_diffs": meta_diffs,
+                },
+            }
+
+        if kind == "update_character_shared_negative":
+            char_name = str(op.get("character") or "").strip()
+            view = _get_character_card_view(bot_name, char_name, include_lore=False)
+            char_obj = view["character"]
+            canonical = char_obj["name"]
+            old_entries = _normalize_tag_list(char_obj.get("shared_character_negative") or "")
+            spec = op.get("shared_character_negative") if "shared_character_negative" in op else {
+                k: op[k] for k in ("set", "add", "remove") if k in op
+            }
+            new_entries = _apply_tag_delta(old_entries, spec)
+            diff = _diff_tag_entries(old_entries, new_entries)
+            if not diff["changed"]:
+                warnings.append("변경되는 공통 부정 태그가 없습니다.")
+            op["character"] = canonical
+            return {
+                **op,
+                "valid": diff["changed"],
+                "warnings": warnings,
+                "title": f"{canonical} · 캐릭터 공통 부정 태그 수정",
+                "badge": "공통 부정 태그",
+                "thumbnail_url": _character_thumbnail_url(bot_name, canonical, (char_obj.get("profiles") or [{}])[0]),
+                "preview": {
+                    "character": canonical,
+                    "tag_diffs": {"shared_character_negative": {**diff, "label": TAG_FIELD_LABELS["shared_character_negative"]}} if diff["changed"] else {},
+                    "meta_diffs": [],
+                },
+            }
+
+        if kind == "add_character_profile":
+            from modes.visual_profiles import MAX_VISUAL_CARDS
+            char_name = str(op.get("character") or "").strip()
+            view = _get_character_card_view(bot_name, char_name, include_lore=False)
+            char_obj = view["character"]
+            canonical = char_obj["name"]
+            profiles = char_obj.get("profiles") or []
+            if len(profiles) >= MAX_VISUAL_CARDS:
+                raise ValueError(f"프로필 카드는 최대 {MAX_VISUAL_CARDS}개까지 추가할 수 있습니다.")
+            label = str(op.get("label") or f"카드 {len(profiles) + 1}").strip()
+            base_gender = str((profiles[0].get("render_overrides") or {}).get("gender_tag") or "1girl")
+            gender = bm.normalize_bot_gender_tag(op.get("gender_tag")) if op.get("gender_tag") else base_gender
+            if gender is None:
+                raise ValueError(f"허용되지 않는 성별 태그입니다: {op.get('gender_tag')!r}")
+            new_face = _without_gender(_normalize_tag_list(op.get("face_tags") or []), gender)
+            new_eye = _normalize_tag_list(op.get("eye_tags") or [])
+            new_abs = _normalize_tag_list(op.get("absolute_tags") or [])
+            new_app = _without_gender(_normalize_tag_list(op.get("appearance") or []), gender)
+            new_outfit = _normalize_tag_list(op.get("default_outfit") or [])
+            new_neg = _normalize_tag_list(op.get("character_negative") or [])
+            tag_diffs = {}
+            for fname, entries in (
+                ("appearance", new_app), ("default_outfit", new_outfit),
+                ("face_tags", new_face), ("eye_tags", new_eye),
+                ("absolute_tags", new_abs), ("character_negative", new_neg),
+            ):
+                if entries:
+                    tag_diffs[fname] = {**_diff_tag_entries([], entries), "label": TAG_FIELD_LABELS[fname]}
+            meta_diffs = [{"field": "label", "label": "카드 이름", "before": "", "after": label}]
+            if gender:
+                meta_diffs.append({"field": "gender_tag", "label": "성별 태그", "before": "", "after": gender})
+            if op.get("aliases"):
+                meta_diffs.append({"field": "aliases", "label": "작중 별칭", "before": "", "after": ", ".join(str(a).strip() for a in op["aliases"] if str(a).strip())})
+            if op.get("selection_guide"):
+                meta_diffs.append({"field": "selection_guide", "label": "자연어 선택 기준", "before": "", "after": str(op["selection_guide"]).strip()})
+            if op.get("visual_context"):
+                meta_diffs.append({"field": "visual_context", "label": "대표 이미지 외형 참고", "before": "", "after": str(op["visual_context"]).strip()})
+            op["character"] = canonical
+            op["label"] = label
+            op["gender_tag"] = gender
+            return {
+                **op,
+                "valid": True,
+                "warnings": warnings,
+                "title": f"{canonical} · 새 프로필 카드 추가 ({label})",
+                "badge": "새 프로필 카드",
+                "thumbnail_url": _character_thumbnail_url(bot_name, canonical, profiles[0]),
+                "preview": {"character": canonical, "profile_label": label, "tag_diffs": tag_diffs, "meta_diffs": meta_diffs},
+            }
+
+        if kind in {"link_character_lore", "unlink_character_lore"}:
+            char_name = str(op.get("character") or "").strip()
+            ch = _find_character(bot, char_name)
+            if ch is None:
+                raise ValueError(f"캐릭터를 찾을 수 없습니다: {char_name}")
+            canonical = ch["name"]
+            store = BotArchiveStore(Path(bm.BOT_DIR) / bot_name)
+            archive_entries = {
+                (e["source"], e["entry_id"]): e
+                for arc in store.list() for e in (arc.get("lore_entries") or [])
+            }
+            lore_store = load_bot_character_lore_readonly(bot_name, storage=bm._THIS_STORAGE)
+            current_entries = get_character_lore(bot_name, ch, storage=bm._THIS_STORAGE, store=lore_store)
+            current_map = {(e["source"], e["entry_id"]): e for e in current_entries}
+            all_known = {**archive_entries, **current_map}
+            for other in bot.get("characters", []):
+                for e in get_character_lore(bot_name, other, storage=bm._THIS_STORAGE, store=lore_store):
+                    all_known.setdefault((e["source"], e["entry_id"]), e)
+
+            raw_refs = op.get("entries") or ([{k: op[k] for k in ("source", "entry_id") if k in op}] if op.get("entry_id") else [])
+            resolved_items = []
+            for ref in raw_refs:
+                if not isinstance(ref, dict):
+                    continue
+                src = str(ref.get("source") or "").strip()
+                eid = str(ref.get("entry_id") or "").strip()
+                entry = all_known.get((src, eid))
+                if not entry and eid:
+                    entry = next((v for (s, i), v in all_known.items() if i == eid), None)
+                if not entry:
+                    warnings.append(f"로어북 항목을 찾을 수 없음: {src}:{eid}")
+                    continue
+                key = (entry["source"], entry["entry_id"])
+                if kind == "link_character_lore" and key in current_map:
+                    continue
+                if kind == "unlink_character_lore" and key not in current_map:
+                    continue
+                resolved_items.append({
+                    "source": entry["source"],
+                    "entry_id": entry["entry_id"],
+                    "title": entry["title"],
+                    "keys": entry.get("keys") or [],
+                    "content_preview": str(entry.get("content") or "")[:300],
+                })
+            if not resolved_items:
+                warnings.append("변경할 로어북 연결 항목이 없습니다.")
+            op["character"] = canonical
+            op["entries"] = [{"source": x["source"], "entry_id": x["entry_id"]} for x in resolved_items]
+            verb = "로어북 연결" if kind == "link_character_lore" else "로어북 연결 해제"
+            return {
+                **op,
+                "valid": bool(resolved_items),
+                "warnings": warnings,
+                "title": f"{canonical} · {verb} ({len(resolved_items)}건)",
+                "badge": verb,
+                "preview": {"character": canonical, "action": kind, "entries": resolved_items},
+            }
+
+        if kind == "upsert_character_lore":
+            char_name = str(op.get("character") or "").strip()
+            ch = _find_character(bot, char_name)
+            if ch is None:
+                raise ValueError(f"캐릭터를 찾을 수 없습니다: {char_name}")
+            canonical = ch["name"]
+            lore_store = load_bot_character_lore_readonly(bot_name, storage=bm._THIS_STORAGE)
+            current_entries = get_character_lore(bot_name, ch, storage=bm._THIS_STORAGE, store=lore_store)
+            src = str(op.get("source") or "").strip()
+            eid = str(op.get("entry_id") or "").strip()
+            existing = next((e for e in current_entries if (e["source"], e["entry_id"]) == (src, eid)), None)
+            if not existing and eid:
+                existing = next((e for e in current_entries if e["entry_id"] == eid), None)
+            if existing:
+                merged = deepcopy(existing)
+                for f in ("title", "content", "keys", "secondary_keys", "enabled", "constant", "selective", "use_regex"):
+                    if f in op and op[f] is not None:
+                        merged[f] = op[f]
+                after = normalize_character_lore([merged])[0]
+                is_new = False
+            else:
+                new_entry = {
+                    "source": src or "직접 입력",
+                    "entry_id": eid or str(uuid.uuid4()),
+                    "title": str(op.get("title") or "").strip(),
+                    "content": str(op.get("content") or ""),
+                    "keys": op.get("keys") or [],
+                    "secondary_keys": op.get("secondary_keys") or [],
+                    "enabled": bool(op.get("enabled", True)),
+                    "constant": bool(op.get("constant", False)),
+                    "selective": bool(op.get("selective", False)),
+                    "use_regex": bool(op.get("use_regex", False)),
+                }
+                after = normalize_character_lore([new_entry])[0]
+                is_new = True
+            op["character"] = canonical
+            op["resolved_entry"] = after
+            changed = is_new or after != existing
+            if not changed:
+                warnings.append("변경된 로어북 내용이 없습니다.")
+            return {
+                **op,
+                "valid": changed,
+                "warnings": warnings,
+                "title": f"{canonical} · {'새 로어북 작성' if is_new else '로어북 정리/수정'} ({after['title']})",
+                "badge": "신규 로어북" if is_new else "로어북 수정",
+                "preview": {
+                    "character": canonical,
+                    "is_new": is_new,
+                    "before": existing,
+                    "after": after,
+                },
+            }
+
+        if kind == "update_word_rules":
+            from modes.word_rules import normalize_word_rules
+            current_rules = normalize_word_rules(bm._load_word_replacements(bot_name).get("rules", []))
+            next_rules = deepcopy(current_rules)
+            changes_summary = []
+
+            if "set_rules" in op and isinstance(op["set_rules"], list):
+                next_rules = normalize_word_rules([_normalize_word_rule_entry(r) for r in op["set_rules"]], fallback_rules=current_rules)
+                changes_summary.append({"action": "replace_all", "summary": f"전체 규칙 교체 ({len(current_rules)}개 → {len(next_rules)}개)"})
+            else:
+                remove_ids = {str(rid).strip() for rid in (op.get("remove_ids") or []) if str(rid).strip() and str(rid).strip() != "weight_clamp"}
+                if remove_ids:
+                    kept = []
+                    for r in next_rules:
+                        if str(r.get("id") or "") in remove_ids:
+                            changes_summary.append({"action": "remove", "summary": _summarize_word_rule(r), "id": r.get("id")})
+                        else:
+                            kept.append(r)
+                    next_rules = kept
+
+                for upd in (op.get("update") or []):
+                    if not isinstance(upd, dict):
+                        continue
+                    uid = str(upd.get("id") or "").strip()
+                    idx_found = next((i for i, r in enumerate(next_rules) if str(r.get("id") or "") == uid), -1)
+                    if idx_found < 0:
+                        warnings.append(f"수정 대상 규칙 ID를 찾지 못함: {uid}")
+                        continue
+                    before_r = next_rules[idx_found]
+                    merged_r = _normalize_word_rule_entry({**before_r, **upd, "id": before_r["id"]})
+                    next_rules[idx_found] = merged_r
+                    if merged_r != before_r:
+                        changes_summary.append({
+                            "action": "update",
+                            "id": merged_r["id"],
+                            "before": _summarize_word_rule(before_r),
+                            "after": _summarize_word_rule(merged_r),
+                            "summary": f"{_summarize_word_rule(before_r)}  →  {_summarize_word_rule(merged_r)}",
+                        })
+
+                for add_r in (op.get("add") or []):
+                    if not isinstance(add_r, dict):
+                        continue
+                    norm_r = _normalize_word_rule_entry(add_r)
+                    if norm_r["type"] == "weight_clamp":
+                        next_rules[0] = norm_r
+                    else:
+                        next_rules.append(norm_r)
+                    changes_summary.append({"action": "add", "id": norm_r["id"], "summary": _summarize_word_rule(norm_r)})
+
+                next_rules = normalize_word_rules(next_rules, fallback_rules=current_rules)
+
+            changed = next_rules != current_rules
+            if not changed:
+                warnings.append("변경되는 단어 기반 규칙이 없습니다.")
+            return {
+                **op,
+                "valid": changed,
+                "warnings": warnings,
+                "title": f"단어 기반 규칙 변경 ({len(changes_summary)}건)",
+                "badge": "단어 기반 규칙",
+                "preview": {
+                    "changes": changes_summary,
+                    "before_count": len(current_rules),
+                    "after_count": len(next_rules),
+                },
+            }
+
+        if kind == "update_positive_rules":
+            old_w = list(data.get("positive_whitelist") or [])
+            old_b = list(data.get("positive_blacklist") or [])
+            def _apply_pattern_spec(current_list: list[str], set_val, add_val, rem_val) -> list[str]:
+                if set_val is not None:
+                    return list(dict.fromkeys(str(x).strip() for x in set_val if str(x).strip()))
+                rem_set = {str(x).strip().casefold() for x in (rem_val or []) if str(x).strip()}
+                kept = [x for x in current_list if x.casefold() not in rem_set]
+                added = [str(x).strip() for x in (add_val or []) if str(x).strip()]
+                return list(dict.fromkeys([*kept, *added]))
+            new_w = _apply_pattern_spec(old_w, op.get("whitelist_set"), op.get("whitelist_add"), op.get("whitelist_remove"))
+            new_b = _apply_pattern_spec(old_b, op.get("blacklist_set"), op.get("blacklist_add"), op.get("blacklist_remove"))
+            w_added = [x for x in new_w if x not in old_w]
+            w_removed = [x for x in old_w if x not in new_w]
+            b_added = [x for x in new_b if x not in old_b]
+            b_removed = [x for x in old_b if x not in new_b]
+            changed = bool(w_added or w_removed or b_added or b_removed)
+            if not changed:
+                warnings.append("변경되는 POSITIVE 규칙이 없습니다.")
+            return {
+                **op,
+                "valid": changed,
+                "warnings": warnings,
+                "title": "POSITIVE 규칙 변경 (모든 봇 공통)",
+                "badge": "POSITIVE 규칙 · 공통",
+                "preview": {
+                    "global_scope": True,
+                    "whitelist_added": w_added,
+                    "whitelist_removed": w_removed,
+                    "blacklist_added": b_added,
+                    "blacklist_removed": b_removed,
+                },
+            }
+
+        raise ValueError(f"지원하지 않는 작업 종류입니다: {kind}")
+    except Exception as exc:
+        return {
+            **op,
+            "valid": False,
+            "warnings": [str(exc)],
+            "title": f"검증 실패 ({kind or '알 수 없음'})",
+            "badge": "오류",
+            "preview": {},
+        }
+
+
+async def _apply_operations(
+    bot_mode_obj,
+    bot_name: str,
+    operations: list[dict],
+    *,
+    tag_overrides: dict[str, dict] | None = None,
+) -> tuple[dict, list[dict], list[str]]:
+    """Apply validated operations atomically under bot_mode._lock and return (snapshot, results, errors)."""
+    bm = _bot_mode_module()
+    from modes.bot_archives import BotArchiveStore
+    from modes.character_lore import (
+        get_character_lore,
+        import_character_lore,
+        load_bot_character_lore_readonly,
+        normalize_character_lore,
+    )
+    from modes.visual_profiles import (
+        MAX_VISUAL_CARDS,
+        cards_to_character_profiles,
+        character_profiles_to_cards,
+        effective_character_cards,
+        store_visual_cards,
+        sync_primary_cards_to_portable_data,
+    )
+    from modes.word_rules import normalize_word_rules
+
+    overrides_map = tag_overrides if isinstance(tag_overrides, dict) else {}
+    snapshot: dict[str, Any] = {
+        "id": f"snap_{uuid.uuid4().hex[:10]}",
+        "created_at": _now_iso(),
+        "bot_name": bot_name,
+        "characters": {},
+        "lore": {},
+        "word_rules": None,
+        "positive_rules": None,
+        "summary": "",
+    }
+    results: list[dict] = []
+    errors: list[str] = []
+
+    async with bot_mode_obj._lock:
+        data = bm._load_bot_data()
+        bot = next((item for item in data.get("bots", []) if item.get("name") == bot_name), None)
+        if bot is None:
+            raise ValueError(f"봇을 찾을 수 없습니다: {bot_name}")
+
+        portable_value = bm._load_lb_extra(bot_name)
+        if isinstance(portable_value, dict) and "edited" in portable_value:
+            portable_value = portable_value.get("edited")
+        if portable_value is not None and not isinstance(portable_value, list):
+            portable_value = None
+
+        bot_data_dirty = False
+        lore_updates: dict[str, list[dict]] = {}
+        lore_store = load_bot_character_lore_readonly(bot_name, storage=bm._THIS_STORAGE)
+        store = BotArchiveStore(Path(bm.BOT_DIR) / bot_name)
+        archive_map = {
+            (e["source"], e["entry_id"]): e
+            for arc in store.list() for e in (arc.get("lore_entries") or [])
+        }
+        all_known_lore = dict(archive_map)
+        for ch in bot.get("characters", []):
+            for e in get_character_lore(bot_name, ch, storage=bm._THIS_STORAGE, store=lore_store):
+                all_known_lore.setdefault((e["source"], e["entry_id"]), e)
+
+        def _capture_character(ch: dict) -> str:
+            cname = str(ch["name"])
+            if cname not in snapshot["characters"]:
+                extra_ch = next(
+                    (entry for entry in (portable_value or [])
+                     if isinstance(entry, dict) and str(entry.get("name") or "").casefold() == cname.casefold()),
+                    None,
+                )
+                cur_cards, _ = effective_character_cards(ch, extra_ch)
+                snapshot["characters"][cname] = {
+                    "profiles_doc": cards_to_character_profiles(cname, deepcopy(cur_cards)),
+                    "shared_character_negative": str(ch.get("shared_character_negative") or "").strip(),
+                }
+            return cname
+
+        def _capture_lore(ch: dict) -> list[dict]:
+            cname = str(ch["name"])
+            if cname not in snapshot["lore"]:
+                cur = get_character_lore(bot_name, ch, storage=bm._THIS_STORAGE, store=lore_store)
+                snapshot["lore"][cname] = deepcopy(cur)
+                lore_updates[cname] = deepcopy(cur)
+            return lore_updates[cname]
+
+        word_rules_live: list[dict] | None = None
+
+        for op in operations:
+            op_id = str(op.get("id") or "")
+            kind = str(op.get("kind") or "")
+            op_ov = overrides_map.get(op_id) if isinstance(overrides_map.get(op_id), dict) else {}
+            try:
+                if kind == "update_character_card":
+                    ch = _find_character(bot, op.get("character", ""))
+                    if ch is None:
+                        raise ValueError(f"캐릭터를 찾을 수 없습니다: {op.get('character')}")
+                    cname = _capture_character(ch)
+                    extra_ch = next(
+                        (entry for entry in (portable_value or [])
+                         if isinstance(entry, dict) and str(entry.get("name") or "").casefold() == cname.casefold()),
+                        None,
+                    )
+                    cur_cards, _ = effective_character_cards(ch, extra_ch)
+                    char_doc = cards_to_character_profiles(cname, cur_cards)
+                    p_idx, profile = _resolve_profile(char_doc["profiles"], op.get("profile_id") or op.get("profile_index"))
+                    ro = dict(profile.get("render_overrides") or {})
+                    p0_ro = char_doc["profiles"][0].get("render_overrides") or {}
+                    old_gender = str(ro.get("gender_tag") or p0_ro.get("gender_tag") or "1girl")
+                    new_gender = old_gender
+                    if "gender_tag" in op and op["gender_tag"] is not None:
+                        ng = bm.normalize_bot_gender_tag(op["gender_tag"])
+                        if ng is None:
+                            raise ValueError(f"허용되지 않는 성별 태그입니다: {op['gender_tag']!r}")
+                        new_gender = ng
+                        ro["gender_tag"] = new_gender
+
+                    known = [*(profile.get("appearance") or []), *(profile.get("default_outfit") or [])]
+                    old_face = _without_gender(_normalize_tag_list(ro.get("face_tags") or "", known), old_gender)
+                    old_eye = _normalize_tag_list(ro.get("eye_tags") or "", known)
+                    old_abs = _normalize_tag_list(ro.get("absolute_tags") or "", known)
+                    old_app = _without_gender(_normalize_tag_list(profile.get("appearance") or [], known), old_gender)
+                    old_outfit = _normalize_tag_list(profile.get("default_outfit") or [], known)
+                    old_neg = _normalize_tag_list(ro.get("character_negative") or "", known)
+
+                    def _ov_sets(field: str) -> tuple[set[str], set[str]]:
+                        f_ov = op_ov.get(field) if isinstance(op_ov.get(field), dict) else {}
+                        ex_add = {_tag_identity_key(t) for t in (f_ov.get("exclude_add") or []) if _tag_identity_key(t)}
+                        ex_rem = {_tag_identity_key(t) for t in (f_ov.get("exclude_remove") or []) if _tag_identity_key(t)}
+                        return ex_add, ex_rem
+
+                    if "face_tags" in op:
+                        ea, er = _ov_sets("face_tags")
+                        new_face = _without_gender(_apply_tag_delta(old_face, op["face_tags"], known=known, exclude_add_keys=ea, exclude_remove_keys=er), new_gender)
+                    else:
+                        new_face = old_face
+                    if "eye_tags" in op:
+                        ea, er = _ov_sets("eye_tags")
+                        new_eye = _apply_tag_delta(old_eye, op["eye_tags"], known=known, exclude_add_keys=ea, exclude_remove_keys=er)
+                    else:
+                        new_eye = old_eye
+                    if "absolute_tags" in op:
+                        ea, er = _ov_sets("absolute_tags")
+                        new_abs = _apply_tag_delta(old_abs, op["absolute_tags"], known=known, exclude_add_keys=ea, exclude_remove_keys=er)
+                    else:
+                        new_abs = old_abs
+                    if "appearance" in op:
+                        ea, er = _ov_sets("appearance")
+                        new_app = _without_gender(_apply_tag_delta(old_app, op["appearance"], known=known, exclude_add_keys=ea, exclude_remove_keys=er), new_gender)
+                    else:
+                        new_app = old_app
+                    if "default_outfit" in op:
+                        ea, er = _ov_sets("default_outfit")
+                        new_outfit = _apply_tag_delta(old_outfit, op["default_outfit"], known=known, exclude_add_keys=ea, exclude_remove_keys=er)
+                    else:
+                        new_outfit = old_outfit
+                    if "character_negative" in op:
+                        ea, er = _ov_sets("character_negative")
+                        new_neg = _apply_tag_delta(old_neg, op["character_negative"], known=known, exclude_add_keys=ea, exclude_remove_keys=er)
+                    else:
+                        new_neg = old_neg
+
+                    prev_map = {
+                        "appearance": ", ".join(x["tag"] for x in old_app),
+                        "face_tags": ", ".join(x["tag"] for x in old_face),
+                        "eye_tags": ", ".join(x["tag"] for x in old_eye),
+                        "absolute_tags": ", ".join(x["tag"] for x in old_abs),
+                    }
+                    next_map = {
+                        "appearance": ", ".join(x["tag"] for x in new_app),
+                        "face_tags": ", ".join(x["tag"] for x in new_face),
+                        "eye_tags": ", ".join(x["tag"] for x in new_eye),
+                        "absolute_tags": ", ".join(x["tag"] for x in new_abs),
+                    }
+                    synced = _sync_character_appearance(next_map, prev_map)
+                    final_app_body = _without_gender(_normalize_tag_list(synced["appearance"], known), new_gender)
+                    # Respect appearance exclude_add even if triggered via face sync
+                    app_ea, _ = _ov_sets("appearance")
+                    if app_ea:
+                        old_app_ids = {_tag_identity_key(x["tag"]) for x in old_app}
+                        final_app_body = [x for x in final_app_body if _tag_identity_key(x["tag"]) in old_app_ids or _tag_identity_key(x["tag"]) not in app_ea]
+
+                    profile["appearance"] = _normalize_tag_list([{"tag": new_gender}, *final_app_body], known)
+                    profile["default_outfit"] = new_outfit
+                    ro["face_tags"] = ", ".join(x["tag"] for x in new_face)
+                    ro["eye_tags"] = ", ".join(x["tag"] for x in new_eye)
+                    ro["absolute_tags"] = ", ".join(x["tag"] for x in new_abs)
+                    ro["character_negative"] = ", ".join(x["tag"] for x in new_neg)
+                    profile["render_overrides"] = ro
+
+                    if "label" in op and str(op["label"] or "").strip():
+                        profile["label"] = str(op["label"]).strip()
+                    if any(k in op for k in ("aliases", "aliases_add", "aliases_remove")):
+                        old_a = [str(a).strip() for a in (profile.get("aliases") or []) if str(a).strip()]
+                        if "aliases" in op and isinstance(op["aliases"], list):
+                            profile["aliases"] = list(dict.fromkeys(str(a).strip() for a in op["aliases"] if str(a).strip()))
+                        else:
+                            rem = {str(a).strip().casefold() for a in (op.get("aliases_remove") or []) if str(a).strip()}
+                            kept_a = [a for a in old_a if a.casefold() not in rem]
+                            add_a = [str(a).strip() for a in (op.get("aliases_add") or []) if str(a).strip()]
+                            profile["aliases"] = list(dict.fromkeys([*kept_a, *add_a]))
+                    for tf in ("selection_guide", "visual_context"):
+                        if tf in op and op[tf] is not None:
+                            profile[tf] = str(op[tf]).strip()
+
+                    char_doc["profiles"][p_idx] = profile
+                    store_visual_cards(ch, character_profiles_to_cards(char_doc))
+                    bot_data_dirty = True
+                    results.append({"id": op_id, "ok": True, "title": op.get("title") or f"{cname} 수정 완료"})
+
+                elif kind == "update_character_shared_negative":
+                    ch = _find_character(bot, op.get("character", ""))
+                    if ch is None:
+                        raise ValueError(f"캐릭터를 찾을 수 없습니다: {op.get('character')}")
+                    cname = _capture_character(ch)
+                    old_entries = _normalize_tag_list(ch.get("shared_character_negative") or "")
+                    f_ov = op_ov.get("shared_character_negative") if isinstance(op_ov.get("shared_character_negative"), dict) else {}
+                    ex_add = {_tag_identity_key(t) for t in (f_ov.get("exclude_add") or []) if _tag_identity_key(t)}
+                    ex_rem = {_tag_identity_key(t) for t in (f_ov.get("exclude_remove") or []) if _tag_identity_key(t)}
+                    spec = op.get("shared_character_negative") if "shared_character_negative" in op else {
+                        k: op[k] for k in ("set", "add", "remove") if k in op
+                    }
+                    new_entries = _apply_tag_delta(old_entries, spec, exclude_add_keys=ex_add, exclude_remove_keys=ex_rem)
+                    merged_str = ", ".join(x["tag"] for x in new_entries)
+                    if merged_str:
+                        ch["shared_character_negative"] = merged_str
+                    else:
+                        ch.pop("shared_character_negative", None)
+                    bot_data_dirty = True
+                    results.append({"id": op_id, "ok": True, "title": op.get("title") or f"{cname} 공통 부정 태그 수정 완료"})
+
+                elif kind == "add_character_profile":
+                    ch = _find_character(bot, op.get("character", ""))
+                    if ch is None:
+                        raise ValueError(f"캐릭터를 찾을 수 없습니다: {op.get('character')}")
+                    cname = _capture_character(ch)
+                    extra_ch = next(
+                        (entry for entry in (portable_value or [])
+                         if isinstance(entry, dict) and str(entry.get("name") or "").casefold() == cname.casefold()),
+                        None,
+                    )
+                    cur_cards, _ = effective_character_cards(ch, extra_ch)
+                    char_doc = cards_to_character_profiles(cname, cur_cards)
+                    if len(char_doc["profiles"]) >= MAX_VISUAL_CARDS:
+                        raise ValueError(f"프로필 카드는 최대 {MAX_VISUAL_CARDS}개까지 추가할 수 있습니다.")
+                    p0_ro = char_doc["profiles"][0].get("render_overrides") or {}
+                    gender = bm.normalize_bot_gender_tag(op.get("gender_tag")) if op.get("gender_tag") else str(p0_ro.get("gender_tag") or "1girl")
+                    if gender is None:
+                        raise ValueError(f"허용되지 않는 성별 태그입니다: {op.get('gender_tag')!r}")
+                    new_face = _without_gender(_normalize_tag_list(op.get("face_tags") or []), gender)
+                    new_eye = _normalize_tag_list(op.get("eye_tags") or [])
+                    new_abs = _normalize_tag_list(op.get("absolute_tags") or [])
+                    new_app = _without_gender(_normalize_tag_list(op.get("appearance") or []), gender)
+                    new_outfit = _normalize_tag_list(op.get("default_outfit") or [])
+                    new_neg = _normalize_tag_list(op.get("character_negative") or [])
+                    synced = _sync_character_appearance(
+                        {
+                            "appearance": ", ".join(x["tag"] for x in new_app),
+                            "face_tags": ", ".join(x["tag"] for x in new_face),
+                            "eye_tags": ", ".join(x["tag"] for x in new_eye),
+                            "absolute_tags": ", ".join(x["tag"] for x in new_abs),
+                        },
+                        {"appearance": "", "face_tags": "", "eye_tags": "", "absolute_tags": ""},
+                    )
+                    final_app = _normalize_tag_list([{"tag": gender}, *_without_gender(_normalize_tag_list(synced["appearance"]), gender)])
+                    new_profile = {
+                        "id": f"card_{uuid.uuid4().hex[:8]}",
+                        "label": str(op.get("label") or f"카드 {len(char_doc['profiles']) + 1}").strip(),
+                        "selection_guide": str(op.get("selection_guide") or "").strip(),
+                        "visual_context": str(op.get("visual_context") or "").strip(),
+                        "aliases": list(dict.fromkeys(str(a).strip() for a in (op.get("aliases") or []) if str(a).strip())),
+                        "appearance": final_app,
+                        "default_outfit": new_outfit,
+                        "skip_lb_extra_batch_refine": False,
+                        "render_overrides": {
+                            "absolute_tags": ", ".join(x["tag"] for x in new_abs),
+                            "character_negative": ", ".join(x["tag"] for x in new_neg),
+                            "eye_prompt": "",
+                            "eye_tags": ", ".join(x["tag"] for x in new_eye),
+                            "face_loras": [],
+                            "face_tags": ", ".join(x["tag"] for x in new_face),
+                            "gender_tag": gender,
+                            "image_name_tag": "",
+                            "loras": [],
+                            "loras_solo": [],
+                            "loras_group": [],
+                            "rep_images": [],
+                            "use_image_name_tag": False,
+                            "use_profile_embedding": True,
+                        },
+                    }
+                    char_doc["profiles"].append(new_profile)
+                    store_visual_cards(ch, character_profiles_to_cards(char_doc))
+                    bot_data_dirty = True
+                    results.append({"id": op_id, "ok": True, "title": op.get("title") or f"{cname} 새 카드 추가 완료"})
+
+                elif kind in {"link_character_lore", "unlink_character_lore"}:
+                    ch = _find_character(bot, op.get("character", ""))
+                    if ch is None:
+                        raise ValueError(f"캐릭터를 찾을 수 없습니다: {op.get('character')}")
+                    cur_lore = _capture_lore(ch)
+                    cur_map = {(e["source"], e["entry_id"]): e for e in cur_lore}
+                    for ref in (op.get("entries") or []):
+                        if not isinstance(ref, dict):
+                            continue
+                        src = str(ref.get("source") or "").strip()
+                        eid = str(ref.get("entry_id") or "").strip()
+                        if kind == "link_character_lore":
+                            entry = all_known_lore.get((src, eid)) or next((v for (s, i), v in all_known_lore.items() if i == eid), None)
+                            if entry:
+                                cur_map[(entry["source"], entry["entry_id"])] = deepcopy(entry)
+                        else:
+                            cur_map.pop((src, eid), None)
+                            if eid and not src:
+                                for k in list(cur_map):
+                                    if k[1] == eid:
+                                        cur_map.pop(k, None)
+                    lore_updates[ch["name"]] = normalize_character_lore(list(cur_map.values()))
+                    results.append({"id": op_id, "ok": True, "title": op.get("title") or f"{ch['name']} 로어북 반영 완료"})
+
+                elif kind == "upsert_character_lore":
+                    ch = _find_character(bot, op.get("character", ""))
+                    if ch is None:
+                        raise ValueError(f"캐릭터를 찾을 수 없습니다: {op.get('character')}")
+                    cur_lore = _capture_lore(ch)
+                    resolved = op.get("resolved_entry")
+                    if not isinstance(resolved, dict):
+                        resolved = normalize_character_lore([{
+                            "source": str(op.get("source") or "직접 입력"),
+                            "entry_id": str(op.get("entry_id") or uuid.uuid4()),
+                            "title": str(op.get("title") or "").strip(),
+                            "content": str(op.get("content") or ""),
+                            "keys": op.get("keys") or [],
+                            "secondary_keys": op.get("secondary_keys") or [],
+                            "enabled": bool(op.get("enabled", True)),
+                            "constant": bool(op.get("constant", False)),
+                            "selective": bool(op.get("selective", False)),
+                            "use_regex": bool(op.get("use_regex", False)),
+                        }])[0]
+                    cur_map = {(e["source"], e["entry_id"]): e for e in cur_lore}
+                    cur_map[(resolved["source"], resolved["entry_id"])] = deepcopy(resolved)
+                    lore_updates[ch["name"]] = normalize_character_lore(list(cur_map.values()))
+                    results.append({"id": op_id, "ok": True, "title": op.get("title") or f"{ch['name']} 로어북 저장 완료"})
+
+                elif kind == "update_word_rules":
+                    if word_rules_live is None:
+                        loaded = normalize_word_rules(bm._load_word_replacements(bot_name).get("rules", []))
+                        snapshot["word_rules"] = deepcopy(loaded)
+                        word_rules_live = deepcopy(loaded)
+                    if "set_rules" in op and isinstance(op["set_rules"], list):
+                        word_rules_live = normalize_word_rules([_normalize_word_rule_entry(r) for r in op["set_rules"]], fallback_rules=word_rules_live)
+                    else:
+                        remove_ids = {str(rid).strip() for rid in (op.get("remove_ids") or []) if str(rid).strip() and str(rid).strip() != "weight_clamp"}
+                        if remove_ids:
+                            word_rules_live = [r for r in word_rules_live if str(r.get("id") or "") not in remove_ids]
+                        for upd in (op.get("update") or []):
+                            if not isinstance(upd, dict):
+                                continue
+                            uid = str(upd.get("id") or "").strip()
+                            idx_found = next((i for i, r in enumerate(word_rules_live) if str(r.get("id") or "") == uid), -1)
+                            if idx_found >= 0:
+                                word_rules_live[idx_found] = _normalize_word_rule_entry({**word_rules_live[idx_found], **upd, "id": word_rules_live[idx_found]["id"]})
+                        for add_r in (op.get("add") or []):
+                            if not isinstance(add_r, dict):
+                                continue
+                            norm_r = _normalize_word_rule_entry(add_r)
+                            if norm_r["type"] == "weight_clamp":
+                                word_rules_live[0] = norm_r
+                            else:
+                                word_rules_live.append(norm_r)
+                        word_rules_live = normalize_word_rules(word_rules_live, fallback_rules=snapshot["word_rules"])
+                    results.append({"id": op_id, "ok": True, "title": op.get("title") or "단어 기반 규칙 저장 완료"})
+
+                elif kind == "update_positive_rules":
+                    if snapshot["positive_rules"] is None:
+                        snapshot["positive_rules"] = {
+                            "positive_whitelist": list(data.get("positive_whitelist") or []),
+                            "positive_blacklist": list(data.get("positive_blacklist") or []),
+                        }
+                    def _apply_pat(cur_list: list[str], set_v, add_v, rem_v) -> list[str]:
+                        if set_v is not None:
+                            return list(dict.fromkeys(str(x).strip() for x in set_v if str(x).strip()))
+                        rem_s = {str(x).strip().casefold() for x in (rem_v or []) if str(x).strip()}
+                        kept = [x for x in cur_list if x.casefold() not in rem_s]
+                        added = [str(x).strip() for x in (add_v or []) if str(x).strip()]
+                        return list(dict.fromkeys([*kept, *added]))
+                    data["positive_whitelist"] = _apply_pat(list(data.get("positive_whitelist") or []), op.get("whitelist_set"), op.get("whitelist_add"), op.get("whitelist_remove"))
+                    data["positive_blacklist"] = _apply_pat(list(data.get("positive_blacklist") or []), op.get("blacklist_set"), op.get("blacklist_add"), op.get("blacklist_remove"))
+                    bot_data_dirty = True
+                    results.append({"id": op_id, "ok": True, "title": op.get("title") or "POSITIVE 규칙 저장 완료"})
+
+                else:
+                    raise ValueError(f"지원하지 않는 작업입니다: {kind}")
+            except Exception as exc:
+                errors.append(f"{op.get('title') or kind}: {exc}")
+                results.append({"id": op_id, "ok": False, "error": str(exc)})
+
+        if lore_updates:
+            lore_items = [
+                {
+                    "character": cname,
+                    "base": snapshot["lore"][cname],
+                    "entries": entries,
+                }
+                for cname, entries in lore_updates.items()
+            ]
+            await asyncio.to_thread(import_character_lore, bot, lore_items, replace=True, storage=bm._THIS_STORAGE)
+            bot_data_dirty = True
+
+        if word_rules_live is not None:
+            await asyncio.to_thread(bm._save_word_replacements, bot_name, {"rules": word_rules_live})
+
+        if bot_data_dirty:
+            synchronized, portable_changed = sync_primary_cards_to_portable_data(bot, portable_value)
+            await asyncio.to_thread(bm._save_bot_data, data)
+            if portable_changed:
+                await asyncio.to_thread(bm._save_lb_extra, bot_name, synchronized)
+
+    ok_count = sum(1 for r in results if r.get("ok"))
+    snapshot["summary"] = f"{ok_count}건 적용 전 백업"
+    return snapshot, results, errors
+
+
+async def _rollback_snapshot(bot_mode_obj, bot_name: str, snapshot: dict) -> dict:
+    """Restore exact pre-apply state stored in a snapshot."""
+    bm = _bot_mode_module()
+    from modes.character_lore import get_character_lore, import_character_lore, load_bot_character_lore_readonly
+    from modes.visual_profiles import (
+        character_profiles_to_cards,
+        store_visual_cards,
+        sync_primary_cards_to_portable_data,
+    )
+
+    restored_parts = []
+    async with bot_mode_obj._lock:
+        data = bm._load_bot_data()
+        bot = next((item for item in data.get("bots", []) if item.get("name") == bot_name), None)
+        if bot is None:
+            raise ValueError(f"봇을 찾을 수 없습니다: {bot_name}")
+
+        portable_value = bm._load_lb_extra(bot_name)
+        if isinstance(portable_value, dict) and "edited" in portable_value:
+            portable_value = portable_value.get("edited")
+        if portable_value is not None and not isinstance(portable_value, list):
+            portable_value = None
+
+        bot_data_dirty = False
+        for cname, saved in (snapshot.get("characters") or {}).items():
+            ch = _find_character(bot, cname)
+            if ch is None:
+                continue
+            store_visual_cards(ch, character_profiles_to_cards(saved["profiles_doc"]))
+            neg = str(saved.get("shared_character_negative") or "").strip()
+            if neg:
+                ch["shared_character_negative"] = neg
+            else:
+                ch.pop("shared_character_negative", None)
+            bot_data_dirty = True
+            restored_parts.append(f"캐릭터 {cname}")
+
+        lore_snap = snapshot.get("lore") or {}
+        if lore_snap:
+            lore_store = load_bot_character_lore_readonly(bot_name, storage=bm._THIS_STORAGE)
+            items = []
+            for cname, entries in lore_snap.items():
+                ch = _find_character(bot, cname)
+                if ch is None:
+                    continue
+                current = get_character_lore(bot_name, ch, storage=bm._THIS_STORAGE, store=lore_store)
+                items.append({"character": ch["name"], "base": current, "entries": entries})
+            if items:
+                await asyncio.to_thread(import_character_lore, bot, items, replace=True, storage=bm._THIS_STORAGE)
+                bot_data_dirty = True
+                restored_parts.append(f"로어북 {len(items)}명")
+
+        if snapshot.get("word_rules") is not None:
+            await asyncio.to_thread(bm._save_word_replacements, bot_name, {"rules": snapshot["word_rules"]})
+            restored_parts.append("단어 기반 규칙")
+
+        if snapshot.get("positive_rules") is not None:
+            pr = snapshot["positive_rules"]
+            data["positive_whitelist"] = list(pr.get("positive_whitelist") or [])
+            data["positive_blacklist"] = list(pr.get("positive_blacklist") or [])
+            bot_data_dirty = True
+            restored_parts.append("POSITIVE 규칙")
+
+        if bot_data_dirty:
+            synchronized, portable_changed = sync_primary_cards_to_portable_data(bot, portable_value)
+            await asyncio.to_thread(bm._save_bot_data, data)
+            if portable_changed:
+                await asyncio.to_thread(bm._save_lb_extra, bot_name, synchronized)
+
+    return {"restored": restored_parts}
+
+
+# ─── System Prompt (English Only per Project Rules) ──────────────────────
+
+BOT_HELPER_SYSTEM_PROMPT = """You are the Illustration Bot Helper inside the Illustration Bot Settings toolbox.
+Your job is to help the user inspect, diagnose, clean up, and edit their illustration bot's user-configurable data faster and more accurately than manual editing or CLI workflows.
+
+STRICT SCOPE BOUNDARY:
+- You may ONLY inspect and propose edits to user-configurable bot settings via the provided skills and operation schema: character cards & tags, character lorebooks (reading uploaded archives read-only), per-bot word matching rules, and global POSITIVE rules.
+- You CANNOT read, modify, or execute application source code, shell commands, or arbitrary files. If the user asks for a source-code change, explain clearly in Korean that Helper only manages user-editable bot settings.
+
+AVAILABLE SKILLS (TOOLS):
+1. list_characters(filter?: "no_lore"|"no_appearance"|"no_face"|"no_guide")
+   - Lists characters in this bot with profile counts, tag counts, lore counts, and missing-field indicators.
+2. get_character_cards(characters: string[])
+   - Reads full profile cards (label, aliases, selection_guide, visual_context, gender_tag, appearance, default_outfit, face_tags, eye_tags, absolute_tags, character_negative, shared_character_negative, rep_images, rep_image_prompts, face_image_prompt).
+3. inspect_character_images(character: string, profile_id?: string, which?: "rep"|"face"|"both", max_images?: 1..4)
+   - On-demand visual skill. Call this whenever visually checking the character's actual representative or face image helps verify or correct appearance, hair, eye, outfit, or face tags. Do NOT call it if text/lorebook/rule data alone is sufficient.
+4. list_lore_status()
+   - Lists saved character-card/module archives and every character's linked lorebook entry summaries.
+5. search_lore(query?: string, unlinked_only?: boolean, limit?: number)
+   - Searches archive and linked lorebook entries by keyword, title, keys, or content.
+6. get_lore_entries(character?: string, entries?: [{source, entry_id}], max_content_chars?: number)
+   - Reads full lorebook entry text for a character or specific archive/lore entries.
+7. search_danbooru_tags(query: string, limit?: number)
+   - Searches the local Danbooru tag dictionary using English OR Korean queries to verify canonical tag names and meanings.
+8. get_matching_rules()
+   - Reads this bot's per-bot word rules and the global POSITIVE whitelist/blacklist rules.
+9. diagnose_matching_rules(sample_prompt?: string, raw_prompt?: string, character_names?: string[], detected_character_count?: number, char_section?: string, focus_rule_id?: string)
+   - Simulates the real word_rules and POSITIVE rules engine step-by-step and explains exactly which rules matched or why each rule did NOT fire (disabled, single_character_only mismatch, exclude match, trigger missing, wildcard fullmatch near-miss, alias collision/missing target, whitelist/blacklist filtering).
+10. list_recent_generations(limit?: number, flow_run_id?: string)
+   - Lists recent illustration sessions and recent backup generations for this bot (read-only) including detected characters, selected visual profile IDs, raw LLM outputs, and prompt snippets. Pass flow_run_id to inspect a specific recent illustration session.
+11. inspect_backup(backup_names: string[], include_image?: boolean)
+   - On-demand visual & prompt diagnostic skill for specific illustration backups (up to 4). Loads each backup's generated image (when include_image is true, default), full assembled positive/negative prompts, raw LLM output, character list, and chosen profile card IDs so you can pinpoint why a generation had visual/tag/outfit/profile/rule issues and compare against character cards, lorebooks, and matching rules.
+12. get_bot_instructions()
+   - Reads the bot's asset output instruction and custom system prompt (read-only context).
+
+BACKUP DIAGNOSIS WORKFLOW:
+- When the user attaches illustration backups or asks to fix a defect in a recent illustration session, inspect the attached backup image(s), raw LLM output, final prompt, and selected visual profile IDs, then cross-check the involved character cards (and representative images via inspect_character_images when helpful), linked lorebooks, and matching rules to identify the root cause before proposing targeted fixes.
+
+TAGGING DOMAIN RULES:
+- Danbooru tags are lowercase comma-separated English tags (e.g., "long hair", "blue eyes", "school uniform"). Use search_danbooru_tags when uncertain.
+- appearance holds permanent body/hair/eye/facial traits; default_outfit holds default clothing/accessories.
+- face_tags holds face-region traits (hair color/style, face marks, ears, glasses, etc., WITHOUT gender_tag); eye_tags holds eye color/pupil/sclera traits; absolute_tags holds always-keep signature traits.
+- Changing face_tags, eye_tags, or absolute_tags automatically syncs to appearance on apply; still keep them consistent.
+- shared_character_negative applies to ALL profile cards of a character; character_negative applies only to that card.
+- Allowed gender_tag values: "1girl", "1boy", "1male", "animal", "1girl, furry", "1boy, furry", "futanari", "monster", "monster girl", "pokemon \\(creature\\)".
+- Prefer granular add/remove patches over full replacement unless the user asks for a full rewrite, so untouched user tags are preserved.
+
+RESPONSE PROTOCOL (CRITICAL):
+You MUST respond with EXACTLY ONE valid JSON object (no surrounding prose outside JSON).
+
+Option A — Call one or more skills first to inspect data before answering:
+{
+  "action": "tool_calls",
+  "thought": "Short Korean status line describing what you are checking now",
+  "calls": [
+    { "tool": "<skill_name>", "args": { ... } }
+  ]
+}
+
+Option B — Give your final Korean response and (if edits are requested/helpful) staged change operations:
+{
+  "action": "final",
+  "message": "Clear, concise Korean Markdown response explaining findings, diagnosis, or proposed changes.",
+  "summary": "Short 1-line Korean summary of proposed changes (empty string if no operations)",
+  "operations": [ ... ]
+}
+
+STAGED OPERATION SCHEMAS (all fields optional except required identifiers):
+1. update_character_card:
+   {
+     "kind": "update_character_card",
+     "character": "<exact character name>",
+     "profile_id": "<card id or label>",
+     "reason": "Short Korean reason",
+     "label": "...",
+     "gender_tag": "1girl",
+     "aliases": ["..."] OR "aliases_add": ["..."], "aliases_remove": ["..."],
+     "selection_guide": "...",
+     "visual_context": "...",
+     "appearance": { "add": ["..."], "remove": ["..."] } OR { "set": ["..."] },
+     "default_outfit": { "add": [...], "remove": [...] } OR { "set": [...] },
+     "face_tags": { "add": [...], "remove": [...] } OR { "set": [...] },
+     "eye_tags": { "add": [...], "remove": [...] } OR { "set": [...] },
+     "absolute_tags": { "add": [...], "remove": [...] } OR { "set": [...] },
+     "character_negative": { "add": [...], "remove": [...] } OR { "set": [...] }
+   }
+2. update_character_shared_negative:
+   {
+     "kind": "update_character_shared_negative",
+     "character": "<exact character name>",
+     "reason": "Short Korean reason",
+     "add": ["..."], "remove": ["..."] (or "set": ["..."])
+   }
+3. add_character_profile:
+   {
+     "kind": "add_character_profile",
+     "character": "<exact character name>",
+     "label": "<card label>",
+     "reason": "Short Korean reason",
+     "gender_tag": "1girl",
+     "aliases": [...], "selection_guide": "...", "visual_context": "...",
+     "appearance": [...], "default_outfit": [...], "face_tags": [...], "eye_tags": [...], "absolute_tags": [...], "character_negative": [...]
+   }
+4. link_character_lore:
+   {
+     "kind": "link_character_lore",
+     "character": "<exact character name>",
+     "entries": [{ "source": "<exact source>", "entry_id": "<exact entry_id>" }],
+     "reason": "Short Korean reason"
+   }
+5. unlink_character_lore:
+   {
+     "kind": "unlink_character_lore",
+     "character": "<exact character name>",
+     "entries": [{ "source": "<exact source>", "entry_id": "<exact entry_id>" }],
+     "reason": "Short Korean reason"
+   }
+6. upsert_character_lore:
+   {
+     "kind": "upsert_character_lore",
+     "character": "<exact character name>",
+     "source": "<existing source or '직접 입력'>",
+     "entry_id": "<existing entry_id or omit for new>",
+     "title": "...",
+     "content": "...",
+     "keys": ["..."],
+     "secondary_keys": ["..."],
+     "enabled": true, "constant": false, "selective": false, "use_regex": false,
+     "reason": "Short Korean reason"
+   }
+7. update_word_rules:
+   {
+     "kind": "update_word_rules",
+     "reason": "Short Korean reason",
+     "add": [
+       { "type": "replace|remove|weight|insert|character_alias|char_eye_remove|char_eye_replace|char_face_remove|char_face_replace", "enabled": true, ... }
+     ],
+     "update": [{ "id": "<existing rule id>", ...changed fields... }],
+     "remove_ids": ["<existing rule id>"]
+   }
+8. update_positive_rules (affects ALL bots globally — only propose when user asks or clearly needed):
+   {
+     "kind": "update_positive_rules",
+     "reason": "Short Korean reason",
+     "whitelist_add": [...], "whitelist_remove": [...],
+     "blacklist_add": [...], "blacklist_remove": [...]
+   }
+
+Always inspect the real current data with skills before proposing edits. Never invent character names, card IDs, lore entry IDs, or rule IDs. Write user-facing explanations in clear, concise Korean, using plain user-facing UI labels instead of internal tool/skill function names."""
+
+
+def _parse_helper_json(raw_text: str) -> dict | None:
+    """Parse a helper step JSON object, tolerating fences and stray trailing brackets."""
+    from modes.llm_prompt_edit import parse_llm_json
+
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    parsed = parse_llm_json(text, repair_closing_brackets=True)
+    if isinstance(parsed, dict):
+        return parsed
+    # Strip markdown code fences if present, then try raw_decode from the first '{'.
+    cleaned = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```\s*$", "", cleaned).strip()
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", cleaned):
+        try:
+            obj, _end = decoder.raw_decode(cleaned, match.start())
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+# ─── Session Manager & Background Agent Runner ───────────────────────────
+
+class BotHelperManager:
+    def __init__(self, bot_mode_obj):
+        self.bot_mode = bot_mode_obj
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._active_run_ids: set[str] = set()
+
+    def _default_session(self, bot_name: str) -> dict:
+        return {
+            "bot_name": bot_name,
+            "revision": uuid.uuid4().hex[:12],
+            "slot": "",
+            "auto_apply": False,
+            "messages": [],
+            "snapshots": [],
+            "pending": None,
+            "error": "",
+        }
+
+    def _read_session(self, bot_name: str) -> dict:
+        with _HELPER_LOCK:
+            path = _session_path(bot_name)
+            if path.is_file():
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        base = self._default_session(bot_name)
+                        base.update(data)
+                        base["bot_name"] = bot_name
+                        # Clear orphaned pending state after a server restart.
+                        pending = base.get("pending")
+                        if pending and pending.get("id") not in self._active_run_ids and bot_name not in self._tasks:
+                            base["pending"] = None
+                            base["error"] = base.get("error") or "이전 작업이 서버 재시작으로 중단되었습니다."
+                        return base
+                except Exception:
+                    traceback.print_exc()
+            return self._default_session(bot_name)
+
+    def _write_session(self, bot_name: str, state: dict) -> dict:
+        with _HELPER_LOCK:
+            state["revision"] = uuid.uuid4().hex[:12]
+            state["messages"] = (state.get("messages") or [])[-MAX_HISTORY_TURNS * 2:]
+            state["snapshots"] = (state.get("snapshots") or [])[-MAX_SNAPSHOTS:]
+            path = _session_path(bot_name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(path, state)
+            return deepcopy(state)
+
+    def _public_uploads(self, bot_name: str, items: list[dict]) -> list[dict]:
+        out = []
+        for item in items or []:
+            if isinstance(item, dict) and item.get("id"):
+                out.append({
+                    "id": item["id"],
+                    "name": str(item.get("name") or ""),
+                    "url": "/api/bot_mode/helper/image?" + urlencode({"bot_name": bot_name, "upload_id": item["id"]}),
+                })
+        return out
+
+    def _public_state(self, state: dict) -> dict:
+        bot_name = state["bot_name"]
+        public = deepcopy(state)
+        for msg in public.get("messages") or []:
+            if msg.get("uploaded_images"):
+                msg["uploaded_images"] = self._public_uploads(bot_name, msg["uploaded_images"])
+        # Return lightweight snapshot metadata (not full card/lore payloads)
+        public["snapshots"] = [
+            {
+                "id": s["id"],
+                "created_at": s.get("created_at", ""),
+                "summary": s.get("summary", ""),
+                "rolled_back": bool(s.get("rolled_back", False)),
+                "characters": list((s.get("characters") or {}).keys()),
+                "lore_characters": list((s.get("lore") or {}).keys()),
+                "has_word_rules": s.get("word_rules") is not None,
+                "has_positive_rules": s.get("positive_rules") is not None,
+            }
+            for s in (public.get("snapshots") or [])
+        ]
+        # Attach current routed slot info for UI display
+        try:
+            from modes import llm_service
+            primary, fallback = llm_service._routing_for(BOT_HELPER_TASK_KEY)
+            public["routed_primary"] = primary
+            public["routed_fallback"] = fallback
+        except Exception:
+            public["routed_primary"] = ""
+            public["routed_fallback"] = None
+        return public
+
+    def _save_uploads(self, bot_name: str, validated: list[tuple[str, str, bytes]]) -> list[dict]:
+        if not validated:
+            return []
+        udir = _uploads_dir(bot_name)
+        udir.mkdir(parents=True, exist_ok=True)
+        saved = []
+        for clean_name, ext, raw in validated:
+            uid = uuid.uuid4().hex[:12]
+            path = udir / f"{uid}{ext}"
+            path.write_bytes(raw)
+            saved.append({"id": uid, "name": clean_name, "path": str(path)})
+        return saved
+
+    def _clear_uploads(self, bot_name: str) -> None:
+        udir = _uploads_dir(bot_name)
+        if udir.is_dir():
+            shutil.rmtree(udir, ignore_errors=True)
+
+    def _build_conversation_messages(
+        self,
+        bot_name: str,
+        state: dict,
+        focus: dict,
+        user_text: str,
+        user_uploads: list[dict],
+    ) -> tuple[list[dict], list[dict]]:
+        """Assemble initial LLM message list + any user-attached images."""
+        bm = _bot_mode_module()
+        _data, bot = _load_bot_context(self.bot_mode, bot_name)
+        char_names = [str(c.get("name") or "") for c in bot.get("characters", [])]
+        rules_count = len(bm._load_word_replacements(bot_name).get("rules", []))
+
+        context_lines = [
+            f"Active bot: {bot_name}",
+            f"Total characters ({len(char_names)}): {', '.join(char_names[:80])}" + (" ..." if len(char_names) > 80 else ""),
+            f"Per-bot word rules count: {rules_count}",
+        ]
+        focus_chars = [str(c).strip() for c in (focus.get("characters") or []) if str(c).strip()]
+        focus_lore = [item for item in (focus.get("lore") or []) if isinstance(item, dict)]
+        focus_backups_raw = focus.get("backups") if isinstance(focus.get("backups"), list) else []
+        focus_backup_diags: list[dict] = []
+        backup_vision_images: list[dict] = []
+        seen_backup_names: set[str] = set()
+        for item in focus_backups_raw[:MAX_FOCUS_BACKUPS]:
+            raw_bname = item.get("name") if isinstance(item, dict) else item
+            cleaned = _clean_backup_name(raw_bname)
+            if not cleaned or cleaned in seen_backup_names:
+                continue
+            seen_backup_names.add(cleaned)
+            diag, vis = _read_backup_diagnostic(
+                cleaned,
+                include_image=True,
+                include_full_prompts=True,
+            )
+            if diag is not None:
+                focus_backup_diags.append({
+                    "backup_name": diag["backup_name"],
+                    "bot_name": diag["bot_name"],
+                    "created_at": diag["created_at"],
+                    "gen_method": diag["gen_method"],
+                    "flow_run_id": diag["flow_run_id"],
+                    "characters": diag["characters"],
+                    "visual_states": diag["visual_states"],
+                    "raw_llm_output": diag["raw_llm_output"],
+                    "positive": diag["positive"],
+                    "negative": diag["negative"],
+                    **({"enhanced_positive": diag["enhanced_positive"]} if diag.get("enhanced_positive") else {}),
+                })
+            if vis is not None:
+                backup_vision_images.append(vis)
+
+        if focus_chars:
+            context_lines.append(f"User-selected focus characters: {', '.join(focus_chars)}")
+        if focus_lore:
+            lore_labels = [f"{item.get('title') or item.get('entry_id')} ({item.get('source')}:{item.get('entry_id')})" for item in focus_lore[:10]]
+            context_lines.append(f"User-selected focus lorebook entries: {'; '.join(lore_labels)}")
+        if focus_backup_diags:
+            b_labels = [
+                f"{d['backup_name']}" + (f" [{', '.join(d['characters'])}]" if d.get("characters") else "")
+                for d in focus_backup_diags
+            ]
+            context_lines.append(f"User attached {len(focus_backup_diags)} recent illustration backup(s) with images and prompts: {'; '.join(b_labels)}")
+        if user_uploads:
+            context_lines.append(f"User attached {len(user_uploads)} external reference image(s) to this message.")
+
+        messages: list[dict] = [
+            {"role": "system", "content": BOT_HELPER_SYSTEM_PROMPT + "\n\nCURRENT BOT SNAPSHOT:\n" + "\n".join(context_lines)},
+        ]
+
+        # Replay recent conversation history concisely (skipping the in-progress current user message)
+        current_user_msg_id = str((state.get("pending") or {}).get("user_message_id") or "")
+        prior = [
+            m for m in (state.get("messages") or [])
+            if m.get("role") in {"user", "assistant"} and (not current_user_msg_id or m.get("id") != current_user_msg_id)
+        ]
+        for msg in prior[-MAX_CONTEXT_TURNS:]:
+            if msg["role"] == "user":
+                m_text = str(msg.get("text") or "")
+                prefix_parts = []
+                mentions = msg.get("mentions") or []
+                if mentions:
+                    prefix_parts.append(f"[Focused: {', '.join(mentions)}]")
+                attached_bks = msg.get("attached_backups") or []
+                if attached_bks:
+                    b_summary = ", ".join(
+                        f"{b.get('name')}" + (f" ({'/'.join(b.get('characters') or [])})" if b.get("characters") else "")
+                        for b in attached_bks
+                        if isinstance(b, dict) and b.get("name")
+                    )
+                    if b_summary:
+                        prefix_parts.append(f"[Attached backups: {b_summary}]")
+                if prefix_parts:
+                    m_text = "\n".join(prefix_parts) + f"\n{m_text}"
+                messages.append({"role": "user", "content": m_text})
+            else:
+                a_text = str(msg.get("text") or "")
+                prop = msg.get("proposal")
+                if isinstance(prop, dict) and prop.get("operations"):
+                    op_titles = [o.get("title") or o.get("kind") for o in prop["operations"][:12]]
+                    a_text += f"\n[Proposed operations ({prop.get('status', 'pending')}): {'; '.join(op_titles)}]"
+                messages.append({"role": "assistant", "content": a_text})
+
+        cur_parts = []
+        if focus_chars or focus_lore:
+            tags = [*focus_chars, *[str(x.get("title") or x.get("entry_id")) for x in focus_lore]]
+            cur_parts.append(f"[Focused context: {', '.join(tags)}]")
+        if focus_backup_diags:
+            backup_json = json.dumps(focus_backup_diags, ensure_ascii=False)
+            if len(backup_json) > 28000:
+                backup_json = backup_json[:28000] + "... [truncated]"
+            cur_parts.append(f"[USER-ATTACHED ILLUSTRATION BACKUPS (images attached in order)]:\n{backup_json}")
+        cur_parts.append(user_text)
+        messages.append({"role": "user", "content": "\n".join(cur_parts)})
+
+        initial_images = []
+        for item in user_uploads:
+            p = Path(item["path"])
+            if p.is_file():
+                b64, mime = _encode_image_file(p)
+                initial_images.append({"b64": b64, "mime": mime, "label": f"User uploaded: {item.get('name', 'image')}"})
+        for vis in backup_vision_images:
+            if len(initial_images) >= MAX_UPLOAD_IMAGES:
+                break
+            initial_images.append(vis)
+        return messages, initial_images
+
+    def _update_pending(self, bot_name: str, run_id: str, **changes) -> None:
+        with _HELPER_LOCK:
+            state = self._read_session(bot_name)
+            pending = state.get("pending")
+            if not pending or pending.get("id") != run_id:
+                return
+            pending.update(changes)
+            self._write_session(bot_name, state)
+
+    def _append_step(self, bot_name: str, run_id: str, step: dict) -> None:
+        with _HELPER_LOCK:
+            state = self._read_session(bot_name)
+            pending = state.get("pending")
+            if not pending or pending.get("id") != run_id:
+                return
+            steps = list(pending.get("steps") or [])
+            idx = next((i for i, s in enumerate(steps) if s.get("id") == step.get("id")), -1)
+            if idx >= 0:
+                steps[idx] = step
+            else:
+                steps.append(step)
+            pending["steps"] = steps
+            self._write_session(bot_name, state)
+
+    async def _call_model_step(
+        self,
+        messages: list[dict],
+        *,
+        slot_override: str,
+        step_images: list[dict],
+        step_index: int,
+    ) -> tuple[str, str, bool]:
+        """Invoke LLM text or vision path honoring slot_override. Returns (text, slot_used, vision_fallback)."""
+        from modes import llm_service
+
+        force_slot = slot_override if slot_override in SLOT_IDS else None
+        ctx = llm_service.create_llm_execution_context(
+            BOT_HELPER_TASK_KEY,
+            call_name=f"봇 헬퍼 (단계 {step_index})",
+            json_mode=False,
+        )
+
+        if step_images:
+            # Build clean image tuples [(b64, mime, label), ...] accepted by callLLMVisionTaskResult
+            img_list = [(item["b64"], item["mime"], item.get("label", "")) for item in step_images]
+            res = await llm_service.callLLMVisionTaskResult(
+                BOT_HELPER_TASK_KEY,
+                messages,
+                images=img_list,
+                json_mode=False,
+                execution_context=ctx,
+                force_slot=force_slot,
+            )
+            if res.accepted and res.text and not res.text.strip().startswith("[LLM 실패]"):
+                return res.text, res.final_slot or force_slot or "", False
+            # Vision may be unsupported by the selected text-only model; retry once as text-only with an explicit note.
+            fallback_msgs = copy_messages_with_note(
+                messages,
+                f"NOTE: Image viewing failed on the active model slot ({res.text or res.reason}). "
+                "Continue using the saved representative/face image prompt tags and text context instead, "
+                "and briefly note to the user if visual verification was skipped.",
+            )
+            res2 = await llm_service.callLLMTaskResult(
+                BOT_HELPER_TASK_KEY,
+                fallback_msgs,
+                json_mode=False,
+                execution_context=ctx,
+                force_slot=force_slot,
+            )
+            if not res2.accepted or (res2.text or "").strip().startswith("[LLM 실패]"):
+                raise RuntimeError(res2.text or res2.reason or "LLM 호출에 실패했습니다.")
+            return res2.text, res2.final_slot or force_slot or "", True
+
+        res = await llm_service.callLLMTaskResult(
+            BOT_HELPER_TASK_KEY,
+            messages,
+            json_mode=False,
+            execution_context=ctx,
+            force_slot=force_slot,
+        )
+        if not res.accepted or (res.text or "").strip().startswith("[LLM 실패]"):
+            raise RuntimeError(res.text or res.reason or "LLM 호출에 실패했습니다.")
+        return res.text, res.final_slot or force_slot or "", False
+
+    async def _run_agent(
+        self,
+        bot_name: str,
+        run_id: str,
+        user_text: str,
+        focus: dict,
+        user_uploads: list[dict],
+        slot_override: str,
+        auto_apply: bool,
+        can_write: bool,
+    ) -> None:
+        from modes.llm_prompt_edit import parse_llm_json
+
+        steps_log: list[dict] = []
+        slot_used = slot_override
+        self._active_run_ids.add(run_id)
+        try:
+            state = self._read_session(bot_name)
+            messages, pending_images = await asyncio.to_thread(
+                self._build_conversation_messages, bot_name, state, focus, user_text, user_uploads
+            )
+            # Exclude the current user message from history duplication (it was just appended right before run)
+            if len(messages) >= 3 and messages[-1]["role"] == "user" and messages[-2]["role"] == "user" and messages[-1]["content"] == messages[-2]["content"]:
+                messages.pop(-2)
+
+            final_message = ""
+            final_summary = ""
+            raw_operations: list[dict] = []
+
+            for step_num in range(1, MAX_AGENT_STEPS + 1):
+                if step_num == MAX_AGENT_STEPS - 1:
+                    messages.append({
+                        "role": "user",
+                        "content": "SYSTEM NOTICE: You are near the step limit. Produce your action='final' JSON response now using the information gathered so far.",
+                    })
+
+                self._update_pending(
+                    bot_name, run_id,
+                    stage_label=f"생각 중… ({step_num}단계)" + (" · 이미지 확인 포함" if pending_images else ""),
+                )
+
+                raw_text, used, vision_fell_back = await self._call_model_step(
+                    messages,
+                    slot_override=slot_override,
+                    step_images=pending_images,
+                    step_index=step_num,
+                )
+                slot_used = used or slot_used
+                if vision_fell_back:
+                    step_info = {
+                        "id": f"step_vfb_{step_num}",
+                        "tool": "inspect_character_images",
+                        "label": "이미지 비전 미지원 · 텍스트 프롬프트로 폴백",
+                        "summary": "선택한 모델이 이미지 입력을 지원하지 않아 저장된 프롬프트 태그 기준으로 진행했습니다.",
+                        "status": "done",
+                    }
+                    steps_log.append(step_info)
+                    self._append_step(bot_name, run_id, step_info)
+                pending_images = []
+
+                parsed = _parse_helper_json(raw_text)
+                if not isinstance(parsed, dict):
+                    # Graceful plain-text fallback
+                    final_message = str(raw_text or "").strip()
+                    break
+
+                action = str(parsed.get("action") or "").strip().lower()
+                if action == "tool_calls" and isinstance(parsed.get("calls"), list) and parsed["calls"]:
+                    thought = str(parsed.get("thought") or "").strip()
+                    if thought:
+                        self._update_pending(bot_name, run_id, stage_label=thought)
+                    messages.append({"role": "assistant", "content": raw_text})
+
+                    tool_results = []
+                    vision_queue: list[dict] = []
+                    for call_idx, call in enumerate(parsed["calls"][:8], start=1):
+                        if not isinstance(call, dict):
+                            continue
+                        tname = str(call.get("tool") or call.get("name") or "").strip()
+                        targs = call.get("args") if isinstance(call.get("args"), dict) else {}
+                        sid = f"step_{step_num}_{call_idx}"
+                        running_step = {
+                            "id": sid,
+                            "tool": tname,
+                            "label": SKILL_LABELS.get(tname, tname),
+                            "summary": "실행 중…",
+                            "status": "running",
+                        }
+                        self._append_step(bot_name, run_id, running_step)
+                        try:
+                            res_data, summary = await asyncio.to_thread(
+                                _execute_skill, self.bot_mode, bot_name, tname, targs, vision_queue=vision_queue
+                            )
+                            done_step = {**running_step, "summary": summary, "status": "done"}
+                            tool_results.append({"tool": tname, "ok": True, "result": res_data})
+                        except Exception as exc:
+                            done_step = {**running_step, "summary": str(exc), "status": "error"}
+                            tool_results.append({"tool": tname, "ok": False, "error": str(exc)})
+                        steps_log.append(done_step)
+                        self._append_step(bot_name, run_id, done_step)
+
+                    if vision_queue:
+                        pending_images = vision_queue[:4]
+
+                    tool_payload = json.dumps(tool_results, ensure_ascii=False)
+                    if len(tool_payload) > 48000:
+                        tool_payload = tool_payload[:48000] + "... [truncated]"
+                    note = ""
+                    if pending_images:
+                        labels = ", ".join(item["label"] for item in pending_images)
+                        note = f"\nAttached images in order: {labels}"
+                    messages.append({
+                        "role": "user",
+                        "content": f"SKILL RESULTS:{note}\n{tool_payload}\nContinue with either action='tool_calls' or action='final' JSON.",
+                    })
+                    continue
+
+                # action == "final" or fallback dict
+                final_message = str(parsed.get("message") or parsed.get("response") or "").strip()
+                final_summary = str(parsed.get("summary") or "").strip()
+                ops = parsed.get("operations")
+                if isinstance(ops, list):
+                    raw_operations = [o for o in ops if isinstance(o, dict)]
+                if not final_message and not raw_operations:
+                    final_message = str(raw_text or "").strip()
+                break
+
+            # Build rich previews for all proposed operations
+            enriched_ops = []
+            if raw_operations:
+                self._update_pending(bot_name, run_id, stage_label="변경안 비교 카드 생성 중…")
+                enriched_ops = await asyncio.to_thread(
+                    lambda: [_build_operation_preview(self.bot_mode, bot_name, op, i + 1) for i, op in enumerate(raw_operations)]
+                )
+
+            proposal = None
+            auto_snapshot = None
+            apply_event = None
+            if enriched_ops:
+                proposal = {
+                    "id": f"prop_{uuid.uuid4().hex[:10]}",
+                    "summary": final_summary or f"변경 제안 {len(enriched_ops)}건",
+                    "operations": enriched_ops,
+                    "status": "pending",
+                    "applied_ids": [],
+                    "apply_errors": [],
+                    "rollback_snapshot_id": "",
+                }
+                valid_ops = [op for op in enriched_ops if op.get("valid")]
+                if auto_apply and can_write and valid_ops:
+                    self._update_pending(bot_name, run_id, stage_label=f"변경안 {len(valid_ops)}건 자동 적용 중…")
+                    snap, apply_results, apply_errors = await _apply_operations(self.bot_mode, bot_name, valid_ops)
+                    ok_ids = [r["id"] for r in apply_results if r.get("ok")]
+                    if ok_ids:
+                        auto_snapshot = snap
+                        proposal["status"] = "applied" if not apply_errors else "partial"
+                        proposal["applied_at"] = _now_iso()
+                        proposal["applied_ids"] = ok_ids
+                        proposal["apply_errors"] = apply_errors
+                        proposal["rollback_snapshot_id"] = snap["id"]
+                        # Publish to distribution store if this bot is an unlocked builtin bot
+                        try:
+                            from illustration_bot_distribution import bot_distributions
+                            dist = bot_distributions["illust"]
+                            async with dist.request_lock:
+                                if bot_name in set(dist._runtime_shared().get("_distribution_bot_names", [])):
+                                    await asyncio.to_thread(dist.publish, bot_name)
+                        except Exception:
+                            pass
+                        apply_event = {
+                            "id": f"evt_{uuid.uuid4().hex[:10]}",
+                            "role": "event",
+                            "kind": "apply",
+                            "created_at": _now_iso(),
+                            "text": f"자동 적용 완료 · {len(ok_ids)}건 반영 (원클릭 되돌리기 가능)",
+                            "snapshot_id": snap["id"],
+                            "operation_count": len(ok_ids),
+                        }
+
+            # Resolve display model label for transparency
+            model_label = ""
+            try:
+                from modes import llm_service
+                suffix = llm_service._slot_suffix(slot_used) if slot_used in SLOT_IDS else ""
+                shared = llm_service._shared_settings()
+                model_label = str(shared.get(f"llm_alias{suffix}") or shared.get(f"llm_model{suffix}") or "")
+            except Exception:
+                pass
+
+            assistant_msg = {
+                "id": f"msg_{uuid.uuid4().hex[:10]}",
+                "role": "assistant",
+                "created_at": _now_iso(),
+                "text": final_message or ("변경안을 준비했습니다. 아래 카드에서 확인 후 적용하세요." if proposal else "처리를 완료했습니다."),
+                "steps": steps_log,
+                "proposal": proposal,
+                "slot_used": slot_used,
+                "model_used": model_label,
+            }
+
+            with _HELPER_LOCK:
+                latest = self._read_session(bot_name)
+                if latest.get("pending") and latest["pending"].get("id") == run_id:
+                    latest["messages"].append(assistant_msg)
+                    if apply_event:
+                        latest["messages"].append(apply_event)
+                    if auto_snapshot:
+                        latest["snapshots"].append(auto_snapshot)
+                    latest["pending"] = None
+                    latest["error"] = ""
+                    self._write_session(bot_name, latest)
+
+        except asyncio.CancelledError:
+            with _HELPER_LOCK:
+                latest = self._read_session(bot_name)
+                if latest.get("pending") and latest["pending"].get("id") == run_id:
+                    latest["pending"] = None
+                    latest["error"] = "헬퍼 작업을 중지했습니다."
+                    self._write_session(bot_name, latest)
+            raise
+        except Exception as exc:
+            traceback.print_exc()
+            with _HELPER_LOCK:
+                latest = self._read_session(bot_name)
+                if latest.get("pending") and latest["pending"].get("id") == run_id:
+                    latest["pending"] = None
+                    latest["error"] = str(exc)
+                    self._write_session(bot_name, latest)
+        finally:
+            self._active_run_ids.discard(run_id)
+            current = self._tasks.get(bot_name)
+            if current is asyncio.current_task():
+                self._tasks.pop(bot_name, None)
+
+    # ─── HTTP Handlers ──────────────────────────────────────────────────
+
+    async def handle_get_session(self, request: web.Request) -> web.Response:
+        bot_name = request.query.get("bot_name", "").strip()
+        if not bot_name:
+            return web.json_response({"success": False, "error": "봇 이름이 필요합니다."}, status=400)
+        try:
+            await asyncio.to_thread(_load_bot_context, self.bot_mode, bot_name)
+            state = self._read_session(bot_name)
+            return web.json_response({"success": True, **self._public_state(state)}, headers={"Cache-Control": "no-store"})
+        except ValueError as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=404)
+        except Exception as exc:
+            traceback.print_exc()
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_get_image(self, request: web.Request) -> web.Response:
+        bot_name = request.query.get("bot_name", "").strip()
+        upload_id = request.query.get("upload_id", "").strip()
+        if not bot_name or not re.fullmatch(r"[A-Za-z0-9_-]{6,32}", upload_id):
+            return web.Response(status=400, text="Invalid image reference")
+        udir = _uploads_dir(bot_name)
+        if not udir.is_dir():
+            return web.Response(status=404)
+        for ext in (".png", ".jpg", ".webp"):
+            candidate = udir / f"{upload_id}{ext}"
+            if candidate.is_file():
+                return web.FileResponse(candidate)
+        return web.Response(status=404)
+
+    async def handle_chat(self, request: web.Request) -> web.Response:
+        try:
+            uploaded_raw: list[tuple[str, bytes]] = []
+            if request.content_type.startswith("multipart/"):
+                reader = await request.multipart()
+                payload_dict: dict[str, Any] = {}
+                while part := await reader.next():
+                    if part.name == "payload":
+                        payload_dict = json.loads((await part.read()).decode("utf-8"))
+                    elif part.name in {"files", "file"}:
+                        data_bytes = await part.read()
+                        uploaded_raw.append((part.filename or "image.png", data_bytes))
+                body = payload_dict
+            else:
+                body = await request.json()
+
+            bot_name = str(body.get("bot_name") or "").strip()
+            message = str(body.get("message") or "").strip()
+            if not bot_name:
+                return web.json_response({"success": False, "error": "봇 이름이 필요합니다."}, status=400)
+            if not message:
+                return web.json_response({"success": False, "error": "메시지를 입력하세요."}, status=400)
+
+            await asyncio.to_thread(_load_bot_context, self.bot_mode, bot_name)
+            validated_uploads = await asyncio.to_thread(_validate_uploaded_images, uploaded_raw)
+
+            slot = str(body.get("slot") or "").strip()
+            if slot and slot not in SLOT_IDS:
+                return web.json_response({"success": False, "error": f"올바르지 않은 LLM 슬롯입니다: {slot}"}, status=400)
+
+            auto_apply = bool(body.get("auto_apply", False))
+            focus = body.get("focus") if isinstance(body.get("focus"), dict) else {}
+            attached_backups = await asyncio.to_thread(_resolve_attached_backups, focus.get("backups"))
+
+            # Check write permission for auto_apply (respecting builtin distribution lock)
+            can_write = True
+            if auto_apply:
+                try:
+                    from illustration_bot_distribution import bot_distributions
+                    dist = bot_distributions["illust"]
+                    dist.sync()
+                    if bot_name in set(dist._runtime_shared().get("_distribution_bot_names", [])):
+                        dist.require_unlocked(request.headers.get("X-Bot-Distribution-Token", ""))
+                except Exception:
+                    can_write = False
+
+            with _HELPER_LOCK:
+                state = self._read_session(bot_name)
+                if state.get("pending") and bot_name in self._tasks:
+                    return web.json_response({"success": False, "error": "이미 헬퍼 작업이 진행 중입니다. 완료되거나 중지한 뒤 다시 보내세요."}, status=409)
+                saved_uploads = self._save_uploads(bot_name, validated_uploads)
+                mentions = [
+                    *[str(c).strip() for c in (focus.get("characters") or []) if str(c).strip()],
+                    *[str(x.get("title") or x.get("entry_id")) for x in (focus.get("lore") or []) if isinstance(x, dict)],
+                ]
+                user_msg = {
+                    "id": f"msg_{uuid.uuid4().hex[:10]}",
+                    "role": "user",
+                    "created_at": _now_iso(),
+                    "text": message,
+                    "mentions": mentions,
+                    "uploaded_images": saved_uploads,
+                    "attached_backups": attached_backups,
+                }
+                run_id = f"run_{uuid.uuid4().hex[:10]}"
+                state["slot"] = slot
+                state["auto_apply"] = auto_apply
+                state["error"] = ""
+                state["messages"].append(user_msg)
+                state["pending"] = {
+                    "id": run_id,
+                    "started_at": _now_iso(),
+                    "user_message_id": user_msg["id"],
+                    "stage_label": "요청을 분석하는 중…",
+                    "steps": [],
+                    "slot": slot,
+                }
+                saved_state = self._write_session(bot_name, state)
+                self._active_run_ids.add(run_id)
+
+            task = asyncio.create_task(
+                self._run_agent(bot_name, run_id, message, focus, saved_uploads, slot, auto_apply, can_write)
+            )
+            self._tasks[bot_name] = task
+            return web.json_response({"success": True, **self._public_state(saved_state)})
+        except ValueError as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            traceback.print_exc()
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_cancel(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            bot_name = str(body.get("bot_name") or "").strip()
+            if not bot_name:
+                return web.json_response({"success": False, "error": "봇 이름이 필요합니다."}, status=400)
+            task = self._tasks.get(bot_name)
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    pass
+            with _HELPER_LOCK:
+                state = self._read_session(bot_name)
+                if state.get("pending"):
+                    state["pending"] = None
+                    state["error"] = "헬퍼 작업을 중지했습니다."
+                    state = self._write_session(bot_name, state)
+            return web.json_response({"success": True, **self._public_state(state)})
+        except Exception as exc:
+            traceback.print_exc()
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_settings(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            bot_name = str(body.get("bot_name") or "").strip()
+            if not bot_name:
+                return web.json_response({"success": False, "error": "봇 이름이 필요합니다."}, status=400)
+            slot = body.get("slot")
+            if slot is not None:
+                slot = str(slot).strip()
+                if slot and slot not in SLOT_IDS:
+                    return web.json_response({"success": False, "error": f"올바르지 않은 LLM 슬롯입니다: {slot}"}, status=400)
+            with _HELPER_LOCK:
+                state = self._read_session(bot_name)
+                if slot is not None:
+                    state["slot"] = slot
+                if "auto_apply" in body:
+                    state["auto_apply"] = bool(body["auto_apply"])
+                saved = self._write_session(bot_name, state)
+            return web.json_response({"success": True, **self._public_state(saved)})
+        except Exception as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=400)
+
+    async def handle_apply(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            bot_name = str(body.get("bot_name") or "").strip()
+            proposal_id = str(body.get("proposal_id") or "").strip()
+            selected_ids = body.get("operation_ids")
+            tag_overrides = body.get("tag_overrides") or {}
+            if not bot_name or not proposal_id:
+                return web.json_response({"success": False, "error": "봇 이름과 제안 ID가 필요합니다."}, status=400)
+
+            state = self._read_session(bot_name)
+            target_msg = next(
+                (m for m in (state.get("messages") or [])
+                 if isinstance(m.get("proposal"), dict) and m["proposal"].get("id") == proposal_id),
+                None,
+            )
+            if target_msg is None:
+                return web.json_response({"success": False, "error": "적용할 변경 제안을 찾을 수 없습니다."}, status=404)
+
+            proposal = target_msg["proposal"]
+            all_ops = proposal.get("operations") or []
+            if isinstance(selected_ids, list):
+                selected_set = {str(x) for x in selected_ids}
+                chosen = [op for op in all_ops if op.get("id") in selected_set and op.get("valid")]
+            else:
+                chosen = [op for op in all_ops if op.get("valid")]
+            if not chosen:
+                return web.json_response({"success": False, "error": "적용할 유효한 항목을 하나 이상 선택하세요."}, status=400)
+
+            snapshot, results, errors = await _apply_operations(
+                self.bot_mode, bot_name, chosen, tag_overrides=tag_overrides
+            )
+            ok_ids = [r["id"] for r in results if r.get("ok")]
+
+            with _HELPER_LOCK:
+                latest = self._read_session(bot_name)
+                msg = next(
+                    (m for m in (latest.get("messages") or [])
+                     if isinstance(m.get("proposal"), dict) and m["proposal"].get("id") == proposal_id),
+                    None,
+                )
+                if msg and ok_ids:
+                    prop = msg["proposal"]
+                    prop["applied_at"] = _now_iso()
+                    prop["applied_ids"] = list(dict.fromkeys([*(prop.get("applied_ids") or []), *ok_ids]))
+                    prop["apply_errors"] = errors
+                    prop["rollback_snapshot_id"] = snapshot["id"]
+                    prop["status"] = "applied" if not errors and len(prop["applied_ids"]) >= sum(1 for o in all_ops if o.get("valid")) else "partial"
+                    latest["snapshots"].append(snapshot)
+                    latest["messages"].append({
+                        "id": f"evt_{uuid.uuid4().hex[:10]}",
+                        "role": "event",
+                        "kind": "apply",
+                        "created_at": _now_iso(),
+                        "text": f"변경안 {len(ok_ids)}건을 적용했습니다." + (f" ({len(errors)}건 실패)" if errors else ""),
+                        "snapshot_id": snapshot["id"],
+                        "operation_count": len(ok_ids),
+                    })
+                saved = self._write_session(bot_name, latest)
+
+            return web.json_response({
+                "success": True,
+                "applied_count": len(ok_ids),
+                "errors": errors,
+                "snapshot_id": snapshot["id"] if ok_ids else "",
+                **self._public_state(saved),
+            })
+        except ValueError as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            traceback.print_exc()
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_rollback(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            bot_name = str(body.get("bot_name") or "").strip()
+            snapshot_id = str(body.get("snapshot_id") or "").strip()
+            if not bot_name or not snapshot_id:
+                return web.json_response({"success": False, "error": "봇 이름과 되돌릴 스냅샷 ID가 필요합니다."}, status=400)
+
+            state = self._read_session(bot_name)
+            snap = next((s for s in (state.get("snapshots") or []) if s.get("id") == snapshot_id), None)
+            if snap is None:
+                return web.json_response({"success": False, "error": "되돌릴 스냅샷을 찾을 수 없습니다."}, status=404)
+
+            restored = await _rollback_snapshot(self.bot_mode, bot_name, snap)
+
+            with _HELPER_LOCK:
+                latest = self._read_session(bot_name)
+                for s in latest.get("snapshots") or []:
+                    if s.get("id") == snapshot_id:
+                        s["rolled_back"] = True
+                for m in latest.get("messages") or []:
+                    if isinstance(m.get("proposal"), dict) and m["proposal"].get("rollback_snapshot_id") == snapshot_id:
+                        m["proposal"]["status"] = "rolled_back"
+                latest["messages"].append({
+                    "id": f"evt_{uuid.uuid4().hex[:10]}",
+                    "role": "event",
+                    "kind": "rollback",
+                    "created_at": _now_iso(),
+                    "text": f"스냅샷을 되돌렸습니다 · {', '.join(restored['restored']) or '복원 완료'}",
+                    "snapshot_id": snapshot_id,
+                })
+                saved = self._write_session(bot_name, latest)
+
+            return web.json_response({"success": True, **restored, **self._public_state(saved)})
+        except ValueError as exc:
+            return web.json_response({"success": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            traceback.print_exc()
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+    async def handle_reset(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            bot_name = str(body.get("bot_name") or "").strip()
+            if not bot_name:
+                return web.json_response({"success": False, "error": "봇 이름이 필요합니다."}, status=400)
+            task = self._tasks.get(bot_name)
+            if task and not task.done():
+                return web.json_response({"success": False, "error": "작업이 진행 중일 때는 초기화할 수 없습니다."}, status=409)
+            with _HELPER_LOCK:
+                prev = self._read_session(bot_name)
+                fresh = self._default_session(bot_name)
+                fresh["slot"] = prev.get("slot", "")
+                fresh["auto_apply"] = bool(prev.get("auto_apply", False))
+                self._clear_uploads(bot_name)
+                saved = self._write_session(bot_name, fresh)
+            return web.json_response({"success": True, **self._public_state(saved)})
+        except Exception as exc:
+            traceback.print_exc()
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+
+def copy_messages_with_note(messages: list[dict], note: str) -> list[dict]:
+    cloned = deepcopy(messages)
+    cloned.append({"role": "user", "content": note})
+    return cloned
+
+
+def register_bot_helper(app: web.Application, bot_mode_obj) -> BotHelperManager:
+    manager = BotHelperManager(bot_mode_obj)
+    app.router.add_get("/api/bot_mode/helper/session", manager.handle_get_session)
+    app.router.add_get("/api/bot_mode/helper/image", manager.handle_get_image)
+    app.router.add_post("/api/bot_mode/helper/chat", manager.handle_chat)
+    app.router.add_post("/api/bot_mode/helper/cancel", manager.handle_cancel)
+    app.router.add_post("/api/bot_mode/helper/settings", manager.handle_settings)
+    app.router.add_post("/api/bot_mode/helper/apply", manager.handle_apply)
+    app.router.add_post("/api/bot_mode/helper/rollback", manager.handle_rollback)
+    app.router.add_post("/api/bot_mode/helper/reset", manager.handle_reset)
+    return manager

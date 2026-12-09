@@ -101,6 +101,7 @@ class LlmTestService:
                         tokens = usage.get("completion_tokens")
                         await queue.put({"type": "done", "text": text, "elapsed": elapsed, "ttft": usage.get("ttft"),
                             "completion_tokens": tokens, "prompt_tokens": usage.get("prompt_tokens"),
+                            **({"cached_tokens": usage["cached_tokens"]} if usage.get("cached_tokens") is not None else {}),
                             "tps": tokens / elapsed if tokens is not None and elapsed else None})
                 except asyncio.CancelledError:
                     raise
@@ -117,7 +118,8 @@ class LlmTestService:
                                        prompt_tokens=usage.get("prompt_tokens"), ttft=usage.get("ttft"),
                                        tps=tokens / elapsed if tokens is not None and elapsed else None)
                         history.update({key: usage[key] for key in (
-                            "reasoning_text", "reasoning_chars", "reasoning_tokens", "tokens_estimated", "reasoning_tokens_estimated",
+                            "cached_tokens", "reasoning_text", "reasoning_chars", "reasoning_tokens",
+                            "tokens_estimated", "reasoning_tokens_estimated",
                         ) if key in usage})
                         try:
                             self.history_writer(history)

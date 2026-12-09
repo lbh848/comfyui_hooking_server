@@ -112,9 +112,20 @@ export function IllustCharacterTags({ botName, characterName, card, render, shar
       const config = await api.request("illustration_context/bridge/bots");
       const active = config.bot_selected;
       if (active !== botName) throw new Error(`자동 그리기를 하려면 활성 봇을 ${botName}(으)로 선택하세요.`);
+      const mergedNegative = text(tagEntries([sharedNegativeText, state.fields.negative_tags].filter(Boolean).join(", "), known));
       await api.request("restore_manual_draw", {
         prompt_file: "restore_workflow_prompt_llm.py", character_count: 1, char_names: [characterName], visual_profile_ids: { [characterName]: card.id },
-        character_tags: { [characterName]: { appearance: appearance(), outfit: outfit() } }, situation_mode: "llm",
+        character_tags: {
+          [characterName]: {
+            appearance: appearance(),
+            outfit: outfit(),
+            face_tags: text(withoutGender(tagEntries(state.fields.face_tags), gender)),
+            eye_tags: text(tagEntries(state.fields.eye_tags)),
+            absolute_tags: text(tagEntries(state.fields.absolute_tags)),
+            character_negative: mergedNegative,
+          },
+        },
+        situation_mode: "llm",
       });
       history.reload(); setTool("history");
     }, "현재 편집값으로 삽화 그리기를 요청했습니다. 완료되면 그리기 내역에서 확인할 수 있습니다.");
@@ -196,7 +207,7 @@ export function IllustCharacterTags({ botName, characterName, card, render, shar
           </div>
     </Modal>}
     {tool === "secondary-bot" && <IllustSecondaryBot botName={botName} characterName={characterName} cardLabel={card.label}
-      appearance={state.fields.appearance} nameTag={nameTag} enabled={useNameTag} readOnly={disabled}
+      appearance={state.fields.appearance} genderTag={gender} nameTag={nameTag} enabled={useNameTag} readOnly={disabled}
       onApply={(tag, enabled) => { setNameTag(tag); setUseNameTag(enabled); }} onClose={() => setTool(null)} />}
     {promptOpen && <TagLlmPrompt kind={promptOpen} groups={source.groups} readOnly={readOnly} onClose={() => setPromptOpen(null)} />}
     {historyPreview && <Modal title="그리기 내역 이미지" onClose={() => setHistoryPreview(null)} backgroundable={false} className="illust-character-modal"><img className="illust-asset-preview" src={api.media(historyPreview.image_url)} alt="그리기 내역" /></Modal>}

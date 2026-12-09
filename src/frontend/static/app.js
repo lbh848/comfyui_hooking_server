@@ -38965,7 +38965,7 @@
                 updatePostprocessStatus(!checked);
                 showToast('후처리 설정 저장 실패: ' + (e.message || e));
             } finally {
-                input.disabled = ['manga', 'manga_both'].includes(_illustrationContextToggles.illustration_output_mode);
+                input.disabled = ['manga', 'manga_both', 'manga_simple'].includes(_illustrationContextToggles.illustration_output_mode);
             }
         }
 
@@ -45619,9 +45619,10 @@
         }
 
         function _isCharGenderTag(tag, genderTag) {
-            const value = String(tag || '').trim().toLowerCase();
-            const gender = String(genderTag || '').trim().toLowerCase();
-            return value === gender || gender.split(',').some(part => part.trim() === value);
+            const normalize = text => String(text || '').trim().toLowerCase().replace(/\\([()])/g, '$1');
+            const value = normalize(tag);
+            const gender = normalize(genderTag);
+            return value === gender || gender.split(',').some(part => normalize(part) === value);
         }
 
         // 캐릭터 gender_tag 조회 - lb extra appearance 맨 앞 고정
@@ -45815,7 +45816,7 @@
             _autoGroupViewMode = mode;
             // 모드 전환 시 칩/텍스트 동기화
             if (mode === 'chips') {
-                _autoGroupFaceTags = _autoGroupFaceText ? _autoGroupFaceText.split(',').map(t => t.trim()).filter(Boolean).filter(t => t !== _autoGroupGenderTag) : [];
+                _autoGroupFaceTags = _autoGroupFaceText ? _autoGroupFaceText.split(',').map(t => t.trim()).filter(Boolean).filter(t => !_isCharGenderTag(t, _autoGroupGenderTag)) : [];
                 _autoGroupEyeTags = _autoGroupEyeText ? _autoGroupEyeText.split(',').map(t => t.trim()).filter(Boolean) : [];
                 _autoGroupAbsoluteTags = _autoGroupAbsoluteText ? _autoGroupAbsoluteText.split(',').map(t => t.trim()).filter(Boolean) : [];
             } else {
@@ -45911,7 +45912,7 @@
             const existingAbsoluteTags = (char && char.absolute_tags) || '';
             _autoGroupUseImageNameTag = !!(char && char.use_image_name_tag === true);
             _autoGroupImageNameTag = (char && char.image_name_tag) || '';
-            _autoGroupFaceTags = existingFaceTags ? existingFaceTags.split(',').map(t => t.trim()).filter(Boolean).filter(t => t !== _autoGroupGenderTag) : [];
+            _autoGroupFaceTags = existingFaceTags ? existingFaceTags.split(',').map(t => t.trim()).filter(Boolean).filter(t => !_isCharGenderTag(t, _autoGroupGenderTag)) : [];
             _autoGroupEyeTags = existingEyeTags ? existingEyeTags.split(',').map(t => t.trim()).filter(Boolean) : [];
             _autoGroupAbsoluteTags = existingAbsoluteTags ? existingAbsoluteTags.split(',').map(t => t.trim()).filter(Boolean) : [];
             _autoGroupFaceText = _autoGroupFaceTags.join(', ');
@@ -46260,11 +46261,11 @@
             _autoGroupImageNameTag = imageNameInput ? imageNameInput.value.trim() : _autoGroupImageNameTag.trim();
 
             if (_autoGroupViewMode === 'chips') {
-                faceTags = _autoGroupFaceTags.filter(t => t !== _autoGroupGenderTag).join(', ');
+                faceTags = _autoGroupFaceTags.filter(t => !_isCharGenderTag(t, _autoGroupGenderTag)).join(', ');
                 eyeTags = _autoGroupEyeTags.join(', ');
                 absoluteTags = _autoGroupAbsoluteTags.join(', ');
             } else {
-                faceTags = _autoGroupFaceText.split(',').map(t => t.trim()).filter(t => t && t !== _autoGroupGenderTag).join(', ');
+                faceTags = _autoGroupFaceText.split(',').map(t => t.trim()).filter(t => t && !_isCharGenderTag(t, _autoGroupGenderTag)).join(', ');
                 eyeTags = _autoGroupEyeText;
                 absoluteTags = _autoGroupAbsoluteText.split(',').map(t => t.trim()).filter(Boolean).join(', ');
             }
@@ -53048,7 +53049,7 @@
 
         function applyIllustImageSizeLock() {
             updateChansubAdvancedOptions();
-            const manga = ['manga', 'manga_both'].includes(_illustrationContextToggles.illustration_output_mode);
+            const manga = ['manga', 'manga_both', 'manga_simple'].includes(_illustrationContextToggles.illustration_output_mode);
             for (const id of ['illust-img-w', 'illust-img-h']) {
                 const control = document.getElementById(id);
                 if (control) control.disabled = manga;
@@ -54760,7 +54761,9 @@
                 description: '출력 방식과 단계별 사용 여부를 설정합니다. OUTFIT·TIME & PLACE·PLAN은 독립적으로 끌 수 있으며, 생략한 판단은 원문을 받은 후속 LLM이 수행합니다.',
                 fields: [
                     {key: 'illustration_model_family', label: '그림 모델', type: 'select', skipSave: true, disabled: true, help: '그림 모델 설정에서 선택한 모델 계열을 자동으로 따릅니다. 모델 계열을 바꾸려면 그림 모델 설정에서 프리셋이나 그림 모델을 변경하세요.', options: [{value: 'moss', label: 'MOSS'}, {value: 'anima', label: 'ANIMA'}]},
-                    {key: 'illustration_output_mode', label: '출력 모드', type: 'select', help: '원본 에셋 장수는 에셋 선택 탭에서 설정합니다. 만화 삽화 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.', options: [{value: 'illustration', label: '일반 삽화'}, {value: 'original_asset', label: '원본 에셋'}, {value: 'both', label: '일반 삽화 + 원본 에셋'}, {value: 'manga_both', label: '만화 삽화 + 원본 에셋', mossOnly: true}, {value: 'manga', label: '만화 삽화', mossOnly: true}], onchange: 'onIllustrationOutputModeChange(this)'},
+                    {key: 'illustration_output_mode', label: '출력 모드', type: 'select', help: '원본 에셋 장수는 에셋 선택 탭에서 설정합니다. 심플 모드는 컷 마커를 기준으로 실시간 또는 1회 호출로 생성합니다. 만화 삽화·일반 만화(심플) 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.', options: [{value: 'illustration', label: '일반 삽화'}, {value: 'illustration_simple', label: '일반 삽화(심플)'}, {value: 'original_asset', label: '원본 에셋'}, {value: 'both', label: '일반 삽화 + 원본 에셋'}, {value: 'manga_both', label: '만화 삽화 + 원본 에셋', mossOnly: true}, {value: 'manga', label: '만화 삽화', mossOnly: true}, {value: 'manga_simple', label: '일반 만화(심플)', mossOnly: true}], onchange: 'onIllustrationOutputModeChange(this)'},
+                    {key: 'simple_llm_call_mode', label: '심플 LLM 호출 모드', type: 'select', help: '심플 모드에서 컷을 LLM에 전달하는 방식입니다. LLM 1회 호출은 응답이 끝날 때까지 모든 컷을 모아 LLM을 한 번만 호출합니다. LLM당 출력 수 배당은 아래에서 지정한 컷 수만큼 모일 때마다 나눠 호출합니다.', options: [{value: 'single', label: 'LLM 1회 호출'}, {value: 'per_llm', label: 'LLM당 출력 수 배당'}], onchange: 'onSimpleLlmCallModeChange(this)'},
+                    {key: 'simple_cuts_per_llm', label: '심플 LLM당 출력 수', type: 'number', min: 1, max: 30, step: 1, help: 'LLM당 출력 수 배당 모드에서 LLM 1회 호출당 처리할 컷(삽화·만화 페이지) 수입니다. 1이면 컷이 닫힐 때마다 즉시 1장씩 호출하고, 2 이상이면 지정한 수만큼 모일 때마다(응답 완료 시 남은 컷 포함) 한 번에 묶어 호출해 입력 토큰을 줄입니다.'},
                     {key: 'genre', label: '장르', type: 'select', placeholder: 'Enter a genre, era, or world setting', help: '장르를 선택하거나 Custom에서 직접 입력하세요. 배경 묘사에 영향을 미칩니다.', options: [{value: '', label: 'Not specified'}, 'Medieval fantasy', 'Modern', 'Modern fantasy', 'Cyberpunk', 'Steampunk', 'Sci-fi / Space', 'Wuxia', 'Eastern fantasy', 'Historical', 'Post-apocalyptic'], onchange: 'onIllustrationContextToggleChange(this)'},
                     {key: 'nsfw', label: 'NSFW 태깅', type: 'toggle', help: '켜면 NSFW 및 물리 접촉 지침을 추가하고, 끄면 제외합니다. 호환성 지침은 항상 적용됩니다.'},
                     {key: 'profile_context_translate', label: '프로필 영어 컨텍스트 번역 (PROFILE-CONTEXT-TRANSLATE)', type: 'toggle', help: '켜면 다중 프로필 캐릭터의 등록 문맥을 영어로 미리 번역해 프로필 판정에 사용합니다. 끄면 번역 LLM 호출 없이 원문을 그대로 사용합니다.'},
@@ -54922,8 +54925,8 @@
             Array.from(modeSelect.options).forEach(option => {
                 if (option.dataset.illustMossOnly === 'true') option.disabled = family === 'anima';
             });
-            if (family === 'anima' && ['manga', 'manga_both'].includes(modeSelect.value)) {
-                modeSelect.value = 'illustration';
+            if (family === 'anima' && ['manga', 'manga_both', 'manga_simple'].includes(modeSelect.value)) {
+                modeSelect.value = modeSelect.value === 'manga_simple' ? 'illustration_simple' : 'illustration';
                 onIllustrationOutputModeChange(modeSelect);
             }
         }
@@ -54996,6 +54999,8 @@
                 let selectedValue = value;
                 if (field.key === 'illustration_model_family') {
                     options = (options || []).filter(option => String(option.value) === String(selectedValue ?? ''));
+                } else if (field.key === 'simple_llm_call_mode') {
+                    selectedValue = value === 'single' ? 'single' : 'per_llm';
                 } else if (field.key === 'genre') {
                     options = [...options, {value: '__custom__', label: 'Custom'}];
                     selectedValue = field.options.some(option =>
@@ -55044,8 +55049,23 @@
             if (group.key === 'pipeline') {
                 // 합성 삽화 모드는 감정 삽화 탭이 소유하므로 이 탭에서는 출력 모드 행을 숨긴다.
                 const compositeOutput = ['composite', 'composite_both'].includes(_illustrationContextToggles.illustration_output_mode);
-                content = group.fields.filter(field => !(compositeOutput && field.key === 'illustration_output_mode'))
-                    .map(field => _renderIllustrationContextField(field)).join('');
+                const simpleCallModeField = group.fields.find(field => field.key === 'simple_llm_call_mode');
+                const simpleCutsField = group.fields.find(field => field.key === 'simple_cuts_per_llm');
+                content = group.fields
+                    .filter(field => !(compositeOutput && field.key === 'illustration_output_mode') && field.key !== 'simple_cuts_per_llm')
+                    .map(field => {
+                        if (field.key === 'simple_llm_call_mode' && simpleCallModeField && simpleCutsField) {
+                            return `
+                                <fieldset class="illust-settings-fieldset" data-illust-simple-group>
+                                    <legend>심플 LLM 호출</legend>
+                                    ${_renderIllustrationContextField(simpleCallModeField)}
+                                    <div class="illust-settings-dependent" data-illust-simple-cuts-dependent>
+                                        ${_renderIllustrationContextField(simpleCutsField)}
+                                    </div>
+                                </fieldset>`;
+                        }
+                        return _renderIllustrationContextField(field);
+                    }).join('');
                 const postprocessEnabled = Boolean(currentConfig.postprocess_enabled);
                 content += `
                     <div class="illust-setting-row" data-illust-manga-disabled>
@@ -55332,8 +55352,13 @@
         function onIllustrationOutputModeChange(select) {
             const mode = select?.value || 'illustration';
             _illustrationContextToggles['illustration_output_mode'] = mode;
-            _illustrationContextToggles['illustration_enabled'] = ['illustration', 'both', 'manga', 'manga_both', 'composite', 'composite_both'].includes(mode);
+            _illustrationContextToggles['illustration_enabled'] = ['illustration', 'illustration_simple', 'both', 'manga', 'manga_simple', 'manga_both', 'composite', 'composite_both'].includes(mode);
             _illustrationContextToggles['original_asset_enabled'] = ['original_asset', 'both', 'manga_both', 'composite_both'].includes(mode);
+            updateIllustrationContextOptionLocks();
+        }
+
+        function onSimpleLlmCallModeChange(select) {
+            _illustrationContextToggles['simple_llm_call_mode'] = select?.value === 'single' ? 'single' : 'per_llm';
             updateIllustrationContextOptionLocks();
         }
 
@@ -55346,7 +55371,7 @@
             const outputMode = _illustrationContextToggles.illustration_output_mode || 'illustration';
             body.querySelectorAll('[data-illust-selection-mode]').forEach(group => {
                 const enabled = (group.dataset.illustSelectionMode === 'manga'
-                    ? ['manga', 'manga_both'] : ['illustration', 'both', 'composite', 'composite_both']).includes(outputMode);
+                    ? ['manga', 'manga_both', 'manga_simple'] : ['illustration', 'illustration_simple', 'both', 'composite', 'composite_both']).includes(outputMode);
                 group.disabled = !enabled;
                 group.classList.toggle('is-locked', !enabled);
                 group.setAttribute('aria-disabled', String(!enabled));
@@ -55377,7 +55402,26 @@
                 );
                 subpanel.classList.toggle('is-locked', fullyLocked);
             });
-            const manga = ['manga', 'manga_both'].includes(outputMode);
+            const manga = ['manga', 'manga_both', 'manga_simple'].includes(outputMode);
+            const simpleMode = ['illustration_simple', 'manga_simple'].includes(outputMode);
+            const simpleGroup = body.querySelector('[data-illust-simple-group]');
+            const simpleCallModeControl = body.querySelector('[data-illust-toggle="simple_llm_call_mode"]');
+            const simpleLlmCallMode = (simpleCallModeControl?.value || _illustrationContextToggles.simple_llm_call_mode) === 'single' ? 'single' : 'per_llm';
+            if (simpleGroup) {
+                simpleGroup.classList.toggle('is-hidden', !simpleMode);
+            } else if (simpleCallModeControl) {
+                simpleCallModeControl.closest('.illust-setting-row')?.classList.toggle('is-hidden', !simpleMode);
+            }
+            const simpleCutsDependent = body.querySelector('[data-illust-simple-cuts-dependent]');
+            const simpleCutsControl = body.querySelector('[data-illust-toggle="simple_cuts_per_llm"]');
+            const simpleCutsLocked = !simpleMode || simpleLlmCallMode !== 'per_llm';
+            if (simpleCutsDependent) {
+                simpleCutsDependent.classList.toggle('is-locked', simpleCutsLocked);
+            }
+            if (simpleCutsControl) {
+                simpleCutsControl.disabled = simpleCutsLocked;
+                simpleCutsControl.closest('.illust-setting-row')?.classList.toggle('is-locked', simpleCutsLocked);
+            }
             body.querySelectorAll('[data-illust-manga-disabled]').forEach(group => {
                 group.disabled = manga;
                 group.classList.toggle('is-locked', manga);

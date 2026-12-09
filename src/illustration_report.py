@@ -502,7 +502,7 @@ def _infer_flow_report_mode(
     if (
         "MANGA-CHARACTER-RESOLVE" in bases
         or "PLANNER-MANGA" in bases
-        or output_mode in {"manga", "manga_both"}
+        or output_mode in {"manga", "manga_both", "manga_simple"}
     ):
         return "manga_moss" if model_family == "moss" else "manga_anima"
     if output_mode in {"composite", "composite_both"}:

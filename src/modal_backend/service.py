@@ -4675,6 +4675,7 @@ class ModalService:
                 "lora_sync": result.get("lora_sync") or {},
                 "images": images,
                 "face_positions": list(result.get("face_positions") or []),
+                "text_positions": list(result.get("text_positions") or []),
                 "mask_url": result.get("mask_url") or "",
                 "artifacts": stored_artifacts,
                 "deferred_artifacts": raw_artifacts if deferred_artifacts else [],
@@ -5158,6 +5159,7 @@ class ModalService:
             "content_type": first.get("content_type"),
             "captured_inputs": list(result.get("captured_inputs") or []),
             "face_positions": list(result.get("face_positions") or []),
+            "text_positions": list(result.get("text_positions") or []),
             "mask_url": result.get("mask_url") or "",
         }
 

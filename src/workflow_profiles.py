@@ -204,8 +204,12 @@ def sync_illustration_toggles_to_model(
     )
     toggles["prompt_format"] = illustration_prompt_format(workflow_type)
     toggles["illustration_model_family"] = family
-    if family != "moss" and toggles.get("illustration_output_mode") in ("manga", "manga_both"):
-        toggles["illustration_output_mode"] = "illustration"
+    if family != "moss" and toggles.get("illustration_output_mode") in ("manga", "manga_both", "manga_simple"):
+        toggles["illustration_output_mode"] = (
+            "illustration_simple"
+            if toggles.get("illustration_output_mode") == "manga_simple"
+            else "illustration"
+        )
         toggles["illustration_enabled"] = True
         toggles["original_asset_enabled"] = False
     return toggles

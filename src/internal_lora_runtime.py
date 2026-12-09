@@ -222,6 +222,8 @@ def main() -> None:
     register_emotion_bulk_generation(server)
     register_emotion_profile_outfit_generation(server)
     register_external_connection_control(server)
+    from nai_compat import register_nai_compat_routes
+    register_nai_compat_routes(server)
     from internal_lora_export import register_internal_lora_export
     register_internal_lora_export(server)
     server.app.router.add_get("/api/internal-lora/status", status)

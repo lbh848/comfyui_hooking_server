@@ -180,10 +180,11 @@ def _character_context(
         or "1girl"
     ).strip() or "1girl"
     # A present empty list is an intentional draft edit, not a saved-card fallback.
+    draft_tags = character_tags if isinstance(character_tags, dict) else {}
     tag_source = {
         "appearance": visual_base.get("appearance") or [],
         "outfit": visual_base.get("outfit") or [],
-        **(character_tags if character_tags is not None else {}),
+        **{key: draft_tags[key] for key in ("appearance", "outfit") if key in draft_tags},
     }
     appearance = _collect_tags(tag_source, "appearance")
     outfit = _collect_tags(tag_source, "outfit")
@@ -199,6 +200,12 @@ def _character_context(
         f"label={visual_base['visual_profile_label']!r}, source={source}, "
         f"tags_source={'draft' if character_tags is not None else 'saved'}"
     )
+    override_fields = {
+        key: str(
+            draft_tags[key] if key in draft_tags else visual_base["render_overrides"].get(key) or ""
+        ).strip()
+        for key in ("face_tags", "eye_tags", "absolute_tags", "character_negative")
+    }
     return {
         "name": name,
         "gender_tag": gender,
@@ -208,10 +215,7 @@ def _character_context(
             "appearance": tag_source["appearance"],
             "outfit": tag_source["outfit"],
         }),
-        **{
-            key: str(visual_base["render_overrides"].get(key) or "").strip()
-            for key in ("face_tags", "eye_tags", "absolute_tags", "character_negative")
-        },
+        **override_fields,
         "visual_profile_id": visual_base["visual_profile_id"],
         "visual_profile_label": visual_base["visual_profile_label"],
     }
@@ -290,17 +294,27 @@ def _build_user_prompt(
     situation: str,
     postprocess_mode: str,
 ) -> str:
+    from modes.illust_prompt_builder import IllustPromptBuilder
+
     parts = ["SELECTED CHARACTER REFERENCES (in output order)"]
     for context in character_contexts:
+        deduped = IllustPromptBuilder.deduplicate_character_profile_fields(
+            gender_tag=context["gender_tag"],
+            appearance=list(context["appearance_tags"]),
+            face_tags=context.get("face_tags") or "",
+            eye_tags=context.get("eye_tags") or "",
+            absolute_tags=context.get("absolute_tags") or "",
+        )
+        appearance_text = ", ".join(deduped["appearance"])
         parts.extend([
             f"\nCharacter: {context['name']}",
             "Positive references to copy:",
-            f"Gender: {context['gender_tag']}",
-            f"Appearance: {', '.join(context['appearance_tags'])}",
+            f"Gender: {deduped['gender_tag']}",
+            f"Appearance: {appearance_text or '(unspecified)'}",
             f"Outfit: {', '.join(context['outfit_tags'])}",
-            f"Face: {context.get('face_tags') or '(unspecified)'}",
-            f"Eyes: {context.get('eye_tags') or '(unspecified)'}",
-            f"Absolute: {context.get('absolute_tags') or '(unspecified)'}",
+            f"Face: {deduped['face_tags'] or '(unspecified)'}",
+            f"Eyes: {deduped['eye_tags'] or '(unspecified)'}",
+            f"Absolute: {deduped['absolute_tags'] or '(unspecified)'}",
             "Exclusions — delete conflicting source traits; do not supply replacements:",
             str(context.get("character_negative") or "(none)"),
         ])
@@ -335,7 +349,15 @@ def _extract_json_object(text: str) -> dict:
     try:
         value, _end = json.JSONDecoder().raw_decode(source[start:])
     except json.JSONDecodeError as exc:
-        raise ValueError(f"LLM JSON 파싱 실패: {exc}") from exc
+        from modes.llm_prompt_edit import _repair_json_escapes
+        repaired = _repair_json_escapes(source[start:])
+        if repaired != source[start:]:
+            try:
+                value, _end = json.JSONDecoder().raw_decode(repaired)
+            except json.JSONDecodeError:
+                raise ValueError(f"LLM JSON 파싱 실패: {exc}") from exc
+        else:
+            raise ValueError(f"LLM JSON 파싱 실패: {exc}") from exc
     if not isinstance(value, dict):
         raise ValueError(f"LLM JSON 루트가 object가 아닙니다: {type(value).__name__}")
     return value
@@ -371,15 +393,37 @@ def _ensure_required_tags(
 ) -> str:
     from modes.illust_prompt_builder import IllustPromptBuilder
 
-    parts = IllustPromptBuilder._split_top_level_tags(generated)
-    existing = {part.casefold() for part in parts}
-    required = [gender, *appearance, *outfit]
-    for tag in reversed(required):
+    parts = IllustPromptBuilder.deduplicate_tag_list(
+        IllustPromptBuilder._split_top_level_tags(generated)
+    )
+    key_to_index = {
+        IllustPromptBuilder._tag_identity_key(part): index
+        for index, part in enumerate(parts)
+        if IllustPromptBuilder._tag_identity_key(part)
+    }
+    required = [
+        tag
+        for item in (gender, *appearance, *outfit)
+        for tag in IllustPromptBuilder._split_top_level_tags(str(item or ""))
+    ]
+    missing: list[str] = []
+    seen_missing: set[str] = set()
+    for tag in required:
         clean = str(tag or "").strip()
-        if clean and clean.casefold() not in existing:
-            parts.insert(0, clean)
-            existing.add(clean.casefold())
-    return ", ".join(parts)
+        clean_key = IllustPromptBuilder._tag_identity_key(clean)
+        if not clean or not clean_key:
+            continue
+        existing_index = key_to_index.get(clean_key)
+        if existing_index is not None:
+            parts[existing_index] = IllustPromptBuilder._prefer_tag_variant(
+                parts[existing_index], clean
+            )
+            continue
+        if clean_key in seen_missing:
+            continue
+        seen_missing.add(clean_key)
+        missing.append(clean)
+    return ", ".join(IllustPromptBuilder.deduplicate_tag_list([*missing, *parts]))
 
 
 def _parse_scene_payload(

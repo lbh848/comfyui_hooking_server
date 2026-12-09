@@ -5241,6 +5241,14 @@ class VastService:
                     f"images={len(images)}, videos={len(videos)}, "
                     f"artifacts={len(artifacts)}"
                 )
+                moss_mask_chars = next(
+                    (list(output["soya_moss_mask_chars"])
+                     for output in outputs.values()
+                     if isinstance(output, dict)
+                     and isinstance(output.get("soya_moss_mask_chars"), list)
+                     and output["soya_moss_mask_chars"]),
+                    [],
+                )
                 return {
                     "prompt_id": prompt_id,
                     "model_sync": {},
@@ -5248,7 +5256,10 @@ class VastService:
                     "images": images,
                     "face_positions": [position for output in outputs.values()
                                        for position in output.get("soya_face_positions", [])],
+                    "text_positions": [position for output in outputs.values()
+                                       for position in output.get("soya_text_positions", [])],
                     "mask_url": mask_url,
+                    "moss_mask_chars": moss_mask_chars,
                     "artifacts": [],
                     "deferred_artifacts": artifacts,
                     "video_artifacts": videos,
@@ -5286,6 +5297,7 @@ class VastService:
             "lora_sync": {},
             "content_type": first.get("content_type"),
             "face_positions": list(result.get("face_positions") or []),
+            "text_positions": list(result.get("text_positions") or []),
             "mask_url": result.get("mask_url") or "",
         }
 

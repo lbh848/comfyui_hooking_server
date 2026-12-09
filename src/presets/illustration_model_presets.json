@@ -708,13 +708,13 @@
                 {
                   "lora_path": "IXY-MOSS-V1 (1).safetensors",
                   "str": 0.6,
-                  "BASE": "anima",
+                  "BASE": "moss",
                   "trigger": "@ixy, sketch"
                 },
                 {
                   "lora_path": "km_flat_half.safetensors",
                   "str": 0.3,
-                  "BASE": "anima",
+                  "BASE": "moss",
                   "trigger": ""
                 }
               ]
@@ -729,7 +729,7 @@
       "config": {
         "illustration_workflow_type": "v3_anima",
         "illustration_workflow_source_paths": {
-          "v3_anima": "data/comfy/user/default/workflows/배포_공방_삽화_MOSS_4STEP_V1.json"
+          "v3_anima": "data/comfy/user/default/workflows/배포_공방_삽화_MOSS_4STEP_V1_1.json"
         },
         "chansub_workflow_type": "anima",
         "illustration_model_family": "moss"
@@ -761,13 +761,19 @@
                 {
                   "lora_path": "IXY-MOSS-V1 (1).safetensors",
                   "str": 0.6,
-                  "BASE": "anima",
+                  "BASE": "moss",
                   "trigger": "@ixy, sketch"
                 },
                 {
                   "lora_path": "km_flat_half.safetensors",
                   "str": 0.3,
-                  "BASE": "anima",
+                  "BASE": "moss",
+                  "trigger": ""
+                },
+                {
+                  "lora_path": "moss_image_sft_4step_v2.0.safetensors",
+                  "str": 1,
+                  "BASE": "moss",
                   "trigger": ""
                 }
               ]
@@ -955,7 +961,7 @@
       "config": {
         "illustration_workflow_type": "v3_anima",
         "illustration_workflow_source_paths": {
-          "v3_anima": "data/comfy/user/default/workflows/배포_공방_삽화_MOSS_4STEP_V1.json"
+          "v3_anima": "data/comfy/user/default/workflows/배포_공방_삽화_MOSS_4STEP_V1_1.json"
         },
         "chansub_workflow_type": "anima",
         "illustration_model_family": "moss"
@@ -986,22 +992,28 @@
                 {
                   "lora_path": "km_flat_half.safetensors",
                   "str": 0.7,
-                  "BASE": "anima",
+                  "BASE": "moss",
                   "trigger": "",
                   "enabled": true
                 },
                 {
                   "lora_path": "hentai_style_moss.safetensors",
                   "str": 0.7,
-                  "BASE": "anima",
+                  "BASE": "moss",
                   "trigger": "@sera_hentai"
                 },
                 {
                   "lora_path": "anireal_moss_lora_v1.safetensors",
                   "str": 0.8,
-                  "BASE": "anima",
+                  "BASE": "moss",
                   "trigger": "",
                   "enabled": true
+                },
+                {
+                  "lora_path": "moss_image_sft_4step_v2.0.safetensors",
+                  "str": 1,
+                  "BASE": "moss",
+                  "trigger": ""
                 }
               ]
             }
@@ -1343,7 +1355,7 @@
       "config": {
         "illustration_workflow_type": "v3_anima",
         "illustration_workflow_source_paths": {
-          "v3_anima": "data/comfy/user/default/workflows/배포_공방_삽화_MOSS_4STEP_V1.json"
+          "v3_anima": "data/comfy/user/default/workflows/배포_공방_삽화_MOSS_4STEP_V1_1.json"
         },
         "chansub_workflow_type": "anima",
         "illustration_model_family": "moss"
@@ -1375,13 +1387,19 @@
                 {
                   "lora_path": "IXY-MOSS-V1 (1).safetensors",
                   "str": 0.6,
-                  "BASE": "anima",
+                  "BASE": "moss",
                   "trigger": "@ixy, sketch"
                 },
                 {
                   "lora_path": "km_flat_half.safetensors",
                   "str": 0.3,
-                  "BASE": "anima",
+                  "BASE": "moss",
+                  "trigger": ""
+                },
+                {
+                  "lora_path": "moss_image_sft_4step_v2.0.safetensors",
+                  "str": 1,
+                  "BASE": "moss",
                   "trigger": ""
                 }
               ]
@@ -1553,6 +1571,324 @@
       },
       "id": "0d3ef490a0af42b48024dff77b117dbb",
       "name": "공방-NAI스타일"
+    },
+    {
+      "id": "illustration-anima-rgba",
+      "name": "공방-애니마 투명배경",
+      "config": {
+        "illustration_workflow_type": "v3_anima",
+        "illustration_workflow_source_paths": {
+          "v3": "data/comfy/user/default/workflows/배포_공방_삽화_ANIMA+ILXL_V4.json",
+          "v3_anima": "data/comfy/user/default/workflows/배포_공방_삽화_ANIMA_V4_투명배경.json"
+        },
+        "chansub_workflow_type": "anima",
+        "illustration_model_family": "anima"
+      },
+      "workflows": {
+        "v3_anima": {
+          "fields": {
+            "workflow.sequential_offload": false,
+            "workflow.nag": {
+              "enabled": false,
+              "scale": 3.0,
+              "alpha": 0.3,
+              "tau": 2.5
+            },
+            "STYLE_REF": {
+              "enabled": false,
+              "strength": 1,
+              "fidelity": 1,
+              "megapixels": 1,
+              "apply_to_refiners": true,
+              "images": []
+            },
+            "ANIMA_HAND_DETAILER": {
+              "steps": 12,
+              "cfg": 4,
+              "sampler_name": "dpmpp_sde_gpu",
+              "scheduler": "linear_quadratic",
+              "denoise": 0.15
+            },
+            "ANIMA_HIRESFIX": {
+              "steps": 12,
+              "cfg": 4,
+              "sampler_name": "dpmpp_sde_gpu",
+              "scheduler": "linear_quadratic",
+              "denoise": 0.1
+            },
+            "ANIMA_FACE_DETAILER": {
+              "steps": 12,
+              "cfg": 4,
+              "sampler_name": "dpmpp_sde_gpu",
+              "scheduler": "linear_quadratic",
+              "denoise": 0.25
+            },
+            "ANIMA_DIFFUSION_MODEL": "waiANIMAInt8Mxfp8_waiANIMAV10Mxfp8.safetensors",
+            "workflow.clip": "qwen_3_06b_base.safetensors",
+            "workflow.clip_device": "gpu",
+            "ANIMA_FIRST_SAMPLER": {
+              "steps": 26,
+              "cfg": 4,
+              "sampler_name": "dpmpp_sde_gpu",
+              "scheduler": "linear_quadratic",
+              "sampler_mode": "SpectrumKSamplerModGuidance",
+              "spd_scale": 0.5,
+              "spd_sigma": 0.7,
+              "sage_attention": true
+            },
+            "ANIMA_EYE_DETAILER": {
+              "steps": 12,
+              "cfg": 4,
+              "sampler_name": "dpmpp_sde_gpu",
+              "scheduler": "linear_quadratic",
+              "denoise": 0.25
+            },
+            "STYLE_LORA_DATA": {
+              "list": [
+                {
+                  "lora_path": "anima_rgba_lora.safetensors",
+                  "str": 1,
+                  "BASE": "anima",
+                  "trigger": ""
+                },
+                {
+                  "lora_path": "@ix7.safetensors",
+                  "str": 0.8,
+                  "BASE": "anima",
+                  "trigger": "@ixy, @ix7"
+                },
+                {
+                  "lora_path": "flat0521_anima_lora_comfy.safetensors",
+                  "str": 0.6,
+                  "BASE": "anima",
+                  "trigger": ""
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "illustration-moss-4step-rgba",
+      "name": "공방-MOSS-4step 투명배경",
+      "config": {
+        "illustration_workflow_type": "v3_anima",
+        "illustration_workflow_source_paths": {
+          "v3_anima": "data/comfy/user/default/workflows/배포_공방_삽화_MOSS_4STEP_투명배경_V1_1.json"
+        },
+        "chansub_workflow_type": "anima",
+        "illustration_model_family": "moss"
+      },
+      "workflows": {
+        "v3_anima": {
+          "fields": {
+            "workflow.sequential_offload": false,
+            "workflow.model": "moss_image_sft_int8_convrot.safetensors",
+            "workflow.clip": "qwen3.5_9b_w4a8_gptq.safetensors",
+            "workflow.clip_device": "gpu",
+            "workflow.vae": "moss_rgba_vae.safetensors",
+            "workflow.sampling": {
+              "steps": 5,
+              "cfg": 1.5,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 1
+            },
+            "workflow.hiresfix.sampling": {
+              "steps": 4,
+              "cfg": 1.5,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 0.25
+            },
+            "STYLE_LORA_DATA": {
+              "list": [
+                {
+                  "lora_path": "IXY-MOSS-V1 (1).safetensors",
+                  "str": 0.6,
+                  "BASE": "moss",
+                  "trigger": "@ixy, sketch"
+                },
+                {
+                  "lora_path": "km_flat_half.safetensors",
+                  "str": 0.3,
+                  "BASE": "moss",
+                  "trigger": ""
+                },
+                {
+                  "lora_path": "moss_image_sft_4step_v2.0.safetensors",
+                  "str": 1,
+                  "BASE": "moss",
+                  "trigger": ""
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "53a2ecaa7a7d4b98aed0fd4e947f7f3e",
+      "name": "공방-MOSS-4step 투명배경 (8GB, 실험적)",
+      "config": {
+        "illustration_workflow_type": "v3_anima",
+        "illustration_workflow_source_paths": {
+          "v3_anima": "data/comfy/user/default/workflows/배포_공방_삽화_MOSS_4STEP_투명배경_V1_1.json"
+        },
+        "chansub_workflow_type": "anima",
+        "illustration_model_family": "moss"
+      },
+      "workflows": {
+        "v3_anima": {
+          "fields": {
+            "workflow.sequential_offload": true,
+            "workflow.nag": {
+              "enabled": false,
+              "scale": 3.0,
+              "alpha": 0.25,
+              "tau": 2.5
+            },
+            "workflow.model": "moss_image_sft_int8_convrot.safetensors",
+            "workflow.clip": "qwen3.5_9b_w4a8_gptq.safetensors",
+            "workflow.clip_device": "gpu",
+            "workflow.vae": "moss_rgba_vae.safetensors",
+            "workflow.sampling": {
+              "steps": 5,
+              "cfg": 1.3,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 1
+            },
+            "workflow.hiresfix.sampling": {
+              "steps": 4,
+              "cfg": 1.5,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 0.25
+            },
+            "STYLE_LORA_DATA": {
+              "list": [
+                {
+                  "lora_path": "IXY-MOSS-V1 (1).safetensors",
+                  "str": 0.6,
+                  "BASE": "moss",
+                  "trigger": "@ixy, sketch"
+                },
+                {
+                  "lora_path": "km_flat_half.safetensors",
+                  "str": 0.3,
+                  "BASE": "moss",
+                  "trigger": ""
+                },
+                {
+                  "lora_path": "moss_image_sft_4step_v2.0.safetensors",
+                  "str": 1,
+                  "BASE": "moss",
+                  "trigger": ""
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "78cea2cec4974b66a9322f95e5c68de6",
+      "name": "공방-애니마 투명배경 (8GB)",
+      "config": {
+        "illustration_workflow_type": "v3_anima",
+        "illustration_workflow_source_paths": {
+          "v3": "data/comfy/user/default/workflows/배포_공방_삽화_ANIMA+ILXL_V4.json",
+          "v3_anima": "data/comfy/user/default/workflows/배포_공방_삽화_ANIMA_V4_투명배경.json"
+        },
+        "chansub_workflow_type": "anima",
+        "illustration_model_family": "anima"
+      },
+      "workflows": {
+        "v3_anima": {
+          "fields": {
+            "workflow.sequential_offload": true,
+            "workflow.nag": {
+              "enabled": false,
+              "scale": 3.0,
+              "alpha": 0.3,
+              "tau": 2.5
+            },
+            "STYLE_REF": {
+              "enabled": false,
+              "strength": 1,
+              "fidelity": 1,
+              "megapixels": 1,
+              "apply_to_refiners": true,
+              "images": []
+            },
+            "ANIMA_HAND_DETAILER": {
+              "steps": 12,
+              "cfg": 4,
+              "sampler_name": "dpmpp_sde_gpu",
+              "scheduler": "linear_quadratic",
+              "denoise": 0.15
+            },
+            "ANIMA_HIRESFIX": {
+              "steps": 12,
+              "cfg": 4,
+              "sampler_name": "dpmpp_sde_gpu",
+              "scheduler": "linear_quadratic",
+              "denoise": 0.1
+            },
+            "ANIMA_FACE_DETAILER": {
+              "steps": 12,
+              "cfg": 4,
+              "sampler_name": "dpmpp_sde_gpu",
+              "scheduler": "linear_quadratic",
+              "denoise": 0.25
+            },
+            "ANIMA_DIFFUSION_MODEL": "waiANIMAInt8Mxfp8_waiANIMAV10Mxfp8.safetensors",
+            "workflow.clip": "qwen_3_06b_base_int8.safetensors",
+            "workflow.clip_device": "gpu",
+            "ANIMA_FIRST_SAMPLER": {
+              "steps": 26,
+              "cfg": 4,
+              "sampler_name": "dpmpp_sde_gpu",
+              "scheduler": "linear_quadratic",
+              "sampler_mode": "SpectrumKSamplerModGuidance",
+              "spd_scale": 0.5,
+              "spd_sigma": 0.7,
+              "sage_attention": true
+            },
+            "ANIMA_EYE_DETAILER": {
+              "steps": 12,
+              "cfg": 4,
+              "sampler_name": "dpmpp_sde_gpu",
+              "scheduler": "linear_quadratic",
+              "denoise": 0.25
+            },
+            "STYLE_LORA_DATA": {
+              "list": [
+                {
+                  "lora_path": "anima_rgba_lora.safetensors",
+                  "str": 1,
+                  "BASE": "anima",
+                  "trigger": ""
+                },
+                {
+                  "lora_path": "@ix7.safetensors",
+                  "str": 0.8,
+                  "BASE": "anima",
+                  "trigger": "@ixy, @ix7"
+                },
+                {
+                  "lora_path": "flat0521_anima_lora_comfy.safetensors",
+                  "str": 0.6,
+                  "BASE": "anima",
+                  "trigger": ""
+                }
+              ]
+            }
+          }
+        }
+      }
     }
   ]
 }

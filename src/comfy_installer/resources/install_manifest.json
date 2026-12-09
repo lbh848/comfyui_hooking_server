@@ -1096,6 +1096,24 @@
         ]
       },
       {
+        "id": "workflow_pack_extra_paths.illustration_anima_rgba",
+        "name": "배포_공방_삽화_ANIMA_V4_투명배경.json",
+        "archive_name": "workflows/배포_공방_삽화_ANIMA_V4_투명배경.json",
+        "bindings": [
+          "workflow_pack_extra_paths.illustration_anima_rgba"
+        ],
+        "model_ids": [
+          "anima-rgba-vae",
+          "anima-text-encoder",
+          "anima-vae",
+          "eye-segmentation-v2",
+          "eyebrow-segmentation",
+          "face-yolov8m",
+          "hand-yolov8s",
+          "snapref-v2a-pre2"
+        ]
+      },
+      {
         "id": "workflow_pack_extra_paths.illustration_dual_vae",
         "name": "배포_공방_삽화_DUAL_VAE_V1.json",
         "archive_name": "workflows/배포_공방_삽화_DUAL_VAE_V1.json",
@@ -1148,6 +1166,55 @@
         ]
       },
       {
+        "id": "workflow_pack_extra_paths.illustration_moss_4step_v1_1",
+        "name": "배포_공방_삽화_MOSS_4STEP_V1_1.json",
+        "archive_name": "workflows/배포_공방_삽화_MOSS_4STEP_V1_1.json",
+        "bindings": [
+          "workflow_pack_extra_paths.illustration_moss_4step_v1_1"
+        ],
+        "model_ids": [
+          "flux2-vae-small",
+          "isnetis-anime-seg",
+          "moss-i2i-swap-text-v4",
+          "moss-image-sft-int8",
+          "qwen35-9b-w4a8",
+          "snapref-moss-v1-pre1"
+        ]
+      },
+      {
+        "id": "workflow_pack_extra_paths.illustration_moss_4step_rgba",
+        "name": "배포_공방_삽화_MOSS_4STEP_투명배경_V1.json",
+        "archive_name": "workflows/배포_공방_삽화_MOSS_4STEP_투명배경_V1.json",
+        "bindings": [
+          "workflow_pack_extra_paths.illustration_moss_4step_rgba"
+        ],
+        "model_ids": [
+          "isnetis-anime-seg",
+          "moss-4step-akhaliq-v2",
+          "moss-image-sft-int8",
+          "moss-rgba-dit-lora",
+          "moss-rgba-vae",
+          "qwen35-9b-w4a8",
+          "snapref-moss-v1-pre1"
+        ]
+      },
+      {
+        "id": "workflow_pack_extra_paths.illustration_moss_4step_rgba_v1_1",
+        "name": "배포_공방_삽화_MOSS_4STEP_투명배경_V1_1.json",
+        "archive_name": "workflows/배포_공방_삽화_MOSS_4STEP_투명배경_V1_1.json",
+        "bindings": [
+          "workflow_pack_extra_paths.illustration_moss_4step_rgba_v1_1"
+        ],
+        "model_ids": [
+          "isnetis-anime-seg",
+          "moss-image-sft-int8",
+          "moss-rgba-dit-lora",
+          "moss-rgba-vae",
+          "qwen35-9b-w4a8",
+          "snapref-moss-v1-pre1"
+        ]
+      },
+      {
         "id": "workflow_pack_extra_paths.asset_moss_8step",
         "name": "배포_공방_에셋_MOSS_8STEP_V1.json",
         "archive_name": "workflows/배포_공방_에셋_MOSS_8STEP_V1.json",
@@ -1180,6 +1247,21 @@
         ]
       },
       {
+        "id": "workflow_pack_extra_paths.asset_moss_4step_v1_1",
+        "name": "배포_공방_에셋_MOSS_4STEP_V1_1.json",
+        "archive_name": "workflows/배포_공방_에셋_MOSS_4STEP_V1_1.json",
+        "bindings": [
+          "workflow_pack_extra_paths.asset_moss_4step_v1_1"
+        ],
+        "model_ids": [
+          "flux2-vae-small",
+          "isnetis-anime-seg",
+          "moss-image-sft-int8",
+          "qwen35-9b-w4a8",
+          "snapref-moss-v1-pre1"
+        ]
+      },
+      {
         "id": "workflow_pack_extra_paths.asset_moss_4step_rgba",
         "name": "배포_공방_에셋_MOSS_4STEP_투명배경_V1.json",
         "archive_name": "workflows/배포_공방_에셋_MOSS_4STEP_투명배경_V1.json",
@@ -1189,6 +1271,22 @@
         "model_ids": [
           "isnetis-anime-seg",
           "moss-4step-akhaliq-v2",
+          "moss-image-sft-int8",
+          "moss-rgba-dit-lora",
+          "moss-rgba-vae",
+          "qwen35-9b-w4a8",
+          "snapref-moss-v1-pre1"
+        ]
+      },
+      {
+        "id": "workflow_pack_extra_paths.asset_moss_4step_rgba_v1_1",
+        "name": "배포_공방_에셋_MOSS_4STEP_투명배경_V1_1.json",
+        "archive_name": "workflows/배포_공방_에셋_MOSS_4STEP_투명배경_V1_1.json",
+        "bindings": [
+          "workflow_pack_extra_paths.asset_moss_4step_rgba_v1_1"
+        ],
+        "model_ids": [
+          "isnetis-anime-seg",
           "moss-image-sft-int8",
           "moss-rgba-dit-lora",
           "moss-rgba-vae",
@@ -1248,6 +1346,19 @@
         "model_ids": [
           "flux2-vae-small",
           "moss-4step-akhaliq-v2",
+          "moss-image-sft-int8",
+          "qwen35-9b-w4a8"
+        ]
+      },
+      {
+        "id": "workflow_pack_extra_paths.bg_asset_moss_4step_v1_1",
+        "name": "배포_공방_배경_MOSS_4STEP_V1_1.json",
+        "archive_name": "workflows/배포_공방_배경_MOSS_4STEP_V1_1.json",
+        "bindings": [
+          "workflow_pack_extra_paths.bg_asset_moss_4step_v1_1"
+        ],
+        "model_ids": [
+          "flux2-vae-small",
           "moss-image-sft-int8",
           "qwen35-9b-w4a8"
         ]
@@ -1325,18 +1436,25 @@
       "workflow_pack_extra_paths.lora_training_moss_v2",
       "workflow_pack_extra_paths.style_lora_training_moss_v2",
       "workflow_pack_extra_paths.anima_rgba_asset",
+      "workflow_pack_extra_paths.illustration_anima_rgba",
       "workflow_pack_extra_paths.illustration_dual_vae",
       "workflow_pack_extra_paths.illustration_moss_8step",
       "workflow_pack_extra_paths.illustration_moss_4step",
+      "workflow_pack_extra_paths.illustration_moss_4step_v1_1",
+      "workflow_pack_extra_paths.illustration_moss_4step_rgba",
+      "workflow_pack_extra_paths.illustration_moss_4step_rgba_v1_1",
       "moss_asset_workflow_source_path",
       "workflow_pack_extra_paths.asset_moss_8step",
       "workflow_pack_extra_paths.asset_moss_4step",
+      "workflow_pack_extra_paths.asset_moss_4step_v1_1",
       "workflow_pack_extra_paths.asset_moss_4step_rgba",
+      "workflow_pack_extra_paths.asset_moss_4step_rgba_v1_1",
       "workflow_pack_extra_paths.asset_moss_50step",
       "bg_anima_only_asset_workflow_source_path",
       "bg_moss_asset_workflow_source_path",
       "workflow_pack_extra_paths.bg_asset_moss_8step",
       "workflow_pack_extra_paths.bg_asset_moss_4step",
+      "workflow_pack_extra_paths.bg_asset_moss_4step_v1_1",
       "workflow_pack_extra_paths.lora_training_anima_v2",
       "workflow_pack_extra_paths.lora_training_anima_v2_1",
       "workflow_pack_extra_paths.style_lora_training_anima_v2",

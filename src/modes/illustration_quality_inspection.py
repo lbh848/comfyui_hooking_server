@@ -1065,6 +1065,7 @@ def _history_record(
         "input": messages,
         "output": _raw_text(raw),
         "prompt_tokens": prompt_tokens,
+        **({"cached_tokens": int(usage["cached_tokens"])} if usage.get("cached_tokens") is not None else {}),
         "completion_tokens": completion_tokens,
         "elapsed": round(elapsed_value, 3),
         "tps": round(completion_tokens / elapsed_value, 1) if elapsed_value else 0.0,

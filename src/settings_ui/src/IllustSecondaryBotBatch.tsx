@@ -75,6 +75,7 @@ export function IllustSecondaryBotBatch({ botName, characters, readOnly, onClose
           const response = await api.request("bot_mode/suggest_name_tag", {
             bot: botName, character: target.name, work: target.effectiveWork, card_label: target.card.label,
             appearance: (target.card.appearance || []).map((entry: IllustrationData | string) => typeof entry === "string" ? entry : entry.tag).join(", ").slice(0, 2000),
+            gender_tag: String(target.card.render_overrides?.gender_tag || "").trim(),
             description: String(target.card.selection_guide || "").slice(0, 1000),
             work_hints: !target.effectiveWork && isCrossover ? crossoverWorks.slice(0, 600) : "",
           });

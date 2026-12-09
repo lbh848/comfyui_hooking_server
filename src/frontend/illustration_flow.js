@@ -533,6 +533,17 @@
     function layoutNodes(nodes, kind) {
         const isIllustration = kind === 'illustration';
         if (kind === 'illustration' && nodes.some(n => ['illustration_easy_edit', 'regenerate'].includes(n.task_key))) kind = 'illustration_edit';
+        const isBatchRedraw = kind === 'illustration' && (
+            nodes.some(n => n.task_key === 'illustration_batch_redraw')
+            || nodes.filter(n => n.kind === 'request' && n.task_key === 'illustration').length > 1
+        );
+        const hasMask = nodes.some(n => nodePreviewKind(n) === 'mask');
+        const hasRef = nodes.some(n => n.kind === 'reference');
+        const maskDepth = isBatchRedraw ? 1 : 5;
+        const refDepth = isBatchRedraw ? (hasMask ? 2 : 1) : 6;
+        const imageDepth = isBatchRedraw
+            ? 1 + (hasMask ? 1 : 0) + (hasRef ? 1 : 0)
+            : (hasRef ? 7 : 6);
         // Display stages are fixed even when branches finish or dispatch images early.
         // Names also classify reserved LLM nodes before routing metadata arrives.
         const stageRules = [
@@ -541,6 +552,7 @@
             ['PLANNER-MANGA', 'manga_plan', 3, 0],
             ['DETAIL-MANGA', 'manga_detail', 4, 0],
             ['DETAIL-COMPOSITE', 'composite_detail', 4, 0],
+            ['SIMPLE-CUT', 'simple_cut', 4, 0],
             ['PLAN', 'call2_plan', 3, 0],
             ['DETAIL', 'call2_detail', 4, 0],
             ['KEYVIS', 'call2_keyvis', 4, 1],
@@ -550,6 +562,7 @@
             ['PROFILE-CONTEXT-TRANSLATE', 'profile_context_translation', 1, 1],
             ['PROFILE-RESOLVE', 'profile_resolve', 1, 2],
             ['OUTFIT-RESOLVE', 'emotion_resolve', 2, 4],
+            ['SIMPLE-OUTFIT', 'call1', 2, 1],
             ['OUTFIT', 'call1', 2, 1],
             ['CALL1', 'call1', 2, 1],
             ['TIME & PLACE', 'time_place', 2, 2],
@@ -567,13 +580,14 @@
             ['CALL2-FALLBACK', 'call2', 4, 0],
             ['CALL2', 'call2', 4, 0],
             ['CALL3', 'call3', 4, 3],
-            ['MULTI-CHAR-MASK', 'illustration_multi_char_mask', 5, 0],
-            ['MULTI-CHAR_MASK', 'illustration_multi_char_mask', 5, 0],
+            ['MULTI-CHAR-MASK', 'illustration_multi_char_mask', maskDepth, 0],
+            ['MULTI-CHAR_MASK', 'illustration_multi_char_mask', maskDepth, 0],
             ['ORIGINAL-ASSET-RECOVERY', 'original_asset_recovery', 5, 2],
             ['ORIGINAL-RECOVERY', 'original_asset_recovery', 5, 2],
             ['ORIGINAL-ASSET', 'original_asset', 5, 1],
-            ['SLOT', 'illustration_images', 6, 0],
-            ['이미지 생성', 'illustration_generation', 6, 1],
+            ['레퍼런스 전처리', 'reference_preprocessing', refDepth, 0],
+            ['SLOT', 'illustration_images', imageDepth, 0],
+            ['이미지 생성', 'illustration_generation', imageDepth, 1],
         ];
         const stageOf = n => {
             if (kind !== 'illustration' || n.kind === 'request' || n.kind === 'result') return null;
@@ -613,19 +627,23 @@
             dependenciesByGroup.set(group, dependencies);
         });
         const depthByGroup = new Map(), resolvingGroups = new Set();
+        const followupMinDepth = isBatchRedraw ? imageDepth + 1 : 7;
         const groupDepth = group => {
             if (depthByGroup.has(group)) return depthByGroup.get(group);
             const members = membersByGroup.get(group) || [];
             const stage = members.map(n => stageById.get(n.id)).find(Boolean);
             if (stage) {depthByGroup.set(group, stage[2]); return stage[2];}
-            if (members.some(n => n.kind === 'request') && !dependenciesByGroup.get(group)?.size) {depthByGroup.set(group, 0); return 0;}
+            if (members.some(n => n.kind === 'request') && (isBatchRedraw || !dependenciesByGroup.get(group)?.size)) {
+                depthByGroup.set(group, 0);
+                return 0;
+            }
             if (resolvingGroups.has(group)) {
                 console.error('[ILLUST_FLOW] layout_group dependency cycle', group);
-                return kind === 'illustration' ? 7 : 1;
+                return kind === 'illustration' ? followupMinDepth : 1;
             }
             resolvingGroups.add(group);
             const dependencies = [...(dependenciesByGroup.get(group) || [])];
-            const minimumDepth = kind === 'illustration' ? 7 : dependencies.length ? 1 : 0;
+            const minimumDepth = kind === 'illustration' ? followupMinDepth : dependencies.length ? 1 : 0;
             const depth = Math.max(minimumDepth, ...dependencies.map(parentGroup => groupDepth(parentGroup) + 1));
             resolvingGroups.delete(group);
             depthByGroup.set(group, depth);
@@ -649,6 +667,8 @@
         const top = isIllustration ? 104 : 32;
         const depthById = new Map(nodes.map(n => [n.id, groupDepth(layoutGroup(n))]));
         const laneById = new Map();
+        const multiRequestBatch = isBatchRedraw && nodes.filter(n => n.kind === 'request').length > 1;
+        const branchMinDepth = isBatchRedraw ? (multiRequestBatch ? 0 : 1) : 5;
         if (kind === 'illustration') {
             const plans = orderedNodes.filter(n => ['call2_plan', 'manga_plan'].includes(stageById.get(n.id)?.[1]));
             const detailsByPlan = new Map(plans.map(n => [n.id, []]));
@@ -675,7 +695,7 @@
                 });
                 layers.set(3, nextLane); layers.set(4, nextLane);
             }
-            const branchNodes = orderedNodes.filter(n => depthById.get(n.id) >= 5 && n.kind !== 'result');
+            const branchNodes = orderedNodes.filter(n => depthById.get(n.id) >= branchMinDepth && n.kind !== 'result');
             const branchIds = new Set(branchNodes.map(n => n.id));
             const keyById = new Map(), keyByPrompt = new Map(), children = new Map();
             branchNodes.forEach(n => {
@@ -688,19 +708,23 @@
                 }
                 (n.dependencies || []).forEach(id => {
                     if (!branchIds.has(id)) return;
+                    if (n.kind === 'request' && nodeById.get(id)?.kind === 'request') return;
                     const members = children.get(id) || [];
                     members.push(n.id); children.set(id, members);
                 });
             });
             branchNodes.forEach(n => {
                 if (!keyById.has(n.id) && n.prompt_id) keyById.set(n.id, keyByPrompt.get(n.prompt_id) || `prompt:${n.prompt_id}`);
-                if (!keyById.has(n.id) && n.kind === 'image') keyById.set(n.id, `image:${n.id}`);
+                if (!keyById.has(n.id) && (n.kind === 'image' || n.layout_group === 'illustration_generation')) keyById.set(n.id, `image:${n.id}`);
             });
             const relatedKeys = (id, downstream, visiting = new Set()) => {
                 if (!branchIds.has(id) || visiting.has(id)) return new Set();
                 if (keyById.has(id)) return new Set([keyById.get(id)]);
                 const nextVisiting = new Set(visiting); nextVisiting.add(id);
-                const related = downstream ? children.get(id) || [] : nodeById.get(id).dependencies || [];
+                const node = nodeById.get(id);
+                const related = downstream
+                    ? children.get(id) || []
+                    : (node.dependencies || []).filter(depId => !(node.kind === 'request' && nodeById.get(depId)?.kind === 'request'));
                 return new Set(related.flatMap(next => [...relatedKeys(next, downstream, nextVisiting)]));
             };
             const inferredKeys = new Map();
@@ -712,7 +736,34 @@
                 if (keys.size === 1) inferredKeys.set(n.id, [...keys][0]);
             });
             inferredKeys.forEach((key, id) => keyById.set(id, key));
-            const keys = [...new Set(keyById.values())].sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+            const keyRank = new Map();
+            branchNodes.forEach(n => {
+                const key = keyById.get(n.id);
+                if (!key) return;
+                const explicitOrder = n.layout_order !== undefined && n.layout_order !== null && Number.isFinite(Number(n.layout_order))
+                    ? Number(n.layout_order) : null;
+                const orderIndex = insertionOrder.get(n.id) ?? 0;
+                const current = keyRank.get(key);
+                if (!current) {
+                    keyRank.set(key, {explicitOrder, orderIndex});
+                } else {
+                    if (explicitOrder !== null && (current.explicitOrder === null || explicitOrder < current.explicitOrder)) {
+                        current.explicitOrder = explicitOrder;
+                    }
+                    if (orderIndex < current.orderIndex) current.orderIndex = orderIndex;
+                }
+            });
+            const keys = [...new Set(keyById.values())].sort((a, b) => {
+                if (a.startsWith('slot:') && b.startsWith('slot:')) return a.localeCompare(b, undefined, {numeric: true});
+                const rankA = keyRank.get(a), rankB = keyRank.get(b);
+                if (rankA?.explicitOrder !== null && rankB?.explicitOrder !== null && rankA.explicitOrder !== rankB.explicitOrder) {
+                    return rankA.explicitOrder - rankB.explicitOrder;
+                }
+                if ((rankA?.orderIndex ?? 0) !== (rankB?.orderIndex ?? 0)) {
+                    return (rankA?.orderIndex ?? 0) - (rankB?.orderIndex ?? 0);
+                }
+                return a.localeCompare(b, undefined, {numeric: true});
+            });
             const counts = new Map();
             branchNodes.forEach(n => {
                 const key = keyById.get(n.id);
@@ -734,7 +785,10 @@
                 const cell = `${depthById.get(n.id)}:${key}`, index = used.get(cell) || 0;
                 used.set(cell, index + 1); laneById.set(n.id, offsets.get(key) + index);
             });
-            if (nextLane) new Set([...depthById.values()].filter(depth => depth >= 5)).forEach(depth => layers.set(depth, nextLane));
+            if (nextLane) {
+                new Set(branchNodes.filter(n => laneById.has(n.id)).map(n => depthById.get(n.id)))
+                    .forEach(depth => layers.set(depth, nextLane));
+            }
         }
         // PLAN/DETAIL share parent rows; later stages share rows by illustration.
         orderedNodes.forEach(n => {
@@ -743,29 +797,56 @@
             if (!laneById.has(n.id)) layers.set(depth, lane + 1);
             positions.set(n.id, {depth, x: rootColumnX + depth * 290, y: lane});
         });
+        const rowGroup = (n, p) => kind === 'illustration' && p.depth >= branchMinDepth && n.kind !== 'result'
+            ? 'branches' : p.depth;
         const rowHeights = new Map();
         nodes.forEach(n => {
-            const p = positions.get(n.id), group = kind === 'illustration' && p.depth >= 5 ? 'branches' : p.depth;
+            const p = positions.get(n.id), group = rowGroup(n, p);
             const key = `${group}:${p.y}`;
-            const cardHeight = isIllustration && nodePreviewKind(n) ? 360 : 98;
+            const cardHeight = (isIllustration && nodePreviewKind(n) ? 360 : 98) + (n.self_loop ? 28 : 0);
             rowHeights.set(key, Math.max(rowHeights.get(key) || 0, cardHeight));
         });
-        positions.forEach(p => {
-            const group = kind === 'illustration' && p.depth >= 5 ? 'branches' : p.depth;
+        nodes.forEach(n => {
+            const p = positions.get(n.id), group = rowGroup(n, p);
             let y = top;
             for (let row = 0; row < p.y; row += 1) y += (rowHeights.get(`${group}:${row}`) || 98) + 38;
             p.y = y;
         });
-        const width = Math.max(isIllustration ? rootColumnX + 7 * 290 + 270 : 650, ...[...positions.values()].map(p => p.x + 270));
+        const usedDepths = [...new Set([...positions.values()].map(p => p.depth))];
+        const columnDepths = isIllustration
+            ? (isBatchRedraw
+                ? [...new Set([0, ...usedDepths])].sort((a, b) => a - b)
+                : [...new Set([0, 1, 2, 3, 4, 5, 6, ...usedDepths])].sort((a, b) => a - b))
+            : [];
+        const batchColumnLabel = depth => {
+            if (depth === 0) return '요청';
+            if (hasMask && depth === maskDepth) return '마스크';
+            if (hasRef && depth === refDepth) return '레퍼런스';
+            if (depth === imageDepth) return '이미지 생성';
+            const depthNodes = nodes.filter(n => positions.get(n.id)?.depth === depth);
+            if (depthNodes.length && depthNodes.every(n => n.layout_group === 'illustration_image_postprocess')) return '이미지 후처리';
+            if (depthNodes.length && depthNodes.every(n => n.kind === 'result')) return '결과 반환';
+            return '후속 처리';
+        };
+        const columns = columnDepths.map(depth => ({
+            depth,
+            label: isBatchRedraw
+                ? batchColumnLabel(depth)
+                : (depth === 0 ? '요청' : depth <= 6 ? `STEP ${depth}` : '후속 처리'),
+        }));
+        const minIllustrationWidth = isBatchRedraw
+            ? rootColumnX + Math.max(0, ...columnDepths) * 290 + 270
+            : rootColumnX + 7 * 290 + 270;
+        const width = Math.max(isIllustration ? minIllustrationWidth : 650, ...[...positions.values()].map(p => p.x + 270));
         const height = Math.max(350, ...nodes.map(n => positions.get(n.id).y + (isIllustration && nodePreviewKind(n) ? 360 : 98) + 42));
-        return {positions, width, height};
+        return {positions, width, height, columns};
     }
     function nodePreviewKind(n) {
         const caption = String(n.call_name || n.label || '');
         if (n.task_key === 'illustration_multi_char_mask' || n.layout_group === 'illustration_multi_char_mask'
                 || caption === 'MULTI-CHAR-MASK' || caption.startsWith('MULTI-CHAR-MASK ')
                 || caption === 'MULTI-CHAR_MASK' || caption.startsWith('MULTI-CHAR_MASK ')) return 'mask';
-        return n.kind === 'image' || n.task_key === 'illustration_visual_selection'
+        return n.kind === 'image' || n.kind === 'reference' || n.task_key === 'illustration_visual_selection'
             || n.layout_group === 'illustration_generation' || n.image_nodes?.length ? 'image' : '';
     }
     function nodeImageUrl(n, runStatus) {
@@ -1109,7 +1190,7 @@
         if (activeTab === 'illustration' && maskResultsRun !== flow.id) {
             maskResults.clear(); previewImages.clear(); maskOverlayNodes.clear(); maskResultsRun = flow.id;
         }
-        const {positions, width, height} = layoutNodes(nodes, activeTab);
+        const {positions, width, height, columns} = layoutNodes(nodes, activeTab);
         let space = viewport.querySelector('.if-space'), canvas = space?.querySelector('.if-canvas');
         const sameGraph = canvas && space.dataset.runId === flow.id && space.dataset.tab === activeTab;
         // Streaming updates must keep the pointer-down target connected. Reuse
@@ -1131,33 +1212,51 @@
         svg.setAttribute('width', width); svg.setAttribute('height', height);
         if (activeTab === 'illustration') {
             if (!canvas.querySelector('.if-direction')) canvas.insertBefore(element('div', 'if-direction', '실행 순서 →'), svg);
-            const columns = new Set([0, 1, 2, 3, 4, 5, 6, ...[...positions.values()].map(p => p.depth)]);
+            const columnDepths = new Set(columns.map(column => column.depth));
             const existingColumns = new Map([...canvas.querySelectorAll('.if-step-column')].map(column => [Number(column.dataset.step), column]));
-            [...columns].sort((a, b) => a - b).forEach(depth => {
+            columns.forEach(({depth, label}) => {
                 let column = existingColumns.get(depth);
                 if (!column) {
                     column = element('section', 'if-step-column'); column.dataset.step = String(depth);
-                    column.append(element('div', 'if-step-title', depth === 0 ? '요청' : depth <= 6 ? `STEP ${depth}` : '후속 처리'));
+                    column.append(element('div', 'if-step-title', label));
                     canvas.insertBefore(column, svg);
+                } else {
+                    updateText(column.querySelector('.if-step-title'), label);
                 }
                 column.style.left = `${24 + depth * 290}px`; column.style.height = `${height - 56}px`;
             });
-            existingColumns.forEach((column, depth) => {if (!columns.has(depth)) column.remove();});
+            existingColumns.forEach((column, depth) => {if (!columnDepths.has(depth)) column.remove();});
         }
         const paths = new Map([...svg.children].map(path => [path.dataset.edgeKey, path]));
         const edgeKeys = new Set();
-        nodes.forEach(n => (n.dependencies || []).forEach(id => {
-            const a = positions.get(id), b = positions.get(n.id); if (!a || !b) return;
-            const key = JSON.stringify([id, n.id]); edgeKeys.add(key);
-            let path = paths.get(key);
-            if (!path) {path = document.createElementNS(ns, 'path'); path.dataset.edgeKey = key; svg.append(path);}
-            path.setAttribute('d', a.depth === b.depth
-                ? `M ${a.x + 222} ${a.y + 48} C ${a.x + 257} ${a.y + 48}, ${b.x + 257} ${b.y + 48}, ${b.x + 222} ${b.y + 48}`
-                : `M ${a.x + 222} ${a.y + 48} C ${a.x + 257} ${a.y + 48}, ${b.x - 35} ${b.y + 48}, ${b.x} ${b.y + 48}`);
-            path.setAttribute('fill', 'none'); path.setAttribute('stroke', colors[n.status] || '#64748b'); path.setAttribute('stroke-width', '1.8'); path.setAttribute('opacity', '.65');
-            if (n.status === 'waiting') path.setAttribute('stroke-dasharray', '5 5');
-            else path.removeAttribute('stroke-dasharray');
-        }));
+        nodes.forEach(n => {
+            (n.dependencies || []).forEach(id => {
+                const a = positions.get(id), b = positions.get(n.id); if (!a || !b) return;
+                const key = JSON.stringify([id, n.id]); edgeKeys.add(key);
+                let path = paths.get(key);
+                if (!path) {path = document.createElementNS(ns, 'path'); path.dataset.edgeKey = key; svg.append(path);}
+                path.setAttribute('d', a.depth === b.depth
+                    ? `M ${a.x + 222} ${a.y + 48} C ${a.x + 257} ${a.y + 48}, ${b.x + 257} ${b.y + 48}, ${b.x + 222} ${b.y + 48}`
+                    : `M ${a.x + 222} ${a.y + 48} C ${a.x + 257} ${a.y + 48}, ${b.x - 35} ${b.y + 48}, ${b.x} ${b.y + 48}`);
+                path.setAttribute('fill', 'none'); path.setAttribute('stroke', colors[n.status] || '#64748b'); path.setAttribute('stroke-width', '1.8'); path.setAttribute('opacity', '.65');
+                if (n.status === 'waiting') path.setAttribute('stroke-dasharray', '5 5');
+                else path.removeAttribute('stroke-dasharray');
+            });
+            if (n.self_loop) {
+                const pos = positions.get(n.id);
+                if (pos) {
+                    const key = JSON.stringify([n.id, 'self-loop']); edgeKeys.add(key);
+                    let path = paths.get(key);
+                    if (!path) {path = document.createElementNS(ns, 'path'); path.dataset.edgeKey = key; svg.append(path);}
+                    const boxH = activeTab === 'illustration' && nodePreviewKind(n) ? 360 : 98;
+                    const loopY = pos.y + boxH + 22;
+                    path.setAttribute('d', `M ${pos.x + 222} ${pos.y + 56} L ${pos.x + 240} ${pos.y + 56} L ${pos.x + 240} ${loopY} L ${pos.x - 18} ${loopY} L ${pos.x - 18} ${pos.y + 62} L ${pos.x} ${pos.y + 62}`);
+                    path.setAttribute('fill', 'none'); path.setAttribute('stroke', colors[n.status] || '#64748b'); path.setAttribute('stroke-width', '1.8'); path.setAttribute('opacity', '.65');
+                    if (n.status === 'waiting') path.setAttribute('stroke-dasharray', '5 5');
+                    else path.removeAttribute('stroke-dasharray');
+                }
+            }
+        });
         paths.forEach((path, key) => {if (!edgeKeys.has(key)) path.remove();});
         const cards = new Map([...canvas.querySelectorAll('.if-node')].map(card => [card.dataset.nodeId, card]));
         const nodeIds = new Set(nodes.map(n => n.id));
@@ -1191,7 +1290,7 @@
                 preview.remove(); card.style.height = ''; delete card.dataset.previewKind;
             }
             let title = card.querySelector('.if-node-title');
-            const hasStateTable = ['OUTFIT', 'CALL1', 'TIME & PLACE', 'PROFILE-RESOLVE', 'PROFILE-RESOLVE-REPAIR', 'OUTFIT-RESOLVE', 'EMOTION-RESOLVE'].includes(n.label);
+            const hasStateTable = ['OUTFIT', 'SIMPLE-OUTFIT', 'CALL1', 'TIME & PLACE', 'PROFILE-RESOLVE', 'PROFILE-RESOLVE-REPAIR', 'OUTFIT-RESOLVE', 'EMOTION-RESOLVE'].includes(n.label);
             if (title.tagName !== (hasStateTable ? 'BUTTON' : 'DIV')) {
                 const nextTitle = hasStateTable ? button(n.label, () => openDetail(n.id)) : element('div');
                 title.replaceWith(nextTitle); title = nextTitle;

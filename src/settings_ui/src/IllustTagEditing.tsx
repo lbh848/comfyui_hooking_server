@@ -10,6 +10,73 @@ import { useBotApi, useBotResource } from "./BotApiScope";
 export type TagEntry = { tag: string; desc?: string; sub?: string };
 export type TagGroups = { appearance: TagEntry[]; outfit: TagEntry[]; etc: TagEntry[] };
 const key = (tag: string) => tag.trim().toLowerCase();
+function hasMatchingOuterParens(text: string): boolean {
+  if (text.length < 2 || !text.startsWith("(") || !text.endsWith(")")) return false;
+  let depth = 0;
+  let escaped = false;
+  for (let index = 0; index < text.length; index++) {
+    const ch = text[index];
+    if (escaped) { escaped = false; continue; }
+    if (ch === "\\") { escaped = true; continue; }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0 && index < text.length - 1) return false;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+function isWeightedTag(tag: string): boolean {
+  const core = tag.trim();
+  if (/^\(\s*.+?\s*:\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*\)$/.test(core) && hasMatchingOuterParens(core)) return true;
+  if (hasMatchingOuterParens(core)) return true;
+  return core.startsWith("[") && core.endsWith("]") && !core.endsWith("\\]");
+}
+function tagIdentityKey(tag: string): string {
+  let core = tag.trim();
+  while (core) {
+    const weighted = core.match(/^\(\s*(.+?)\s*:\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*\)$/);
+    if (weighted && hasMatchingOuterParens(core)) { core = weighted[1].trim(); continue; }
+    if (hasMatchingOuterParens(core)) { core = core.slice(1, -1).trim(); continue; }
+    if (core.startsWith("[") && core.endsWith("]") && !core.endsWith("\\]")) { core = core.slice(1, -1).trim(); continue; }
+    break;
+  }
+  return core.replace(/\\([()])/g, "$1").replace(/_/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+}
+function preferTagVariant(existing: string, candidate: string): string {
+  const existingWeighted = isWeightedTag(existing);
+  const candidateWeighted = isWeightedTag(candidate);
+  if (candidateWeighted && !existingWeighted) return candidate;
+  if (existingWeighted && !candidateWeighted) return existing;
+  const existingEscaped = existing.includes("\\(") || existing.includes("\\)");
+  const candidateEscaped = candidate.includes("\\(") || candidate.includes("\\)");
+  if (candidateEscaped && !existingEscaped) return candidate;
+  return existing;
+}
+function splitTopLevelTags(text: string): string[] {
+  const tags: string[] = [];
+  let current = "";
+  const stack: string[] = [];
+  const closing: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
+  let escaped = false;
+  for (const ch of text) {
+    if (escaped) { current += ch; escaped = false; continue; }
+    if (ch === "\\") { current += ch; escaped = true; continue; }
+    if (ch in closing) { stack.push(closing[ch]); current += ch; continue; }
+    if (stack.length && ch === stack[stack.length - 1]) { stack.pop(); current += ch; continue; }
+    if (ch === "," && !stack.length) {
+      const tag = current.trim();
+      if (tag) tags.push(tag);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  const tag = current.trim();
+  if (tag) tags.push(tag);
+  return tags;
+}
 const withTagDetails = (entry: TagEntry, known?: TagEntry): TagEntry => ({
   ...known, ...entry,
   sub: entry.sub?.trim() ? entry.sub : known?.sub,
@@ -19,16 +86,34 @@ const withTagDetails = (entry: TagEntry, known?: TagEntry): TagEntry => ({
 // Match the legacy _vpTags behavior, retaining descriptions when tags are edited.
 export function tagEntries(value: string | (string | TagEntry)[], known: TagEntry[] = []): TagEntry[] {
   const descriptions = new Map<string, TagEntry>();
-  for (const item of known) descriptions.set(key(item.tag), withTagDetails(item, descriptions.get(key(item.tag))));
-  const seen = new Set<string>();
-  return (typeof value === "string" ? value.split(",") : value).flatMap(item => {
+  const descriptionsById = new Map<string, TagEntry>();
+  for (const item of known) {
+    descriptions.set(key(item.tag), withTagDetails(item, descriptions.get(key(item.tag))));
+    const id = tagIdentityKey(item.tag);
+    if (id) descriptionsById.set(id, withTagDetails(item, descriptionsById.get(id)));
+  }
+  const result: TagEntry[] = [];
+  const indexById = new Map<string, number>();
+  for (const item of typeof value === "string" ? splitTopLevelTags(value) : value) {
     const tag = (typeof item === "string" ? item : item.tag).trim();
-    if (!tag || seen.has(key(tag))) return [];
-    seen.add(key(tag));
-    return [withTagDetails(typeof item === "string" ? { tag } : { ...item, tag }, descriptions.get(key(tag)))];
-  });
+    const id = tagIdentityKey(tag);
+    if (!tag || !id) continue;
+    const knownEntry = descriptions.get(key(tag)) || descriptionsById.get(id);
+    const entry = withTagDetails(typeof item === "string" ? { tag } : { ...item, tag }, knownEntry);
+    const existingIndex = indexById.get(id);
+    if (existingIndex === undefined) {
+      indexById.set(id, result.length);
+      result.push(entry);
+    } else {
+      const existing = result[existingIndex];
+      const preferredTag = preferTagVariant(existing.tag, entry.tag);
+      result[existingIndex] = withTagDetails({ ...existing, ...entry, tag: preferredTag }, existing);
+    }
+  }
+  return result;
 }
-const isGenderTag = (tag: string, gender: string) => key(tag) === key(gender) || gender.split(",").some(part => key(part) === key(tag));
+const genderKey = (tag: string) => tagIdentityKey(tag);
+const isGenderTag = (tag: string, gender: string) => !!gender.trim() && (genderKey(tag) === genderKey(gender) || splitTopLevelTags(gender).some(part => genderKey(part) === genderKey(tag)));
 export const withoutGender = (entries: TagEntry[], gender: string) => entries.filter(item => !isGenderTag(item.tag, gender));
 
 export function usePromptGroups(prompt: string, fallback: TagGroups) {
@@ -76,7 +161,7 @@ export function SourceTags({ groups, mode, descriptions, scope, gender, used, di
   groups: TagGroups; mode: "chips" | "text"; descriptions: boolean; scope: string; gender: string; used: TagEntry[]; disabled: boolean; onAdd: (entry: TagEntry) => void;
   loading: boolean; fallback: boolean; error: string; onReload: () => void;
 }) {
-  const usedTags = new Set(used.map(item => key(item.tag)));
+  const usedTags = new Set(used.map(item => tagIdentityKey(item.tag)));
   return <section className="illust-tag-source" aria-label="원본 태그">
     <div className="illust-tag-section-heading"><h3>원본 태그</h3><span className="field-help">{fallback ? "저장된 카드 기준" : "메인 대표 이미지 기준"}</span><button type="button" className="icon-button" aria-label="원본 태그 새로고침" onClick={onReload} disabled={disabled || loading}><RefreshCw size={14} /></button></div>
     <p className="field-help">{mode === "chips" ? "클릭하면 선택한 영역에 추가됩니다. 원하는 영역으로 끌어 놓을 수도 있습니다." : "원본 태그를 복사해 편집본에 붙여 넣을 수 있습니다."}</p>
@@ -84,7 +169,7 @@ export function SourceTags({ groups, mode, descriptions, scope, gender, used, di
       {error && <IllustrationFeedback error={`${error} 저장된 카드 태그를 표시합니다.`} />}
       {fallback && !error && <p className="field-help">메인 대표 이미지에 태그 프롬프트가 없어 저장된 카드 태그를 표시합니다.</p>}
       {([['appearance', '외모/신체'], ['outfit', '복장'], ['etc', '미분류']] as const).map(([group, label]) => <div className={`illust-source-group ${group}`} key={group}>
-        <h4>{label}<Badge>{groups[group].length}</Badge></h4>{mode === "text" ? <p className="illust-tag-source-text">{groups[group].map(item => item.tag).join(", ") || "태그 없음"}</p> : <div className="illust-edit-chips">{groups[group].length ? groups[group].map(entry => <TagChip key={key(entry.tag)} entry={entry} locked={isGenderTag(entry.tag, gender)} used={usedTags.has(key(entry.tag))} descriptions={descriptions} scope={scope} disabled={disabled} onAdd={() => onAdd(entry)} />) : <span className="field-help">태그 없음</span>}</div>}
+        <h4>{label}<Badge>{groups[group].length}</Badge></h4>{mode === "text" ? <p className="illust-tag-source-text">{groups[group].map(item => item.tag).join(", ") || "태그 없음"}</p> : <div className="illust-edit-chips">{groups[group].length ? groups[group].map(entry => <TagChip key={tagIdentityKey(entry.tag)} entry={entry} locked={isGenderTag(entry.tag, gender)} used={usedTags.has(tagIdentityKey(entry.tag))} descriptions={descriptions} scope={scope} disabled={disabled} onAdd={() => onAdd(entry)} />) : <span className="field-help">태그 없음</span>}</div>}
       </div>)}
     </>}
   </section>;
@@ -109,7 +194,7 @@ export function TagEditor({ name, label, value, known, gender = "", scope, mode,
     onDragOver={event => { if (!disabled && event.dataTransfer.types.includes(tagMime)) { event.preventDefault(); setOver(true); } }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setOver(false); }} onDrop={event => drop(event)}>
     <div className="illust-tag-section-heading"><h3>{label}</h3><Badge>{entries.length + (gender ? 1 : 0)}</Badge>{active && <span className="illust-tag-active-label">선택됨</span>}</div>
     {mode === "text" ? <>{gender && <div className="illust-edit-chips"><TagChip entry={{ tag: gender }} locked descriptions={false} scope={scope} disabled /></div>}<TagTextarea label={<span className="sr-only">{label}</span>} ariaLabel={label} value={value} onChange={onChange} rows={3} disabled={disabled} placeholder="쉼표로 태그 구분" /></> : <>
-      <div className="illust-edit-chips">{gender && <TagChip entry={{ tag: gender }} locked descriptions={false} scope={scope} disabled />}{entries.map(entry => <TagChip key={key(entry.tag)} entry={entry} descriptions={descriptions} scope={scope} source={name} disabled={disabled} onRemove={() => onChange(entries.filter(item => key(item.tag) !== key(entry.tag)).map(item => item.tag).join(", "))} onDrop={event => drop(event, entry.tag)} />)}{!entries.length && <span className="field-help">태그를 끌어 놓거나 직접 추가하세요.</span>}</div>
+      <div className="illust-edit-chips">{gender && <TagChip entry={{ tag: gender }} locked descriptions={false} scope={scope} disabled />}{entries.map(entry => <TagChip key={tagIdentityKey(entry.tag)} entry={entry} descriptions={descriptions} scope={scope} source={name} disabled={disabled} onRemove={() => onChange(entries.filter(item => tagIdentityKey(item.tag) !== tagIdentityKey(entry.tag)).map(item => item.tag).join(", "))} onDrop={event => drop(event, entry.tag)} />)}{!entries.length && <span className="field-help">태그를 끌어 놓거나 직접 추가하세요.</span>}</div>
       <div className="illust-tag-add"><TagTextarea label={<span className="sr-only">{label} 태그 추가</span>} ariaLabel={`${label} 태그 추가`} value={adding} onChange={setAdding} rows={1} disabled={disabled} placeholder="태그 추가 (쉼표로 여러 개)" /><button type="button" className="button secondary" aria-label={`${label} 태그 추가 확인`} disabled={disabled || !adding.trim()} onClick={() => { onChange(withoutGender(tagEntries([...entries, ...tagEntries(adding, known)]), gender).map(item => item.tag).join(", ")); setAdding(""); }}><Plus size={15} /></button></div>
     </>}
   </section>;
@@ -121,11 +206,41 @@ type TagMove = { source: string; target: string; tag: string };
 export function syncCharacterAppearance(next: TagFields, previous: TagFields, move?: TagMove): TagFields {
   const faceFields = ["face_tags", "eye_tags", "absolute_tags"];
   if (faceFields.every(name => next[name] === previous[name])) return next;
-  const before = new Set(tagEntries(faceFields.map(name => previous[name] || "").join(", ")).map(item => key(item.tag)));
-  const after = tagEntries(faceFields.map(name => next[name] || "").join(", "));
-  const retained = new Set(after.map(item => key(item.tag)));
-  const appearance = tagEntries(next.appearance || "").filter(item => !before.has(key(item.tag)) || retained.has(key(item.tag)) || (move?.target === "appearance" && key(move.tag) === key(item.tag)));
-  return { ...next, appearance: tagEntries([...appearance, ...after]).map(item => item.tag).join(", ") };
+  const beforeEntries = tagEntries(faceFields.map(name => previous[name] || "").join(", "));
+  const afterEntries = tagEntries(faceFields.map(name => next[name] || "").join(", "));
+  const beforeById = new Map(beforeEntries.map(item => [tagIdentityKey(item.tag), item.tag]));
+  const afterById = new Map(afterEntries.map(item => [tagIdentityKey(item.tag), item]));
+  const movedToAppearance = move?.target === "appearance" ? tagIdentityKey(move.tag) : "";
+
+  const updatedAppearance: TagEntry[] = [];
+  const presentIds = new Set<string>();
+  for (const item of tagEntries(next.appearance || "")) {
+    const id = tagIdentityKey(item.tag);
+    if (!id) continue;
+    const nextFace = afterById.get(id);
+    const prevFaceTag = beforeById.get(id);
+    if (!nextFace) {
+      if (prevFaceTag !== undefined && id !== movedToAppearance) continue;
+      if (!presentIds.has(id)) {
+        presentIds.add(id);
+        updatedAppearance.push(item);
+      }
+      continue;
+    }
+    const changedInFace = prevFaceTag === undefined || key(prevFaceTag) !== key(nextFace.tag);
+    if (!presentIds.has(id)) {
+      presentIds.add(id);
+      updatedAppearance.push(changedInFace ? { ...item, tag: nextFace.tag } : item);
+    }
+  }
+  for (const item of afterEntries) {
+    const id = tagIdentityKey(item.tag);
+    if (id && !presentIds.has(id)) {
+      presentIds.add(id);
+      updatedAppearance.push(item);
+    }
+  }
+  return { ...next, appearance: updatedAppearance.map(item => item.tag).join(", ") };
 }
 
 export function useTagFields(initial: TagFields, gender: string, reconcile?: (next: TagFields, previous: TagFields, move?: TagMove) => TagFields) {
@@ -140,13 +255,13 @@ export function useTagFields(initial: TagFields, gender: string, reconcile?: (ne
   const [descriptions, setDescriptions] = useState(false);
   const change = (name: string, value: string) => setFields(current => ({ ...current, [name]: value }));
   function move(source: string, target: string, entry: TagEntry, before?: string) {
-    if (isGenderTag(entry.tag, gender) || (source === target && key(entry.tag) === key(before || ""))) return;
+    if (isGenderTag(entry.tag, gender) || (source === target && tagIdentityKey(entry.tag) === tagIdentityKey(before || ""))) return;
     setFields(current => {
       if (!(target in current)) return current;
       const next = { ...current };
-      if (source && source in current) next[source] = tagEntries(current[source]).filter(item => key(item.tag) !== key(entry.tag)).map(item => item.tag).join(", ");
-      const targetEntries = tagEntries(next[target]).filter(item => key(item.tag) !== key(entry.tag));
-      const position = before ? targetEntries.findIndex(item => key(item.tag) === key(before)) : -1;
+      if (source && source in current) next[source] = tagEntries(current[source]).filter(item => tagIdentityKey(item.tag) !== tagIdentityKey(entry.tag)).map(item => item.tag).join(", ");
+      const targetEntries = tagEntries(next[target]).filter(item => tagIdentityKey(item.tag) !== tagIdentityKey(entry.tag));
+      const position = before ? targetEntries.findIndex(item => tagIdentityKey(item.tag) === tagIdentityKey(before)) : -1;
       targetEntries.splice(position < 0 ? targetEntries.length : position, 0, entry);
       next[target] = targetEntries.map(item => item.tag).join(", ");
       return next;

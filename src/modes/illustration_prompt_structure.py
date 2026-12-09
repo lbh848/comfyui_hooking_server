@@ -12,7 +12,7 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
     prompts_path = "prompts/lighbd_emotion/" if pipeline.normalize_workshop(workshop) == "emotion" else "prompts/lighbd/"
     toggles = pipeline.merged_toggles(toggles if toggles is not None else {
         "focus": "_input_", "direction": "_input_", "speak_emotions": "_input_",
-        "genre": "_input_",
+        "genre": "_input_", "npc_generation_instruction": "_input_",
         "speak_emotion_enabled": True, "nsfw": True,
         "positive_note": "_input_", "negative_note": "_input_",
     })
@@ -20,7 +20,7 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
     toggles = pipeline.merged_toggles(saved_toggles, for_generation=True)
     illustration = toggles["illustration_enabled"]
     emotion = pipeline.normalize_workshop(workshop) == "emotion"
-    manga = toggles["illustration_output_mode"] in ("manga", "manga_both")
+    manga = toggles["illustration_output_mode"] in ("manga", "manga_both", "manga_simple")
     composite = toggles["illustration_output_mode"] in ("composite", "composite_both")
     if manga:
         toggles.update(speak_enabled=False, supplement=True)
@@ -196,9 +196,15 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
               builders.time_place_messages(prompts, names, {}, "_input_", "_input_", slots=[0, 1], slotted="_input_", segment_slots={"C001": 0}, toggles=toggles),
               condition="TIME & PLACE 설정 ON",
               notes="OFF이면 후속 LLM이 원문·이전 문맥에서 시간·장소·조명을 판단합니다. OUTFIT과 병렬입니다. time은 넓은 시간대, place는 구체적인 공간, lighting은 그 공간에 도달하는 광원과 조명 상태를 설명합니다. 각 항목은 변경된 SLOT에서만 출력하고 서버가 이전 값을 이어받습니다. 후속 단계는 이 조명 조건 안에서 구도를 정합니다. 근거가 없으면 unknown이며 복장·헤어를 출력하지 않습니다. TIME & PLACE 노드 상세에서 채워진 표를 봅니다.")
+        npc_instruction_part = part(
+            "{봇 NPC 생성 지침}",
+            builders.npc_generation_instruction_block(toggles.get("npc_generation_instruction", "")),
+            "활성 봇 > 커스텀 시스템 지침 > NPC 생성 지침",
+            condition="커스텀 시스템 지침 창의 NPC 생성 지침이 입력됐을 때 포함",
+        )
         npc_parts = [prompt_part("npc_generation_moss" if moss else "npc_generation",
                                  "MOSS NPC 캐릭터 카드 생성 지침" if moss else "NPC 캐릭터 카드 생성 지침",
-                                 "NPC 생성 노드"), *genre_parts]
+                                 "NPC 생성 노드"), npc_instruction_part, *genre_parts]
         if genre == builders.SECONDARY_BOT_GENRE:
             npc_parts.append(prompt_part("npc_generation_secondary", "2차봇 원작 캐릭터 이름 태그 지침", "NPC 생성 노드",
                                          rendered=prompts.get("npc_generation_secondary", ""), condition="장르가 2차봇일 때 포함"))
@@ -249,8 +255,8 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
               ("DETAIL-MOSS · 이미지 크기 기반 bbox 레이아웃 작성 (자연어)" if moss_natural else "DETAIL-MOSS · 이미지 크기 기반 bbox 레이아웃 작성") if moss else
               "DETAIL 합성 삽화 · 배경·캐릭터·가로 위치 작성" if composite else
               "DETAIL-MANGA · 만화 페이지 작성" if manga else "DETAIL · 이미지 태그 작성",
-              ("각 페이지를 공간을 나눠 갖는 3~5개의 주 컷과 선택적 cross-panel actors로 자연어 영어 문장 형태로 작성합니다. 2컷은 금지되며 1컷은 명시적인 전면 컷 요청에만 사용합니다." if moss_natural else
-               "각 페이지를 공간을 나눠 갖는 3~5개의 주 컷과 선택적 cross-panel actors로 작성합니다. 2컷은 금지되며 1컷은 명시적인 전면 컷 요청에만 사용합니다.") if moss_manga else
+              ("각 페이지를 공간을 나눠 갖는 2~5개의 주 컷과 선택적 cross-panel actors로 자연어 영어 문장 형태로 작성합니다. 1컷은 명시적인 전면 컷 요청에만 사용합니다." if moss_natural else
+               "각 페이지를 공간을 나눠 갖는 2~5개의 주 컷과 선택적 cross-panel actors로 작성합니다. 1컷은 명시적인 전면 컷 요청에만 사용합니다.") if moss_manga else
               ("각 장면에 배정된 원문·프로필·상태와 이미지 크기로 MOSS bbox 레이아웃을 자연어 영어 문장 형태로 작성합니다." if moss_natural else
                "각 장면에 배정된 원문·프로필·상태와 이미지 크기로 MOSS bbox 레이아웃을 작성합니다.") if moss else
               "각 장면에 배정된 원문·프로필·상태로 이미지 태그를 작성합니다.",
@@ -259,7 +265,7 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
               ["카메라·장면 태그", "캐릭터별 긍정 태그", "보충 묘사 태그"],
               detail_shared_parts + [explicit_part] + [prompt_part(detail_key, detail_prompt_label, "DETAIL-MANGA · MOSS" if moss_manga else "DETAIL-MOSS" if moss else "DETAIL 합성 삽화" if composite else "DETAIL-MANGA" if manga else "DETAIL")],
               builders.detail_messages(detail_system, batch, [], canvas_sizes={"solo": (756, 756), "group": (1152, 768)}, **detail_inputs),
-              notes=("MOSS 만화 페이지는 모델이 page(hierarchy/flow/boundaries/instruction/caption) + panels(panelId·shape·camera·focus·actors·objects·dialogue) + cross_panel_actors를 출력하고, 서버가 이를 multi_panel MOSS items로 평면화합니다. 기본 3~5개의 주 컷(2컷 금지)이며 1컷은 명시적인 전면 컷 요청에만 사용합니다. 컷·인물 bbox는 모델이 abs_centralized/yxyx 절대 좌표로 계산합니다. 서버는 좌표를 클램프하고, 정확히 맞닿는 직선 경계에 검은 구분선 항목을 추가합니다. 컷을 넘는 몸은 원래 컷의 시점과 배율을 유지합니다."
+              notes=("MOSS 만화 페이지는 모델이 page(hierarchy/flow/boundaries/instruction/caption) + panels(panelId·shape·camera·focus·actors·objects·dialogue) + cross_panel_actors를 출력하고, 서버가 이를 multi_panel MOSS items로 평면화합니다. 기본 2~5개의 주 컷이며 1컷은 명시적인 전면 컷 요청에만 사용합니다. 컷·인물 bbox는 모델이 abs_centralized/yxyx 절대 좌표로 계산합니다. 서버는 좌표를 클램프하고, 정확히 맞닿는 직선 경계에 검은 구분선 항목을 추가합니다. 컷을 넘는 몸은 원래 컷의 시점과 배율을 유지합니다."
                      + (" 자연어 방식에서는 태그 목록 대신 자연어 영어 문장으로 페이지·컷·인물·사물 묘사를 작성합니다." if moss_natural else "")
                      if moss_manga else
                      "MOSS는 장면마다 image_size를 입력받아 abs_centralized/yxyx 절대 bbox로 레이아웃을 출력합니다. "

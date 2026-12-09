@@ -50,7 +50,7 @@ export function IllustCharacterMerge({ botName, rows, readOnly, onBusyChange, on
     try {
       const result = await api.request("bot_mode/action", {
         action: merge ? "merge_characters" : "remove_characters", bot_name: botName,
-        char_names: sources.map(row => row.charName), ...(merge ? { target_char_name: targetName } : {}),
+        char_names: sources.map(row => row.charName), ...(merge ? { target_char_name: targetName } : { include_bots: false }),
       });
       await onChanged(result);
       setMessage(merge ? `${sources.length}명을 ${targetName}(으)로 머지했습니다. 프로필 ${result.profile_count}개${result.renamed_images ? ` · 같은 이름의 이미지 ${result.renamed_images}장은 이름을 바꿔 보관했습니다.` : ""}` : `캐릭터 ${sources.length}명을 삭제했습니다.`);

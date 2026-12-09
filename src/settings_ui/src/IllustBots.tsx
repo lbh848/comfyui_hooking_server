@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import "../../frontend/static/bot_visual_guide.js";
-import { ArrowLeft, ArrowLeftRight, ChevronRight, Copy, Crop, Images, LockKeyhole, LockKeyholeOpen, Pencil, Plus, RefreshCw, Trash2, Upload, X } from "lucide-react";
+import { ArrowLeft, ArrowLeftRight, ChevronRight, Copy, Crop, Images, LockKeyhole, LockKeyholeOpen, Pencil, Plus, RefreshCw, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
 import { Badge, Empty, Modal, Panel } from "./components";
 import { IllustCharacterTags } from "./IllustCharacterTags";
@@ -17,6 +17,7 @@ import { IllustCharacterSummary } from "./IllustCharacterSummary";
 import { IllustCharacterTrackedState, summarizeCharacterTrackedState } from "./IllustCharacterTrackedState";
 import { CharacterImportedLore } from "./IllustCharacterLore";
 import { IllustLoreLinking, loreLinkingTitle } from "./IllustLoreLinking";
+import { IllustBotHelper, botHelperTitle } from "./IllustBotHelper";
 import { IllustBotTransfer } from "./IllustBotTransfer";
 import { EmotionOutfitDetail, EmotionProfileTree } from "./EmotionProfileTree";
 import { useCharacterImageRegeneration } from "./useCharacterImageRegeneration";
@@ -86,6 +87,8 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
   const [representativeBatches, setRepresentativeBatches] = useState<{ name: string; characters: IllustrationData[] }[]>([]);
   const [loraBatchBots, setLoraBatchBots] = useState<string[]>([]);
   const [loreLinkingBots, setLoreLinkingBots] = useState<string[]>([]);
+  const [helperBots, setHelperBots] = useState<string[]>([]);
+  const [helperTagEdit, setHelperTagEdit] = useState<{ botName: string; characterName: string; cardId?: string } | null>(null);
   const [transferBot, setTransferBot] = useState<string | null>(null);
   const [secondaryBotBatches, setSecondaryBotBatches] = useState<{ name: string; characters: IllustrationData[] }[]>([]);
   const [gallery, setGallery] = useState<{ botName: string; name: string } | null>(null);
@@ -114,6 +117,24 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
     if (!requery) return;
     resource.reload(); patchStatus.reload(); trackedHistories.reload(); setCardRevision(value => value + 1);
   }, [resource.reload, patchStatus.reload, trackedHistories.reload]);
+  const skipCatalogSyncRef = useRef(false);
+  const removeCharactersLocally = useCallback((targetBotName: string, removedNames: string[]) => {
+    const removed = new Set(removedNames);
+    if (!removed.size) return;
+    skipCatalogSyncRef.current = true;
+    resource.mutate(current => ({
+      ...current,
+      bots: (current?.bots || []).map((entry: IllustrationData) => {
+        if (entry.name !== targetBotName) return entry;
+        return {
+          ...entry,
+          persona_character_name: removed.has(entry.persona_character_name) ? "" : entry.persona_character_name,
+          characters: (entry.characters || []).filter((char: IllustrationData) => !removed.has(char.name)),
+        };
+      }),
+    }));
+    setGallery(current => current && current.botName === targetBotName && removed.has(current.name) ? null : current);
+  }, [resource.mutate]);
   const pageVisible = usePageVisible();
   const onPreparationRunningChange = useDataPreparationRefresh(refreshCharacterStatus);
   useEffect(() => {
@@ -145,6 +166,7 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
   useEffect(() => {
     if (!resource.data) return;
     if (!initialBotsLoaded.current) { initialBotsLoaded.current = true; return; }
+    if (skipCatalogSyncRef.current) { skipCatalogSyncRef.current = false; return; }
     onCatalogChange(); distribution.reload();
   }, [resource.data, onCatalogChange, distribution.reload]);
   useEffect(() => {
@@ -225,6 +247,11 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
         if (existing) existing.restore();
         else setLoreLinkingBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
       }}>로어북 연결</button>}
+      {!emotionScope && <button className="button" disabled={distributionBusy} onClick={() => {
+        const existing = openModals.find(entry => entry.workshop === api.scope && entry.title === botHelperTitle(bot.name));
+        if (existing) existing.restore();
+        else setHelperBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
+      }}><Sparkles size={14} />헬퍼</button>}
       {!emotionScope && <button className="button" disabled={distributionBusy} onClick={() => setTransferBot(bot.name)}><ArrowLeftRight size={14} />익스포트/임포트</button>}
     </div></Panel>}
     {bot && gallery && <nav className="illust-breadcrumb" aria-label="봇 설정 위치">
@@ -270,10 +297,19 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
     </div>
     {characterAdd.dialogs}
     {secondaryBotBatches.map(item => <IllustSecondaryBotBatch key={item.name} botName={item.name} characters={item.characters} readOnly={isLocked(item.name) || distributionBusy || !bots.some(bot => bot.name === item.name)} onClose={() => setSecondaryBotBatches(current => current.filter(entry => entry.name !== item.name))} onChanged={refreshCharacterStatus} />)}
-    {representativeBatches.map(item => <IllustRepresentativeBatch key={item.name} botName={item.name} characters={item.characters} readOnly={isLocked(item.name) || distributionAction.busy} onClose={() => setRepresentativeBatches(current => current.filter(entry => entry.name !== item.name))} onChanged={refreshCharacterStatus} />)}
+    {representativeBatches.map(item => <IllustRepresentativeBatch key={item.name} botName={item.name} characters={item.characters} readOnly={isLocked(item.name) || distributionAction.busy} onClose={() => setRepresentativeBatches(current => current.filter(entry => entry.name !== item.name))} onChanged={refreshCharacterStatus} onCharactersDeleted={removedNames => removeCharactersLocally(item.name, removedNames)} />)}
     {loraBatchBots.map(name => <IllustLoraBatch key={name} botName={name} inventory={inventory} readOnly={isLocked(name) || distributionBusy || !bots.some(item => item.name === name)} onClose={() => setLoraBatchBots(current => current.filter(value => value !== name))} onChanged={refreshCharacterStatus} />)}
     {loreLinkingBots.map(name => <IllustLoreLinking key={name} botName={name} readOnly={isLocked(name) || distributionBusy || !bots.some(item => item.name === name)}
       onClose={() => setLoreLinkingBots(current => current.filter(value => value !== name))} onChanged={refreshCharacterStatus} />)}
+    {helperBots.map(name => <IllustBotHelper key={name} botName={name} characters={bots.find(item => item.name === name)?.characters || []}
+      readOnly={isLocked(name) || distributionBusy || !bots.some(item => item.name === name)}
+      onClose={() => setHelperBots(current => current.filter(value => value !== name))}
+      onChanged={refreshCharacterStatus}
+      onOpenTagEditor={(characterName, cardId) => setHelperTagEdit({ botName: name, characterName, cardId })} />)}
+    {helperTagEdit && <CharacterEditor key={`helper:${helperTagEdit.botName}:${helperTagEdit.characterName}:${helperTagEdit.cardId || ""}`}
+      readOnly={isLocked(helperTagEdit.botName) || distributionBusy} inventory={inventory}
+      botName={helperTagEdit.botName} characterName={helperTagEdit.characterName} initialCardId={helperTagEdit.cardId || ""}
+      tagsOnly onClose={() => { setHelperTagEdit(null); refreshCharacterStatus(); }} />}
     {transferBot && <IllustBotTransfer botName={transferBot} existingBotNames={bots.map(item => String(item.name || ""))}
       onClose={() => setTransferBot(null)}
       onCatalogChange={() => { resource.reload(); distribution.reload(); onCatalogChange(); }}
@@ -298,12 +334,16 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
     </Modal>}
     {deleteTarget && bot && <Modal title={deleteTarget.character ? "캐릭터 삭제" : "봇 삭제"} backgroundable={false} onClose={() => setDeleteTarget(null)} closeDisabled={action.busy}>
       <div className="illust-form"><p><strong>{deleteTarget.name}</strong>의 {deleteTarget.character ? "캐릭터 정보와 이미지" : "봇 정보와 모든 캐릭터·이미지"}를 삭제합니다.</p><IllustrationFeedback error={action.error} /><div className="illust-actions"><button className="button danger" disabled={action.busy} onClick={() => void action.run(async () => {
-        await api.request("bot_mode/action", deleteTarget.character ? { action: "remove_character", bot_name: bot.name, char_name: deleteTarget.name } : { action: "remove_bot", name: deleteTarget.name });
-        if (!deleteTarget.character && deleteTarget.name === botSelected) await onBotSelected(bots.find(item => item.name !== deleteTarget.name)?.name || "");
-        if (!deleteTarget.character) { setGallery(null); setSearch(""); }
-        if (deleteTarget.character && gallery?.name === deleteTarget.name) setGallery(null);
-        setDeleteTarget(null); resource.reload();
-      }, "삭제했습니다.")}>삭제 확인</button><button className="button" disabled={action.busy} onClick={() => setDeleteTarget(null)}>취소</button></div></div>
+        await api.request("bot_mode/action", deleteTarget.character ? { action: "remove_character", bot_name: bot.name, char_name: deleteTarget.name, include_bots: false } : { action: "remove_bot", name: deleteTarget.name });
+        if (deleteTarget.character) {
+          removeCharactersLocally(bot.name, [deleteTarget.name]);
+          setDeleteTarget(null);
+        } else {
+          if (deleteTarget.name === botSelected) await onBotSelected(bots.find(item => item.name !== deleteTarget.name)?.name || "");
+          setGallery(null); setSearch("");
+          setDeleteTarget(null); resource.reload();
+        }
+      }, "삭제했습니다.")}>{action.busy ? "삭제 중…" : "삭제 확인"}</button><button className="button" disabled={action.busy} onClick={() => setDeleteTarget(null)}>취소</button></div></div>
     </Modal>}
   </div>;
 }

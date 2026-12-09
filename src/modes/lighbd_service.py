@@ -671,7 +671,7 @@ def _log_manual_parallel_race(event: dict) -> None:
             "input": input_messages,
             "output": str(attempt.get("text") or ""),
             **{key: attempt[key] for key in (
-                "reasoning_tokens", "reasoning_chars", "reasoning_text",
+                "cached_tokens", "reasoning_tokens", "reasoning_chars", "reasoning_text",
                 "reasoning_tokens_estimated", "tokens_estimated",
             ) if key in attempt},
             "completion_tokens": int(attempt.get("completion_tokens") or 0),

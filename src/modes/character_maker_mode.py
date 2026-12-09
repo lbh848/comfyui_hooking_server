@@ -2732,6 +2732,7 @@ class CharacterMakerService:
                 "output": output_text,
                 "completion_tokens": int(sk.get("completion_tokens") or 0),
                 "prompt_tokens": int(sk.get("prompt_tokens") or 0),
+                **({"cached_tokens": int(sk["cached_tokens"])} if sk.get("cached_tokens") is not None else {}),
                 "elapsed": elapsed,
                 "tps": float(sk.get("tps") or 0.0),
                 "status": status,

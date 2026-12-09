@@ -271,6 +271,9 @@ def parse_scene(item, scene, *, default_canvas=None, backgrounds=None):
         positive = _prompt_text(character.get("positive") or character.get("prompt"))
         if is_undecoded_base64_value(name) or is_undecoded_base64_value(positive):
             raise ValueError(f"DETAIL-COMPOSITE: 캐릭터 프롬프트가 Base64 복호화되지 않았습니다 (index={index})")
+        if positive:
+            from modes.illust_prompt_builder import IllustPromptBuilder
+            positive = IllustPromptBuilder.deduplicate_tag_string(positive)
         if not name:
             print(f"[ILLUST_COMPOSITE] 이름 없는 캐릭터 제외: slot={slot}, index={index}")
             continue

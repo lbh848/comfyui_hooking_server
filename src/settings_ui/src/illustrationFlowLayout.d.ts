@@ -25,6 +25,7 @@ export function layoutNodes(nodes: FlowNode[], kind: string): {
   positions: Map<string, { depth: number; x: number; y: number }>;
   width: number;
   height: number;
+  columns: { depth: number; label: string }[];
 };
 export function nodePreviewKind(node: FlowNode): "mask" | "image" | "";
 export function illustrationSlot(node: FlowNode): number | null;

@@ -12,6 +12,10 @@ import "./llm-logs.css";
 
 type Notify = (message: string) => void;
 const number = (value?: number | null, digits = 0) => value == null ? "—" : value.toLocaleString("ko-KR", { maximumFractionDigits: digits });
+const cacheRatio = (cached?: number | null, prompt?: number | null) =>
+  cached != null && prompt != null && prompt > 0 && cached <= prompt
+    ? ` (${Math.round((cached / prompt) * 100)}%)`
+    : "";
 // 별칭이 설정된 LLM은 기술적인 모델명 대신 별칭을 표시한다.
 const modelLabel = (entry: { llm_alias?: string; model?: string; service?: string }) =>
   entry.llm_alias || entry.model || entry.service || "모델 미기록";
@@ -19,6 +23,7 @@ const modelLabel = (entry: { llm_alias?: string; model?: string; service?: strin
 function Stats({ stats }: { stats: LlmStats }) {
   return <div className="llm-log-stats">
     <span>입력 <b>{number(stats.prompt_tokens)}</b> 토큰</span>
+    {stats.cached_tokens != null && <span title="입력 토큰 중 프롬프트 캐시에 적중된 토큰 수입니다.">캐시 <b>{number(stats.cached_tokens)}</b> 토큰{cacheRatio(stats.cached_tokens, stats.prompt_tokens)}</span>}
     {stats.pdf_tokens_before != null && <span>PDF 변환 전 입력 <b>{number(stats.pdf_tokens_before)}</b> 토큰</span>}
     <span>출력(생각 포함) <b>{number(stats.completion_tokens)}</b> 토큰</span>
     <span title={stats.reasoning_tokens_estimated ? "수신한 생각 텍스트로 추정한 토큰 수입니다." : undefined}>그중 생각 <b>{stats.reasoning_tokens_estimated ? "약 " : ""}{number(stats.reasoning_tokens)}</b> 토큰</span>
@@ -168,7 +173,7 @@ export function LlmLogsPage({ notify }: { notify: Notify }) {
                 <span className="llm-history-row-heading"><strong>{record.call_name || record.task_key || "LLM 호출"}</strong><Status status={record.status} /></span>
                 <span className="llm-log-meta">{record.ts?.replace("T", " ")} · {llmSlotLabel(record.llm_slot)} · {modelLabel(record)}</span>
                 <span className="llm-history-preview">{record.preview || "출력 내용 없음"}</span>
-                <span className="llm-log-meta">입력 {number(record.prompt_tokens)} · 출력(생각 포함) {number(record.completion_tokens)} · 생각 {record.reasoning_tokens_estimated ? "약 " : ""}{number(record.reasoning_tokens)} 토큰</span>
+                <span className="llm-log-meta">입력 {number(record.prompt_tokens)}{record.cached_tokens != null ? ` · 캐시 ${number(record.cached_tokens)}${cacheRatio(record.cached_tokens, record.prompt_tokens)}` : ""} · 출력(생각 포함) {number(record.completion_tokens)} · 생각 {record.reasoning_tokens_estimated ? "약 " : ""}{number(record.reasoning_tokens)} 토큰</span>
                 <span className="llm-log-meta">{number(record.elapsed, 1)}초 · {number(record.tps, 1)} 토큰/초 (생각 포함){record.tokens_estimated ? " · 추정값" : ""}</span>
               </button>)}
           </div>

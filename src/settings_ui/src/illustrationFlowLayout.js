@@ -1,8 +1,18 @@
 // Stage and branch layout from frontend/illustration_flow.js (the original workflow viewer).
 export function layoutNodes(nodes, kind) {
     const isIllustration = kind === 'illustration';
-    const imageDepth = nodes.some(n => n.kind === 'reference') ? 7 : 6;
     if (kind === 'illustration' && nodes.some(n => ['illustration_easy_edit', 'regenerate'].includes(n.task_key))) kind = 'illustration_edit';
+    const isBatchRedraw = kind === 'illustration' && (
+        nodes.some(n => n.task_key === 'illustration_batch_redraw')
+        || nodes.filter(n => n.kind === 'request' && n.task_key === 'illustration').length > 1
+    );
+    const hasMask = nodes.some(n => nodePreviewKind(n) === 'mask');
+    const hasRef = nodes.some(n => n.kind === 'reference');
+    const maskDepth = isBatchRedraw ? 1 : 5;
+    const refDepth = isBatchRedraw ? (hasMask ? 2 : 1) : 6;
+    const imageDepth = isBatchRedraw
+        ? 1 + (hasMask ? 1 : 0) + (hasRef ? 1 : 0)
+        : (hasRef ? 7 : 6);
     // Display stages are fixed even when branches finish or dispatch images early.
     // Names also classify reserved LLM nodes before routing metadata arrives.
     const stageRules = [
@@ -10,6 +20,7 @@ export function layoutNodes(nodes, kind) {
         ['MANGA-CHARACTER-RESOLVE', 'manga_select', 1, 0],
         ['PLANNER-MANGA', 'manga_plan', 3, 0],
         ['DETAIL-MANGA', 'manga_detail', 4, 0],
+        ['SIMPLE-CUT', 'simple_cut', 4, 0],
         ['PLAN', 'call2_plan', 3, 0],
         ['DETAIL', 'call2_detail', 4, 0],
         ['KEYVIS', 'call2_keyvis', 4, 1],
@@ -19,6 +30,7 @@ export function layoutNodes(nodes, kind) {
         ['PROFILE-CONTEXT-TRANSLATE', 'profile_context_translation', 1, 1],
         ['PROFILE-RESOLVE', 'profile_resolve', 1, 2],
         ['OUTFIT-RESOLVE', 'emotion_resolve', 2, 4],
+        ['SIMPLE-OUTFIT', 'call1', 2, 1],
         ['OUTFIT', 'call1', 2, 1],
         ['CALL1', 'call1', 2, 1],
         ['TIME & PLACE', 'time_place', 2, 2],
@@ -35,12 +47,12 @@ export function layoutNodes(nodes, kind) {
         ['CALL2-FALLBACK', 'call2', 4, 0],
         ['CALL2', 'call2', 4, 0],
         ['CALL3', 'call3', 4, 3],
-        ['MULTI-CHAR-MASK', 'illustration_multi_char_mask', 5, 0],
-        ['MULTI-CHAR_MASK', 'illustration_multi_char_mask', 5, 0],
+        ['MULTI-CHAR-MASK', 'illustration_multi_char_mask', maskDepth, 0],
+        ['MULTI-CHAR_MASK', 'illustration_multi_char_mask', maskDepth, 0],
         ['ORIGINAL-ASSET-RECOVERY', 'original_asset_recovery', 5, 2],
         ['ORIGINAL-RECOVERY', 'original_asset_recovery', 5, 2],
         ['ORIGINAL-ASSET', 'original_asset', 5, 1],
-        ['레퍼런스 전처리', 'reference_preprocessing', 6, 0],
+        ['레퍼런스 전처리', 'reference_preprocessing', refDepth, 0],
         ['SLOT', 'illustration_images', imageDepth, 0],
         ['이미지 생성', 'illustration_generation', imageDepth, 1],
     ];
@@ -82,19 +94,23 @@ export function layoutNodes(nodes, kind) {
         dependenciesByGroup.set(group, dependencies);
     });
     const depthByGroup = new Map(), resolvingGroups = new Set();
+    const followupMinDepth = isBatchRedraw ? imageDepth + 1 : 7;
     const groupDepth = group => {
         if (depthByGroup.has(group)) return depthByGroup.get(group);
         const members = membersByGroup.get(group) || [];
         const stage = members.map(n => stageById.get(n.id)).find(Boolean);
         if (stage) {depthByGroup.set(group, stage[2]); return stage[2];}
-        if (members.some(n => n.kind === 'request') && !dependenciesByGroup.get(group)?.size) {depthByGroup.set(group, 0); return 0;}
+        if (members.some(n => n.kind === 'request') && (isBatchRedraw || !dependenciesByGroup.get(group)?.size)) {
+            depthByGroup.set(group, 0);
+            return 0;
+        }
         if (resolvingGroups.has(group)) {
             console.error('[ILLUST_FLOW] layout_group dependency cycle', group);
-            return kind === 'illustration' ? 7 : 1;
+            return kind === 'illustration' ? followupMinDepth : 1;
         }
         resolvingGroups.add(group);
         const dependencies = [...(dependenciesByGroup.get(group) || [])];
-        const minimumDepth = kind === 'illustration' ? 7 : dependencies.length ? 1 : 0;
+        const minimumDepth = kind === 'illustration' ? followupMinDepth : dependencies.length ? 1 : 0;
         const depth = Math.max(minimumDepth, ...dependencies.map(parentGroup => groupDepth(parentGroup) + 1));
         resolvingGroups.delete(group);
         depthByGroup.set(group, depth);
@@ -118,6 +134,8 @@ export function layoutNodes(nodes, kind) {
     const top = isIllustration ? 104 : 32;
     const depthById = new Map(nodes.map(n => [n.id, groupDepth(layoutGroup(n))]));
     const laneById = new Map();
+    const multiRequestBatch = isBatchRedraw && nodes.filter(n => n.kind === 'request').length > 1;
+    const branchMinDepth = isBatchRedraw ? (multiRequestBatch ? 0 : 1) : 5;
     if (kind === 'illustration') {
         const plans = orderedNodes.filter(n => ['call2_plan', 'manga_plan'].includes(stageById.get(n.id)?.[1]));
         const detailsByPlan = new Map(plans.map(n => [n.id, []]));
@@ -144,7 +162,7 @@ export function layoutNodes(nodes, kind) {
             });
             layers.set(3, nextLane); layers.set(4, nextLane);
         }
-        const branchNodes = orderedNodes.filter(n => depthById.get(n.id) >= 5 && n.kind !== 'result');
+        const branchNodes = orderedNodes.filter(n => depthById.get(n.id) >= branchMinDepth && n.kind !== 'result');
         const branchIds = new Set(branchNodes.map(n => n.id));
         const keyById = new Map(), keyByPrompt = new Map(), children = new Map();
         branchNodes.forEach(n => {
@@ -157,19 +175,25 @@ export function layoutNodes(nodes, kind) {
             }
             (n.dependencies || []).forEach(id => {
                 if (!branchIds.has(id)) return;
+                // Legacy chained redraw requests link request -> request sequentially;
+                // ignore those chain links so each request aligns with its own image branch.
+                if (n.kind === 'request' && nodeById.get(id)?.kind === 'request') return;
                 const members = children.get(id) || [];
                 members.push(n.id); children.set(id, members);
             });
         });
         branchNodes.forEach(n => {
             if (!keyById.has(n.id) && n.prompt_id) keyById.set(n.id, keyByPrompt.get(n.prompt_id) || `prompt:${n.prompt_id}`);
-            if (!keyById.has(n.id) && n.kind === 'image') keyById.set(n.id, `image:${n.id}`);
+            if (!keyById.has(n.id) && (n.kind === 'image' || n.layout_group === 'illustration_generation')) keyById.set(n.id, `image:${n.id}`);
         });
         const relatedKeys = (id, downstream, visiting = new Set()) => {
             if (!branchIds.has(id) || visiting.has(id)) return new Set();
             if (keyById.has(id)) return new Set([keyById.get(id)]);
             const nextVisiting = new Set(visiting); nextVisiting.add(id);
-            const related = downstream ? children.get(id) || [] : nodeById.get(id).dependencies || [];
+            const node = nodeById.get(id);
+            const related = downstream
+                ? children.get(id) || []
+                : (node.dependencies || []).filter(depId => !(node.kind === 'request' && nodeById.get(depId)?.kind === 'request'));
             return new Set(related.flatMap(next => [...relatedKeys(next, downstream, nextVisiting)]));
         };
         const inferredKeys = new Map();
@@ -181,7 +205,34 @@ export function layoutNodes(nodes, kind) {
             if (keys.size === 1) inferredKeys.set(n.id, [...keys][0]);
         });
         inferredKeys.forEach((key, id) => keyById.set(id, key));
-        const keys = [...new Set(keyById.values())].sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+        const keyRank = new Map();
+        branchNodes.forEach(n => {
+            const key = keyById.get(n.id);
+            if (!key) return;
+            const explicitOrder = n.layout_order !== undefined && n.layout_order !== null && Number.isFinite(Number(n.layout_order))
+                ? Number(n.layout_order) : null;
+            const orderIndex = insertionOrder.get(n.id) ?? 0;
+            const current = keyRank.get(key);
+            if (!current) {
+                keyRank.set(key, {explicitOrder, orderIndex});
+            } else {
+                if (explicitOrder !== null && (current.explicitOrder === null || explicitOrder < current.explicitOrder)) {
+                    current.explicitOrder = explicitOrder;
+                }
+                if (orderIndex < current.orderIndex) current.orderIndex = orderIndex;
+            }
+        });
+        const keys = [...new Set(keyById.values())].sort((a, b) => {
+            if (a.startsWith('slot:') && b.startsWith('slot:')) return a.localeCompare(b, undefined, {numeric: true});
+            const rankA = keyRank.get(a), rankB = keyRank.get(b);
+            if (rankA?.explicitOrder !== null && rankB?.explicitOrder !== null && rankA.explicitOrder !== rankB.explicitOrder) {
+                return rankA.explicitOrder - rankB.explicitOrder;
+            }
+            if ((rankA?.orderIndex ?? 0) !== (rankB?.orderIndex ?? 0)) {
+                return (rankA?.orderIndex ?? 0) - (rankB?.orderIndex ?? 0);
+            }
+            return a.localeCompare(b, undefined, {numeric: true});
+        });
         const counts = new Map();
         branchNodes.forEach(n => {
             const key = keyById.get(n.id);
@@ -203,7 +254,10 @@ export function layoutNodes(nodes, kind) {
             const cell = `${depthById.get(n.id)}:${key}`, index = used.get(cell) || 0;
             used.set(cell, index + 1); laneById.set(n.id, offsets.get(key) + index);
         });
-        if (nextLane) new Set([...depthById.values()].filter(depth => depth >= 5)).forEach(depth => layers.set(depth, nextLane));
+        if (nextLane) {
+            new Set(branchNodes.filter(n => laneById.has(n.id)).map(n => depthById.get(n.id)))
+                .forEach(depth => layers.set(depth, nextLane));
+        }
     }
     // PLAN/DETAIL share parent rows; later stages share rows by illustration.
     orderedNodes.forEach(n => {
@@ -212,22 +266,49 @@ export function layoutNodes(nodes, kind) {
         if (!laneById.has(n.id)) layers.set(depth, lane + 1);
         positions.set(n.id, {depth, x: rootColumnX + depth * 290, y: lane});
     });
+    const rowGroup = (n, p) => kind === 'illustration' && p.depth >= branchMinDepth && n.kind !== 'result'
+        ? 'branches' : p.depth;
     const rowHeights = new Map();
     nodes.forEach(n => {
-        const p = positions.get(n.id), group = kind === 'illustration' && p.depth >= 5 ? 'branches' : p.depth;
+        const p = positions.get(n.id), group = rowGroup(n, p);
         const key = `${group}:${p.y}`;
-        const cardHeight = isIllustration && nodePreviewKind(n) ? 360 : 98;
+        const cardHeight = (isIllustration && nodePreviewKind(n) ? 360 : 98) + (n.self_loop ? 28 : 0);
         rowHeights.set(key, Math.max(rowHeights.get(key) || 0, cardHeight));
     });
-    positions.forEach(p => {
-        const group = kind === 'illustration' && p.depth >= 5 ? 'branches' : p.depth;
+    nodes.forEach(n => {
+        const p = positions.get(n.id), group = rowGroup(n, p);
         let y = top;
         for (let row = 0; row < p.y; row += 1) y += (rowHeights.get(`${group}:${row}`) || 98) + 38;
         p.y = y;
     });
-    const width = Math.max(isIllustration ? rootColumnX + 7 * 290 + 270 : 650, ...[...positions.values()].map(p => p.x + 270));
+    const usedDepths = [...new Set([...positions.values()].map(p => p.depth))];
+    const columnDepths = isIllustration
+        ? (isBatchRedraw
+            ? [...new Set([0, ...usedDepths])].sort((a, b) => a - b)
+            : [...new Set([0, 1, 2, 3, 4, 5, 6, ...usedDepths])].sort((a, b) => a - b))
+        : [];
+    const batchColumnLabel = depth => {
+        if (depth === 0) return '요청';
+        if (hasMask && depth === maskDepth) return '마스크';
+        if (hasRef && depth === refDepth) return '레퍼런스';
+        if (depth === imageDepth) return '이미지 생성';
+        const depthNodes = nodes.filter(n => positions.get(n.id)?.depth === depth);
+        if (depthNodes.length && depthNodes.every(n => n.layout_group === 'illustration_image_postprocess')) return '이미지 후처리';
+        if (depthNodes.length && depthNodes.every(n => n.kind === 'result')) return '결과 반환';
+        return '후속 처리';
+    };
+    const columns = columnDepths.map(depth => ({
+        depth,
+        label: isBatchRedraw
+            ? batchColumnLabel(depth)
+            : (depth === 0 ? '요청' : depth <= 6 ? `STEP ${depth}` : '후속 처리'),
+    }));
+    const minIllustrationWidth = isBatchRedraw
+        ? rootColumnX + Math.max(0, ...columnDepths) * 290 + 270
+        : rootColumnX + 7 * 290 + 270;
+    const width = Math.max(isIllustration ? minIllustrationWidth : 650, ...[...positions.values()].map(p => p.x + 270));
     const height = Math.max(350, ...nodes.map(n => positions.get(n.id).y + (isIllustration && nodePreviewKind(n) ? 360 : 98) + 42));
-    return {positions, width, height};
+    return {positions, width, height, columns};
 }
 export function nodePreviewKind(n) {
     const caption = String(n.call_name || n.label || '');

@@ -783,11 +783,20 @@ def character_selection_contract(
             if str(base_name).casefold() == name.casefold()
             and isinstance(value, dict)
         ), {})
-        appearance = ", ".join(
-            str(item.get("tag") if isinstance(item, dict) else item).strip()
-            for item in (visual_base.get("appearance") or [])
-            if str(item.get("tag") if isinstance(item, dict) else item).strip()
+        from modes.illust_prompt_builder import IllustPromptBuilder
+
+        deduped = IllustPromptBuilder.deduplicate_character_profile_fields(
+            gender_tag=str(character.get("gender_tag") or "").strip(),
+            appearance=[
+                str(item.get("tag") if isinstance(item, dict) else item).strip()
+                for item in (visual_base.get("appearance") or [])
+                if str(item.get("tag") if isinstance(item, dict) else item).strip()
+            ],
+            face_tags=str(character.get("face_tags") or "").strip(),
+            eye_tags=str(character.get("eye_tags") or "").strip(),
+            absolute_tags=str(character.get("absolute_tags") or "").strip(),
         )
+        appearance = ", ".join(deduped["appearance"])
         default_outfit = ", ".join(
             str(item.get("tag") if isinstance(item, dict) else item).strip()
             for item in (visual_base.get("outfit") or [])
@@ -802,9 +811,10 @@ def character_selection_contract(
             f"{index + 1}. {name}: selected visual profile={profile_label or '(default)'}; "
             f"fixed appearance={appearance or '(none)'}; "
             f"default outfit fallback={default_outfit or '(none)'}; "
-            f"gender={str(character.get('gender_tag') or '').strip() or '(none)'}; "
-            f"face={str(character.get('face_tags') or '').strip() or '(none)'}; "
-            f"eyes={str(character.get('eye_tags') or '').strip() or '(none)'}"
+            f"gender={deduped['gender_tag'] or '(none)'}; "
+            f"face={deduped['face_tags'] or '(none)'}; "
+            f"eyes={deduped['eye_tags'] or '(none)'}"
+            + (f"; absolute={deduped['absolute_tags']}" if deduped["absolute_tags"] else "")
         )
     return (
         "\n\n## User-selected character identity contract (mandatory)\n"
@@ -868,17 +878,32 @@ def apply_visual_profile_appearance(
             and isinstance(previous_visual_bases[index], dict)
             else {}
         )
-        old_tag_ids = {tag.casefold() for tag in tag_values(previous_base, "appearance")}
-        tokens = _split_tokens(block)
+        from modes.illust_prompt_builder import IllustPromptBuilder
+
+        old_tag_ids = {
+            IllustPromptBuilder._tag_identity_key(tag)
+            for tag in tag_values(previous_base, "appearance")
+            if IllustPromptBuilder._tag_identity_key(tag)
+        }
+        tokens = IllustPromptBuilder.deduplicate_tag_list(_split_tokens(block))
         character_name_ids = {candidate.casefold() for candidate in names}
         filtered = [
             token for token in tokens
-            if token.casefold() not in old_tag_ids
+            if IllustPromptBuilder._tag_identity_key(token) not in old_tag_ids
             and token.casefold() not in character_name_ids
         ]
-        existing_ids = {token.casefold() for token in filtered}
-        additions = [tag for tag in selected_tags if tag.casefold() not in existing_ids]
-        updated_blocks.append(_join_tags(name, *additions, *filtered))
+        existing_ids = {
+            IllustPromptBuilder._tag_identity_key(token)
+            for token in filtered
+            if IllustPromptBuilder._tag_identity_key(token)
+        }
+        additions = [
+            tag for tag in IllustPromptBuilder.deduplicate_tag_list(selected_tags)
+            if IllustPromptBuilder._tag_identity_key(tag) not in existing_ids
+        ]
+        updated_blocks.append(
+            _join_tags(*IllustPromptBuilder.deduplicate_tag_list([name, *additions, *filtered]))
+        )
         print(
             f"[LLM_EDIT:PROFILE] 고정 외형 적용: character={name!r}, "
             f"profile={selected_base.get('visual_profile_id')!r}, "
@@ -2232,7 +2257,7 @@ def extract_moss_scene(document: dict, *, include_bbox: bool = False) -> dict:
             entry["name"] = name
         if label == "text":
             entry["text"] = str(item.get("text") or "").strip()
-        if include_bbox and isinstance(item.get("bbox"), (list, tuple)) and len(item["bbox"]) == 4:
+        if include_bbox and label != "character" and isinstance(item.get("bbox"), (list, tuple)) and len(item["bbox"]) == 4:
             entry["bbox"] = list(item["bbox"])
         extracted_items.append(entry)
     scene["items"] = extracted_items
@@ -2260,13 +2285,13 @@ def _moss_edit_contract(document: dict, *, allow_bbox_edit: bool = False) -> str
         "- The y axis grows DOWNWARD; the x axis grows RIGHTWARD.\n"
         f"- `bbox = [y0, x0, y1, x1]` with integers `{-half_h} <= y0 < y1 <= {half_h}` "
         f"and `{-half_w} <= x0 < x1 <= {half_w}`.\n"
-        "- Move and resize bboxes to match the edited framing, pose, and relative positions. "
-        "Keep character boxes tight around each character's intended visible body/hair/limbs, "
-        "and overlap boxes naturally when characters touch, embrace, pin, or stack; never split "
-        "directly interacting characters into disjoint halves. Keep object and text boxes tight "
-        "around their visible extent.\n"
-        "- Return `\"bbox\": [y0, x0, y1, x1]` on EVERY non-removed item in `items` (including "
-        "unchanged items).\n"
+        "- Do NOT emit `bbox` on `character` items (MOSS routes characters automatically via attention from "
+        "`summary.caption` and each character's `caption`); express character screen position, framing, "
+        "and occlusion changes in `summary.caption` and character captions instead.\n"
+        "- Move and resize `bbox` on `object` (including manga panel frames) and `text` (speech bubble) "
+        "items to match the edited layout, keeping object and text boxes tight around their visible extent.\n"
+        "- Return `\"bbox\": [y0, x0, y1, x1]` on EVERY non-removed `object` and `text` item in `items` "
+        "(including unchanged `object`/`text` items), and omit `bbox` on `character` items.\n"
         "- If the user's direction calls for adding a distinct positioned prop or object, you may "
         "append a new item without `index`: `{\"label\": \"object\", \"name\": \"short role\", "
         "\"caption\": \"...\", \"bbox\": [y0, x0, y1, x1]}`. Do NOT add or remove `character` items.\n"
@@ -2456,19 +2481,22 @@ def reassemble_moss(
                     item_out["text"] = entry["text"].strip()
 
             if allow_bbox_edit:
-                raw_bbox = entry.get("bbox")
-                clamped = clamp_centered_bbox(raw_bbox, width, height) if raw_bbox is not None else None
-                if clamped is not None:
-                    if list(item_out.get("bbox") or []) != clamped:
-                        layout_changed = True
-                    item_out["bbox"] = clamped
+                if orig_label == "character":
+                    item_out.pop("bbox", None)
                 else:
-                    label_desc = str(orig.get("name") or f"{orig_label} {idx + 1}")
-                    bbox_errors.append(f"{label_desc}: 유효한 bbox가 없어 기존 영역을 유지했습니다")
-                    print(
-                        f"[LLM_EDIT:MOSS] bbox 검증 실패, 기존 좌표 유지: "
-                        f"index={idx}, label={label_desc!r}, bbox={raw_bbox!r}"
-                    )
+                    raw_bbox = entry.get("bbox")
+                    clamped = clamp_centered_bbox(raw_bbox, width, height) if raw_bbox is not None else None
+                    if clamped is not None:
+                        if list(item_out.get("bbox") or []) != clamped:
+                            layout_changed = True
+                        item_out["bbox"] = clamped
+                    else:
+                        label_desc = str(orig.get("name") or f"{orig_label} {idx + 1}")
+                        bbox_errors.append(f"{label_desc}: 유효한 bbox가 없어 기존 영역을 유지했습니다")
+                        print(
+                            f"[LLM_EDIT:MOSS] bbox 검증 실패, 기존 좌표 유지: "
+                            f"index={idx}, label={label_desc!r}, bbox={raw_bbox!r}"
+                        )
             rebuilt_items.append(item_out)
 
         if allow_bbox_edit:

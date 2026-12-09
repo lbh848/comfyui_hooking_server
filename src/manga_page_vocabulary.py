@@ -30,32 +30,11 @@ PANEL_CAMERA_ANGLE = ("eye_level", "high_angle", "low_angle", "side_view",
 PANEL_FOCUS = ("deep_focus", "shallow_focus", "selective_focus")
 ACTOR_PANEL_RELATION = ("breaks_border", "spans_adjacent_panels",
                         "page_foreground_overlay")
-INTERACTION_SPATIAL = (
-    "above_on_top",
-    "straddling_on_top",
-    "behind",
-    "in_front",
-    "beside_close",
-    "face_to_face_close",
-    "below_underneath",
-    "carrying_lifting",
-    "separated",
-)
-INTERACTION_SPATIAL_TEMPLATES = {
-    "above_on_top": "{source} is positioned directly above and on top of {target} underneath",
-    "straddling_on_top": "{source} is straddling on top of {target} underneath",
-    "behind": "{source} is positioned directly behind {target}",
-    "in_front": "{source} is positioned in the foreground directly in front of {target}",
-    "beside_close": "{source} and {target} are pressed close side by side",
-    "face_to_face_close": "{source} and {target} are positioned close face to face",
-    "below_underneath": "{source} is positioned below {target}",
-    "carrying_lifting": "{source} is lifting and supporting {target} off the ground",
-    "separated": "{source} and {target} are separated across the frame",
-}
 _ACTOR_GARMENT_CUE_RE = re.compile(
     r"\b("
-    r"(?:(?:white|black|dark|light|red|blue|navy|green|gray|grey|brown|pink|beige|cream|yellow|purple|plaid|striped)\s+){1,2}"
-    r"(?:t[\s-]?shirt|shirt|blouse|sweater|vest|cardigan|hoodie|jacket|blazer|coat|dress|skirt|pants|jeans|shorts|uniform|kimono|robe|apron|bra|panties)"
+    r"(?:(?:white|black|dark|light|red|blue|navy|green|gray|grey|brown|pink|beige|cream|yellow|purple|crimson|silver|gold|plaid|striped)(?:-(?:white|black|dark|light|red|blue|navy|green|gray|grey|brown|pink|beige|cream|yellow|purple|crimson|silver|gold))?\s+){1,2}"
+    r"(?:(?:high-collar|cross-collar|wide-sleeved|sleeveless|long|short|loose|fitted|martial|sect|inner|outer|hemp|silk|linen|fur-trimmed|embroidered)\s+){0,3}"
+    r"(?:t[\s-]?shirt|shirt|blouse|sweater|vest|cardigan|hoodie|jacket|blazer|coat|dress|skirt|pants|jeans|shorts|uniform|kimono|qipao|cloak|cape|tunic|robe|apron|bra|panties)"
     r"|completely\s+nude|nude|topless|shirtless|bottomless"
     r")\b",
     re.IGNORECASE,
@@ -99,6 +78,10 @@ _ACTOR_NATURAL_GENDER_RE = re.compile(
     r"\b(old\s+women|old\s+woman|old\s+men|old\s+man|girls|girl|women|woman|boys|boy|men|man|people|person)\b",
     re.IGNORECASE,
 )
+_ACTOR_BIOLOGICAL_GENDER_RE = re.compile(
+    r"\b(female|male)\b",
+    re.IGNORECASE,
+)
 _ACTOR_HAIR_RE = re.compile(
     r"\b("
     r"(?:(?:light|dark|pale|deep|bright|pastel|ash|golden|platinum|strawberry|"
@@ -107,6 +90,13 @@ _ACTOR_HAIR_RE = re.compile(
     r"(?:blonde|blond|black|brown|white|gray|grey|silver|red|blue|green|"
     r"pink|purple|violet|orange|yellow|aqua|teal)"
     r"\s+hair)\b",
+    re.IGNORECASE,
+)
+_ACTOR_SPLIT_HAIR_RE = re.compile(
+    r"\b("
+    r"blonde|blond|black|brown|white|gray|grey|silver|red|blue|green|"
+    r"pink|purple|violet|orange|yellow|aqua|teal"
+    r")\s*,\s*(?:short|long|medium|very\s+long|shoulder[- ]length|straight|wavy|curly)\s+hair\b",
     re.IGNORECASE,
 )
 
@@ -257,10 +247,20 @@ def describe_actor_visual(instruction: str) -> str:
         noun = _ACTOR_GENDER_NOUN.get(gender_match.group(1).lower(), "character")
     else:
         natural_match = _ACTOR_NATURAL_GENDER_RE.search(text)
-        noun = " ".join(natural_match.group(1).lower().split()) if natural_match else "character"
+        if natural_match:
+            noun = " ".join(natural_match.group(1).lower().split())
+        else:
+            bio_match = _ACTOR_BIOLOGICAL_GENDER_RE.search(text)
+            if bio_match:
+                noun = "woman" if bio_match.group(1).lower() == "female" else "man"
+            else:
+                noun = "character"
     hair_match = _ACTOR_HAIR_RE.search(text)
     if hair_match:
         return f"the {noun} with {hair_match.group(1).lower()}"
+    split_hair_match = _ACTOR_SPLIT_HAIR_RE.search(text)
+    if split_hair_match:
+        return f"the {noun} with {split_hair_match.group(1).lower()} hair"
     return f"the {noun}"
 
 
@@ -389,90 +389,6 @@ def describe_distinct_actors(
     return labels
 
 
-def compile_interaction_clauses(
-    interactions,
-    panel_actors: list[dict],
-    *,
-    panel_bbox=None,
-    camera_distance: str = "medium",
-    existing_text: str = "",
-) -> str:
-    """Compile optional structured interactions into collision-safe MOSS spatial/occlusion prose.
-
-    Resolves source/target character names strictly to visual descriptions so
-    internal character IDs never leak into MOSS captions.
-    """
-    if not isinstance(interactions, list) or not interactions:
-        return ""
-    distinct = describe_distinct_actors(
-        panel_actors, panel_bbox=panel_bbox, camera_distance=camera_distance)
-    existing_lower = str(existing_text or "").lower()
-    sentences: list[str] = []
-    for entry in interactions:
-        if not isinstance(entry, dict):
-            continue
-        raw_source = str(entry.get("source") or "").strip().strip('"“”').strip()
-        raw_target = str(entry.get("target") or "").strip().strip('"“”').strip()
-        source_label = distinct.get(raw_source.casefold(), "") if raw_source else ""
-        target_label = distinct.get(raw_target.casefold(), "") if raw_target else ""
-        action = str(entry.get("action") or "").strip().rstrip(".")
-        mode = str(entry.get("mode") or "directed").strip().lower()
-        raw_spatial = str(entry.get("spatial") or "").strip().lower().replace("-", "_").replace(" ", "_")
-        spatial = raw_spatial if raw_spatial in INTERACTION_SPATIAL_TEMPLATES else ""
-        contact = str(entry.get("contact") or "").strip().rstrip(".")
-        occludes = str(entry.get("occludes") or "").strip().rstrip(".")
-
-        clauses: list[str] = []
-        concise_action = action if (action and len(action.split()) <= 4) else ""
-        if spatial and source_label and target_label:
-            base = INTERACTION_SPATIAL_TEMPLATES[spatial].format(
-                source=source_label, target=target_label)
-            if concise_action and concise_action.lower() not in base.lower() and concise_action.lower() not in existing_lower:
-                base = f"{base}, {concise_action}"
-            clauses.append(base)
-        elif action:
-            if source_label and target_label:
-                if mode == "mutual":
-                    clauses.append(f"{source_label} and {target_label} engage in {action}")
-                elif concise_action:
-                    clauses.append(f"{source_label} acts on {target_label}, {concise_action}")
-                elif action.lower() not in existing_lower:
-                    clauses.append(action)
-            elif source_label:
-                clauses.append(f"{source_label} performs {action}" if concise_action else action)
-            elif action.lower() not in existing_lower:
-                clauses.append(action)
-        if contact and contact.lower() not in existing_lower:
-            clauses.append(contact)
-        if occludes and occludes.lower() not in existing_lower:
-            clauses.append(occludes)
-        if not clauses:
-            continue
-        # Scrub registered actor IDs accidentally echoed in contact/occludes strings
-        # without clobbering single-letter English words (e.g., "a") or short stopwords.
-        _stop_names = {
-            "an", "in", "on", "to", "of", "at", "by", "he", "it", "is",
-            "as", "or", "no", "up", "so", "we", "me", "my", "do", "go", "be",
-        }
-        combined = "; ".join(clauses)
-        for actor in panel_actors or []:
-            actor_name = str(actor.get("name") or "").strip()
-            replacement = distinct.get(actor_name.casefold())
-            if (
-                not actor_name
-                or not replacement
-                or len(actor_name) < 2
-                or actor_name.casefold() in _stop_names
-            ):
-                continue
-            flags = re.IGNORECASE if (len(actor_name) >= 3 or "_" in actor_name) else 0
-            combined = re.sub(rf"\b{re.escape(actor_name)}\b", replacement, combined, flags=flags)
-        sentence = combined[0].upper() + combined[1:] + "."
-        if sentence.lower() not in existing_lower and sentence not in sentences:
-            sentences.append(sentence)
-    return " ".join(sentences)
-
-
 def describe_speaker_target(
     speaker_actor: dict,
     panel_actors: list[dict],
@@ -510,7 +426,7 @@ def balloon_caption(balloon: str, tail: str, *, target: str = "") -> str:
         caption += f", tail pointing {direction}{target_suffix}"
     elif balloon == "thought" and direction:
         caption += f", circle trail pointing {direction}{target_suffix}"
-    elif balloon == "narration":
+    elif balloon == "narration" or not direction:
         caption += ", no tail"
     return caption + "."
 
@@ -530,7 +446,6 @@ def vocabulary() -> dict:
             "camera_angle": list(PANEL_CAMERA_ANGLE),
             "focus": list(PANEL_FOCUS),
             "edge": list(PANEL_EDGE),
-            "interaction_spatial": list(INTERACTION_SPATIAL),
         },
         "cross_panel": {"relation": list(ACTOR_PANEL_RELATION)},
         "balloon": {"shape": list(BALLOON), "tail": list(BALLOON_TAIL)},

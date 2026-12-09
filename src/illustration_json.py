@@ -49,6 +49,9 @@ FIRST_SAMPLER_NUMERIC_CONTROLS = {"spd_scale": (0.25, 1.0), "spd_sigma": (0.0, 1
 FIRST_SAMPLER_CONTROLS = ("sampler_mode", "sage_attention", *FIRST_SAMPLER_NUMERIC_CONTROLS)
 CLIP_DEVICES = ("gpu", "default", "cpu")
 DEFAULT_CLIP_DEVICE = "gpu"
+MOSS_CHARACTER_ROUTING_KEY = "workflow.character_routing"
+MOSS_CHARACTER_ROUTING_MODES = ("attention", "bbox")
+DEFAULT_MOSS_CHARACTER_ROUTING = "attention"
 NAG_KEY = "workflow.nag"
 NAG_NUMERIC_CONTROLS = {
     "scale": (1.0, 10.0),
@@ -114,6 +117,17 @@ def normalize_clip_device(value, default: str = DEFAULT_CLIP_DEVICE) -> str:
     if normalized not in CLIP_DEVICES:
         raise ValueError("workflow.clip_device: gpu, default, cpu 중 하나를 선택하세요.")
     return normalized
+
+
+def normalize_moss_character_routing(value, default: str = DEFAULT_MOSS_CHARACTER_ROUTING) -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        return default
+    normalized = value.strip().lower()
+    if normalized in MOSS_CHARACTER_ROUTING_MODES:
+        return normalized
+    return default
 
 
 def _text(value) -> str:
@@ -1416,6 +1430,7 @@ def _moss_regeneration(document: dict, negative: str, workflow_defaults: dict,
         sequential_offload=workflow.get("sequential_offload", workflow_defaults.get("workflow.sequential_offload", False)),
         hiresfix=hiresfix,
         nag=workflow.get("nag") if isinstance(workflow.get("nag"), dict) else workflow_defaults.get(NAG_KEY),
+        character_routing=workflow.get("character_routing"),
     )
     rebuilt = MossPromptBuilder.build(moss, controller)
     # A replay keeps the source captured with the original request, but the
@@ -1430,6 +1445,16 @@ def _moss_regeneration(document: dict, negative: str, workflow_defaults: dict,
         }
     if reference_active:
         rebuilt["workflow"]["reference"] = copy.deepcopy(reference)
+    saved_dmeta = workflow.get("dialogue_meta")
+    has_text_items = any(
+        isinstance(entry, dict) and str(entry.get("label") or "").strip().lower() == "text"
+        for entry in (rebuilt.get("moss", {}).get("items") or [])
+    )
+    if has_text_items and isinstance(saved_dmeta, list) and saved_dmeta:
+        rebuilt["workflow"]["dialogue_meta"] = copy.deepcopy(saved_dmeta)
+    i2i = workflow.get("i2i")
+    if isinstance(i2i, dict) and i2i.get("activate"):
+        rebuilt["workflow"]["i2i"] = copy.deepcopy(i2i)
     if "assets" in document:
         rebuilt["assets"] = copy.deepcopy(document["assets"])
     return MossPromptBuilder.dumps(rebuilt)
@@ -1442,8 +1467,8 @@ def _moss_document(fields: dict, negative: str, layout, *, workflow_defaults: di
     """Emit ``{"moss": ..., "workflow": ...}`` for a MOSS workflow."""
     from modes.moss_prompt_builder import (
         MossNpcPromptBuilder, MossPromptBuilder, add_character_lora_triggers,
-        build_controller, build_moss_hiresfix, build_moss_layout, merge_lora_lists,
-        prune_dropped_character_loras,
+        build_controller, build_moss_hiresfix, build_moss_layout, extract_dialogue_meta,
+        merge_lora_lists, prune_dropped_character_loras,
     )
     assets = assets if isinstance(assets, dict) else {}
 
@@ -1498,9 +1523,14 @@ def _moss_document(fields: dict, negative: str, layout, *, workflow_defaults: di
         sequential_offload=fields.get("workflow.sequential_offload", workflow_defaults.get("workflow.sequential_offload", False)),
         hiresfix=hiresfix,
         nag=fields.get(NAG_KEY) if isinstance(fields.get(NAG_KEY), dict) else workflow_defaults.get(NAG_KEY),
+        character_routing=fields.get(MOSS_CHARACTER_ROUTING_KEY),
     )
     rebuilt = MossPromptBuilder.build(moss, controller)
     add_character_lora_triggers(rebuilt["moss"], controller["loras"])
+    if not single_subject:
+        dialogue_meta = extract_dialogue_meta(layout, rebuilt["moss"], width, height)
+        if dialogue_meta:
+            rebuilt["workflow"]["dialogue_meta"] = dialogue_meta
     # The in-graph repair node reads this control block. Keep it even when the
     # toggle is off: the node sees enabled=false and passes the document through.
     if isinstance(dialogue_repair, dict) and str(dialogue_repair.get("source") or "").strip():
@@ -1529,8 +1559,10 @@ def _without_moss_text_items(layout):
     """Drop entire balloon objects without changing the model's other output."""
     if not isinstance(layout, dict) or not isinstance(layout.get("items"), list):
         return layout
-    return {**layout, "items": [item for item in layout["items"]
+    out = {**layout, "items": [item for item in layout["items"]
         if not isinstance(item, dict) or str(item.get("label") or "").strip().lower() != "text"]}
+    out.pop("_dialogue_meta", None)
+    return out
 
 
 def build_illustration_json(positive: str, negative: str, *, input_dir,

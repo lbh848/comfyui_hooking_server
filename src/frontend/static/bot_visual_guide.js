@@ -1,6 +1,6 @@
 // Shared rules from the original profile metadata editor. Persistence stays in the bot API.
 globalThis.ComfyVisualGuide = (() => {
-    const genderTags = ['1girl', '1boy', '1male', 'animal', '1girl, furry', '1boy, furry', 'futanari', 'monster', 'monster girl'];
+    const genderTags = ['1girl', '1boy', '1male', 'animal', '1girl, furry', '1boy, furry', 'futanari', 'monster', 'monster girl', 'pokemon \\(creature\\)'];
     function identity(character, profileId) {
         return `${String(character || '').toLocaleLowerCase()}\u0000${String(profileId || '')}`;
     }

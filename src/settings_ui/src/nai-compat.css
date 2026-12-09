@@ -1,0 +1,32 @@
+.nai-compat-toggle-row { display: inline-flex; align-items: center; gap: 10px; font-size: 13px; font-weight: 550; cursor: pointer; }
+.nai-compat-convert-mode { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 10px; min-height: 48px; padding: 6px 10px 6px 14px; border: 1px solid var(--control-border); border-radius: 8px; background: var(--panel); }
+.nai-compat-convert-mode-label { font-size: 13px; font-weight: 550; color: var(--ink); white-space: nowrap; }
+.nai-compat-convert-mode-options { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 3px; border: 1px solid var(--line); border-radius: 7px; background: var(--lavender); }
+.nai-compat-convert-mode-options > button { min-height: 30px; padding: 5px 12px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background .12s, color .12s, border-color .12s; }
+.nai-compat-convert-mode-options > button:hover { color: var(--ink); }
+.nai-compat-convert-mode-options > button.active { background: var(--panel); border-color: var(--line); color: var(--rose-dark); font-weight: 600; }
+.nai-compat-convert-mode-options > button:focus-visible { outline: 2px solid var(--rose); outline-offset: 2px; }
+.nai-compat-char-row { display: grid; grid-template-columns: minmax(0, 1fr) 88px 88px auto; gap: 8px; align-items: end; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.nai-compat-preview-grid { display: grid; grid-template-columns: minmax(220px, 340px) minmax(0, 1fr); gap: 16px; align-items: start; }
+.nai-compat-bbox-stage { position: relative; width: 100%; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #141620; }
+.nai-compat-bbox-stage svg { display: block; width: 100%; height: 100%; }
+.nai-compat-pre { margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--lavender); font-family: ui-monospace, monospace; font-size: 11px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
+.nai-compat-history-list { display: grid; gap: 14px; }
+.nai-compat-history-card { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: hidden; }
+.nai-compat-history-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 16px; background: var(--lavender); border-bottom: 1px solid var(--line); }
+.nai-compat-history-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.nai-compat-history-body { display: grid; grid-template-columns: minmax(200px, 280px) minmax(0, 1fr); gap: 16px; padding: 16px; align-items: start; }
+.nai-compat-history-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
+.nai-compat-history-box { display: grid; gap: 6px; min-width: 0; }
+.nai-compat-history-box h4 { margin: 0; font-size: 12px; font-weight: 600; color: var(--ink); }
+
+@media (max-width: 960px) {
+  .nai-compat-history-body, .nai-compat-history-cols, .nai-compat-preview-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 760px) {
+  .nai-compat-char-row { grid-template-columns: 1fr; }
+  .nai-compat-convert-mode { flex: 1 1 100%; justify-content: space-between; padding: 8px 10px; }
+  .nai-compat-convert-mode-options { flex: 1 1 auto; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .nai-compat-convert-mode-options > button { padding: 7px 6px; text-align: center; }
+}

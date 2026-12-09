@@ -10,8 +10,8 @@ import "./illust-secondary-bot.css";
 type Candidate = { id: number; tag: string; description: string };
 type Result = { tag: string; candidates: Candidate[]; source: string; reason: string; warning?: string };
 
-export function IllustSecondaryBot({ botName, characterName, cardLabel, appearance, nameTag, enabled, readOnly, autoStart = false, onApply, onClose }: {
-  botName: string; characterName: string; cardLabel: string; appearance: string;
+export function IllustSecondaryBot({ botName, characterName, cardLabel, appearance, genderTag = "", nameTag, enabled, readOnly, autoStart = false, onApply, onClose }: {
+  botName: string; characterName: string; cardLabel: string; appearance: string; genderTag?: string;
   nameTag: string; enabled: boolean; readOnly: boolean; autoStart?: boolean;
   onApply: (tag: string, enabled: boolean) => void; onClose: () => void;
 }) {
@@ -37,7 +37,7 @@ export function IllustSecondaryBot({ botName, characterName, cardLabel, appearan
     try {
       const response = await api.request("bot_mode/suggest_name_tag", {
         character: name.trim(), work: work.trim(), bot: botName, card_label: cardLabel,
-        appearance: appearance.slice(0, 2000),
+        appearance: appearance.slice(0, 2000), gender_tag: genderTag.trim(),
       }, request.signal);
       if (request.signal.aborted) return;
       const next = response as Result;

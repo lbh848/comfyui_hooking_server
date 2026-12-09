@@ -2,7 +2,7 @@ import { useEffect, useId, useState } from "react";
 import { Download, LoaderCircle, RefreshCw, Sparkles } from "lucide-react";
 import { Modal, SettingsTabs } from "./components";
 import { IllustrationFeedback, IllustrationLoading } from "./IllustBackups";
-import { IllustrationMaskLegend, IllustrationPreviewImage } from "./IllustrationMaskPreview";
+import { buildMossMaskLegend, IllustrationMaskLegend, IllustrationPreviewImage, MossAttentionPaperLinks } from "./IllustrationMaskPreview";
 import { IllustrationPrompt } from "./IllustrationPrompt";
 import { IllustrationPromptBlocks, type PromptCategory } from "./IllustrationPromptBlocks";
 import { enc, illustrationMedia, illustrationRequest, useIllustrationAction, useIllustrationResource, type IllustrationData } from "./illustration";
@@ -20,6 +20,7 @@ export function IllustBackupEditor({ item, onClose }: { item: IllustrationData; 
   const [editResult, setEditResult] = useState<IllustrationData>({});
   const [pending, setPending] = useState("");
   const [showMask, setShowMask] = useState(true);
+  const [showRegions, setShowRegions] = useState(true);
   const [showFaces, setShowFaces] = useState(true);
   const [original, setOriginal] = useState(true);
   const [allowMaskEdit, setAllowMaskEdit] = useState(false);
@@ -66,6 +67,9 @@ export function IllustBackupEditor({ item, onClose }: { item: IllustrationData; 
   // MOSS backups are edited as their layout/controller document. Tag blocks
   // are shown read-only from the backup's assembled V3 prompt for reference.
   const mossDocument = !!document && typeof document.moss === "object" && typeof document.workflow === "object";
+  const isMossAttentionMask = !!info.mask_url && (mossDocument || !!prompt.data?.moss_layout || (Array.isArray(info.moss_mask_chars) && info.moss_mask_chars.length > 0));
+  const mossMaskLegend = isMossAttentionMask ? buildMossMaskLegend(info.moss_mask_chars, document) : null;
+  const separateRegionsToggle = hasRegions && isMossAttentionMask;
   const documentSeed = mossDocument ? document?.workflow?.seed
     : document?.schema === "soya.illustration.v2" ? document?.fields?.SEED
     : document?.workflow?.seed;
@@ -118,11 +122,14 @@ export function IllustBackupEditor({ item, onClose }: { item: IllustrationData; 
         <section className="illust-backup-editor-mask"><h3>FACE · 최종 마스크</h3>
           <div className="illust-mask-controls">
             {!!faces.length && <label><input type="checkbox" checked={showFaces} onChange={event => setShowFaces(event.target.checked)} />FACE</label>}
-            {!!info.mask_url && <label><input type="checkbox" checked={showMask} onChange={event => setShowMask(event.target.checked)} />최종 마스크</label>}
+            {!!info.mask_url && <label><input type="checkbox" checked={showMask} onChange={event => setShowMask(event.target.checked)} />{isMossAttentionMask ? "실루엣 어텐션" : "최종 마스크"}</label>}
+            {separateRegionsToggle && <label><input type="checkbox" checked={showRegions} onChange={event => setShowRegions(event.target.checked)} />영역</label>}
             {hasRegions && !info.mask_url && <label><input type="checkbox" checked={showMask} onChange={event => setShowMask(event.target.checked)} />영역</label>}
           </div>
-          <IllustrationPreviewImage path={imagePath} alt={`${item.name} 삽화`} layout={layout} maskPath={info.mask_url} faces={faces} showMask={showMask} showFaces={showFaces} maskOpacity={.65} maskOutline />
-          {(info.mask_url || hasRegions) && <IllustrationMaskLegend layout={layout} />}
+          <IllustrationPreviewImage path={imagePath} alt={`${item.name} 삽화`} layout={layout} maskPath={info.mask_url} faces={faces} showMask={showMask} showFaces={showFaces} showRegions={separateRegionsToggle ? showRegions : undefined} maskOpacity={.65} maskOutline />
+          {mossMaskLegend && showMask && <IllustrationMaskLegend layout={mossMaskLegend} />}
+          {separateRegionsToggle ? (showRegions && <IllustrationMaskLegend layout={layout} />) : (!mossMaskLegend && (info.mask_url || hasRegions) && <IllustrationMaskLegend layout={layout} />)}
+          {isMossAttentionMask && <MossAttentionPaperLinks />}
           {!faces.length && !info.mask_url && !hasRegions && <p className="field-help">저장된 FACE·최종 마스크 정보가 없습니다.</p>}
           <div className="illust-actions">{item.raw_url && <button className="button" onClick={() => setOriginal(value => !value)}>{original ? "합성본 보기" : "원본 보기"}</button>}
             <a className="button" href={illustrationMedia(imagePath)} download><Download size={14} />다운로드</a></div>

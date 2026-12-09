@@ -595,7 +595,7 @@
         "asset_workflow_source_paths": {
           "anima_only": "@configured:anima_only",
           "anima_ilxl": "@configured:anima_ilxl",
-          "moss": "data/comfy/user/default/workflows/배포_공방_에셋_MOSS_4STEP_V1.json"
+          "moss": "data/comfy/user/default/workflows/배포_공방_에셋_MOSS_4STEP_V1_1.json"
         }
       },
       "workflows": {
@@ -631,6 +631,12 @@
                 {
                   "lora_path": "km_flat_half.safetensors",
                   "str": 0.3,
+                  "BASE": "moss",
+                  "trigger": ""
+                },
+                {
+                  "lora_path": "moss_image_sft_4step_v2.0.safetensors",
+                  "str": 1,
                   "BASE": "moss",
                   "trigger": ""
                 }
@@ -701,7 +707,7 @@
         "asset_workflow_source_paths": {
           "anima_only": "data/comfy/user/default/workflows/배포_공방_에셋_ANIMA_V4.json",
           "anima_ilxl": "data/comfy/user/default/workflows/배포_공방_에셋_ANIMA+ILXL_V4.json",
-          "moss": "data/comfy/user/default/workflows/배포_공방_에셋_MOSS_4STEP_V1.json"
+          "moss": "data/comfy/user/default/workflows/배포_공방_에셋_MOSS_4STEP_V1_1.json"
         }
       },
       "workflows": {
@@ -737,6 +743,12 @@
                 {
                   "lora_path": "km_flat_half.safetensors",
                   "str": 0.3,
+                  "BASE": "moss",
+                  "trigger": ""
+                },
+                {
+                  "lora_path": "moss_image_sft_4step_v2.0.safetensors",
+                  "str": 1,
                   "BASE": "moss",
                   "trigger": ""
                 }
@@ -881,7 +893,7 @@
         "asset_workflow_source_paths": {
           "anima_only": "@configured:anima_only",
           "anima_ilxl": "@configured:anima_ilxl",
-          "moss": "data/comfy/user/default/workflows/배포_공방_에셋_MOSS_4STEP_투명배경_V1.json"
+          "moss": "data/comfy/user/default/workflows/배포_공방_에셋_MOSS_4STEP_투명배경_V1_1.json"
         }
       },
       "workflows": {
@@ -919,6 +931,12 @@
                   "str": 0.3,
                   "BASE": "moss",
                   "trigger": ""
+                },
+                {
+                  "lora_path": "moss_image_sft_4step_v2.0.safetensors",
+                  "str": 1,
+                  "BASE": "moss",
+                  "trigger": ""
                 }
               ]
             }
@@ -934,7 +952,7 @@
         "asset_workflow_source_paths": {
           "anima_only": "@configured:anima_only",
           "anima_ilxl": "@configured:anima_ilxl",
-          "moss": "data/comfy/user/default/workflows/배포_공방_에셋_MOSS_4STEP_투명배경_V1.json"
+          "moss": "data/comfy/user/default/workflows/배포_공방_에셋_MOSS_4STEP_투명배경_V1_1.json"
         }
       },
       "workflows": {
@@ -971,6 +989,12 @@
                 {
                   "lora_path": "km_flat_half.safetensors",
                   "str": 0.3,
+                  "BASE": "moss",
+                  "trigger": ""
+                },
+                {
+                  "lora_path": "moss_image_sft_4step_v2.0.safetensors",
+                  "str": 1,
                   "BASE": "moss",
                   "trigger": ""
                 }

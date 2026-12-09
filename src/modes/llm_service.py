@@ -15,6 +15,7 @@ from app_paths import config_root, data_root
 from llm_token_usage import approx_tokens as _approx_tokens, output_token_stats
 from llm_failure_details import format_llm_failure, is_undecoded_base64_value
 from llm_settings import (
+    DERIVED_LLM_ROUTING_TASKS,
     LLM_RISU_DEFAULT_MODE, LLM_RISU_SERVICE, LLM_RISU_SLOT, LLM_SP, LLM_SP_SLOTS,
     SLOT_DEFAULTS, fixed_sp_slot, risu_slot_display_model,
     RuntimeSettingsReader, SLOT_COUNT, SLOT_IDS, SLOT_SUFFIXES, UNCONFIGURED_SERVICE, runtime_config,
@@ -278,7 +279,8 @@ HISTORY_BACKUP_PATH = os.path.join(HISTORY_BACKUP_DIR, "llm_history.jsonl.bak")
 
 def _log_history(service: str, model: str, messages: list, output: str,
                  completion_tokens: int, elapsed: float, tps: float,
-                 ttft: float = None, error: str = "", prompt_tokens: int = 0):
+                 ttft: float = None, error: str = "", prompt_tokens: int = 0,
+                 cached_tokens: int | None = None):
     """입출력 이력을 logs/llm_history.jsonl 에 append. 최근 20개까지만 유지.
 
     단일 JSON Lines 파일에 input/output 필드로 분리되어 있어
@@ -298,6 +300,8 @@ def _log_history(service: str, model: str, messages: list, output: str,
         "elapsed": round(elapsed, 3),
         "tps": round(tps, 1),
     }
+    if cached_tokens is not None:
+        record["cached_tokens"] = cached_tokens
     if ttft is not None:
         record["ttft"] = round(ttft, 3)
     if error:
@@ -3122,12 +3126,21 @@ class _LlmRequestGate:
         # identity and server-assigned image slot determine illustration order;
         # prompt/story text is never inspected. Retries inherit this metadata.
         priority = 2
-        if metadata.get("task_key") == "illustration_call2_keyvis":
+        sub_order = 0
+        task_key = metadata.get("task_key")
+        call_name = str(metadata.get("call_name") or "")
+        if task_key == "illustration_call2_keyvis":
             priority = 0
-        elif metadata.get("task_key") == "illustration_multi_char_mask":
-            priority = (1 if "slot=-1" in str(metadata.get("call_name") or "").split()
+        elif task_key == "illustration_call1":
+            priority = 1
+        elif task_key == "illustration_multi_char_mask":
+            priority = (1 if "slot=-1" in call_name.split()
                         else 3)
-        waiter = (priority, self, object())
+        if call_name.startswith("SIMPLE-CUT "):
+            cut_match = re.match(r"^(\d+)", call_name[11:].strip())
+            if cut_match:
+                sub_order = int(cut_match.group(1))
+        waiter = (priority, sub_order, self, object())
         async with self.condition:
             self.waiters.append(waiter)
             try:
@@ -3135,12 +3148,13 @@ class _LlmRequestGate:
                     if self.has_capacity_now():
                         identity = _llm_provider_identity(self.slot)
                         # The first minimum preserves arrival order at equal
-                        # priority. A blocked slot or unrelated provider must
-                        # never hold up another resource with free capacity.
+                        # priority/sub_order. A blocked slot or unrelated
+                        # provider must never hold up another resource with
+                        # free capacity.
                         first = min((pending for pending in self.waiters
-                                     if (pending[1] is self or _llm_provider_identity(pending[1].slot) == identity)
-                                     and pending[1].has_capacity_now()),
-                                    key=lambda entry: entry[0], default=None)
+                                     if (pending[2] is self or _llm_provider_identity(pending[2].slot) == identity)
+                                     and pending[2].has_capacity_now()),
+                                    key=lambda entry: (entry[0], entry[1]), default=None)
                         if first is waiter:
                             return self._reserve()
                     if not wait:
@@ -3832,6 +3846,22 @@ def _extract_reasoning_tokens(usage) -> int | None:
     return _normalize_actual_usage_count(raw, provider="thinking-check", field="reasoning_tokens")
 
 
+def _extract_cached_tokens(usage) -> int | None:
+    """Keep an explicit zero separate from absent provider prompt-cache usage."""
+    details = _usage_field(usage, "prompt_tokens_details", "input_tokens_details")
+    raw = _usage_field(details, "cached_tokens")
+    if raw is None:
+        raw = _usage_field(
+            usage,
+            "cached_tokens",
+            "prompt_cache_hit_tokens",
+            "cache_read_input_tokens",
+            "cached_content_token_count",
+            "cachedContentTokenCount",
+        )
+    return _normalize_actual_usage_count(raw, provider="prompt-cache", field="cached_tokens")
+
+
 def _capture_thinking_metadata(usage=None, reasoning: str = "") -> dict:
     """Observe provider evidence without changing any request setting."""
     fields = {}
@@ -3914,6 +3944,7 @@ def _store_actual_usage_in_sink(
     completion_tokens: int | None,
     *,
     provider: str,
+    cached_tokens: int | None = None,
     finish_reason: str = "",
     finish_message: str = "",
     max_output_tokens: int | None = None,
@@ -3926,6 +3957,11 @@ def _store_actual_usage_in_sink(
     if prompt_tokens is not None:
         sink["prompt_tokens"] = prompt_tokens
         captured.append(f"prompt_tokens={prompt_tokens}")
+    if cached_tokens is not None:
+        sink["cached_tokens"] = cached_tokens
+        captured.append(f"cached_tokens={cached_tokens}")
+    elif prompt_tokens is not None:
+        captured.append("cached_tokens=none")
     if completion_tokens is not None:
         sink["completion_tokens"] = completion_tokens
         captured.append(f"completion_tokens={completion_tokens}")
@@ -4527,10 +4563,12 @@ async def _call_openai_compat(messages: list, model: str, endpoint: str,
                 prompt_tokens, completion_tokens = _extract_openai_usage(
                     result.get("usage")
                 )
+                cached_tokens = _extract_cached_tokens(result.get("usage"))
                 _store_actual_usage_in_sink(
                     prompt_tokens,
                     completion_tokens,
                     provider="openai-compatible",
+                    cached_tokens=cached_tokens,
                 )
                 message = result.get("choices", [{}])[0].get("message", {})
                 _capture_thinking_metadata(result.get("usage"), message.get("reasoning") or message.get("reasoning_content") or "")
@@ -4632,8 +4670,10 @@ async def _call_gemini(messages: list, model: str, *, service: str = "gemini") -
             _capture_thinking_metadata(data.get("usageMetadata"), "".join(p.get("text", "") for p in parts if p.get("thought")))
             finish_reason, finish_message = _extract_vertex_finish_details(data)
             prompt_tokens, completion_tokens = _extract_vertex_usage(data.get("usageMetadata"))
+            cached_tokens = _extract_cached_tokens(data.get("usageMetadata"))
             _store_actual_usage_in_sink(
                 prompt_tokens, completion_tokens, provider=service,
+                cached_tokens=cached_tokens,
                 finish_reason=finish_reason, finish_message=finish_message,
                 max_output_tokens=_configured_max_output_tokens(),
             )
@@ -4702,9 +4742,11 @@ async def _call_claude(messages: list, model: str) -> str:
                 data = response.json()
                 content_blocks = data.get("content", [])
                 prompt_tokens, completion_tokens = _extract_openai_usage(data.get("usage"))
+                cached_tokens = _extract_cached_tokens(data.get("usage"))
                 _store_actual_usage_in_sink(
                     prompt_tokens, completion_tokens,
-                    provider="claude", finish_reason=data.get("stop_reason") or "",
+                    provider="claude", cached_tokens=cached_tokens,
+                    finish_reason=data.get("stop_reason") or "",
                     max_output_tokens=body["max_tokens"],
                 )
                 _capture_thinking_metadata(data.get("usage"), "".join(b.get("thinking", "") for b in content_blocks if b.get("type") == "thinking"))
@@ -4791,7 +4833,7 @@ async def _call_risu_bridge(messages: list, model: str) -> str:
     sink = _usage_sink_ctx.get()
     if isinstance(sink, dict):
         for key in (
-            "prompt_tokens", "completion_tokens", "reasoning_tokens",
+            "prompt_tokens", "cached_tokens", "completion_tokens", "reasoning_tokens",
             "reasoning_text", "reasoning_chars", "tokens_estimated",
             "reasoning_tokens_estimated", "ttft", "tps", "elapsed",
         ):
@@ -4964,10 +5006,21 @@ def _is_llm_failed(result) -> bool:
     return not bool(result)
 
 
+_DERIVED_ROUTING_SOURCE = dict(DERIVED_LLM_ROUTING_TASKS)
+
+
+def _routing_entry(task_key: str, *, config: dict | None = None):
+    source = _current_config if config is None else config
+    routing = source.get("llm_routing") or {}
+    owner_key = _DERIVED_ROUTING_SOURCE.get(task_key)
+    if owner_key and isinstance(routing.get(owner_key), dict):
+        return routing.get(owner_key)
+    return routing.get(task_key)
+
+
 def _routing_for(task_key: str, *, config: dict | None = None):
     """Use only the task's explicit primary and fallback slots."""
-    source = _current_config if config is None else config
-    entry = (source.get("llm_routing") or {}).get(task_key)
+    entry = _routing_entry(task_key, config=config)
     primary = entry.get("primary") if isinstance(entry, dict) else None
     if primary not in LLM_SLOT_IDS:
         print(f"[LLM_ROUTE] 메인 슬롯이 설정되지 않았습니다: task={task_key!r}, entry={entry!r}")
@@ -4983,7 +5036,7 @@ def _routing_for(task_key: str, *, config: dict | None = None):
 
 def _routing_retry_policy(task_key: str) -> dict:
     """작업의 메인/폴백 재시도 횟수와 대기초를 안전하게 정규화한다."""
-    entry = (_current_config.get("llm_routing") or {}).get(task_key, {}) or {}
+    entry = _routing_entry(task_key) or {}
 
     def _count(field: str) -> int:
         raw = entry.get(field, 0)
@@ -5631,6 +5684,7 @@ async def callLLMVisionTaskResult(
     parent_execution_id: str = "",
     execution_observer=None,
     image_bytes: bytes | bytearray | memoryview | None = None,
+    force_slot: str | None = None,
 ) -> LLMExecutionResult:
     """
     작업별 라우팅 비전 LLM 호출의 공통 내부 결과를 반환한다.
@@ -5739,37 +5793,26 @@ async def callLLMVisionTaskResult(
             _stream_metadata_ctx.reset(meta_token)
 
     retry_policy = _routing_retry_policy(task_key)
-    _llm_log(
-        f"callLLMVisionTask[{task_key}]: primary={primary} fallback={fb_target} "
-        f"json_mode={eff_json} retry={retry_policy}"
-    )
-    result, accepted, reason, last_exception = await _invoke_routed_with_retry(
-        task_key,
-        "primary",
-        primary,
-        retry_policy["max_retries"],
-        retry_policy["retry_delay_sec"],
-        _invoke,
-        result_validator,
-        on_attempt_failure=on_attempt_failure,
-        execution_context=context,
-        execution_observer=execution_observer,
-        attempt_events=attempt_events,
-        metadata_sink=metadata_sink,
-    )
-    final_phase = "primary"
-    final_slot = primary
-    if fb_target in _vision_funcs and not accepted:
+    force_slot_resolved = None
+    if force_slot:
+        if force_slot not in _vision_funcs:
+            print(
+                f"[LLM_ROUTE] vision force_slot 무효, 일반 라우팅 사용: "
+                f"task={task_key}, force_slot={force_slot!r}"
+            )
+        else:
+            force_slot_resolved = force_slot
+    if force_slot_resolved is not None:
         _llm_log(
-            f"callLLMVisionTask[{task_key}]: primary 소진→폴백 시도 "
-            f"slot={fb_target} reason={reason}"
+            f"callLLMVisionTask[{task_key}]: force_slot={force_slot_resolved} "
+            f"(1회 강제 호출, primary→fallback 분기 스킵) json_mode={eff_json}"
         )
         result, accepted, reason, last_exception = await _invoke_routed_with_retry(
             task_key,
-            "fallback",
-            fb_target,
-            retry_policy["fallback_max_retries"],
-            retry_policy["fallback_retry_delay_sec"],
+            "forced",
+            force_slot_resolved,
+            0,
+            0.0,
             _invoke,
             result_validator,
             on_attempt_failure=on_attempt_failure,
@@ -5778,8 +5821,50 @@ async def callLLMVisionTaskResult(
             attempt_events=attempt_events,
             metadata_sink=metadata_sink,
         )
-        final_phase = "fallback"
-        final_slot = fb_target
+        final_phase = "forced"
+        final_slot = force_slot_resolved
+    else:
+        _llm_log(
+            f"callLLMVisionTask[{task_key}]: primary={primary} fallback={fb_target} "
+            f"json_mode={eff_json} retry={retry_policy}"
+        )
+        result, accepted, reason, last_exception = await _invoke_routed_with_retry(
+            task_key,
+            "primary",
+            primary,
+            retry_policy["max_retries"],
+            retry_policy["retry_delay_sec"],
+            _invoke,
+            result_validator,
+            on_attempt_failure=on_attempt_failure,
+            execution_context=context,
+            execution_observer=execution_observer,
+            attempt_events=attempt_events,
+            metadata_sink=metadata_sink,
+        )
+        final_phase = "primary"
+        final_slot = primary
+        if fb_target in _vision_funcs and not accepted:
+            _llm_log(
+                f"callLLMVisionTask[{task_key}]: primary 소진→폴백 시도 "
+                f"slot={fb_target} reason={reason}"
+            )
+            result, accepted, reason, last_exception = await _invoke_routed_with_retry(
+                task_key,
+                "fallback",
+                fb_target,
+                retry_policy["fallback_max_retries"],
+                retry_policy["fallback_retry_delay_sec"],
+                _invoke,
+                result_validator,
+                on_attempt_failure=on_attempt_failure,
+                execution_context=context,
+                execution_observer=execution_observer,
+                attempt_events=attempt_events,
+                metadata_sink=metadata_sink,
+            )
+            final_phase = "fallback"
+            final_slot = fb_target
 
     if not accepted:
         if isinstance(result, str) and result.strip().startswith("[LLM 실패]"):
@@ -6218,6 +6303,7 @@ def _apply_stream_outcome_usage(outcome: dict) -> None:
     for key in (
         "completion_tokens",
         "prompt_tokens",
+        "cached_tokens",
         "elapsed",
         "tps",
         "ttft",
@@ -6720,6 +6806,7 @@ async def _consume_stream_attempt(
                 for source_key, target_key in (
                     ("completion_tokens", "completion_tokens"),
                     ("prompt_tokens", "prompt_tokens"),
+                    ("cached_tokens", "cached_tokens"),
                     ("elapsed", "elapsed"),
                     ("tps", "tps"),
                     ("ttft", "ttft"),
@@ -7377,7 +7464,9 @@ async def _stream_openai_compat(messages: list, model: str, url: str,
     reasoning_parts: list[str] = []
     completion_tokens = None
     prompt_tokens = None
+    cached_tokens = None
     reasoning_tokens = None
+    last_usage_payload = None
 
     _llm_log(f"{service} stream 요청: url={norm_url} model={model} family={reasoning_family}")
     yield {"type": "start", "service": service, "model": model}
@@ -7424,14 +7513,20 @@ async def _stream_openai_compat(messages: list, model: str, url: str,
                     except json.JSONDecodeError:
                         continue
 
-                    pt, ct = _extract_openai_usage(chunk.get("usage"))
-                    rt = _extract_reasoning_tokens(chunk.get("usage"))
+                    usage_payload = chunk.get("usage")
+                    if usage_payload is not None:
+                        last_usage_payload = usage_payload
+                    pt, ct = _extract_openai_usage(usage_payload)
+                    rt = _extract_reasoning_tokens(usage_payload)
+                    cached = _extract_cached_tokens(usage_payload)
                     if rt is not None:
                         reasoning_tokens = rt
                     if ct is not None:
                         completion_tokens = ct
                     if pt is not None:
                         prompt_tokens = pt
+                    if cached is not None:
+                        cached_tokens = cached
 
                     choices = chunk.get("choices") or []
                     if choices:
@@ -7471,10 +7566,17 @@ async def _stream_openai_compat(messages: list, model: str, url: str,
                         and completion_tokens is not None
                         and prompt_tokens is not None
                     ):
+                        cached_summary = "none" if cached_tokens is None else str(cached_tokens)
+                        raw_usage_log = (
+                            f", raw_usage={json.dumps(last_usage_payload, ensure_ascii=False, default=str)[:400]}"
+                            if last_usage_payload is not None
+                            else ""
+                        )
                         _llm_log(
                             f"{service} stream 실제 usage 수집 완료: "
                             f"prompt_tokens={prompt_tokens}, "
-                            f"completion_tokens={completion_tokens}"
+                            f"cached_tokens={cached_summary}, "
+                            f"completion_tokens={completion_tokens}{raw_usage_log}"
                         )
                         break
 
@@ -7490,12 +7592,14 @@ async def _stream_openai_compat(messages: list, model: str, url: str,
             token_stats["tokens_estimated"] = True
         tps = (completion_tokens / elapsed) if elapsed > 0 else 0.0
         reasoning_full = "".join(reasoning_parts)
-        _llm_log(f"{service} stream 완료: {len(full)}자, tokens={completion_tokens}, prompt_tokens={prompt_tokens}, elapsed={elapsed:.2f}s, tps={tps:.1f}, reasoning_chars={len(reasoning_full)}")
+        cached_log = f", cached_tokens={cached_tokens}" if cached_tokens is not None else ""
+        _llm_log(f"{service} stream 완료: {len(full)}자, tokens={completion_tokens}, prompt_tokens={prompt_tokens}{cached_log}, elapsed={elapsed:.2f}s, tps={tps:.1f}, reasoning_chars={len(reasoning_full)}")
         yield {
             "type": "done",
             "text": full,
             "completion_tokens": completion_tokens,
             "prompt_tokens": prompt_tokens,
+            **({"cached_tokens": cached_tokens} if cached_tokens is not None else {}),
             "elapsed": elapsed,
             "tps": tps,
             "ttft": ttft,
@@ -7532,6 +7636,7 @@ async def _stream_copilot(messages: list, model: str):
     accumulated = []
     completion_tokens = None
     prompt_tokens = None
+    cached_tokens = None
     reasoning_tokens = None
     reasoning_parts = []
 
@@ -7585,14 +7690,18 @@ async def _stream_copilot(messages: list, model: str):
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
-                    pt, ct = _extract_openai_usage(chunk.get("usage"))
+                    usage_payload = chunk.get("usage")
+                    pt, ct = _extract_openai_usage(usage_payload)
                     if ct is not None:
                         completion_tokens = ct
                     if pt is not None:
                         prompt_tokens = pt
-                    rt = _extract_reasoning_tokens(chunk.get("usage"))
+                    rt = _extract_reasoning_tokens(usage_payload)
                     if rt is not None:
                         reasoning_tokens = rt
+                    cached = _extract_cached_tokens(usage_payload)
+                    if cached is not None:
+                        cached_tokens = cached
                     choices = chunk.get("choices") or []
                     if choices:
                         choice = choices[0]
@@ -7628,12 +7737,14 @@ async def _stream_copilot(messages: list, model: str):
             prompt_tokens = _approx_input_tokens(messages)
             token_stats["tokens_estimated"] = True
         tps = (completion_tokens / elapsed) if elapsed > 0 else 0.0
-        _llm_log(f"copilot stream 완료: {len(full)}자, tokens={completion_tokens}, prompt_tokens={prompt_tokens}, elapsed={elapsed:.2f}s")
+        cached_log = f", cached_tokens={cached_tokens}" if cached_tokens is not None else ""
+        _llm_log(f"copilot stream 완료: {len(full)}자, tokens={completion_tokens}, prompt_tokens={prompt_tokens}{cached_log}, elapsed={elapsed:.2f}s")
         yield {
             "type": "done",
             "text": full,
             "completion_tokens": completion_tokens,
             "prompt_tokens": prompt_tokens,
+            **({"cached_tokens": cached_tokens} if cached_tokens is not None else {}),
             "elapsed": elapsed,
             "tps": tps,
             "ttft": ttft,
@@ -7658,6 +7769,7 @@ async def _stream_gemini(messages: list, model: str, *, service: str = "gemini")
     accumulated = []
     completion_tokens = None
     prompt_tokens = None
+    cached_tokens = None
     reasoning_tokens = None
     reasoning_parts = []
     finish_reason = ""
@@ -7816,6 +7928,9 @@ async def _stream_gemini(messages: list, model: str, *, service: str = "gemini")
                     rt = _extract_reasoning_tokens(md)
                     if rt is not None:
                         reasoning_tokens = rt
+                    cached = _extract_cached_tokens(md)
+                    if cached is not None:
+                        cached_tokens = cached
                     actual_prompt, actual_completion = _extract_vertex_usage(md)
                     if actual_prompt is not None:
                         prompt_tokens = actual_prompt
@@ -7850,12 +7965,14 @@ async def _stream_gemini(messages: list, model: str, *, service: str = "gemini")
             prompt_tokens = _approx_input_tokens(messages)
             token_stats["tokens_estimated"] = True
         tps = (completion_tokens / elapsed) if elapsed > 0 else 0.0
-        _llm_log(f"{service} stream 완료: {len(full)}자, tokens={completion_tokens}, prompt_tokens={prompt_tokens}, elapsed={elapsed:.2f}s")
+        cached_log = f", cached_tokens={cached_tokens}" if cached_tokens is not None else ""
+        _llm_log(f"{service} stream 완료: {len(full)}자, tokens={completion_tokens}, prompt_tokens={prompt_tokens}{cached_log}, elapsed={elapsed:.2f}s")
         yield {
             "type": "done",
             "text": full,
             "completion_tokens": completion_tokens,
             "prompt_tokens": prompt_tokens,
+            **({"cached_tokens": cached_tokens} if cached_tokens is not None else {}),
             "elapsed": elapsed,
             "tps": tps,
             "ttft": ttft,
@@ -7912,6 +8029,7 @@ async def _stream_claude(messages: list, model: str):
     accumulated = []
     completion_tokens = None
     prompt_tokens = None
+    cached_tokens = None
     reasoning_parts = []
     reasoning_tokens = None
     finish_reason = ""
@@ -7997,17 +8115,25 @@ async def _stream_claude(messages: list, model: str):
                                 yield {"type": "delta", "text": text, "elapsed": time.time() - t0, "ttft": ttft}
                         elif event_name == "message_delta":
                             finish_reason = (chunk.get("delta") or {}).get("stop_reason") or finish_reason
-                            actual_prompt, actual_completion = _extract_openai_usage(chunk.get("usage"))
+                            usage_payload = chunk.get("usage")
+                            actual_prompt, actual_completion = _extract_openai_usage(usage_payload)
+                            cached = _extract_cached_tokens(usage_payload)
                             if actual_completion is not None:
                                 completion_tokens = actual_completion
+                            if cached is not None:
+                                cached_tokens = cached
                         elif event_name == "message_start":
                             message = chunk.get("message") or {}
                             finish_reason = message.get("stop_reason") or finish_reason
-                            actual_prompt, actual_completion = _extract_openai_usage(message.get("usage"))
+                            usage_payload = message.get("usage")
+                            actual_prompt, actual_completion = _extract_openai_usage(usage_payload)
+                            cached = _extract_cached_tokens(usage_payload)
                             if actual_prompt is not None:
                                 prompt_tokens = actual_prompt
                             if actual_completion is not None:
                                 completion_tokens = actual_completion
+                            if cached is not None:
+                                cached_tokens = cached
                         elif event_name == "message_stop":
                             stopped = True
                             break
@@ -8027,12 +8153,14 @@ async def _stream_claude(messages: list, model: str):
             prompt_tokens = _approx_input_tokens(messages)
             token_stats["tokens_estimated"] = True
         tps = (completion_tokens / elapsed) if elapsed > 0 else 0.0
-        _llm_log(f"claude stream 완료: {len(full)}자, tokens={completion_tokens}, prompt_tokens={prompt_tokens}, elapsed={elapsed:.2f}s")
+        cached_log = f", cached_tokens={cached_tokens}" if cached_tokens is not None else ""
+        _llm_log(f"claude stream 완료: {len(full)}자, tokens={completion_tokens}, prompt_tokens={prompt_tokens}{cached_log}, elapsed={elapsed:.2f}s")
         yield {
             "type": "done",
             "text": full,
             "completion_tokens": completion_tokens,
             "prompt_tokens": prompt_tokens,
+            **({"cached_tokens": cached_tokens} if cached_tokens is not None else {}),
             "elapsed": elapsed,
             "tps": tps,
             "ttft": ttft,
@@ -8479,6 +8607,7 @@ async def _call_llm_slot_text_stream(slot, messages, model=None, log_history=Tru
     final_text = ""
     final_tokens = 0
     final_prompt_tokens = 0
+    final_cached_tokens = None
     final_elapsed = 0.0
     final_tps = 0.0
     final_ttft = None
@@ -8492,6 +8621,7 @@ async def _call_llm_slot_text_stream(slot, messages, model=None, log_history=Tru
                 final_text = ev.get("text", "")
                 final_tokens = ev.get("completion_tokens", 0)
                 final_prompt_tokens = ev.get("prompt_tokens", 0)
+                final_cached_tokens = ev.get("cached_tokens")
                 final_elapsed = ev.get("elapsed", 0.0)
                 final_tps = ev.get("tps", 0.0)
                 final_ttft = ev.get("ttft")
@@ -8506,6 +8636,7 @@ async def _call_llm_slot_text_stream(slot, messages, model=None, log_history=Tru
                 output=final_text, completion_tokens=final_tokens,
                 elapsed=final_elapsed, tps=final_tps, ttft=final_ttft,
                 error=error_msg, prompt_tokens=final_prompt_tokens,
+                cached_tokens=final_cached_tokens,
             )
     finally:
         _llm_slot_ctx.reset(slot_token)

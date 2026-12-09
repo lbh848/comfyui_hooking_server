@@ -175,9 +175,38 @@ EMOTION_ONLY_PROMPT_KEYS = frozenset({
 #   illustration    -> 일반 삽화(OUTFIT/CALL2/CALL3 + Comfy)만
 #   original_asset  -> 업로드 원본 에셋 선택만
 #   both            -> 일반 삽화 + 원본 에셋 병행
-ILLUSTRATION_OUTPUT_MODES = ("illustration", "original_asset", "both", "manga", "manga_both", "composite", "composite_both")
+ILLUSTRATION_OUTPUT_MODES = (
+    "illustration",
+    "illustration_simple",
+    "original_asset",
+    "both",
+    "manga",
+    "manga_simple",
+    "manga_both",
+    "composite",
+    "composite_both",
+)
 _ILLUSTRATION_OUTPUT_MODE_SET = frozenset(ILLUSTRATION_OUTPUT_MODES)
+SIMPLE_ILLUSTRATION_OUTPUT_MODES = frozenset({"illustration_simple", "manga_simple"})
+MANGA_ILLUSTRATION_OUTPUT_MODES = frozenset({"manga", "manga_both", "manga_simple"})
 DEFAULT_ILLUSTRATION_OUTPUT_MODE = "illustration"
+SIMPLE_LLM_CALL_MODES = ("single", "per_llm")
+DEFAULT_SIMPLE_LLM_CALL_MODE = "per_llm"
+
+
+def is_simple_output_mode(mode: object) -> bool:
+    return str(mode or "").strip().lower() in SIMPLE_ILLUSTRATION_OUTPUT_MODES
+
+
+def is_manga_output_mode(mode: object) -> bool:
+    return str(mode or "").strip().lower() in MANGA_ILLUSTRATION_OUTPUT_MODES
+
+
+def normalize_simple_llm_call_mode(value: object) -> str:
+    raw = str(value or "").strip().lower()
+    if raw in SIMPLE_LLM_CALL_MODES:
+        return raw
+    return DEFAULT_SIMPLE_LLM_CALL_MODE
 
 
 def _normalize_illustration_output_mode(
@@ -206,10 +235,13 @@ DEFAULT_TOGGLES = {
     "local_llm_load_after_generation": False,
     "image_model_load_at_detail": False,
     "illustration_output_mode": DEFAULT_ILLUSTRATION_OUTPUT_MODE,
+    "simple_llm_call_mode": DEFAULT_SIMPLE_LLM_CALL_MODE,
+    "simple_cuts_per_llm": 1,
     "genre": "",
     "genre_work_title": "",
     "genre_crossover_background": "",
     "genre_crossover_works": "",
+    "npc_generation_instruction": "",
     "original_asset_count": 1,
     "original_asset_instruction": "",
     "outfit_enabled": False,
@@ -349,8 +381,37 @@ def render_plan_output_count_rule(toggles: dict, available_slot_count: int) -> s
 
 _SESSIONS: dict[str, dict] = {}
 _LOOKUP_KEYS: dict[str, str] = {}
+_SIMPLE_CUT0_SESSIONS: dict[str, str] = {}
 _LOOKUP_KEY_RE = re.compile(r"[0-9a-f]{24}")
 _CANONICAL_SESSION_RE = re.compile(r"risu_([0-9a-f]{64})")
+
+
+def register_simple_session_cut0(cut0_sig: str, session_id: str) -> None:
+    sig = str(cut0_sig or "").strip().lower()
+    sid = str(session_id or "").strip()
+    if sig and sid:
+        _SIMPLE_CUT0_SESSIONS[sig] = sid
+
+
+def find_simple_session_by_cut0(cut0_sig: str) -> str:
+    sig = str(cut0_sig or "").strip().lower()
+    if not sig:
+        return ""
+    sid = _SIMPLE_CUT0_SESSIONS.get(sig, "")
+    if sid and sid in _SESSIONS:
+        return sid
+    if sid:
+        _SIMPLE_CUT0_SESSIONS.pop(sig, None)
+    return ""
+
+
+def unregister_simple_session_cut0(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    for sig, owner in list(_SIMPLE_CUT0_SESSIONS.items()):
+        if owner == sid:
+            _SIMPLE_CUT0_SESSIONS.pop(sig, None)
 
 
 def session_lookup_key(session_id: str) -> str:
@@ -728,7 +789,25 @@ def merged_toggles(value: dict | None, *, for_generation: bool = False) -> dict:
         legacy_booleans=(legacy_illust, legacy_asset),
     )
     out["illustration_output_mode"] = output_mode
-    out["illustration_enabled"] = output_mode in ("illustration", "both", "manga", "manga_both", "composite", "composite_both")
+    raw_simple_llm_call_mode = out.get("simple_llm_call_mode")
+    normalized_simple_llm_call_mode = normalize_simple_llm_call_mode(raw_simple_llm_call_mode)
+    if str(raw_simple_llm_call_mode or "").strip().lower() not in ("", *SIMPLE_LLM_CALL_MODES):
+        print(
+            f"[ILLUST_CONTEXT:SIMPLE] 지원하지 않는 심플 LLM 호출 모드 "
+            f"{raw_simple_llm_call_mode!r}, {normalized_simple_llm_call_mode} 사용"
+        )
+    out["simple_llm_call_mode"] = normalized_simple_llm_call_mode
+    try:
+        out["simple_cuts_per_llm"] = max(1, min(30, int(out["simple_cuts_per_llm"])))
+    except (TypeError, ValueError, OverflowError) as e:
+        print(f"[ILLUST_CONTEXT:SIMPLE] 심플 LLM당 출력 수 보정 실패: value={out.get('simple_cuts_per_llm')!r}, error={e}")
+        traceback.print_exc()
+        out["simple_cuts_per_llm"] = DEFAULT_TOGGLES["simple_cuts_per_llm"]
+    out["illustration_enabled"] = output_mode in (
+        "illustration", "illustration_simple", "both",
+        "manga", "manga_simple", "manga_both",
+        "composite", "composite_both",
+    )
     out["original_asset_enabled"] = output_mode in ("original_asset", "both", "manga_both", "composite_both")
     instruction = str(out.get("original_asset_instruction") or "")
     if len(instruction) > illustration_original_assets.MAX_ORIGINAL_ASSET_INSTRUCTION_CHARS:
@@ -745,6 +824,7 @@ def merged_toggles(value: dict | None, *, for_generation: bool = False) -> dict:
     out["genre_work_title"] = str(out.get("genre_work_title") or "").strip()
     out["genre_crossover_background"] = str(out.get("genre_crossover_background") or "").strip()
     out["genre_crossover_works"] = str(out.get("genre_crossover_works") or "").strip()
+    out["npc_generation_instruction"] = str(out.get("npc_generation_instruction") or "").strip()
     if for_generation and output_mode in ("composite", "composite_both"):
         # Correction edits a single generated scene. Layered scenes keep their
         # own DETAIL geometry and always assemble before any image postprocess.
@@ -771,7 +851,7 @@ def merged_toggles(value: dict | None, *, for_generation: bool = False) -> dict:
         out["character_limit"] = max(
             1, min(len(multi_char_mask.MASK_CHANNELS), int(out["character_limit"]))
         )
-    if for_generation and output_mode in ("manga", "manga_both"):
+    if for_generation and output_mode in MANGA_ILLUSTRATION_OUTPUT_MODES:
         if out["illustration_model_family"] != "moss":
             raise ValueError("만화 삽화는 MOSS 그림 모델에서만 사용할 수 있습니다.")
         for key in ("output_count_min", "output_count_max", "scene_mode", "character_limit", "focus", "direction"):
@@ -1089,7 +1169,7 @@ def parse_context_request(positive: str) -> dict | None:
         print(f"[ILLUST_CONTEXT] CHAT 데이터가 비어 있음: session={session_id}")
         return None
     action = str(payload.get("action") or "regenerate").strip().lower()
-    if action not in ("regenerate", "generate", "result", "asset_reroll"):
+    if action not in ("regenerate", "generate", "result", "asset_reroll", "simple_attach"):
         print(f"[ILLUST_CONTEXT] 지원하지 않는 CONTEXT action: session={session_id}, action={action!r}")
         return None
     slot = None
@@ -1113,6 +1193,10 @@ def parse_context_request(positive: str) -> dict | None:
     payload["slot"] = slot
     if "workshop" in payload:
         payload["workshop"] = normalize_workshop(payload["workshop"])
+    if action == "simple_attach":
+        raw_cuts = payload.get("simple_cuts")
+        payload["simple_cuts"] = raw_cuts if isinstance(raw_cuts, list) else []
+        payload["cut0_signature"] = str(payload.get("cut0_signature") or "").strip().lower()
     return payload
 
 
@@ -1288,6 +1372,8 @@ def create_session(session_id: str, context: str, *, workshop: str | None = None
         "context": context,
         "items": [],
         "images": [],
+        "live_previews": {},
+        "simple_mode": False,
         "requested_count": 0,
         "success_count": 0,
         "failure_count": 0,
@@ -1438,6 +1524,59 @@ def set_session_regenerate_error(session_id: str, slot: int, error: str) -> None
         traceback.print_exc()
 
 
+def set_session_live_slot_preview(
+    session_id: str,
+    slot: int,
+    image: bytes,
+) -> None:
+    """실시간 심플 모드에서 스트리밍 중 완성된 컷 이미지를 플로팅 미리보기 캐시에 등록한다."""
+    session = _SESSIONS.get(session_id)
+    if session is None or not image:
+        return
+    try:
+        slot_num = int(slot)
+    except Exception:
+        return
+    previews = session.setdefault("live_previews", {})
+    if isinstance(previews, dict):
+        previews[slot_num] = bytes(image)
+        session["updated_at"] = time.time()
+
+
+def mark_session_merged(source_session_id: str, target_session_id: str) -> None:
+    """실시간 선행 세션(source)을 정식 세션(target)으로 합류 표시하고 진행 상태를 인계한다."""
+    if not source_session_id or not target_session_id or source_session_id == target_session_id:
+        return
+    source = _SESSIONS.get(source_session_id)
+    target = _SESSIONS.get(target_session_id)
+    if source is not None:
+        source["merged_into"] = target_session_id
+    if source is None or target is None:
+        return
+    source_created = float(source.get("created_at") or 0)
+    target_created = float(target.get("created_at") or 0)
+    if source_created > 0 and (target_created <= 0 or source_created < target_created):
+        target["created_at"] = source_created
+    if source.get("simple_mode"):
+        target["simple_mode"] = True
+    src_progress = source.get("progress")
+    tgt_progress = target.get("progress") or {}
+    if isinstance(src_progress, dict) and str(tgt_progress.get("phase") or "") in ("", "queued"):
+        target["progress"] = deepcopy(src_progress)
+    src_previews = source.get("live_previews")
+    if isinstance(src_previews, dict) and src_previews:
+        tgt_previews = target.setdefault("live_previews", {})
+        if isinstance(tgt_previews, dict):
+            for slot_key, img_bytes in list(src_previews.items()):
+                if slot_key not in tgt_previews and img_bytes:
+                    tgt_previews[slot_key] = img_bytes
+    target["updated_at"] = max(
+        float(target.get("updated_at") or 0),
+        float(source.get("updated_at") or 0),
+        time.time(),
+    )
+
+
 def get_session(session_id: str) -> dict | None:
     session = _SESSIONS.get(session_id)
     if session is None:
@@ -1458,17 +1597,35 @@ def recent_session_summaries(limit: int = 20) -> list[dict]:
 
     summaries = []
     sessions = sorted(
-        _SESSIONS.values(),
+        (
+            session for session in _SESSIONS.values()
+            if not session.get("merged_into")
+        ),
         key=lambda session: float(session.get("updated_at") or 0),
         reverse=True,
     )
     for session in sessions[:safe_limit]:
         raw_progress = session.get("progress") or {}
         items = session.get("items") or []
+        live_previews = session.get("live_previews")
+        preview_slots: list[int] = []
+        if isinstance(live_previews, dict) and live_previews:
+            preview_slots = sorted(int(k) for k in live_previews.keys())
+        elif session.get("status") == "ready":
+            images = session.get("images") or []
+            for idx, item in enumerate(items):
+                if idx < len(images) and images[idx]:
+                    try:
+                        preview_slots.append(int(item.get("slot")))
+                    except Exception:
+                        continue
+            preview_slots.sort()
         summaries.append({
             "session_id": str(session.get("session_id") or ""),
             "status": str(session.get("status") or "missing"),
             "error": str(session.get("error") or "")[:300],
+            "simple_mode": bool(session.get("simple_mode")),
+            "preview_slots": preview_slots[:24],
             "progress": {
                 "phase": str(raw_progress.get("phase") or "building")[:32],
                 "label": str(raw_progress.get("label") or "처리 중")[:160],
@@ -1539,7 +1696,8 @@ def set_session_result(
         "total": requested_count,
     }
     session["updated_at"] = time.time()
-    _persist_session_metadata(session)
+    if not session.get("merged_into"):
+        _persist_session_metadata(session)
 
 
 def set_session_error(session_id: str, error: str) -> None:
@@ -1703,9 +1861,27 @@ def _load_session_backup_image(
     return image
 
 
-def session_image_by_slot(session_id: str, slot: int) -> bytes | None:
+def session_image_by_slot(
+    session_id: str,
+    slot: int,
+    *,
+    allow_live_preview: bool = False,
+) -> bytes | None:
     session = get_session(session_id)
-    if not session or session.get("status") != "ready":
+    if not session:
+        print(f"[ILLUST_CONTEXT] 슬롯 이미지 회수 실패 - 세션 없음: session={session_id}, slot={slot}")
+        return None
+    if session.get("status") != "ready":
+        if allow_live_preview:
+            previews = session.get("live_previews")
+            if isinstance(previews, dict):
+                try:
+                    slot_num = int(slot)
+                except Exception:
+                    return None
+                preview_image = previews.get(slot_num)
+                if preview_image:
+                    return preview_image
         print(f"[ILLUST_CONTEXT] 슬롯 이미지 회수 실패 - 준비 안 됨: session={session_id}, slot={slot}")
         return None
     items = session.get("items") or []
@@ -3292,21 +3468,33 @@ def _json_object_from_text(
             value = json.loads(candidate)
         except json.JSONDecodeError:
             value = None
+            from modes.llm_prompt_edit import _repair_json_escapes
+            repaired_candidate = _repair_json_escapes(candidate)
+            if repaired_candidate != candidate:
+                try:
+                    value = json.loads(repaired_candidate)
+                except json.JSONDecodeError:
+                    value = None
+            if value is not None:
+                candidate = repaired_candidate
             # Decode a complete object surrounded by prose without joining it
             # to unrelated braces in that prose or repairing truncated JSON.
             # A cumulative state response cannot discard trailing checkpoints.
             # Other callers may still recover independent scenes from prose.
-            offsets = [0] if allow_partial and candidate.startswith(("{", "[")) else []
-            for offset in offsets:
-                try:
-                    found, _end = json.JSONDecoder().raw_decode(candidate, offset)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(found, dict):
-                    value = found
-                    break
-                if array_key and isinstance(found, list):
-                    value = found
+            offsets = [0] if value is None and allow_partial and candidate.startswith(("{", "[")) else []
+            for decode_source in (candidate, *( [repaired_candidate] if repaired_candidate != candidate else [] )):
+                for offset in offsets:
+                    try:
+                        found, _end = json.JSONDecoder().raw_decode(decode_source, offset)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(found, dict):
+                        value = found
+                        break
+                    if array_key and isinstance(found, list):
+                        value = found
+                        break
+                if value is not None:
                     break
             if value is None:
                 try:
@@ -3320,13 +3508,16 @@ def _json_object_from_text(
             # a JSON document; otherwise that nested array becomes the batch.
             if value is None or not isinstance(value, (dict, list)):
                 if allow_partial and not candidate.startswith(("{", "[")):
-                    for opening in re.finditer(r"[\[{]", candidate):
-                        try:
-                            found, _end = json.JSONDecoder().raw_decode(candidate, opening.start())
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(found, dict) and (not array_key or array_key in found):
-                            value = found
+                    for decode_source in (candidate, *( [repaired_candidate] if repaired_candidate != candidate else [] )):
+                        for opening in re.finditer(r"[\[{]", decode_source):
+                            try:
+                                found, _end = json.JSONDecoder().raw_decode(decode_source, opening.start())
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(found, dict) and (not array_key or array_key in found):
+                                value = found
+                                break
+                        if isinstance(value, (dict, list)):
                             break
         if isinstance(value, list) and array_key:
             print(f"[ILLUST_CONTEXT:PARSE] 배열 루트 복구: field={array_key}, count={len(value)}")
@@ -4833,8 +5024,8 @@ def profile_authority_text(
             continue
         appearance_values = visual_tag_values(base.get("appearance") or [])
         gender_tag = str(character_profiles.get("gender_tag") or "").strip()
-        if gender_tag and gender_tag.casefold() not in {
-            value.casefold() for value in appearance_values
+        if gender_tag and re.sub(r"\\([()])", r"\1", gender_tag).casefold() not in {
+            re.sub(r"\\([()])", r"\1", value).casefold() for value in appearance_values
         }:
             appearance_values.insert(0, gender_tag)
         appearance = ", ".join(appearance_values) or "(none)"
@@ -4890,8 +5081,8 @@ def profile_start_reference(
             continue
         appearance_values = visual_tag_values(base.get("appearance") or [])
         gender_tag = str(character_profiles.get("gender_tag") or "").strip()
-        if gender_tag and gender_tag.casefold() not in {
-            value.casefold() for value in appearance_values
+        if gender_tag and re.sub(r"\\([()])", r"\1", gender_tag).casefold() not in {
+            re.sub(r"\\([()])", r"\1", value).casefold() for value in appearance_values
         }:
             appearance_values.insert(0, gender_tag)
         appearance = ", ".join(appearance_values)
@@ -6593,7 +6784,7 @@ def _parse_call2_keyvis_output(
                 # Split manga responses sometimes omit the representative
                 # page's slot as well as its old keyvis wrapper. Recover the
                 # single unassigned page without borrowing an ordinary slot.
-                if (toggles.get("illustration_output_mode") in ("manga", "manga_both")
+                if (toggles.get("illustration_output_mode") in MANGA_ILLUSTRATION_OUTPUT_MODES
                         and "slot" not in candidate and "scenes" not in candidate
                         and isinstance(candidate.get("page"), dict)
                         and isinstance(candidate.get("panels"), list) and candidate["panels"]):
@@ -6637,16 +6828,18 @@ def _parse_call2_keyvis_output(
             return None, reason
         try:
             scene = {"slot": -1}
-            if toggles.get("illustration_output_mode") in ("manga", "manga_both"):
+            if toggles.get("illustration_output_mode") in MANGA_ILLUSTRATION_OUTPUT_MODES:
                 layout = raw["keyvis"].get("moss", raw["keyvis"])
                 if not isinstance(layout, dict) or not layout.get("panels"):
                     return None, "DETAIL-MANGA KEYVIS에 대표 만화 panels가 필요합니다"
                 from modes.illustration_prompt_builders import manga_page_size_options
                 width, height = manga_page_size_options(canvas_sizes)[0]
                 scene["image_size"] = {"width": width, "height": height}
+            from modes.moss_prompt_contract import is_moss_natural_detail
             descriptor = illustration_scene_pipeline._parse_detail_moss_scene(
                 {**raw["keyvis"], "slot": -1}, scene,
-                canvas_sizes=canvas_sizes, kind="keyvis")
+                canvas_sizes=canvas_sizes, kind="keyvis",
+                natural=is_moss_natural_detail(toggles))
             descriptors = [descriptor]
         except (ValueError, TypeError) as exc:
             print(f"[ILLUST_CONTEXT:{source}] DETAIL-MOSS KEYVIS 파싱 실패: input={raw!r}, error={exc}")
@@ -6699,7 +6892,8 @@ def _parse_call2_keyvis_output(
         return None, reason
     descriptor = usable[0]
     characters = descriptor.get("characters") or []
-    if not descriptor.get("camera") or not descriptor.get("scene") or not characters:
+    has_scene_text = bool(descriptor.get("scene")) or bool(descriptor.get("moss_layout"))
+    if not descriptor.get("camera") or not has_scene_text or not characters:
         warnings.append("카메라/장면/인물 필드 일부가 비어 있음; 제공된 프롬프트로 진행")
     if len(characters) > int(toggles.get("character_limit", 3)):
         warnings.append("설정과 다른 인물 수")
@@ -7633,6 +7827,8 @@ _CALL_TASK_KEYS = {
     "DETAIL-MANGA": "illustration_call2",
     "DETAIL-COMPOSITE": "illustration_call2",
     "DETAIL-MOSS": "illustration_call2",
+    "SIMPLE-OUTFIT": "illustration_call1",
+    "SIMPLE-CUT": "illustration_call2",
     "ORIGINAL-ASSET": "illustration_original_asset",
     "ORIGINAL-ASSET-RECOVERY": "illustration_original_asset_recovery",
     "OUTFIT": "illustration_call1",
@@ -7671,6 +7867,8 @@ _CALL_QUEUE_SUBTASK_GROUPS = {
     "DETAIL-MANGA": ("manga_detail", "DETAIL-MANGA 페이지 묘사"),
     "DETAIL-COMPOSITE": ("composite_detail", "DETAIL 합성 삽화"),
     "DETAIL-MOSS": ("call2_detail", "DETAIL 장면 묘사"),
+    "SIMPLE-OUTFIT": ("call1", "SIMPLE-OUTFIT 복장·헤어 추적"),
+    "SIMPLE-CUT": ("simple_cut", "SIMPLE 실시간 컷 생성"),
     "ORIGINAL-ASSET": ("original_asset", "원본 에셋 선택"),
     "ORIGINAL-ASSET-RECOVERY": (
         "original_asset_recovery",
@@ -7723,7 +7921,7 @@ async def _call_pipeline_llm(
     """
     started = time.time()
     task_key = _CALL_TASK_KEYS.get(call_name)
-    if task_key is None and call_name.partition(" ")[0] in ("MANGA-CHARACTER-RESOLVE", "PLANNER-MANGA", "DETAIL-MANGA", "DETAIL-COMPOSITE", "DETAIL-MOSS"):
+    if task_key is None and call_name.partition(" ")[0] in ("MANGA-CHARACTER-RESOLVE", "PLANNER-MANGA", "DETAIL-MANGA", "DETAIL-COMPOSITE", "DETAIL-MOSS", "SIMPLE-OUTFIT", "SIMPLE-CUT"):
         task_key = _CALL_TASK_KEYS[call_name.partition(" ")[0]]
     if task_key is None and call_name.startswith(("OUTFIT ", "CALL1 ")):
         task_key = _CALL_TASK_KEYS["OUTFIT"]
@@ -7756,6 +7954,16 @@ async def _call_pipeline_llm(
     base_call_name = call_name.split()[0] if call_name else ""
     queue_subtask_group = (_CALL_QUEUE_SUBTASK_GROUPS.get(call_name)
                            or _CALL_QUEUE_SUBTASK_GROUPS.get(base_call_name))
+    computed_layout_order = (
+        _CALL_LAYOUT_ORDER.get(queue_subtask_group[0], 0)
+        if queue_subtask_group
+        else 0
+    )
+    if base_call_name in ("SIMPLE-OUTFIT", "SIMPLE-CUT"):
+        _cut_tail = call_name.partition(" ")[2].strip()
+        _cut_match = re.match(r"^(\d+)", _cut_tail)
+        if _cut_match:
+            computed_layout_order = max(0, int(_cut_match.group(1)) - 1)
     illustration_flow.llm_metadata(
         execution_id=execution_id,
         task_key=task_key,
@@ -7763,11 +7971,7 @@ async def _call_pipeline_llm(
         alias=llm_service.routing_primary_alias(task_key),
         service=service,
         layout_group=(queue_subtask_group[0] if queue_subtask_group else task_key),
-        layout_order=(
-            _CALL_LAYOUT_ORDER.get(queue_subtask_group[0], 0)
-            if queue_subtask_group
-            else 0
-        ),
+        layout_order=computed_layout_order,
     )
     history_record = {
         "ts": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -7804,6 +8008,7 @@ async def _call_pipeline_llm(
     provider_detail_keys = (
         "completion_tokens",
         "prompt_tokens",
+        "cached_tokens",
         "elapsed",
         "tps",
         "ttft",
@@ -8018,6 +8223,7 @@ async def _call_pipeline_llm(
                 "text": str(result),
                 "completion_tokens": tokens,
                 "prompt_tokens": prompt_tokens,
+                **({"cached_tokens": provider_metadata["cached_tokens"]} if provider_metadata.get("cached_tokens") is not None else {}),
                 "elapsed": elapsed,
                 "tps": tps,
                 "ttft": ttft,
@@ -10097,19 +10303,12 @@ async def _run_resolution_stage(
 
     selected_names = list(selected_profiles)
     registered_aliases: dict[str, list[str]] = {}
-    persona_names: set[str] = set()
     if not profile_inference_enabled:
         from modes.illustration_npc import (
-            find_scene_identity_mismatches,
             parse_candidates,
             registered_aliases_from_profiles,
         )
         registered_aliases = registered_aliases_from_profiles(selected_profiles)
-        persona_names = {
-            name
-            for name, profile in selected_profiles.items()
-            if isinstance(profile, dict) and profile.get("is_persona") is True
-        }
     persona_context = _persona_identity_context(
         selected_profiles,
         selected_names,
@@ -10152,22 +10351,6 @@ async def _run_resolution_stage(
                 selected_background_cards(raw.get("scene_plan") or [], background_context)
             except (ValueError, TypeError, KeyError) as error:
                 return False, str(error)
-        if not profile_inference_enabled and selection_messages is not None and not emotion:
-            mismatches = find_scene_identity_mismatches(
-                raw,
-                selected_names,
-                registered_aliases,
-                segments=current_segments,
-                persona_names=persona_names,
-            )
-            if mismatches:
-                details = "; ".join(
-                    f"{item['anchor_segment'] or '?'}"
-                    f"(brief={','.join(item['missing_named'])} 누락 / "
-                    f"배정={','.join(item['unmentioned_assigned'])} 미언급)"
-                    for item in mismatches[:3]
-                )
-                return False, f"{stage_call_name} 장면 인물 식별 불일치: {details}"
         return True, ""
 
     raw_output = await _call_pipeline_llm(
@@ -10349,7 +10532,7 @@ async def _run_character_resolution(
         history_ids_sink=history_ids_sink,
         selection_messages=selection_messages,
         call_name=("MANGA-CHARACTER-RESOLVE" if (toggles or {}).get("illustration_output_mode")
-                   in ("manga", "manga_both") else ""),
+                   in MANGA_ILLUSTRATION_OUTPUT_MODES else ""),
         emotion=emotion,
         background_context=background_context,
     )
@@ -10998,6 +11181,37 @@ async def _run_background_card_prediction(
     return raw_output, by_anchor
 
 
+def segment_payload_current_context(payload: dict) -> dict:
+    """Resolve authoritative CURRENT text, C-segments, and segment-to-slot map for one payload."""
+    chats = payload.get("chats") or []
+    target_index, narrative = _latest_narrative(chats)
+    if target_index < 0 or not str(narrative or "").strip():
+        print(
+            "[ILLUST_CONTEXT:CHARACTER_RESOLVE] CURRENT 등장인물 판별용 최신 CHAR 서사 없음: "
+            f"chats={len(chats)}"
+        )
+        raise RuntimeError("CURRENT 등장인물 판별용 최신 CHAR 서사를 찾지 못했습니다")
+    # The Risu module applies the selected context-filter policy before transport.
+    # Keep that text authoritative so XML "off" and "OUTPUT only" remain distinct.
+    current_context = str(narrative or "").strip()
+    current_slotted = str(payload.get("target_slotted") or "").strip() or insert_slots(current_context)
+    current_context = remove_slot_markers(current_slotted)
+    segmented_current, current_segments = _segment_current_context(
+        current_context, slotted_context=current_slotted,
+    )
+    segment_slots, _catalog, reason = build_segment_slot_map(current_slotted, current_segments)
+    return {
+        "chats": chats,
+        "target_index": target_index,
+        "current_slotted": current_slotted,
+        "current_context": current_context,
+        "segmented_current": segmented_current,
+        "current_segments": current_segments,
+        "segment_slots": segment_slots,
+        "segment_slots_error": reason,
+    }
+
+
 async def resolve_profiles_before_generation(
     *,
     payload: dict,
@@ -11041,21 +11255,12 @@ async def resolve_profiles_before_generation(
         )
         return "", _empty_profile_result()
 
-    chats = payload.get("chats") or []
-    target_index, narrative = _latest_narrative(chats)
-    if target_index < 0 or not str(narrative or "").strip():
-        print(
-            "[ILLUST_CONTEXT:CHARACTER_RESOLVE] CURRENT 등장인물 판별용 최신 CHAR 서사 없음: "
-            f"chats={len(chats)}"
-        )
-        raise RuntimeError("CURRENT 등장인물 판별용 최신 CHAR 서사를 찾지 못했습니다")
-    # The Risu module applies the selected context-filter policy before transport.
-    # Keep that text authoritative so XML "off" and "OUTPUT only" remain distinct.
-    current_context = str(narrative or "").strip()
-    current_slotted = str(payload.get("target_slotted") or "").strip() or insert_slots(current_context)
-    current_context = remove_slot_markers(current_slotted)
-    segmented_current, current_segments = _segment_current_context(
-        current_context, slotted_context=current_slotted)
+    segmented_bundle = segment_payload_current_context(payload)
+    chats = segmented_bundle["chats"]
+    target_index = segmented_bundle["target_index"]
+    current_context = segmented_bundle["current_context"]
+    segmented_current = segmented_bundle["segmented_current"]
+    current_segments = segmented_bundle["current_segments"]
     if progress:
         await progress(1, "character_resolve", "CURRENT 등장인물·장면 선택" if toggles["illustration_enabled"] else "CURRENT 등장인물 판별")
     emotion = normalize_workshop(workshop) == "emotion"
@@ -11064,7 +11269,8 @@ async def resolve_profiles_before_generation(
     if toggles["illustration_enabled"]:
         from modes import illustration_scene_pipeline as scenes
 
-        segment_slots, _catalog, reason = build_segment_slot_map(current_slotted, current_segments)
+        segment_slots = segmented_bundle["segment_slots"]
+        reason = segmented_bundle["segment_slots_error"]
         if reason:
             print(f"[ILLUST_CONTEXT:CHARACTER_RESOLVE] 장면 앵커 매핑 실패: reason={reason}, segments={current_segments!r}")
             raise ValueError(f"CHARACTER-RESOLVE 장면 앵커 매핑 실패: {reason}")
@@ -11116,7 +11322,8 @@ async def resolve_profiles_before_generation(
         for name in current_names
         if len((current_profiles.get(name) or {}).get("profiles") or []) > 1
     ]
-    profile_stage_names = multi_profile_names
+    skip_profile_stage = is_simple_output_mode(toggles.get("illustration_output_mode"))
+    profile_stage_names = [] if skip_profile_stage else multi_profile_names
     profile_output = ""
     translated_profiles = current_profiles
     if profile_stage_names:
@@ -11163,10 +11370,16 @@ async def resolve_profiles_before_generation(
             current_profiles,
         )
     else:
-        print(
-            "[ILLUST_CONTEXT:PROFILE_RESOLVE] CURRENT 다중 프로필 판정 대상이 없어 "
-            f"프로필 LLM 호출 건너뜀: characters={current_names}"
-        )
+        if skip_profile_stage and multi_profile_names:
+            print(
+                "[ILLUST_CONTEXT:PROFILE_RESOLVE] 심플 모드는 별도 PROFILE-RESOLVE를 생략하고 "
+                f"기본 프로필을 사용합니다: characters={current_names}"
+            )
+        else:
+            print(
+                "[ILLUST_CONTEXT:PROFILE_RESOLVE] CURRENT 다중 프로필 판정 대상이 없어 "
+                f"프로필 LLM 호출 건너뜀: characters={current_names}"
+            )
         base_result = character_result
 
     if emotion and toggles["illustration_enabled"]:

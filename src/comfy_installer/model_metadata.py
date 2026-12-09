@@ -4,6 +4,7 @@ from __future__ import annotations
 from functools import lru_cache
 import json
 from pathlib import Path, PurePath
+import re
 from threading import Event
 
 import httpx
@@ -15,6 +16,68 @@ METADATA_SUFFIXES = (".metadata.json", ".civitai.info", ".json")
 METADATA_MAX_SIZE = 8 * 1024 * 1024
 TRIGGER_KEYS = ("trainedWords", "trained_words", "trigger_words", "triggerWords", "trigger", "activation text", "activation_text", "modelspec.trigger_phrase")
 FAMILY_KEYS = ("baseModel", "base_model", "base_model_name_or_path", "ss_base_model_version", "modelspec.architecture")
+_UNKNOWN_FAMILIES = frozenset({"", "unknown", "미확인", "none", "null"})
+_MOSS_FAMILY_RE = re.compile(r"^(?:openmoss-team/)?moss(?:[\s_-]?image(?:[\s_-]?(?:sft|base))?)?$", re.IGNORECASE)
+_ANIMA_FAMILY_RE = re.compile(r"^(?:circlestone-labs/)?anima$", re.IGNORECASE)
+_HF_BASE_MODEL_TAG_RE = re.compile(r"^base_model:(?:(?:lora|finetune|adapter|quantized|merge):)?(.+)$", re.IGNORECASE)
+_MOSS_KEY_RE = re.compile(r"(?:^|[._])layers[._]\d+[._]proj[._](?:ffn_up_gate|ffn_down)(?:[._]|$)")
+_SDXL_KEY_RE = re.compile(r"^(?:lora_te2_|conditioner\.embedders\.1\.|lora_unet_down_blocks_\d+_attentions_)")
+_ANIMA_KEY_RE = re.compile(
+    r"(?:^|[._])blocks[._]\d+[._](?:adaln_modulation_cross_attn|cross_attn[._](?:k_proj|k_norm|output_proj))(?:[._]|$)|^anima_ref_kv\."
+)
+
+
+def normalize_base_model(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    if cleaned.lower() in _UNKNOWN_FAMILIES:
+        return ""
+    if _MOSS_FAMILY_RE.fullmatch(cleaned):
+        return "MOSS Image"
+    if _ANIMA_FAMILY_RE.fullmatch(cleaned):
+        return "Anima"
+    return cleaned[:80]
+
+
+def huggingface_base_model(repo_info: object) -> str:
+    """Extract a normalized base model from Hugging Face Hub repo metadata."""
+    if not isinstance(repo_info, dict):
+        return ""
+    card = repo_info.get("cardData")
+    if isinstance(card, dict):
+        raw = card.get("base_model")
+        candidates = raw if isinstance(raw, list) else [raw]
+        for candidate in candidates:
+            normalized = normalize_base_model(candidate)
+            if normalized:
+                return normalized
+    tags = repo_info.get("tags")
+    if isinstance(tags, list):
+        for tag in tags:
+            if not isinstance(tag, str):
+                continue
+            match = _HF_BASE_MODEL_TAG_RE.match(tag.strip())
+            if match:
+                normalized = normalize_base_model(match.group(1))
+                if normalized:
+                    return normalized
+    return ""
+
+
+def _infer_base_model_from_keys(header: dict) -> str:
+    """Infer architecture family from safetensors tensor keys without loading weights."""
+    has_anima = False
+    for key in header:
+        if key == "__metadata__" or not isinstance(key, str):
+            continue
+        if _MOSS_KEY_RE.search(key):
+            return "MOSS Image"
+        if _SDXL_KEY_RE.search(key):
+            return "SDXL"
+        if not has_anima and _ANIMA_KEY_RE.search(key):
+            has_anima = True
+    return "Anima" if has_anima else ""
 
 
 def metadata_paths(model: PurePath) -> list:
@@ -61,9 +124,9 @@ def metadata_details(*sources: dict) -> dict:
         for layer in metadata_layers(source):
             if "base_model" not in result:
                 for key in FAMILY_KEYS:
-                    family = layer.get(key)
-                    if isinstance(family, str) and family.strip().lower() not in {"", "unknown", "미확인", "none", "null"}:
-                        result["base_model"] = family.strip()[:80]
+                    family = normalize_base_model(layer.get(key))
+                    if family:
+                        result["base_model"] = family
                         break
             if "trigger" not in result:
                 for key in TRIGGER_KEYS:
@@ -98,8 +161,15 @@ def _embedded_details(path: str, modified: int, size: int) -> dict:
             if not 0 < length <= min(16 * 1024 * 1024, size - 8):
                 return {}
             header = json.loads(stream.read(length))
-        metadata = header.get("__metadata__") if isinstance(header, dict) else None
-        return metadata_details(metadata) if isinstance(metadata, dict) else {}
+        if not isinstance(header, dict):
+            return {}
+        metadata = header.get("__metadata__")
+        details = metadata_details(metadata) if isinstance(metadata, dict) else {}
+        if "base_model" not in details:
+            inferred = _infer_base_model_from_keys(header)
+            if inferred:
+                details["base_model"] = inferred
+        return details
     except (OSError, ValueError, RecursionError):
         return {}
 
@@ -146,6 +216,15 @@ def complete_model_metadata(
     info = version.get("model")
     info = info if isinstance(info, dict) else {}
     details = metadata_details(metadata)
+    inspect_target = source or model
+    if (inspect_target.suffix.lower() in {".safetensors", ".sft"}
+            and inspect_target.is_file()
+            and (not details.get("base_model") or not details.get("trigger"))):
+        try:
+            for key, value in _embedded_details(str(inspect_target), stat.st_mtime_ns, stat.st_size).items():
+                details.setdefault(key, value)
+        except OSError:
+            pass
     preview = preview or preview_path(model, model.parent)
     defaults = {
         "file_name": model.stem,
@@ -164,6 +243,10 @@ def complete_model_metadata(
     }
     completed = {**defaults, **metadata}
     completed.update(file_name=model.stem, file_path=model.absolute().as_posix(), size=stat.st_size)
+    if details.get("base_model") and not normalize_base_model(completed.get("base_model")):
+        completed["base_model"] = details["base_model"]
+    elif normalize_base_model(completed.get("base_model")):
+        completed["base_model"] = normalize_base_model(completed.get("base_model"))
     if not completed.get("model_name"):
         completed["model_name"] = defaults["model_name"]
     if preview and not completed.get("preview_url"):

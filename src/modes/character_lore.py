@@ -1,13 +1,24 @@
 """Imported lore belongs to a character, independently of its visual cards."""
 from copy import deepcopy
 import asyncio
+import hashlib
+from importlib import import_module
 import json
 from pathlib import Path
 import re
+import threading
+import traceback
+
+from json_store import JsonFileCache, write_json_atomic
 
 
 CHARACTER_LORE_AUTO_LINK_TASK = "character_lore_auto_link"
 LORE_NPC_GENERATION_TASK = "lore_npc_generation"
+CHARACTER_LORE_FILENAME = ".character_lore.json"
+CHARACTER_LORE_STORE_VERSION = 1
+
+_lore_store_lock = threading.RLock()
+_lore_store_caches: dict[str, JsonFileCache] = {}
 
 _IMAGE_EXT_RE = re.compile(r"\.(?:webp|png|jpe?g|gif|bmp|avif)$", re.IGNORECASE)
 _DOT_SEP_RE = re.compile(r"\.(?!\s)")
@@ -35,7 +46,7 @@ def _strip_npc_output_schema(instructions: str) -> str:
     if not text:
         return ""
     stripped = re.sub(
-        r"\n*Return one JSON object,\s*with exactly one entry for each requested name[^\n]*\n+\{[^\n]*\}\s*$",
+        r"\n*Return one JSON object,\s*with exactly one entry for each requested name[^\n]*\n+\{[^\n]*\}(?=\s*(?:\n\n|\Z))",
         "",
         text,
         flags=re.IGNORECASE,
@@ -144,14 +155,19 @@ async def generate_lore_npc_cards(entries, bot, *, batch_chars=20000, toggles=No
     batches = _lore_npc_batches(entries, batch_chars)
     prompt_dir = Path(__file__).resolve().parents[1] / "prompts"
     prompt = (prompt_dir / "lore_npc_generation.txt").read_text(encoding="utf-8")
-    genre = str((toggles or {}).get("genre") or "").strip()
+    effective_toggles = dict(toggles or {})
+    if not str(effective_toggles.get("npc_generation_instruction") or "").strip():
+        effective_toggles["npc_generation_instruction"] = str(
+            (bot or {}).get("npc_generation_instruction") or ""
+        ).strip()
+    genre = str(effective_toggles.get("genre") or "").strip()
     secondary_bot = is_secondary_bot_genre(genre)
     crossover = is_crossover_secondary_genre(genre)
     if genre == SECONDARY_BOT_GENRE:
         prompt += "\n" + (prompt_dir / "lore_npc_generation_secondary.txt").read_text(encoding="utf-8")
     elif genre == SECONDARY_BOT_CROSSOVER_GENRE:
         prompt += "\n" + (prompt_dir / "lore_npc_generation_secondary_crossover.txt").read_text(encoding="utf-8")
-    instructions = _strip_npc_output_schema(npc_card_instructions(load_prompt_files(workshop), toggles or {}))
+    instructions = _strip_npc_output_schema(npc_card_instructions(load_prompt_files(workshop), effective_toggles))
     roster = {character["name"]: list(dict.fromkeys(
         alias for card in character.get("visual_cards", []) for alias in card.get("aliases", [])
     )) for character in bot.get("characters", [])}
@@ -1141,10 +1157,393 @@ def normalize_character_lore(entries):
     return result
 
 
-def import_character_lore(bot, items, *, replace=False):
+def _empty_character_lore_store() -> dict:
+    return {"version": CHARACTER_LORE_STORE_VERSION, "entries": {}, "characters": {}}
+
+
+def _lore_entry_digest(entry: dict) -> str:
+    payload = json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def build_character_lore_store_payload(entries_by_character: dict[str, list[dict]]) -> dict:
+    """Pack per-character lore lists into a deduplicated entry table + reference map."""
+    entries: dict[str, dict] = {}
+    characters: dict[str, list[str]] = {}
+    for char_name, raw_entries in (entries_by_character or {}).items():
+        if not isinstance(char_name, str) or not char_name or not isinstance(raw_entries, list):
+            continue
+        refs: list[str] = []
+        for entry in raw_entries:
+            if not isinstance(entry, dict):
+                continue
+            digest = _lore_entry_digest(entry)
+            if digest not in entries:
+                entries[digest] = deepcopy(entry)
+            refs.append(digest)
+        if refs:
+            characters[char_name] = refs
+    return {
+        "version": CHARACTER_LORE_STORE_VERSION,
+        "entries": entries,
+        "characters": characters,
+    }
+
+
+def _normalize_character_lore_store(raw) -> dict:
+    if not isinstance(raw, dict):
+        return _empty_character_lore_store()
+    raw_entries = raw.get("entries")
+    raw_characters = raw.get("characters")
+    if not isinstance(raw_entries, dict) or not isinstance(raw_characters, dict):
+        return _empty_character_lore_store()
+    valid_entries = {
+        key: value
+        for key, value in raw_entries.items()
+        if isinstance(key, str) and key and isinstance(value, dict)
+    }
+    used_keys: set[str] = set()
+    characters: dict[str, list[str]] = {}
+    for char_name, refs in raw_characters.items():
+        if not isinstance(char_name, str) or not char_name or not isinstance(refs, list):
+            continue
+        cleaned = [ref for ref in refs if isinstance(ref, str) and ref in valid_entries]
+        if cleaned:
+            characters[char_name] = cleaned
+            used_keys.update(cleaned)
+    entries = {key: valid_entries[key] for key in used_keys}
+    return {
+        "version": CHARACTER_LORE_STORE_VERSION,
+        "entries": entries,
+        "characters": characters,
+    }
+
+
+def unpack_character_lore_store_payload(raw) -> dict[str, list[dict]]:
+    """Expand a deduplicated character lore store into per-character entry lists."""
+    store = _normalize_character_lore_store(raw)
+    entries = store["entries"]
+    return {
+        char_name: [deepcopy(entries[ref]) for ref in refs if ref in entries]
+        for char_name, refs in store["characters"].items()
+    }
+
+
+def _lore_storage(storage=None):
+    return storage if storage is not None else import_module("modes.bot_mode")
+
+
+def character_lore_path(bot_name: str, *, storage=None) -> Path:
+    storage = _lore_storage(storage)
+    error = storage.validate_bot_storage_name(bot_name, "봇 이름")
+    if error:
+        raise ValueError(error)
+    root = Path(storage.BOT_DIR).resolve()
+    target = (root / bot_name / CHARACTER_LORE_FILENAME).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError("로어북 저장 경로를 확인하세요.")
+    return target
+
+
+def _lore_store_cache(path: Path) -> JsonFileCache:
+    key = str(path.resolve())
+    with _lore_store_lock:
+        cache = _lore_store_caches.get(key)
+        if cache is None:
+            cache = JsonFileCache()
+            _lore_store_caches[key] = cache
+        return cache
+
+
+def invalidate_character_lore_cache(bot_name: str, *, storage=None) -> None:
+    try:
+        path = character_lore_path(bot_name, storage=storage)
+    except ValueError:
+        return
+    _lore_store_cache(path).invalidate()
+
+
+def load_bot_character_lore_readonly(bot_name: str, *, storage=None) -> dict:
+    """Return cached read-only deduplicated character lore for one bot."""
+    if not isinstance(bot_name, str) or not bot_name.strip():
+        return _empty_character_lore_store()
+    try:
+        path = character_lore_path(bot_name, storage=storage)
+    except ValueError:
+        return _empty_character_lore_store()
+    if not path.is_file():
+        return _empty_character_lore_store()
+    try:
+        return _lore_store_cache(path).read_shared(
+            path,
+            loader=lambda p: _normalize_character_lore_store(json.loads(p.read_text(encoding="utf-8"))),
+        )
+    except Exception as exc:
+        print(f"[CHARACTER_LORE] 사이드카 읽기 실패 — 기본값 사용: path={path}, error={exc}")
+        traceback.print_exc()
+        return _empty_character_lore_store()
+
+
+def _save_bot_character_lore(path: Path, store: dict) -> dict:
+    normalized = _normalize_character_lore_store(store)
+    cache = _lore_store_cache(path)
+    if not normalized["characters"]:
+        path.unlink(missing_ok=True)
+        cache.invalidate()
+        return normalized
+    write_json_atomic(path, normalized, backup_policy=None)
+    cache.seed(path, normalized, copy=False)
+    return normalized
+
+
+def _lookup_character_refs(store: dict, char_name: str) -> list[str]:
+    characters = store.get("characters")
+    if not isinstance(characters, dict) or not char_name:
+        return []
+    if char_name in characters:
+        return characters[char_name]
+    folded = char_name.casefold()
+    for key, refs in characters.items():
+        if key.casefold() == folded:
+            return refs
+    return []
+
+
+def summarize_lore_entry(entry: dict) -> dict:
+    """Return lightweight lore metadata without the body content."""
+    return {
+        "source": str(entry.get("source") or ""),
+        "entry_id": str(entry.get("entry_id") or ""),
+        "title": str(entry.get("title") or ""),
+        "keys": list(entry.get("keys") or []),
+        "secondary_keys": list(entry.get("secondary_keys") or []),
+    }
+
+
+def get_character_lore(
+    bot_name: str,
+    character,
+    *,
+    storage=None,
+    store: dict | None = None,
+    include_content: bool = True,
+    summary_entries: dict[str, dict] | None = None,
+) -> list[dict]:
+    """Return one character's lore entries (inline data overrides sidecar during migration)."""
+    if isinstance(character, dict):
+        if "imported_lore" in character:
+            raw = character.get("imported_lore")
+            if not isinstance(raw, list):
+                return []
+            if include_content:
+                return deepcopy(raw)
+            return [summarize_lore_entry(item) for item in raw if isinstance(item, dict)]
+        char_name = str(character.get("name") or "").strip()
+    else:
+        char_name = str(character or "").strip()
+    if not bot_name or not char_name:
+        return []
+    loaded = load_bot_character_lore_readonly(bot_name, storage=storage) if store is None else store
+    entries = loaded.get("entries") or {}
+    refs = _lookup_character_refs(loaded, char_name)
+    if include_content:
+        return [deepcopy(entries[ref]) for ref in refs if ref in entries]
+    if summary_entries is not None:
+        return [summary_entries[ref] for ref in refs if ref in summary_entries]
+    return [summarize_lore_entry(entries[ref]) for ref in refs if ref in entries]
+
+
+def get_character_lore_count(
+    bot_name: str,
+    character,
+    *,
+    storage=None,
+    store: dict | None = None,
+) -> int:
+    if isinstance(character, dict):
+        if "imported_lore" in character:
+            raw = character.get("imported_lore")
+            return len(raw) if isinstance(raw, list) else 0
+        cached_count = character.get("imported_lore_count")
+        if store is None and isinstance(cached_count, int) and not isinstance(cached_count, bool):
+            return max(0, cached_count)
+        char_name = str(character.get("name") or "").strip()
+    else:
+        char_name = str(character or "").strip()
+    if not bot_name or not char_name:
+        return 0
+    loaded = load_bot_character_lore_readonly(bot_name, storage=storage) if store is None else store
+    entries = loaded.get("entries") or {}
+    refs = _lookup_character_refs(loaded, char_name)
+    return sum(1 for ref in refs if ref in entries)
+
+
+def set_bot_characters_lore(
+    bot_name: str,
+    updates: dict[str, list[dict]],
+    *,
+    storage=None,
+) -> dict:
+    """Atomically update one or more characters in the bot's deduplicated lore sidecar."""
+    path = character_lore_path(bot_name, storage=storage)
+    with _lore_store_lock:
+        current = load_bot_character_lore_readonly(bot_name, storage=storage)
+        entries = dict(current["entries"])
+        characters = {name: list(refs) for name, refs in current["characters"].items()}
+        changed = False
+        for char_name, raw_entries in (updates or {}).items():
+            if not isinstance(char_name, str) or not char_name:
+                continue
+            folded = char_name.casefold()
+            existing_keys = [key for key in list(characters) if key.casefold() == folded]
+            old_refs = characters.get(char_name)
+            for existing_key in existing_keys:
+                if existing_key != char_name:
+                    old_refs = characters.pop(existing_key)
+                    changed = True
+            new_refs: list[str] = []
+            for entry in raw_entries or []:
+                if not isinstance(entry, dict):
+                    continue
+                digest = _lore_entry_digest(entry)
+                if digest not in entries:
+                    entries[digest] = deepcopy(entry)
+                new_refs.append(digest)
+            if new_refs:
+                if old_refs != new_refs:
+                    characters[char_name] = new_refs
+                    changed = True
+            else:
+                if char_name in characters:
+                    characters.pop(char_name, None)
+                    changed = True
+        if not changed:
+            return current
+        return _save_bot_character_lore(path, {
+            "version": CHARACTER_LORE_STORE_VERSION,
+            "entries": entries,
+            "characters": characters,
+        })
+
+
+def set_character_lore(
+    bot_name: str,
+    char_name: str,
+    entries: list[dict],
+    *,
+    storage=None,
+) -> dict:
+    return set_bot_characters_lore(bot_name, {char_name: entries}, storage=storage)
+
+
+def rename_character_lore(
+    bot_name: str,
+    old_name: str,
+    new_name: str,
+    *,
+    storage=None,
+) -> bool:
+    if not bot_name or not old_name or not new_name or old_name == new_name:
+        return False
+    try:
+        path = character_lore_path(bot_name, storage=storage)
+    except ValueError:
+        return False
+    with _lore_store_lock:
+        if not path.is_file():
+            return False
+        current = load_bot_character_lore_readonly(bot_name, storage=storage)
+        characters = {name: list(refs) for name, refs in current["characters"].items()}
+        matched = next((key for key in list(characters) if key.casefold() == old_name.casefold()), None)
+        if matched is None:
+            return False
+        refs = characters.pop(matched)
+        for key in [k for k in list(characters) if k.casefold() == new_name.casefold()]:
+            characters.pop(key, None)
+        characters[new_name] = refs
+        _save_bot_character_lore(path, {
+            "version": CHARACTER_LORE_STORE_VERSION,
+            "entries": dict(current["entries"]),
+            "characters": characters,
+        })
+        return True
+
+
+def remove_character_lore(
+    bot_name: str,
+    names: list[str],
+    *,
+    storage=None,
+) -> bool:
+    if not bot_name or not names:
+        return False
+    removed = {str(name or "").strip().casefold() for name in names if str(name or "").strip()}
+    if not removed:
+        return False
+    try:
+        path = character_lore_path(bot_name, storage=storage)
+    except ValueError:
+        return False
+    with _lore_store_lock:
+        if not path.is_file():
+            return False
+        current = load_bot_character_lore_readonly(bot_name, storage=storage)
+        characters = {name: list(refs) for name, refs in current["characters"].items()}
+        changed = False
+        for key in list(characters):
+            if key.casefold() in removed:
+                characters.pop(key, None)
+                changed = True
+        if not changed:
+            return False
+        _save_bot_character_lore(path, {
+            "version": CHARACTER_LORE_STORE_VERSION,
+            "entries": dict(current["entries"]),
+            "characters": characters,
+        })
+        return True
+
+
+def extract_bot_inline_lore(bot: dict, *, storage=None) -> bool:
+    """Move any inline character['imported_lore'] into the bot's deduplicated sidecar."""
+    if not isinstance(bot, dict):
+        return False
+    bot_name = str(bot.get("name") or "").strip()
+    if not bot_name:
+        return False
+    updates: dict[str, list[dict]] = {}
+    migrated_characters: list[tuple[dict, int]] = []
+    for character in bot.get("characters", []):
+        if not isinstance(character, dict) or "imported_lore" not in character:
+            continue
+        char_name = str(character.get("name") or "").strip()
+        if not char_name:
+            continue
+        raw_entries = character.get("imported_lore")
+        entries = [entry for entry in raw_entries if isinstance(entry, dict)] if isinstance(raw_entries, list) else []
+        updates[char_name] = entries
+        migrated_characters.append((character, len(entries)))
+    if not migrated_characters:
+        return False
+    try:
+        set_bot_characters_lore(bot_name, updates, storage=storage)
+    except ValueError:
+        return False
+    for character, count in migrated_characters:
+        character.pop("imported_lore", None)
+        if count > 0:
+            character["imported_lore_count"] = count
+        else:
+            character.pop("imported_lore_count", None)
+    return True
+
+
+def import_character_lore(bot, items, *, replace=False, storage=None):
     """Validate the whole import before changing any character; reimports update in place."""
     if not isinstance(items, list) or not items or len(items) > 500:
         raise ValueError("로어북을 저장할 캐릭터 목록이 필요합니다.")
+    bot_name = str(bot.get("name") or "").strip() if isinstance(bot, dict) else ""
+    lore_store = load_bot_character_lore_readonly(bot_name, storage=storage) if bot_name else _empty_character_lore_store()
     characters = {str(character.get("name", "")).casefold(): character for character in bot.get("characters", [])}
     pending = []
     seen = set()
@@ -1158,13 +1557,26 @@ def import_character_lore(bot, items, *, replace=False):
             raise ValueError(f"캐릭터가 중복 지정되었습니다: {name}")
         seen.add(name.casefold())
         incoming = normalize_character_lore(item.get("entries"))
-        current = normalize_character_lore(character.get("imported_lore", []))
+        current = normalize_character_lore(get_character_lore(bot_name, character, storage=storage, store=lore_store))
         if replace and normalize_character_lore(item.get("base")) != current:
             raise ValueError(f"{name}의 로어북이 다른 화면에서 변경되었습니다. 다시 열어 확인하세요.")
         merged = {} if replace else {(entry["source"], entry["entry_id"]): entry for entry in current}
         merged.update({(entry["source"], entry["entry_id"]): entry for entry in incoming})
         pending.append((character, normalize_character_lore(list(merged.values()))))
         imported += len({(entry["source"], entry["entry_id"]) for entry in incoming})
-    for character, entries in pending:
-        character["imported_lore"] = deepcopy(entries)
+    if bot_name:
+        set_bot_characters_lore(
+            bot_name,
+            {character["name"]: entries for character, entries in pending},
+            storage=storage,
+        )
+        for character, entries in pending:
+            character.pop("imported_lore", None)
+            if entries:
+                character["imported_lore_count"] = len(entries)
+            else:
+                character.pop("imported_lore_count", None)
+    else:
+        for character, entries in pending:
+            character["imported_lore"] = deepcopy(entries)
     return {"imported_entries": imported, "characters": [character["name"] for character, _ in pending]}

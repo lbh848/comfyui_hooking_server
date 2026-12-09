@@ -19,7 +19,7 @@ from llm_failure_details import format_llm_failure
 
 SUMMARY_FIELDS = (
     "ts", "call_name", "task_key", "model", "service", "status", "llm_slot",
-    "prompt_tokens", "completion_tokens", "elapsed", "tps", "ttft",
+    "prompt_tokens", "cached_tokens", "completion_tokens", "elapsed", "tps", "ttft",
     "reasoning_tokens", "reasoning_chars", "tokens_estimated", "reasoning_tokens_estimated",
     "race_id", "race_role", "race_status", "history_id",
 )

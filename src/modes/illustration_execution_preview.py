@@ -21,7 +21,7 @@ async def build_execution_plan(*, config, snapshot, visual_profiles, translation
     scenario = scenario or {}
     toggles = pipeline.merged_toggles(snapshot["illustration_context_toggles"], for_generation=True)
     emotion = snapshot.get("workshop") == "emotion"
-    manga = toggles["illustration_output_mode"] in ("manga", "manga_both")
+    manga = toggles["illustration_output_mode"] in ("manga", "manga_both", "manga_simple")
     composite = toggles["illustration_output_mode"] in ("composite", "composite_both")
     if manga:
         toggles.update(speak_enabled=False, supplement=True)

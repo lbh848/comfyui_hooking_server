@@ -8,6 +8,9 @@
 .external-connection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .external-connection-auto-start { display: inline-flex; align-items: center; gap: 8px; padding: 8px 4px; font-size: 12px; cursor: pointer; }
 .external-connection-url { font-family: ui-monospace, monospace; min-width: 0; }
+.external-connection-endpoint-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.external-connection-field-label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.external-connection-field-label > .badge { padding: 1px 6px; font-size: 9px; font-weight: 600; line-height: 1.35; letter-spacing: 0.2px; }
 .external-connection-status { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; font-size: 10px; font-weight: 550; white-space: nowrap; color: var(--muted); }
 .external-connection-status i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .external-connection-status.connected { color: var(--green); }
@@ -43,5 +46,6 @@
   .external-connection-page .sg-section { padding: 12px; }
   .external-connection-page .sg-step { gap: 8px; }
   .external-connection-actions .button { flex: 1 1 auto; justify-content: center; }
+  .external-connection-endpoint-row { grid-template-columns: 1fr; }
   .external-connection-enable a.button { width: 100%; }
 }

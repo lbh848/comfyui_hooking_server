@@ -63,10 +63,24 @@ def profile_context_for_prompt(value):
     result = {}
     for key, item in value.items():
         if key == "profile" and isinstance(item, dict):
-            result[key] = {field: item[field] for field in (
+            projected = {field: item[field] for field in (
                 "appearance", "default_outfit", "gender_tag", "face_tags", "eye_tags",
                 "eye_prompt", "absolute_tags", "character_negative", "lb_extra",
             ) if field in item}
+            if any(field in projected for field in ("appearance", "face_tags", "eye_tags", "absolute_tags")):
+                from modes.illust_prompt_builder import IllustPromptBuilder
+
+                deduped = IllustPromptBuilder.deduplicate_character_profile_fields(
+                    gender_tag=str(projected.get("gender_tag") or ""),
+                    appearance=projected.get("appearance", ()),
+                    face_tags=projected.get("face_tags", ""),
+                    eye_tags=projected.get("eye_tags", ""),
+                    absolute_tags=projected.get("absolute_tags", ""),
+                )
+                for field in ("appearance", "gender_tag", "face_tags", "eye_tags", "absolute_tags"):
+                    if field in projected:
+                        projected[field] = deduped[field]
+            result[key] = projected
         else:
             result[key] = profile_context_for_prompt(item)
     return result
@@ -158,7 +172,7 @@ def selection_messages(prompts, role_context, scene_count, toggles, prior_status
         explicit = render_call2_prompt(prompts.get("call2_explicit", ""), toggles, include_server_limits=False)
     else:
         print("[ILLUST_CONTEXT:SELECT] NSFW OFF: NSFW 및 물리 접촉 지침 제외")
-    selection_key = "manga_select" if toggles.get("illustration_output_mode") in ("manga", "manga_both") else "call2_select"
+    selection_key = "manga_select" if toggles.get("illustration_output_mode") in ("manga", "manga_both", "manga_simple") else "call2_select"
     subject_note = (
         "Each scene_plan item selects exactly ONE depicted subject: record that subject's name (a registered identity "
         "or a depicted NPC candidate name) in character, and that subject's emotion at the anchor in emotion. The "
@@ -266,13 +280,52 @@ def _emotion_asset_note(batch) -> str:
         "same character appears more than once. Never add an emotions field to the output.")
 
 
-def _apply_overthinking_prevention(detail_system, toggles):
+def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, raw_json=False):
     toggles = toggles or {}
     if not toggles.get("overthinking_prevention_enabled"):
         return detail_system
-    if toggles.get("illustration_output_mode") in ("manga", "manga_both"):
+    if toggles.get("illustration_output_mode") in ("manga", "manga_both", "manga_simple"):
         composition_hints = bool(toggles.get("manga_composition_hint_enabled"))
-        if composition_hints:
+        if single_cut:
+            emit_instruction = "emit the raw JSON object directly (no `<lb-xnai>` wrapper and no markdown fences)"
+            emit_short = "emit the raw JSON object directly (no `<lb-xnai>` wrapper)"
+            budget = "at most ~10 short lines / ~150 words total"
+            if composition_hints:
+                page_rule = (
+                    "- Never walk through panels one by one in thinking. Decide this page's shots, "
+                    "beats, framing, cast, interactions, and dialogue on the fly while writing the JSON.\n"
+                )
+                scratchpad = (
+                    "- Allowed scratchpad only: write at most ONE compact `slot:ID` pair "
+                    "(e.g., `C001:125`—no beat descriptions, panel counts, or notation) picking one "
+                    "unused `summary` composition ID from the catalog (excluding any ALREADY USED IDs), "
+                    "plus at most 1-2 short phrases for any scene-wide constraint (such as a "
+                    "`character_negative` exclusion). Pick directly from explicitly listed catalog IDs "
+                    "on the first pass—never derive or debate transpose algebra, notation syntax, or "
+                    "forbidden IDs.\n"
+                    f"- Stop thinking immediately after that single compact allocation and {emit_short}. "
+                    "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
+                )
+            else:
+                page_rule = (
+                    "- Never walk through panels one by one in thinking. Decide this page's divided "
+                    "or layered layout, shots, beats, framing, cast, interactions, and dialogue on the fly "
+                    "while writing the JSON.\n"
+                )
+                scratchpad = (
+                    "- Allowed scratchpad only: at most 1-2 short phrases for any scene-wide constraint "
+                    f"(such as a `character_negative` exclusion), then stop thinking immediately and {emit_short}. "
+                    "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
+                )
+        elif composition_hints:
+            emit_instruction = (
+                "emit the raw JSON object directly (no `<lb-xnai>` wrapper and no markdown fences)"
+                if raw_json else "begin `<lb-xnai>` and emit the final JSON directly"
+            )
+            emit_short = (
+                "emit the raw JSON object directly (no `<lb-xnai>` wrapper)"
+                if raw_json else "begin `<lb-xnai>`"
+            )
             budget = "at most ~15 short lines / ~250 words total across the entire request, regardless of page count"
             page_rule = (
                 "- Never walk through pages or panels one by one in thinking. Decide each page's shots, "
@@ -286,10 +339,18 @@ def _apply_overthinking_prevention(detail_system, toggles):
                 "any batch-wide constraint (such as a `character_negative` exclusion). "
                 "Pick directly from explicitly listed catalog IDs on the first pass—never derive or "
                 "debate transpose algebra, notation syntax, or forbidden IDs.\n"
-                "- Stop thinking immediately after that single compact allocation and begin `<lb-xnai>`. "
+                f"- Stop thinking immediately after that single compact allocation and {emit_short}. "
                 "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
             )
         else:
+            emit_instruction = (
+                "emit the raw JSON object directly (no `<lb-xnai>` wrapper and no markdown fences)"
+                if raw_json else "begin `<lb-xnai>` and emit the final JSON directly"
+            )
+            emit_short = (
+                "emit the raw JSON object directly (no `<lb-xnai>` wrapper)"
+                if raw_json else "begin `<lb-xnai>`"
+            )
             budget = "at most ~10 short lines / ~150 words total across the entire request, regardless of page count"
             page_rule = (
                 "- Never walk through pages or panels one by one in thinking. Decide each page's divided "
@@ -298,13 +359,13 @@ def _apply_overthinking_prevention(detail_system, toggles):
             )
             scratchpad = (
                 "- Allowed scratchpad only: at most 1-2 short phrases for any batch-wide constraint "
-                "(such as a `character_negative` exclusion), then stop thinking immediately and begin `<lb-xnai>`. "
+                f"(such as a `character_negative` exclusion), then stop thinking immediately and {emit_short}. "
                 "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
             )
         manga_discipline = (
             "THINKING BUDGET AND SINGLE-PASS EXECUTION (HIGHEST PRIORITY)\n"
             f"Keep internal thinking minimal, non-iterative, and strictly capped ({budget}), "
-            "then immediately begin `<lb-xnai>` and emit the final JSON directly.\n"
+            f"then immediately {emit_instruction}.\n"
             + page_rule
             + "- Never write numeric `[y0,x0,y1,x1]` bboxes, canvas bounds/half-widths, overlap or "
             "containment arithmetic, or `attachedTo` adjacency graphs in thinking; compute each box "
@@ -411,7 +472,7 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
                     prior_status=None, prior_time_place=None, mask_inline=False,
                     mask_prompt="", canvas_sizes=None, keyvis_messages=None, registered_names=None,
                     plan_profiles=None, tracking=None, time_place=None, segment_slots=None,
-                    moss=False):
+                    moss=False, single_cut=False, raw_json=False, cache_friendly_order=False):
     if moss or (toggles or {}).get("illustration_model_family") == "moss":
         return detail_moss_messages(
             detail_system, batch, toggles=toggles, canvas_sizes=canvas_sizes,
@@ -419,6 +480,8 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
             plan_profiles=plan_profiles, tracking=tracking, time_place=time_place,
             prior_status=prior_status, prior_time_place=prior_time_place,
             segment_slots=segment_slots, keyvis_messages=keyvis_messages,
+            single_cut=single_cut, raw_json=raw_json,
+            cache_friendly_order=cache_friendly_order,
         )
     from modes import illustration_composite
     if illustration_composite.enabled(toggles):
@@ -429,7 +492,8 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
                                          "multi_char_mask_enabled": False},
             prior_status=prior_status, prior_time_place=prior_time_place,
             registered_names=registered_names, plan_profiles=plan_profiles,
-            tracking=tracking, time_place=time_place, segment_slots=segment_slots)
+            tracking=tracking, time_place=time_place, segment_slots=segment_slots,
+            cache_friendly_order=cache_friendly_order)
         messages[-1]["content"] = prompt_sub(r"\n\nReturn TOON[\s\S]*\Z", "", messages[-1]["content"])
         if keyvis_messages:
             keyvis_policy = prompt_sub(r"(?ms)^OUTPUT FORMAT\s*\n.*?(?=^[A-Z][A-Z &/_-]*[ \t]*$|\Z)", "", keyvis_messages[0]["content"])
@@ -480,7 +544,7 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
                if keyvis_messages else "Return the scenes object only; do not add a keyvis property."))
         # The ordinary assembly above already appended any emotion-label note.
         return messages
-    manga = (toggles or {}).get("illustration_output_mode") in ("manga", "manga_both")
+    manga = (toggles or {}).get("illustration_output_mode") in ("manga", "manga_both", "manga_simple")
     mask_inline = mask_inline or manga
     batch_names = {character["name"] if isinstance(character, dict) else character
                    for scene in batch for character in scene.get("characters", [])}
@@ -537,83 +601,138 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
             + "Write scenes first, then keyvis. If no scene anchors remain, return scenes: [] and keyvis only."
         )
     kv_sections = _keyvis_supplied_sections(keyvis_messages)
+    prepared_block = (
+        "# ONLY THIS BATCH'S PREPARED SCENES\n"
+        + variable(json.dumps(profile_context_for_prompt({"scenes": prepared}), ensure_ascii=False), "이 호출의 장면·프로필·상태")
+    )
+    plan_profiles_block = (
+        "# SELECTED PROFILE TIMELINE FOR ASSIGNED NAMES (READ-ONLY)\n"
+        + variable(json.dumps(profile_context_for_prompt([item for item in plan_profiles if item["character"] in batch_names]),
+                              ensure_ascii=False), "해당 인물 프로필 타임라인")
+        if manga and plan_profiles is not None and not kv_sections["profiles"] else ""
+    )
+    tracking_block = (
+        "# CURRENT TRACKED OUTFIT AND HAIRSTYLE (READ-ONLY)\n"
+        + tracked_state_timeline(tracking, anchors, "추적된 복장·머리 상태", names=batch_names)
+        if manga and tracking is not None and not kv_sections["outfit"] else ""
+    )
+    time_place_block = (
+        "# CURRENT TRACKED TIME AND PLACE (READ-ONLY; SAME SLOT ALIGNMENT)\n"
+        + tracked_state_timeline(time_place, anchors, "추적된 시간·장소 상태", names=batch_names)
+        if manga and time_place is not None and not kv_sections["time_place"] else ""
+    )
+    prior_status_block = (
+        "# PREVIOUS SAVED OUTFIT (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
+        + variable(json.dumps(prior_status, ensure_ascii=False), "이전 저장 복장")
+        if prior_status else ""
+    )
+    prior_time_place_block = (
+        "# PREVIOUS SAVED TIME AND PLACE (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
+        + variable(json.dumps(prior_time_place, ensure_ascii=False), "이전 저장 시간·장소")
+        if prior_time_place else ""
+    )
+    past_block = (
+        "# BOUNDED EARLIER CONTEXT (FACTS ONLY)\n"
+        + variable(past_text, "과거 대화")
+        if past_text else ""
+    )
+    segmented_block = (
+        "# FULL CURRENT SOURCE SEGMENTS (REFERENCE ONLY; ASSIGNED ANCHORS FIXED)\n"
+        + variable(segmented, "현재 원문과 구간")
+        if segmented else ""
+    )
+    registered_block = (
+        "# CURRENT REGISTERED PARTICIPANTS (IDENTITY REFERENCE; NOT ADDITIONAL CAST)\n"
+        + variable(json.dumps(registered_names, ensure_ascii=False), "현재 등록 인물 구분")
+        if registered_names is not None else ""
+    )
+    limit_block = (
+        "Maximum separately depicted people per image, including NPCs: "
+        + variable((toggles or {}).get("character_limit", 3), "인물 수 제한") + "."
+        + ("\n\nClient focus: " + variable(toggles["focus"], "사용자 집중 대상")
+           if toggles and str(toggles.get("focus") or "").strip() else "")
+        + ("\nClient direction: " + variable(toggles["direction"], "사용자 연출 지시")
+           if toggles and str(toggles.get("direction") or "").strip() else "")
+    )
+    return_block = (
+        ("Return one JSON object with a scenes array for exactly these C anchors: "
+         if mask_inline else "Return TOON inside <lb-xnai> with a scenes array for exactly these C anchors: ")
+        + variable(json.dumps([scene["slot"] for scene in prepared]), "출력할 원문 앵커 목록")
+        + (". Each scene has slot, " + ("canvas [page pixel width, pixel height], " if manga_script else "")
+           + "characters (name, positive: shared appearance and wardrobe), and panels. "
+           "Each panel has panel, canvas [pixel width, pixel height], background_prompt, composition_prompt, "
+           + ("anchor_segment (its source instant), x/y/width/height (page-local placement), "
+              "dialogue [{speaker,text,x,y,width}] (panel-local placement), " if manga_script else "")
+           + "and regions aligned with the slot's characters array (character_prompt: pose/expression/placement, "
+           "ref, x, y, width, height in panel-local coordinates). Do not repeat names or shared appearance in regions. "
+           "Use null for an absent character, keeping the other indices unchanged; [] means no depicted characters. " if manga else
+           ". Each scene has slot, background_prompt, composition_prompt, regions "
+           "(name, character_prompt, ref, x, y, width, height). " if mask_inline else
+           ". Each scene has slot, camera, characters (name, positive, position), scene, supplement. ")
+        + ("Each scene belongs to ONE 3- or 4-panel page. "
+           + ("PLAN OFF: the prepared scenes have selection intent only. Create the page layout, "
+              "source-faithful script and images together. Every panel includes dialogue: keep spoken lines "
+              "that carry the event, and use [] only for an intentionally silent beat. Saying a character "
+              "introduces themselves or makes an offer in an image prompt does not supply their dialogue. "
+              "The scene's slot is its recap endpoint. Choose every panel's action and dialogue from its "
+              "selected passage at or BEFORE that slot; later source text cannot complete this page. "
+              "Choose panel sizes around 0.75 MP at their page-placement aspect ratios. "
+              "Arrange the people with room for their script; the server renders it after this response. " if manga_script else
+              "Preserve the supplied script and panel plan. On a retry, return only the supplied outstanding panels; "
+              "completed panels are already retained. Copy each supplied canvas and keep people and causal clues "
+              "clear of the measured dialogue boxes. ")
+           + "Write one image descriptor per panel; the server adds its shared character text. "
+           "Do not put lettering or other panels in image prompts. "
+           + "Prepared profile/state at the assigned anchor describes "
+           "the page's END state; earlier panels use their own supported states in the timelines and source. "
+           "Dialogue output language: " + variable((toggles or {}).get("speak_language") or "한국어", "만화 대사 언어") + ". "
+           if manga else "Use each scene's supplied profile/state and source chronology at its assigned anchor. ")
+        + ("For each panel, include its source-grounded lighting at that instant in its description in " if manga else
+           "For each scene with known time_place.lighting, copy that resolved English lighting description unchanged into its ")
+        + ("panels[].background_prompt" if manga else "background_prompt" if mask_inline else "scene")
+        + "; it already establishes the physical illumination even when its source is off-frame. "
+        + "Do not shorten away its source/path or replace it with another time, mood or color treatment. "
+        + ("The combined response must also contain exactly one keyvis object. " if keyvis_messages else "")
+        + ("Use the exact supplied C anchor as slot. Define shared appearance and wardrobe only once in characters. "
+           "Facts that change within this page belong only in the relevant panel's character_prompt, "
+           "not in shared positive text. "
+           + ("Check that every panel includes its dialogue array before returning the JSON. " if manga_script else "")
+           + "No extra fields or prose." if manga else
+           "Use the exact supplied C anchor as slot. "
+           "Write the final visible identities only in regions. No extra fields or prose."
+           if mask_inline else "No extra fields.</lb-xnai>")
+    )
+    if cache_friendly_order:
+        user_blocks = (
+            limit_block,
+            registered_block,
+            past_block,
+            segmented_block,
+            prepared_block,
+            plan_profiles_block,
+            tracking_block,
+            time_place_block,
+            prior_status_block,
+            prior_time_place_block,
+            return_block,
+        )
+    else:
+        user_blocks = (
+            prepared_block,
+            plan_profiles_block,
+            tracking_block,
+            time_place_block,
+            prior_status_block,
+            prior_time_place_block,
+            past_block,
+            segmented_block,
+            registered_block,
+            limit_block,
+            return_block,
+        )
     messages = [
-        {"role": "system", "content": _apply_overthinking_prevention(detail_system, toggles)},
-        {"role": "user", "content": "# ONLY THIS BATCH'S PREPARED SCENES\n"
-         + variable(json.dumps(profile_context_for_prompt({"scenes": prepared}), ensure_ascii=False), "이 호출의 장면·프로필·상태")
-         + ("\n\n# SELECTED PROFILE TIMELINE FOR ASSIGNED NAMES (READ-ONLY)\n"
-            + variable(json.dumps(profile_context_for_prompt([item for item in plan_profiles if item["character"] in batch_names]),
-                                  ensure_ascii=False), "해당 인물 프로필 타임라인")
-            if manga and plan_profiles is not None and not kv_sections["profiles"] else "")
-         + ("\n\n# CURRENT TRACKED OUTFIT AND HAIRSTYLE (READ-ONLY)\n"
-            + tracked_state_timeline(tracking, anchors, "추적된 복장·머리 상태", names=batch_names)
-            if manga and tracking is not None and not kv_sections["outfit"] else "")
-         + ("\n\n# CURRENT TRACKED TIME AND PLACE (READ-ONLY; SAME SLOT ALIGNMENT)\n"
-            + tracked_state_timeline(time_place, anchors, "추적된 시간·장소 상태", names=batch_names)
-            if manga and time_place is not None and not kv_sections["time_place"] else "")
-         + ("\n\n# PREVIOUS SAVED OUTFIT (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
-            + variable(json.dumps(prior_status, ensure_ascii=False), "이전 저장 복장") if prior_status else "")
-         + ("\n\n# PREVIOUS SAVED TIME AND PLACE (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
-            + variable(json.dumps(prior_time_place, ensure_ascii=False), "이전 저장 시간·장소") if prior_time_place else "")
-         + ("\n\n# BOUNDED EARLIER CONTEXT (FACTS ONLY)\n"
-            + variable(past_text, "과거 대화") if past_text else "")
-         + ("\n\n# FULL CURRENT SOURCE SEGMENTS (REFERENCE ONLY; ASSIGNED ANCHORS FIXED)\n"
-            + variable(segmented, "현재 원문과 구간") if segmented else "")
-         + ("\n\n# CURRENT REGISTERED PARTICIPANTS (IDENTITY REFERENCE; NOT ADDITIONAL CAST)\n"
-            + variable(json.dumps(registered_names, ensure_ascii=False), "현재 등록 인물 구분")
-            if registered_names is not None else "")
-         + "\n\nMaximum separately depicted people per image, including NPCs: "
-         + variable((toggles or {}).get("character_limit", 3), "인물 수 제한") + "."
-         + ("\n\nClient focus: " + variable(toggles["focus"], "사용자 집중 대상")
-            if toggles and str(toggles.get("focus") or "").strip() else "")
-         + ("\nClient direction: " + variable(toggles["direction"], "사용자 연출 지시")
-            if toggles and str(toggles.get("direction") or "").strip() else "")
-         + ("\n\nReturn one JSON object with a scenes array for exactly these C anchors: "
-            if mask_inline else "\n\nReturn TOON inside <lb-xnai> with a scenes array for exactly these C anchors: ")
-         + variable(json.dumps([scene["slot"] for scene in prepared]), "출력할 원문 앵커 목록")
-         + (". Each scene has slot, " + ("canvas [page pixel width, pixel height], " if manga_script else "")
-            + "characters (name, positive: shared appearance and wardrobe), and panels. "
-            "Each panel has panel, canvas [pixel width, pixel height], background_prompt, composition_prompt, "
-            + ("anchor_segment (its source instant), x/y/width/height (page-local placement), "
-               "dialogue [{speaker,text,x,y,width}] (panel-local placement), " if manga_script else "")
-            + "and regions aligned with the slot's characters array (character_prompt: pose/expression/placement, "
-            "ref, x, y, width, height in panel-local coordinates). Do not repeat names or shared appearance in regions. "
-            "Use null for an absent character, keeping the other indices unchanged; [] means no depicted characters. " if manga else
-            ". Each scene has slot, background_prompt, composition_prompt, regions "
-            "(name, character_prompt, ref, x, y, width, height). " if mask_inline else
-            ". Each scene has slot, camera, characters (name, positive, position), scene, supplement. ")
-         + ("Each scene belongs to ONE 3- or 4-panel page. "
-            + ("PLAN OFF: the prepared scenes have selection intent only. Create the page layout, "
-               "source-faithful script and images together. Every panel includes dialogue: keep spoken lines "
-               "that carry the event, and use [] only for an intentionally silent beat. Saying a character "
-               "introduces themselves or makes an offer in an image prompt does not supply their dialogue. "
-               "The scene's slot is its recap endpoint. Choose every panel's action and dialogue from its "
-               "selected passage at or BEFORE that slot; later source text cannot complete this page. "
-               "Choose panel sizes around 0.75 MP at their page-placement aspect ratios. "
-               "Arrange the people with room for their script; the server renders it after this response. " if manga_script else
-               "Preserve the supplied script and panel plan. On a retry, return only the supplied outstanding panels; "
-               "completed panels are already retained. Copy each supplied canvas and keep people and causal clues "
-               "clear of the measured dialogue boxes. ")
-            + "Write one image descriptor per panel; the server adds its shared character text. "
-            "Do not put lettering or other panels in image prompts. "
-            + "Prepared profile/state at the assigned anchor describes "
-            "the page's END state; earlier panels use their own supported states in the timelines and source. "
-            "Dialogue output language: " + variable((toggles or {}).get("speak_language") or "한국어", "만화 대사 언어") + ". "
-            if manga else "Use each scene's supplied profile/state and source chronology at its assigned anchor. ")
-         + ("For each panel, include its source-grounded lighting at that instant in its description in " if manga else
-            "For each scene with known time_place.lighting, copy that resolved English lighting description unchanged into its ")
-         + ("panels[].background_prompt" if manga else "background_prompt" if mask_inline else "scene")
-         + "; it already establishes the physical illumination even when its source is off-frame. "
-         + "Do not shorten away its source/path or replace it with another time, mood or color treatment. "
-         + ("The combined response must also contain exactly one keyvis object. " if keyvis_messages else "")
-         + ("Use the exact supplied C anchor as slot. Define shared appearance and wardrobe only once in characters. "
-            "Facts that change within this page belong only in the relevant panel's character_prompt, "
-            "not in shared positive text. "
-            + ("Check that every panel includes its dialogue array before returning the JSON. " if manga_script else "")
-            + "No extra fields or prose." if manga else
-            "Use the exact supplied C anchor as slot. "
-            "Write the final visible identities only in regions. No extra fields or prose."
-            if mask_inline else "No extra fields.</lb-xnai>")},
+        {"role": "system", "content": _apply_overthinking_prevention(detail_system, toggles, single_cut=single_cut, raw_json=raw_json)},
+        {"role": "user", "content": prompt_join("\n\n", (part for part in user_blocks if part))},
     ]
     if keyvis_messages:
         messages[1:1] = _combined_keyvis_user_messages(
@@ -680,7 +799,9 @@ def _moss_reference_instruction(manga: bool, natural: bool) -> str:
             + reference_caption + ", including appearance, face_tags, eye_tags, eye_prompt and absolute_tags"
             "—EXCEPT Profile default clothing or hairstyle/length/drape traits superseded by tracked "
             "`state.outfit`/`state.hair` or excluded by `character_negative` (keep inherent hair color from "
-            "Profile, but NEVER carry `long hair` or `straight hair` from Profile or a reference picture into "
+            "Profile, NEVER import narrative skin-tone or complexion words such as tan, bronzed, olive, dark, "
+            "or pale when the Profile omits a skin-tone tag because the reference image supplies canonical skin "
+            "tone, NEVER carry `long hair` or `straight hair` from Profile or a reference picture into "
             "a full bun/updo or short cut, and NEVER carry a Profile default bun/ponytail into `hair down`). "
             "Reference images supplement those settings; they never authorize a shorter appearance summary, "
             "omission of "
@@ -701,7 +822,8 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                          past_text="", segmented="", registered_names=None,
                          plan_profiles=None, tracking=None, time_place=None,
                          prior_status=None, prior_time_place=None, segment_slots=None,
-                         keyvis_messages=None):
+                         keyvis_messages=None, single_cut=False, raw_json=False,
+                         cache_friendly_order=False):
     """DETAIL-MOSS input.
 
     The MOSS layout node needs absolute centered yxyx boxes, so the scene input
@@ -711,11 +833,12 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
 
     In manga output mode each assigned scene is one whole manga page. The model
     writes a layered page plan (page enums, a 1-5 panel inventory, and optional
-    cross-panel actors) with absolute bboxes; the parser flattens it into MOSS
+    cross-panel actors) with absolute bboxes on panels, dialogue, and objects
+    (actors omit bbox for attention routing); the parser flattens it into MOSS
     panel/character/text items. A body that breaks the frame is emitted once as
     a cross-panel actor instead of being clipped into a panel.
     """
-    manga = (toggles or {}).get("illustration_output_mode") in ("manga", "manga_both")
+    manga = (toggles or {}).get("illustration_output_mode") in ("manga", "manga_both", "manga_simple")
     natural = is_moss_natural_detail(toggles)
     composition_hints = manga and bool((toggles or {}).get("manga_composition_hint_enabled"))
     if not manga:
@@ -790,10 +913,10 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
             # A page is one generated image, not a panel-sized ANIMA request.
             entry["page_format"] = "manga_multi_panel"
             entry["panel_count"] = (
-                "3-5 primary panels; choose any count to fit the source; panel counts may repeat, "
-                "but each allowed composition may be used only once per request; never 1 or 2"
+                "2-5 primary panels; choose any count to fit the source; panel counts may repeat, "
+                "but each allowed composition may be used only once per request; 1 only for an explicitly requested splash"
                 if composition_hints else
-                "3-5 primary panels (never 2); 1 only for an explicitly requested splash")
+                "2-5 primary panels; 1 only for an explicitly requested splash")
             entry["page_size_options"] = options
         else:
             size = (canvas_sizes or {}).get(profile) or (1024, 1024)
@@ -805,81 +928,109 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
     batch_names = {str(character.get("name") or "") for scene in prepared
                    for character in (scene.get("characters") or []) if isinstance(character, dict)}
     kv_sections = _keyvis_supplied_sections(keyvis_messages)
-    user = ("# ONLY THIS BATCH'S PREPARED SCENES\n"
-            + variable(json.dumps(profile_context_for_prompt({"scenes": prepared}), ensure_ascii=False),
-                       "이 호출의 장면·프로필·상태·이미지 크기(bbox 기준)"))
-    if manga and plan_profiles is not None and not kv_sections["profiles"]:
-        user += ("\n\n# SELECTED PROFILE TIMELINE FOR ASSIGNED NAMES (READ-ONLY)\n"
-                 + variable(json.dumps(profile_context_for_prompt([item for item in plan_profiles
-                                        if item["character"] in batch_names]), ensure_ascii=False),
-                            "해당 인물 프로필 타임라인"))
-    if tracking is not None and not kv_sections["outfit"]:
-        user += ("\n\n# CURRENT TRACKED OUTFIT AND HAIRSTYLE (READ-ONLY)\n"
-                 + tracked_state_timeline(tracking, anchors, "추적된 복장·머리 상태", names=batch_names))
-    if time_place is not None and not kv_sections["time_place"]:
-        user += ("\n\n# CURRENT TRACKED TIME AND PLACE (READ-ONLY; SAME SLOT ALIGNMENT)\n"
-                 + tracked_state_timeline(time_place, anchors, "추적된 시간·장소 상태", names=batch_names))
-    if prior_status:
-        user += ("\n\n# PREVIOUS SAVED OUTFIT (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
-                 + variable(json.dumps(prior_status, ensure_ascii=False), "이전 저장 복장"))
-    if prior_time_place:
-        user += ("\n\n# PREVIOUS SAVED TIME AND PLACE (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
-                 + variable(json.dumps(prior_time_place, ensure_ascii=False), "이전 저장 시간·장소"))
-    if past_text:
-        user += ("\n\n# BOUNDED EARLIER CONTEXT (FACTS ONLY)\n"
-                 + variable(past_text, "과거 대화"))
-    if segmented:
-        user += ("\n\n# FULL CURRENT SOURCE SEGMENTS (REFERENCE ONLY; ASSIGNED ANCHORS FIXED)\n"
-                 + variable(segmented, "현재 원문과 구간"))
-    if registered_names is not None:
-        user += ("\n\n# CURRENT REGISTERED PARTICIPANTS (IDENTITY REFERENCE; NOT ADDITIONAL CAST)\n"
-                 + variable(json.dumps(registered_names, ensure_ascii=False), "현재 등록 인물 구분"))
-    if reference_names:
-        user += ("\n\n# REFERENCE PICTURES (WRITE APPEARANCE WORDS; NO IDENTITY NAMES)\n"
-                 + variable(json.dumps(reference_names, ensure_ascii=False), "참조 이미지가 있는 캐릭터"))
-    user += ("\n\nMaximum separately depicted people per image, including NPCs: "
-             + variable((toggles or {}).get("character_limit", 3), "인물 수 제한") + ".")
+    prepared_block = (
+        "# ONLY THIS BATCH'S PREPARED SCENES\n"
+        + variable(json.dumps(profile_context_for_prompt({"scenes": prepared}), ensure_ascii=False),
+                   "이 호출의 장면·프로필·상태·이미지 크기(bbox 기준)")
+    )
+    plan_profiles_block = (
+        "# SELECTED PROFILE TIMELINE FOR ASSIGNED NAMES (READ-ONLY)\n"
+        + variable(json.dumps(profile_context_for_prompt([item for item in plan_profiles
+                               if item["character"] in batch_names]), ensure_ascii=False),
+                   "해당 인물 프로필 타임라인")
+        if manga and plan_profiles is not None and not kv_sections["profiles"] else ""
+    )
+    tracking_block = (
+        "# CURRENT TRACKED OUTFIT AND HAIRSTYLE (READ-ONLY)\n"
+        + tracked_state_timeline(tracking, anchors, "추적된 복장·머리 상태", names=batch_names)
+        if tracking is not None and not kv_sections["outfit"] else ""
+    )
+    time_place_block = (
+        "# CURRENT TRACKED TIME AND PLACE (READ-ONLY; SAME SLOT ALIGNMENT)\n"
+        + tracked_state_timeline(time_place, anchors, "추적된 시간·장소 상태", names=batch_names)
+        if time_place is not None and not kv_sections["time_place"] else ""
+    )
+    prior_status_block = (
+        "# PREVIOUS SAVED OUTFIT (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
+        + variable(json.dumps(prior_status, ensure_ascii=False), "이전 저장 복장")
+        if prior_status else ""
+    )
+    prior_time_place_block = (
+        "# PREVIOUS SAVED TIME AND PLACE (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
+        + variable(json.dumps(prior_time_place, ensure_ascii=False), "이전 저장 시간·장소")
+        if prior_time_place else ""
+    )
+    past_block = (
+        "# BOUNDED EARLIER CONTEXT (FACTS ONLY)\n"
+        + variable(past_text, "과거 대화")
+        if past_text else ""
+    )
+    segmented_block = (
+        "# FULL CURRENT SOURCE SEGMENTS (REFERENCE ONLY; ASSIGNED ANCHORS FIXED)\n"
+        + variable(segmented, "현재 원문과 구간")
+        if segmented else ""
+    )
+    registered_block = (
+        "# CURRENT REGISTERED PARTICIPANTS (IDENTITY REFERENCE; NOT ADDITIONAL CAST)\n"
+        + variable(json.dumps(registered_names, ensure_ascii=False), "현재 등록 인물 구분")
+        if registered_names is not None else ""
+    )
+    reference_block = (
+        "# REFERENCE PICTURES (WRITE APPEARANCE WORDS; NO IDENTITY NAMES)\n"
+        + variable(json.dumps(reference_names, ensure_ascii=False), "참조 이미지가 있는 캐릭터")
+        if reference_names else ""
+    )
+    limit_block = (
+        "Maximum separately depicted people per image, including NPCs: "
+        + variable((toggles or {}).get("character_limit", 3), "인물 수 제한") + "."
+    )
     if toggles and str(toggles.get("focus") or "").strip():
-        user += "\n\nClient focus: " + variable(toggles["focus"], "사용자 집중 대상")
+        limit_block += "\n\nClient focus: " + variable(toggles["focus"], "사용자 집중 대상")
     if toggles and str(toggles.get("direction") or "").strip():
-        user += "\nClient direction: " + variable(toggles["direction"], "사용자 연출 지시")
+        limit_block += "\nClient direction: " + variable(toggles["direction"], "사용자 연출 지시")
+    keyvis_block = ""
     if keyvis_messages:
-        user += "\n\n# KEY VISUAL OUTPUT (SAME ROOT)\n"
+        keyvis_block = "# KEY VISUAL OUTPUT (SAME ROOT)\n"
         if manga:
-            user += ("Include slot -1 in the scenes array: one representative MANGA PAGE summarizing the entire CURRENT section. "
-                     "It uses the same layered page schema as every other scene; do not add a separate keyvis field. "
-                     "Follow the KEY VISUAL-specific section coverage and preferred panel count. "
-                     "Choose image_size from these page_size_options (already scaled):\n"
-                     + variable(json.dumps({"page_size_options": manga_page_size_options(canvas_sizes)},
-                                           ensure_ascii=False), "KEYVIS 만화 페이지 크기"))
+            keyvis_block += ("Include slot -1 in the scenes array: one representative MANGA PAGE summarizing the entire CURRENT section. "
+                             "It uses the same layered page schema as every other scene; do not add a separate keyvis field. "
+                             "Follow the KEY VISUAL-specific section coverage and preferred panel count. "
+                             "Choose image_size from these page_size_options (already scaled):\n"
+                             + variable(json.dumps({"page_size_options": manga_page_size_options(canvas_sizes)},
+                                                   ensure_ascii=False), "KEYVIS 만화 페이지 크기"))
         else:
-            user += ("Add exactly one keyvis object to the same JSON root: "
-                     "{\"scenes\":[...],\"keyvis\":{...}}. keyvis has no slot. It uses the ordinary "
-                     "single-image MOSS layout fields: image_size, summary {caption}, items "
-                     "(label, name, caption, bbox), bbox_coord_space \"abs_centralized\", bbox_format \"yxyx\". "
-                     "Choose keyvis image_size from the supplied key visual canvases: use the group canvas "
-                     "when keyvis depicts two or three people, otherwise the solo canvas.\n"
-                     + variable(json.dumps(keyvis_canvas or {"solo": [1024, 1024], "group": [1024, 1024]},
-                                           ensure_ascii=False), "KEYVIS 캔버스 크기 (solo/group)"))
+            keyvis_block += ("Add exactly one keyvis object to the same JSON root: "
+                             "{\"scenes\":[...],\"keyvis\":{...}}. keyvis has no slot. It uses the ordinary "
+                             "single-image MOSS layout fields: image_size, summary {caption}, items "
+                             "(character items use {label, name, caption} with NO bbox; optional object items use "
+                             "{label, name, caption, bbox}), and bbox_coord_space \"abs_centralized\", bbox_format \"yxyx\" "
+                             "when object bboxes are emitted. "
+                             "Choose keyvis image_size from the supplied key visual canvases: use the group canvas "
+                             "when keyvis depicts two or three people, otherwise the solo canvas.\n"
+                             + variable(json.dumps(keyvis_canvas or {"solo": [1024, 1024], "group": [1024, 1024]},
+                                                   ensure_ascii=False), "KEYVIS 캔버스 크기 (solo/group)"))
+    vocab_block = (
+        "# MANGA PAGE VOCABULARY (CLOSED ENUMS; USE ONLY THESE VALUES)\n"
+        + variable(json.dumps(manga_page_vocabulary(), ensure_ascii=False),
+                   "페이지·패널·크로스패널·말풍선 enum")
+        if manga else ""
+    )
     if manga:
-        user += ("\n\n# MANGA PAGE VOCABULARY (CLOSED ENUMS; USE ONLY THESE VALUES)\n"
-                 + variable(json.dumps(manga_page_vocabulary(), ensure_ascii=False),
-                            "페이지·패널·크로스패널·말풍선 enum"))
-        user += ("\n\nReturn one JSON object inside <lb-xnai> with a scenes array for exactly these page anchors: "
+        return_block = ("Return one JSON object inside <lb-xnai> with a scenes array for exactly these page anchors: "
                  + variable(json.dumps([scene["slot"] for scene in prepared] + ([-1] if keyvis_messages else [])), "출력할 원문 앵커 목록")
                  + ". Follow the layered schema in the DETAIL-MANGA system prompt: page, panels and "
                  "cross_panel_actors, not flat items. "
-                 + ("For each ordinary scene, use 3-5 primary shots in divided or layered panels; choose any count to fit the source and readability. "
-                    "Panel counts may repeat freely, including three panels on every ordinary page, provided each page "
-                    "uses a different allowed composition. The catalog's five-to-three order is presentation "
-                    "only; do not require more panels or panel-count variety. "
-                    "Do not reduce a page to two panels. Each 3-5-panel scene MUST include summary as "
+                 + ("For each ordinary scene, use 2-5 primary shots in divided or layered panels; choose any count to fit the source and readability. "
+                    "Panel counts may repeat freely, including two or three panels on ordinary pages, provided each page "
+                    "uses a different allowed composition. The catalog's five-to-two order is presentation "
+                    "only; do not require more panels or panel-count variety, and do not collapse multi-step events into two panels for convenience. "
+                    "Each 2-5-panel scene MUST include summary as "
                     "its chosen composition ID integer; this is required metadata, not analysis. "
                     "Use each allowed composition ID and its actual grouping at most once across all scenes "
                     "in this request. "
                     "IDs 4 and 18 are forbidden, including via transposition. "
                     if composition_hints else
-                    "For each ordinary scene, use 3-5 primary shots in divided or layered panels; do not reduce a page to two panels. ")
+                    "For each ordinary scene, use 2-5 primary shots in divided or layered panels; use 2 panels when a focused two-shot pairing fits the beat, without collapsing multi-step events for convenience. ")
                  + ("The ordinary-scene count-selection guidance above does not override the KEY VISUAL-specific "
                     "section-summary and preferred panel-count instructions. " if keyvis_messages else "")
                  + "Preserve distinct action changes, causal details and responses without inventing filler. "
@@ -904,27 +1055,18 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                  "main body in front. List its home panel first in spansPanels and preserve separate actors "
                  "inside the crossed inset shots. Keep other actors and dialogue in their own panels; "
                  "do not duplicate frames as objects or draw layout labels. "
-                 "Keep every actor anatomically grounded at the bottom edge of its bbox: never stop a standing, "
-                 "leaning, or cropped figure's bbox in empty mid-air above a panel bottom or above an overlapping "
-                 "lower inset frame—extend cropped figures down to the panel bottom edge (or behind the overlapping "
-                 "inset's top border) so legs or torsos are never severed in open space, or include feet planted on the floor. "
                  "Keep superimposed inset frames out of background actors' heads, torsos, and arms: place insets in open "
                  "margins, corners, sky, or lower ground, and never pinch a background figure from both sides with overlapping insets. "
                  "Keep speech balloons clear of character heads inside short panels and insets, leaving enough vertical "
-                 "height below the balloon for the framed head and shoulders without spilling past the panel bottom. "
-                 "Match actor framing to bbox proportions (use full-body framing rather than waist-up or thighs-up when a "
-                 "figure spans more than 65% of page height), and reserve spatial \"above_on_top\" strictly for physically "
-                 "lying or straddling on top of a body—use \"behind\" or \"beside_close\" with clear side/diagonal "
-                 "separation for leaning over a seat back or tapping a shoulder. "
+                 "height below the balloon for the framed head and shoulders without spilling past the panel bottom, "
+                 "and set dialogue[].tail accurately toward the speaker. "
                  "A single full-page panel is allowed only for an explicitly requested splash. "
-                 "Choose image_size from page_size_options first, then author absolute centered yxyx integer bboxes. "
+                 "Choose image_size from page_size_options first, then author absolute centered yxyx integer bboxes "
+                 "ONLY for panels, dialogue, and optional objects (do NOT emit bbox on actors or cross_panel_actors). "
                  "For ordinary divisions, default to touching shared dividers with reciprocal attachedTo panelId links. "
-                 "Choose source beats and panel emphasis first. If a frame break serves that event, apply "
-                 "this geometry rule: Plan the page's foreground body first, then its crossing boxes; keep "
-                 "one viewpoint and scale across spansPanels, with a tight body bbox. "
                  "Keep the actors array in each panel's JSON shape (use [] when no ordinary character appears "
                  "in that panel; whenever a character is visibly depicted in the panel and not owned by "
-                 "cross_panel_actors, emit a matching {name, bbox, instruction} object in actors rather than "
+                 "cross_panel_actors, emit a matching {name, instruction} object in actors with NO bbox rather than "
                  "describing that character only in panel.instruction). "
                  "Use name for each actor and cross_panel_actors entry, copying the character's supplied "
                  "name verbatim; visibleNames lists those same character names. "
@@ -949,18 +1091,17 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                  + ("Slot -1 is the whole-section KEYVIS page in that same scenes array. " if keyvis_messages else "")
                  + "No prose outside the JSON.")
     else:
-        user += ("\n\nReturn one JSON object inside <lb-xnai> with a scenes array for exactly these C anchors: "
+        return_block = ("Return one JSON object inside <lb-xnai> with a scenes array for exactly these C anchors: "
                  + variable(json.dumps([scene["slot"] for scene in prepared]), "출력할 원문 앵커 목록")
                  + ". Each scene has slot, image_size, summary {caption}, items "
-                 "(label, name, caption, bbox), bbox_coord_space \"abs_centralized\", bbox_format \"yxyx\". "
-                 "Use the scene's image_size to express every bbox as absolute centered yxyx pixel offsets. "
+                 "(character items use {label, name, caption} with NO bbox; optional object items use {label, name, caption, bbox}), "
+                 "and bbox_coord_space \"abs_centralized\", bbox_format \"yxyx\" when object bboxes are emitted. "
+                 "Do NOT compute or emit bbox coordinates for character items; express each character's screen position, "
+                 "framing, body axis and occlusion clearly in summary.caption and caption. "
+                 "Use the scene's image_size only for object item bboxes as absolute centered yxyx pixel offsets. "
                  "Include every assigned registered character and each independently depicted source-supported NPC "
                  "as a character item, and every distinct visible object "
                  "whose position matters as an object item. "
-                 "Keep every character anatomically grounded at the bottom edge of its bbox: extend cropped "
-                 "figures (bust-up, waist-up, thigh-up, knee-up) down to the canvas bottom edge or behind an "
-                 "explicit foreground occluder so limbs never terminate in empty mid-air, and keep full-body "
-                 "characters' feet planted on the ground/floor. "
                  + ("Unpack every visible, NON-SUPERSEDED profile and state appearance/wardrobe tag into fluent "
                     "natural-language English sentences across summary.caption and every character or object "
                     "item's caption—`state.outfit` supersedes `profile.default_outfit`, and `state.hair` "
@@ -972,11 +1113,49 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                     "raw Danbooru/booru tags, underscores, rating labels or emphasis weights. " if natural else "")
                  + ("Also include the single keyvis object described above. " if keyvis_messages else "")
                  + "No prose outside the JSON.")
-    if manga and (toggles or {}).get("nsfw"):
-        # Content policy lives in the system prompt; repeat only the active mode.
-        user += "\n\nNSFW mode enabled; follow the source-based content policy above."
+    nsfw_block = (
+        "NSFW mode enabled; follow the source-based content policy above."
+        if manga and (toggles or {}).get("nsfw") else ""
+    )
+    if cache_friendly_order:
+        user_blocks = (
+            vocab_block,
+            limit_block,
+            registered_block,
+            reference_block,
+            past_block,
+            segmented_block,
+            prepared_block,
+            plan_profiles_block,
+            tracking_block,
+            time_place_block,
+            prior_status_block,
+            prior_time_place_block,
+            keyvis_block,
+            return_block,
+            nsfw_block,
+        )
+    else:
+        user_blocks = (
+            prepared_block,
+            plan_profiles_block,
+            tracking_block,
+            time_place_block,
+            prior_status_block,
+            prior_time_place_block,
+            past_block,
+            segmented_block,
+            registered_block,
+            reference_block,
+            limit_block,
+            keyvis_block,
+            vocab_block,
+            return_block,
+            nsfw_block,
+        )
+    user = prompt_join("\n\n", (part for part in user_blocks if part))
     messages = [
-        {"role": "system", "content": _apply_overthinking_prevention(detail_system, toggles)},
+        {"role": "system", "content": _apply_overthinking_prevention(detail_system, toggles, single_cut=single_cut, raw_json=raw_json)},
         {"role": "user", "content": user},
     ]
     if keyvis_messages:
@@ -1408,13 +1587,31 @@ def emotion_asset_messages(asset_system, asset_rows, emotion_options):
     ]
 
 
+def npc_generation_instruction_block(instruction):
+    text = str(instruction or "").strip()
+    if not text:
+        return ""
+    return (
+        "# TRUSTED BOT NPC GENERATION INSTRUCTIONS\n"
+        "Follow these bot-specific NPC generation rules with highest priority when deciding each "
+        "character's gender_tag, species, age presentation, appearance, default_outfit, face_tags, "
+        "eye_tags, and visual_context. When these instructions establish an alternate-universe premise "
+        "(such as gender-swapped/TS characters, species changes, or default clothing/nudity rules), "
+        "apply them over default canon assumptions.\n"
+        + variable(text, "봇 NPC 생성 지침")
+    )
+
+
 def npc_card_instructions(prompts, toggles):
     moss = (toggles or {}).get("illustration_model_family") == "moss"
     # MOSS uses its own card instruction so the existing ANIMA prompt is not
     # touched. Older installs without the file fall back to the shared prompt.
     instructions = (prompts.get("npc_generation_moss") if moss else "") or prompts.get("npc_generation", "")
+    bot_npc_instruction = npc_generation_instruction_block((toggles or {}).get("npc_generation_instruction", ""))
     return prompt_join("\n\n", filter(None, [
-        instructions, role_context("", "", **genre_role_kwargs(prompts, toggles)),
+        instructions,
+        bot_npc_instruction,
+        role_context("", "", **genre_role_kwargs(prompts, toggles)),
     ]))
 
 
@@ -1700,7 +1897,7 @@ def keyvis_context_messages(keyvis_system, lb_extra_system_prompt, keyvis_profil
                             mask_inline=False, mask_prompt="", canvas_sizes=None, positive_note="", toggles=None,
                             genre_prompt="", genre_secondary_prompt="", genre_secondary_crossover_prompt="", moss=False):
     anchors = {f"SLOT{slot}": anchor for anchor, slot in (segment_slots or {}).items()}
-    manga = moss and (toggles or {}).get("illustration_output_mode") in ("manga", "manga_both")
+    manga = moss and (toggles or {}).get("illustration_output_mode") in ("manga", "manga_both", "manga_simple")
     combined_in_detail = bool(moss or (toggles or {}).get("keyvis_in_detail_enabled"))
     # Combined generation already receives genre, active bot image policy,
     # and regional mask instructions from DETAIL.
@@ -1727,7 +1924,7 @@ def keyvis_context_messages(keyvis_system, lb_extra_system_prompt, keyvis_profil
         + ("\n\n# CHRONOLOGICAL OUTFIT AND HAIRSTYLE REFERENCES BY STORY INSTANT\n"
         + tracked_state_timeline(tracking, anchors, "복장·머리 상태 타임라인")
            if tracking is not None else "")
-        + "\n\nA resolved Profile applies from its START/Cxxx anchor, including scenes anchored there and owns fixed identity, including inherent hair color, eye color and skin tone (do not alter or tint them from atmospheric, poetic, or lighting-sheen prose; override hair color only for an explicit dyeing, bleaching, wig, or literal color-transformation event). When an outfit/hair checkpoint timeline is supplied, its carried-forward values own the current wardrobe and hairstyle/arrangement: "
+        + "\n\nA resolved Profile applies from its START/Cxxx anchor, including scenes anchored there and owns fixed identity, including inherent hair color, eye color and skin tone (do not alter, tint, or supplement them from atmospheric, poetic, lighting-sheen, or off-card narrative complexion prose—if the Profile omits a skin-tone tag, omit skin-tone words completely rather than importing narrative tan/bronzed/dark/pale skin; override hair color or skin tone only for an explicit dyeing, bleaching, wig, body-paint, or literal color-transformation event). When an outfit/hair checkpoint timeline is supplied, its carried-forward values own the current wardrobe and hairstyle/arrangement: "
         + ("choose each panel's supported instant compatible with its own C anchor state, " if manga else
            "choose one supported instant compatible with its own C anchor state, ")
         + "preserving established items, garment colors and hair arrangement while keeping the Profile's inherent hair color, describing hair from the finished visual silhouette (omitting any Profile default hairstyle or unrendered hanging length/drape superseded by the anchor's tracked hair—never blending a superseded bun into tracked `hair down` or adding `long hair` to a fully gathered bun/updo with no hanging hair), and omitting any trait excluded by that character's Profile character_negative (applied only to its owner, never to other characters). When the timeline is absent, determine current outfit and hair from source chronology and earlier context—letting explicit source-established outfit or hairstyle changes supersede conflicting Profile defaults without blending superseded defaults or unrendered hanging length in—while applying Profile defaults whenever narrative and memory are silent or return to the character's usual look. Do not merge incompatible instants."})

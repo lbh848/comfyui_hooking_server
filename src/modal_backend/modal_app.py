@@ -1513,13 +1513,25 @@ class ComfyWorker:
                 "[MODAL_COMFY:VRAM] 생성 중 GPU 메모리 최대 사용량: "
                 f"{vram_stats['peak_mib']:,} MiB / {vram_stats.get('total_mib', 0):,} MiB"
             )
+        moss_mask_chars = next(
+            (list(output["soya_moss_mask_chars"])
+             for output in (history.get("outputs") or {}).values()
+             if isinstance(output, dict)
+             and isinstance(output.get("soya_moss_mask_chars"), list)
+             and output["soya_moss_mask_chars"]),
+            [],
+        )
         return {
             "prompt_id": prompt_id,
             "images": images,
             "face_positions": [position
                                for output in (history.get("outputs") or {}).values()
                                for position in output.get("soya_face_positions", [])],
+            "text_positions": [position
+                               for output in (history.get("outputs") or {}).values()
+                               for position in output.get("soya_text_positions", [])],
             "mask_url": mask_url,
+            "moss_mask_chars": moss_mask_chars,
             "artifacts": artifacts,
             "video_artifacts": video_artifacts,
             "text_outputs": list(self.text_outputs),

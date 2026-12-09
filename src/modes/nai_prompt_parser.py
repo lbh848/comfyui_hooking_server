@@ -103,12 +103,49 @@ def _find_matching_bracket(text: str, start: int, opening: str, closing: str) ->
     return -1
 
 
+_PURE_NUMBER_RE = re.compile(rf"^{_NUMBER_TEXT}$")
+_TRAILING_NUMBER_RE = re.compile(r"(?:^|\s)\d+$")
+_INTEGER_WEIGHT_RE = re.compile(r"^[+-]?\d+$")
+_QUOTE_PAIRS = {'"': '"', "“": "”", "'": "'"}
+
+
+def _find_matching_quote(text: str, start: int, opening: str, closing: str) -> int:
+    if opening == "'" and start > 0 and text[start - 1].isalnum():
+        return -1
+    for index in range(start + 1, len(text)):
+        char = text[index]
+        if char in "\r\n":
+            return -1
+        if _is_escaped(text, index):
+            continue
+        if char == closing:
+            if opening == "'" and index + 1 < len(text) and text[index + 1].isalnum():
+                continue
+            return index
+    return -1
+
+
+def _match_explicit_paren_weight(body: str) -> re.Match | None:
+    match = _EXPLICIT_PAREN_WEIGHT_RE.match(body)
+    if match is None:
+        return None
+    body_text = match.group("body").strip()
+    weight_text = match.group("weight").strip()
+    if not body_text or _PURE_NUMBER_RE.fullmatch(body_text):
+        return None
+    if _TRAILING_NUMBER_RE.search(body_text) and _INTEGER_WEIGHT_RE.fullmatch(weight_text):
+        return None
+    return match
+
+
 def _numeric_prefix_at(text: str, index: int) -> re.Match | None:
     match = _NUMERIC_EMPHASIS_RE.match(text, index)
     if match is None:
         return None
-    if index > 0 and text[index - 1] not in " \t\r\n,([{|":
-        return None
+    if index > 0:
+        prev = text[index - 1]
+        if prev not in " \t\r\n,;([{|)]}" and not (index >= 2 and text[index - 2:index] == "::"):
+            return None
     return match
 
 
@@ -152,8 +189,14 @@ def _split_top_level_single_pipes(text: str) -> list[str]:
     closing = {"{": "}", "[": "]", "(": ")"}
     while cursor < len(text):
         if _is_escaped(text, cursor):
-            cursor += 2
+            cursor += 1
             continue
+        if text[cursor] in _QUOTE_PAIRS:
+            opening = text[cursor]
+            quote_end = _find_matching_quote(text, cursor, opening, _QUOTE_PAIRS[opening])
+            if quote_end >= 0:
+                cursor = quote_end + 1
+                continue
         if text.startswith("||", cursor):
             end = _find_randomizer_close(text, cursor + 2)
             if end < 0:
@@ -191,9 +234,14 @@ def _split_randomizer_options(text: str) -> list[str]:
     closing = {"{": "}", "[": "]", "(": ")"}
     while cursor < len(text):
         if _is_escaped(text, cursor):
-            cursor += 2
+            cursor += 1
             continue
         char = text[cursor]
+        if char in _QUOTE_PAIRS:
+            quote_end = _find_matching_quote(text, cursor, char, _QUOTE_PAIRS[char])
+            if quote_end >= 0:
+                cursor = quote_end + 1
+                continue
         if char in closing:
             if _find_matching_bracket(text, cursor, char, closing[char]) >= 0:
                 stack.append(char)
@@ -312,7 +360,7 @@ class _RegionParser:
         while self.cursor < len(self.text):
             start = self.cursor
             if _is_escaped(self.text, start):
-                self.cursor += 2
+                self.cursor += 1
                 continue
 
             if self.text.startswith("||", start):
@@ -413,7 +461,7 @@ class _RegionParser:
                 close = _find_matching_bracket(self.text, start, "(", ")")
                 if close >= 0:
                     body = self.text[start + 1:close]
-                    explicit = _EXPLICIT_PAREN_WEIGHT_RE.match(body)
+                    explicit = _match_explicit_paren_weight(body)
                     if explicit is not None:
                         flush(start)
                         try:
@@ -588,31 +636,40 @@ def _uniform_content(node: CanonicalNode) -> tuple[str, Decimal, list[str]] | No
     return None
 
 
-def _split_plain_fragments(text: str) -> list[str]:
+def _split_plain_fragments_preserving_boundaries(text: str) -> list[str]:
     fragments: list[str] = []
     start = 0
     cursor = 0
     parenthesis_depth = 0
     while cursor < len(text):
         if _is_escaped(text, cursor):
-            cursor += 2
+            cursor += 1
             continue
         char = text[cursor]
+        if char in _QUOTE_PAIRS:
+            quote_end = _find_matching_quote(text, cursor, char, _QUOTE_PAIRS[char])
+            if quote_end >= 0:
+                cursor = quote_end + 1
+                continue
         if char == "(":
             if _find_matching_bracket(text, cursor, "(", ")") >= 0:
                 parenthesis_depth += 1
         elif char == ")" and parenthesis_depth:
             parenthesis_depth -= 1
         elif char in ",\r\n" and parenthesis_depth == 0:
-            value = text[start:cursor].strip()
-            if value:
-                fragments.append(value)
+            fragments.append(text[start:cursor])
             start = cursor + 1
         cursor += 1
-    value = text[start:].strip()
-    if value:
-        fragments.append(value)
+    fragments.append(text[start:])
     return fragments
+
+
+def _split_plain_fragments(text: str) -> list[str]:
+    return [
+        cleaned
+        for part in _split_plain_fragments_preserving_boundaries(text)
+        if (cleaned := part.strip())
+    ]
 
 
 def _normalize_artist_text(text: str) -> tuple[str, list[str]]:

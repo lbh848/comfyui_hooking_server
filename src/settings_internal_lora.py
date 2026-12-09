@@ -124,6 +124,7 @@ class InternalLoraRuntime:
                 port = probe.getsockname()[1]
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             env = {**os.environ, "NO_BROWSER": "1", "SOYA_INTERNAL_LORA_TOKEN": self.token,
+                   "SOYA_SKIP_STARTUP_PRESET_BACKUPS": "1",
                    "AIOHTTP_NOSENDFILE": os.environ.get("AIOHTTP_NOSENDFILE", "1"),
                    "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
             with self.log_path.open("ab") as log:
@@ -182,6 +183,10 @@ class InternalLoraRuntime:
             headers = {"X-Internal-Lora": self.token}
             if illustration and request.headers.get("X-Bot-Distribution-Token"):
                 headers["X-Bot-Distribution-Token"] = request.headers["X-Bot-Distribution-Token"]
+            if external and request.headers.get("Authorization"):
+                headers["Authorization"] = request.headers["Authorization"]
+            if external and request.headers.get("Accept"):
+                headers["Accept"] = request.headers["Accept"]
             if request.content_type:
                 headers["Content-Type"] = request.headers.get("Content-Type", "application/json")
             timeout = (aiohttp.ClientTimeout(total=None, sock_connect=30)
@@ -194,7 +199,8 @@ class InternalLoraRuntime:
                                                "/api/bot_mode/archive",
                                                "/api/asset_mode/qwen_edit/translate",
                                                "/api/bg-asset/name_mapping/llm",
-                                               "/api/bg-asset/lore-theme/generate"} else self.session.timeout)
+                                               "/api/bg-asset/lore-theme/generate",
+                                               "/api/nai-compat/test-convert"} else self.session.timeout)
             async with self.session.request(request.method, self.url + path, params=request.query,
                                             headers=headers, data=request.content if request.can_read_body else None,
                                             timeout=timeout, allow_redirects=False) as upstream:

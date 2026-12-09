@@ -407,6 +407,7 @@ async def run_lora_prompt_review(
                     "output": "" if raw_response is None else str(raw_response),
                     "completion_tokens": int(usage_sink.get("completion_tokens") or 0),
                     "prompt_tokens": int(usage_sink.get("prompt_tokens") or 0),
+                    **({"cached_tokens": int(usage_sink["cached_tokens"])} if usage_sink.get("cached_tokens") is not None else {}),
                     "elapsed": round(float(event.get("elapsed") or 0.0), 3),
                     "status": "error",
                     "error": reason,
@@ -530,6 +531,7 @@ async def run_lora_prompt_review(
                 "text": final_text,
                 "completion_tokens": completion_tokens,
                 "prompt_tokens": prompt_tokens,
+                **({"cached_tokens": int(usage_sink["cached_tokens"])} if usage_sink.get("cached_tokens") is not None else {}),
                 "elapsed": round(measured_elapsed, 3),
                 "tps": round(measured_tps, 1),
                 "ttft": usage_sink.get("ttft"),
@@ -553,6 +555,7 @@ async def run_lora_prompt_review(
                 or (max(1, len(raw) // 3) if isinstance(raw, str) and raw else 0)
             ),
             "prompt_tokens": int(usage_sink.get("prompt_tokens") or 0),
+            **({"cached_tokens": int(usage_sink["cached_tokens"])} if usage_sink.get("cached_tokens") is not None else {}),
             "elapsed": round(elapsed, 3),
             "tps": float(usage_sink.get("tps") or 0.0),
             "ttft": usage_sink.get("ttft"),

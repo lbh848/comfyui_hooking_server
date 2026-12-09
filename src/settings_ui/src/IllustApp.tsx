@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  ArrowRightLeft,
   Bot,
   ChevronRight,
   Images,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import { useCallback } from "react";
 import { BackgroundModals, ModalPage, useModalWorkspace } from "./ModalWorkspace";
+import { Badge } from "./components";
 import { IllustBackups, IllustrationFeedback, IllustrationQueueMonitor } from "./IllustBackups";
 import { IllustPrompts } from "./IllustPrompts";
 import { IllustModelPresets } from "./IllustModelPresets";
@@ -35,16 +37,18 @@ import { hasIllustrationWorkSession } from "./illustrationWorkSession";
 import { ProgramShutdown, WorkshopSwitcher } from "./WorkshopControls";
 import { useWorkshopScreen } from "./WorkshopNavigation";
 import { ExternalConnectionPage, ExternalConnectionStatus } from "./ExternalConnectionPage";
+import { NaiCompatActivity, NaiCompatPage } from "./NaiCompatPage";
 import { useExternalConnections } from "./externalConnection";
 import "./illust.css";
 
-type IllustTab = "backup" | "flow" | "workflow" | "bot" | "prompt" | "tunnel" | "tailscale" | WorkPage;
+type IllustTab = "backup" | "flow" | "workflow" | "bot" | "prompt" | "tunnel" | "tailscale" | "nai-compat" | WorkPage;
 
 const illustTabs: {
   id: IllustTab;
   icon: LucideIcon;
   label: string;
   description: string;
+  badge?: string;
 }[] = [
   {
     id: "flow",
@@ -71,6 +75,13 @@ const illustTabs: {
     description: "삽화에 사용할 봇과 캐릭터, 지침을 관리하세요.",
   },
   {
+    id: "nai-compat",
+    icon: ArrowRightLeft,
+    label: "NAI → Comfy",
+    badge: "Beta",
+    description: "NovelAI 요청을 받아 ComfyUI(MOSS·ANIMA) 프롬프트와 영역으로 변환해 이미지를 생성합니다.",
+  },
+  {
     id: "prompt",
     icon: PenLine,
     label: "삽화 프롬프트 설정",
@@ -81,14 +92,14 @@ const illustTabs: {
   ...workNavigation.items.map(item => ({ ...item, description: pageInfo[item.id].description })),
 ];
 
-const navigation: { group: string; items: readonly { id: IllustTab; icon: LucideIcon; label: string }[] }[] = [
+const navigation: { group: string; items: readonly { id: IllustTab; icon: LucideIcon; label: string; badge?: string }[] }[] = [
   {
     group: "삽화",
     items: ["backup", "flow"].map(id => illustTabs.find(item => item.id === id)!),
   },
   {
     group: "프리셋 설정",
-    items: illustTabs.filter(item => ["workflow", "bot", "prompt"].includes(item.id)),
+    items: ["workflow", "bot", "nai-compat", "prompt"].map(id => illustTabs.find(item => item.id === id)!),
   },
   { group: "외부 연결", items: illustTabs.filter(item => ["tunnel", "tailscale"].includes(item.id)) },
   workNavigation,
@@ -224,6 +235,7 @@ function IllustrationAppContent() {
             <span>삽화</span>
             <ChevronRight size={13} />
             <strong>{info.label}</strong>
+            {info.badge && <Badge tone="rose">{info.badge}</Badge>}
           </div>
         </div>
         <div className="topbar-actions">
@@ -247,11 +259,11 @@ function IllustrationAppContent() {
                 <ChevronRight size={13} />
               </summary>
               <div className="nav-group-items">
-                {group.items.map(({ id, icon: Icon, label }) => (
+                {group.items.map(({ id, icon: Icon, label, badge }) => (
                   <a
                     key={id}
                     href={`#${id}`}
-                    className={`nav-item ${tab === id ? "active" : ""}${id === "workflow" || id === "bot" ? " illust-nav-context" : ""}`}
+                    className={`nav-item ${tab === id ? "active" : ""}${id === "workflow" || id === "bot" ? " illust-nav-context" : ""}${badge ? " illust-nav-has-badge" : ""}`}
                     aria-current={tab === id ? "page" : undefined}
                     onClick={event => {
                       if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -259,8 +271,12 @@ function IllustrationAppContent() {
                     }}
                   >
                     <Icon size={18} strokeWidth={1.7} />
-                    <span className="illust-nav-label">{label}</span>
+                    <span className="illust-nav-label">
+                      <span>{label}</span>
+                      {badge && <Badge tone="rose">{badge}</Badge>}
+                    </span>
                     {id === "flow" && <IllustrationFlowActivity />}
+                    {id === "nai-compat" && <NaiCompatActivity />}
                     {(id === "tunnel" || id === "tailscale") && <ExternalConnectionStatus connections={connections} kind={id} />}
                     {(id === "work-queue" || id === "llm-logs") && <WorkActivityCount page={id} />}
                     {tab === id && <span className="active-dot" />}
@@ -289,7 +305,10 @@ function IllustrationAppContent() {
               <p className="eyebrow">
                 {section} <span>✧</span>
               </p>
-              <h1>{info.label}</h1>
+              <h1 className={info.badge ? "page-title-with-badge" : undefined}>
+                <span>{info.label}</span>
+                {info.badge && <Badge tone="rose">{info.badge}</Badge>}
+              </h1>
               <p>{info.description}</p>
             </div>
           </div>
@@ -308,13 +327,14 @@ function IllustrationAppContent() {
             </div>
           </section>}
           {illustTabs.map(({ id, label }) => <ModalPage key={id} page={id} pageTitle={label} active={tab === id} onNavigate={navigate}
-            keepMounted={visited.has(id) && ["backup", "workflow", "bot", "prompt"].includes(id)}>
+            keepMounted={visited.has(id) && ["backup", "workflow", "bot", "prompt", "nai-compat"].includes(id)}>
             {id === "flow" ? <IllustFlow />
               : id === "backup" ? <IllustBackups botSelected={botSelected} />
               : id === "workflow" ? <IllustModelPresets />
               : id === "bot" ? <IllustBots botSelected={botSelected} addedBot={addedBot} onBotSelected={selectBot} onCatalogChange={bots.reload} onAdd={() => setAddingBot(true)} />
               : id === "prompt" ? <IllustPrompts botSelected={botSelected} />
               : id === "tunnel" || id === "tailscale" ? <ExternalConnectionPage connections={connections} kind={id} notify={setToast} />
+              : id === "nai-compat" ? <NaiCompatPage notify={setToast} />
               : id === "work-queue" ? <WorkQueuePage notify={setToast} />
               : id === "program-logs" ? <ProgramLogsPage notify={setToast} />
               : id === "memo" ? <MemoPage />

@@ -317,14 +317,19 @@ export function subscribeQueueStatus(
 
 export type LlmStreamsMonitorState = {
   count: number | null;
+  naiCompatCount: number;
   error: string;
   loading: boolean;
 };
 
+function countNaiCompatLlmStreams(streams: LlmStream[] = []): number {
+  return activeLlmStreams(streams).filter(stream => stream.task_key === "nai_compat_convert").length;
+}
+
 type LlmStreamsSubscriber = (state: LlmStreamsMonitorState) => void;
 
 const llmStreamsSubscribers = new Set<LlmStreamsSubscriber>();
-let llmStreamsState: LlmStreamsMonitorState = { count: null, error: "", loading: true };
+let llmStreamsState: LlmStreamsMonitorState = { count: null, naiCompatCount: 0, error: "", loading: true };
 let llmStreamsExternalFeeds = 0;
 let llmStreamsPollTimer: number | null = null;
 let llmStreamsPollController: AbortController | null = null;
@@ -366,14 +371,20 @@ async function pollLlmStreamsOnce() {
     const live = await llmLogsRequest<{ streams: LlmStream[]; errors: string[] }>("streams?monitor=1", controller.signal);
     if (controller.signal.aborted || llmStreamsExternalFeeds > 0) return;
     if (live.errors.length) {
-      deliverLlmStreamsState({ count: null, error: live.errors.join(" "), loading: false });
+      deliverLlmStreamsState({ count: null, naiCompatCount: 0, error: live.errors.join(" "), loading: false });
     } else {
-      deliverLlmStreamsState({ count: activeLlmStreams(live.streams).length, error: "", loading: false });
+      deliverLlmStreamsState({
+        count: activeLlmStreams(live.streams).length,
+        naiCompatCount: countNaiCompatLlmStreams(live.streams),
+        error: "",
+        loading: false,
+      });
     }
   } catch (cause) {
     if (!controller.signal.aborted && llmStreamsExternalFeeds === 0) {
       deliverLlmStreamsState({
         count: null,
+        naiCompatCount: 0,
         error: cause instanceof Error ? cause.message : String(cause),
         loading: false,
       });
@@ -402,9 +413,14 @@ export function claimLlmStreamsFeed(): () => void {
 
 export function publishLlmStreams(streams: LlmStream[] | null, error = "") {
   if (error) {
-    deliverLlmStreamsState({ count: null, error, loading: false });
+    deliverLlmStreamsState({ count: null, naiCompatCount: 0, error, loading: false });
   } else if (streams) {
-    deliverLlmStreamsState({ count: activeLlmStreams(streams).length, error: "", loading: false });
+    deliverLlmStreamsState({
+      count: activeLlmStreams(streams).length,
+      naiCompatCount: countNaiCompatLlmStreams(streams),
+      error: "",
+      loading: false,
+    });
   }
 }
 

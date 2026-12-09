@@ -7,6 +7,7 @@ POSITIVE/NEGATIVE로 만든다. HTTP 요청 외형만 NAI API 형식이다.
 
 from __future__ import annotations
 
+from modes.illust_prompt_builder import IllustPromptBuilder
 from modes.word_rules import apply_flat_insert_rules
 from preset_catalog import resolve_preset_tags
 
@@ -69,13 +70,14 @@ class ChansubPromptBuilder:
 
         scene_supplement = supplement if workflow_type == "anima" else ""
         background_tags = resolve_preset_tags(tags, "background_presets", settings.get(f"{workflow_type}_background_preset", ""))
+        deduped_char = IllustPromptBuilder.deduplicate_tag_string(char, per_segment=True)
 
         positive = _join_parts(
             ", ".join(artist_tags),
             ", ".join(quality_tags),
             ", ".join(background_tags),
             setup,
-            char,
+            deduped_char,
             scene_supplement,
         )
         return positive

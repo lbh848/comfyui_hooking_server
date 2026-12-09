@@ -151,10 +151,24 @@ export function useIllustrationFlowHistory() {
   return { ...resource, history: (resource.data?.history || []) as IllustrationFlowHistoryEntry[] };
 }
 
+export function useOptionalIllustrationFlowHistory() {
+  const resource = useContext(HistoryContext);
+  return {
+    data: resource?.data ?? null,
+    error: resource?.error ?? "",
+    reload: resource?.reload,
+    history: (resource?.data?.history || []) as IllustrationFlowHistoryEntry[],
+  };
+}
+
+export function IllustrationActivityFlame({ count, title }: { count: number; title: string }) {
+  return <span className="illust-flow-activity" role="status" aria-live="polite">
+    {count > 0 && <span title={title} aria-label={title}><Flame size={17} aria-hidden="true" /></span>}
+  </span>;
+}
+
 export function IllustrationFlowActivity() {
   const { data, error } = useIllustrationFlowHistory();
   const count = error ? 0 : Number(data?.active_count || 0);
-  return <span className="illust-flow-activity" role="status" aria-live="polite">
-    {count > 0 && <span title={`삽화 작업 중 · ${count}개 흐름`} aria-label={`삽화 작업 중 · ${count}개 흐름`}><Flame size={17} aria-hidden="true" /></span>}
-  </span>;
+  return <IllustrationActivityFlame count={count} title={`삽화 작업 중 · ${count}개 흐름`} />;
 }

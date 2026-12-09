@@ -12,7 +12,7 @@ import httpx
 from app_paths import SOURCE_DIR
 from comfy_installer.downloader import DownloadCancelled, ResumableDownloader, _parse_content_range, sha256_file
 from comfy_installer.model_previews import civitai_preview_urls, download_preview, huggingface_preview_urls, public_url
-from comfy_installer.model_metadata import download_metadata, metadata_details, metadata_paths, save_model_metadata
+from comfy_installer.model_metadata import download_metadata, huggingface_base_model, metadata_details, metadata_paths, save_model_metadata
 from settings_resources import ALLOWED_FOLDERS, MODEL_EXTENSIONS, PREVIEW_EXTENSIONS, ResourceLibrary, public_download_url, safe_relative
 
 
@@ -171,7 +171,13 @@ class ResourceDownloadService:
         selected_path = unquote("/".join(parts[4:])) if len(parts) >= 5 else ""
         file_only = len(parts) >= 5 and parts[2] in {"resolve", "blob"}
         url = f"https://huggingface.co/api/models/{repo}/tree/{quote(revision, safe='')}?recursive=true&expand=false&limit=1000"
-        metadata = {"base_model": "미확인", "hf_url": f"https://huggingface.co/{repo}", "source": "huggingface"}
+        repo_base_model = ""
+        try:
+            repo_info, _ = self._json(f"https://huggingface.co/api/models/{repo}", keys)
+            repo_base_model = huggingface_base_model(repo_info)
+        except ValueError:
+            pass
+        metadata = {"base_model": repo_base_model or "미확인", "hf_url": f"https://huggingface.co/{repo}", "source": "huggingface"}
         candidates = []
         preview_paths = []
         sidecar_paths = set()

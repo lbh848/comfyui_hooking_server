@@ -41,6 +41,24 @@ class JsonFileCache:
     def read(self, path: Path | str, *, loader=None):
         return deepcopy(self.read_shared(path, loader=loader))
 
+    def seed(self, path: Path | str, value, *, copy: bool = True):
+        """Store an already-written snapshot under the file's current signature."""
+        path = Path(path)
+        with self._lock:
+            signature = json_file_signature(path)
+            if signature[1] is None:
+                self._signature = None
+                self._value = None
+                return None
+            snapshot = deepcopy(value) if copy else value
+            self._value, self._signature = snapshot, signature
+            return snapshot
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._signature = None
+            self._value = None
+
 
 def write_json_atomic(path: Path, value: dict, *, backup_policy=None) -> None:
     from data_backups import backup_before_write

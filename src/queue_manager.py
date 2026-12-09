@@ -86,6 +86,7 @@ QUEUE_PRIORITY_START = 10
 RESERVED_ILLUSTRATION_TYPE_ORDER = {
     "illustration": 0,
     "character_maker_illustration": 0,
+    "nai_compat_generation": 0,
     "regenerate": 0,
     "illustration_llm_build": 1,
     "illustration_easy_edit": 2,
@@ -953,7 +954,7 @@ class QueueManager:
         pending_cancelled = 0
         active_cancelled = 0
         active_finishing = 0
-        image_types = {"illustration", "character_maker_illustration"}
+        image_types = {"illustration", "character_maker_illustration", "nai_compat_generation"}
         image_types.add("bot_lora_training")  # 이미 시작한 학습은 마무리하고 다음 회차를 중단한다.
         for item in self.items:
             binding = getattr(item, "_illustration_flow", None)
@@ -1109,6 +1110,7 @@ class QueueManager:
         mapping = {
             "illustration": "illustration",
             "character_maker_illustration": "illustration",
+            "nai_compat_generation": "illustration",
             "regenerate": "restore_regenerate",
             "restore_manual": "restore_regenerate",
             "asset_generation": "asset_generation",
@@ -1347,6 +1349,7 @@ class QueueManager:
             "illustration_context",
             "regenerate",
             "character_maker_illustration",
+            "nai_compat_generation",
             "restore_manual",
         }:
             # Status polling and WebSocket updates need identifiers/progress,
@@ -1355,7 +1358,10 @@ class QueueManager:
             snapshot = copy.copy(item)
             snapshot.params = {
                 key: value for key, value in item.params.items()
-                if key not in {"prompt_data", "raw_body", "payload", "edit_body"}
+                if key not in {
+                    "prompt_data", "raw_body", "payload", "edit_body",
+                    "illustration_prompt_json", "model_preset", "positive", "negative",
+                }
             }
         elif item.type == "asset_generation":
             # The batch screen only reads the slot ID from the generation body.
@@ -3235,6 +3241,7 @@ class QueueManager:
             "illustration_image_analysis": self._handle_runtime_llm_task,
             "preset_import_classify": self._handle_runtime_llm_task,
             "character_maker_illustration": self._handle_character_maker_illustration,
+            "nai_compat_generation": self._handle_nai_compat_generation,
             "image_comparison_direct": self._handle_image_comparison_direct,
             "asset_generation": self._handle_asset_generation,
             "qwen_edit": self._handle_qwen_edit,
@@ -4077,6 +4084,66 @@ class QueueManager:
                 raise RuntimeError("삽화 진단의 최종 제출 워크플로우가 누락되었습니다")
             result["diagnostic_workflow"] = copy.deepcopy(submitted)
         return result
+
+    async def _handle_nai_compat_generation(self, item: QueueItem) -> dict:
+        """NovelAI 호환 요청으로 변환된 MOSS/ANIMA 문서를 ComfyUI에서 생성한다."""
+        params = item.params if isinstance(item.params, dict) else {}
+        positive = params.get("positive", "")
+        negative = params.get("negative", "")
+        workflow_type = str(params.get("illustration_workflow_type") or "").strip()
+        model_preset = params.get("model_preset")
+        prompt_doc = params.get("illustration_prompt_json")
+        seed = params.get("seed")
+        if not self.generate_image_with_prompt:
+            raise RuntimeError("generate_image_with_prompt 콜백이 설정되지 않았습니다")
+
+        async def _on_progress(value, max_value):
+            await self._notify_progress(item, {
+                "phase": "generating",
+                "value": value,
+                "max": max_value,
+                "current": value,
+                "total": max_value,
+            })
+
+        start_time = time.time()
+        img_bytes, error = await self.generate_image_with_prompt(
+            positive,
+            negative,
+            progress_callback=_on_progress,
+            provider="comfy",
+            illustration_workflow_type=workflow_type or None,
+            comfy_task_key="illustration",
+            seed=seed,
+            model_preset=model_preset,
+            illustration_prompt_json=prompt_doc,
+        )
+        elapsed_time = time.time() - start_time
+        snapshot = (
+            self.get_current_illustration_workflow_snapshot() or {}
+            if callable(self.get_current_illustration_workflow_snapshot)
+            else {}
+        )
+        elapsed_time = snapshot.get("generation_time", elapsed_time)
+        if not img_bytes:
+            print(
+                f"[QUEUE:NAI_COMPAT] 생성 실패: item={item.id}, "
+                f"workflow={workflow_type!r}, error={error}"
+            )
+            raise RuntimeError(f"NAI → Comfy 이미지 생성 실패: {error}")
+
+        item.generated_image_bytes = img_bytes
+        item.nai_compat_workflow_snapshot = snapshot
+        print(
+            f"[QUEUE:NAI_COMPAT] 완료: item={item.id}, workflow={workflow_type}, "
+            f"bytes={len(img_bytes):,}, elapsed={elapsed_time:.1f}s"
+        )
+        return {
+            "success": True,
+            "image_size": len(img_bytes),
+            "generation_time": elapsed_time,
+            "illustration_workflow_type": workflow_type,
+        }
 
     async def _handle_image_comparison_direct(self, item: QueueItem) -> dict:
         """진단 스냅샷 API 그래프를 프로그램 프롬프트 처리 없이 Comfy에 제출한다."""

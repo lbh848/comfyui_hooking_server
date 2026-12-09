@@ -5,7 +5,7 @@ import { ResourceThumbnail } from "./ResourceThumbnail";
 import { resourceDisplayName, type Resources } from "./useResources";
 import type { IllustrationData } from "./illustration";
 import { httpUrl } from "./urls";
-import { defaultLoraTrigger as defaultTrigger, groupBotLoras, incompatibleLora, internalLoraFilterLabels, isInternalLora, loraBotName, loraPath, mergeLoraLibrary, searchLoras, selectedLora, selectedLoraPath, type InternalLoraFilter, type PickerLora } from "./loraPicker";
+import { defaultLoraTrigger as defaultTrigger, groupBotLoras, incompatibleLora, internalLoraFilterLabels, isInternalLora, knownLoraBase, loraBotName, loraPath, mergeLoraLibrary, searchLoras, selectedLora, selectedLoraPath, type InternalLoraFilter, type PickerLora } from "./loraPicker";
 import { useInternalLoraPicker } from "./useInternalLoraPicker";
 import { mediaUrl } from "./internalLora";
 
@@ -54,9 +54,11 @@ export function IllustLoras({ profile, value, inventory, onChange, character = f
     const itemName = resourceDisplayName(item);
     const isAdded = added(item);
     const incompatible = incompatibleBase(item);
+    const knownBase = knownLoraBase(item);
+    const compatibleModel = knownBase === "moss" ? "MOSS" : knownBase === "sdxl" ? "ILXL" : "ANIMA";
     return <li key={item.id}>
       <div className="illust-lora-thumbnail"><ResourceThumbnail name={itemName} thumbnail={item.thumbnail} /></div>
-      <div className="illust-lora-summary"><strong>{itemName} <LoraPageLink name={itemName} url={item.sourceUrl} /></strong>{item.linked && <div><Badge tone="lavender">LINKED</Badge></div>}<small>{item.family}{incompatible ? ` · ${profile === "ilxl" ? "ANIMA" : "ILXL"} 지원 그림 모델에서 사용` : ""}</small>{isInternalLora(item) && <small>{item.detail || loraPath(item.path)}</small>}<span title={defaultTrigger(item)}>{defaultTrigger(item) || "기본 트리거 없음"}</span></div>
+      <div className="illust-lora-summary"><strong>{itemName} <LoraPageLink name={itemName} url={item.sourceUrl} /></strong>{item.linked && <div><Badge tone="lavender">LINKED</Badge></div>}<small>{item.family}{incompatible ? ` · ${compatibleModel} 지원 그림 모델에서 사용` : ""}</small>{isInternalLora(item) && <small>{item.detail || loraPath(item.path)}</small>}<span title={defaultTrigger(item)}>{defaultTrigger(item) || "기본 트리거 없음"}</span></div>
       <button type="button" className="button" disabled={isAdded || incompatible} aria-label={`${itemName} 선택`} onClick={() => add(item)}><Plus size={14} />{isAdded ? "추가됨" : "선택"}</button>
     </li>;
   }
@@ -66,7 +68,7 @@ export function IllustLoras({ profile, value, inventory, onChange, character = f
   }
   function add(item: PickerLora) {
     if (added(item) || incompatibleBase(item)) return;
-    onChange([...value, selectedLora(item, character)]);
+    onChange([...value, selectedLora(item, character, profile)]);
     setMessage(`${resourceDisplayName(item)}을 추가했습니다.`);
     setPickerOpen(false);
   }
