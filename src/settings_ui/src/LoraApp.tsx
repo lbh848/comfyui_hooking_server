@@ -4,7 +4,7 @@ import { InternalLoraPage } from "./InternalLoraPage";
 import { categoryLabels } from "./internalLora";
 import { LoraTrainingPresets, trainingPresetPage, trainingProfileLabel } from "./LoraTrainingPresets";
 import { BackgroundModals, ModalPage, useModalWorkspace } from "./ModalWorkspace";
-import { ProgramShutdown, WorkshopSwitcher } from "./WorkshopControls";
+import { ProgramShutdown, WorkshopAccessPill, WorkshopSwitcher } from "./WorkshopControls";
 import { useWorkshopScreen } from "./WorkshopNavigation";
 import { WorkQueuePage } from "./WorkQueuePage";
 import { LlmLogsPage } from "./LlmLogsPage";
@@ -85,7 +85,7 @@ export default function LoraApp() {
         <WorkshopSwitcher current="lora" onOpen={() => setMenu(false)} />
         <div className="breadcrumb"><span>로라</span><ChevronRight size={13} /><strong>{info.title}</strong></div>
       </div>
-      <div className="topbar-actions"><span className="local-pill"><span />로컬 전용</span><ProgramShutdown onOpen={() => setMenu(false)} /></div>
+      <div className="topbar-actions"><WorkshopAccessPill /><ProgramShutdown onOpen={() => setMenu(false)} /></div>
     </header>
     {mobile && menu && <div className="sidebar-backdrop" aria-hidden="true" />}
     <aside id="lora-sidebar" className="sidebar" inert={!visible}>

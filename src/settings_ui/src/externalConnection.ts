@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { illustrationRequest } from "./illustration";
 
-export type ConnectionKind = "tunnel" | "tailscale";
+export type ExternalConnectionTab = "tunnel" | "tailscale";
+export type ConnectionKind = "tunnel" | "tailscale" | "workshop_tailscale";
+export type AutoStartKind = "tailscale" | "workshop_tailscale";
 export type ConnectionState = {
   status: "running" | "stopped" | "error" | "unavailable";
   url?: string | null;
@@ -9,19 +11,83 @@ export type ConnectionState = {
   enable_url?: string;
   auto_starting?: boolean;
 };
-type Connections = Record<ConnectionKind, ConnectionState> & { gateway: { status: string; port: number; error?: string }; tailscale_auto_start?: boolean };
+type Connections = {
+  tunnel: ConnectionState;
+  tailscale: ConnectionState;
+  workshop_tailscale?: ConnectionState;
+  gateway: { status: string; port: number; error?: string };
+  workshop?: { port: number };
+  tailscale_auto_start?: boolean;
+  workshop_tailscale_auto_start?: boolean;
+};
 type ConnectionAction = "start" | "stop" | "restart";
+
+const connectionPathSegment: Record<ConnectionKind, string> = {
+  tunnel: "tunnel",
+  tailscale: "tailscale",
+  workshop_tailscale: "workshop-tailscale",
+};
+
+const autoStartField: Record<AutoStartKind, "tailscale_auto_start" | "workshop_tailscale_auto_start"> = {
+  tailscale: "tailscale_auto_start",
+  workshop_tailscale: "workshop_tailscale_auto_start",
+};
+
+let workshopTailscaleUrlCache: string | null = null;
+let workshopTailscaleLoadStarted = false;
+const workshopTailscaleListeners = new Set<() => void>();
+
+function normalizeHttpsUrl(value: unknown): string | null {
+  return typeof value === "string" && value.startsWith("https://") ? value : null;
+}
+
+export function setWorkshopTailscaleUrl(url: string | null) {
+  const normalized = normalizeHttpsUrl(url);
+  if (workshopTailscaleUrlCache === normalized) return;
+  workshopTailscaleUrlCache = normalized;
+  workshopTailscaleListeners.forEach(listener => listener());
+}
+
+function subscribeWorkshopTailscaleUrl(listener: () => void) {
+  workshopTailscaleListeners.add(listener);
+  if (!workshopTailscaleLoadStarted) {
+    workshopTailscaleLoadStarted = true;
+    void fetch("/api/setting/status", { cache: "no-store" })
+      .then(response => (response.ok ? response.json() : null))
+      .then(payload => {
+        if (payload && typeof payload === "object" && "workshop_tailscale_url" in payload) {
+          setWorkshopTailscaleUrl(normalizeHttpsUrl((payload as { workshop_tailscale_url?: unknown }).workshop_tailscale_url));
+        }
+      })
+      .catch(() => {});
+  }
+  return () => { workshopTailscaleListeners.delete(listener); };
+}
+
+export function useWorkshopTailscaleUrl() {
+  return useSyncExternalStore(
+    subscribeWorkshopTailscaleUrl,
+    () => workshopTailscaleUrlCache,
+    () => null,
+  );
+}
 
 function extractEnableUrl(error: unknown): string | undefined {
   const value = (error as { data?: { enable_url?: unknown } } | null)?.data?.enable_url;
   return typeof value === "string" && value.startsWith("https://") ? value : undefined;
 }
 
+function syncWorkshopTailscaleState(state: ConnectionState | undefined) {
+  if (!state) return;
+  if (state.status === "running" && state.url) setWorkshopTailscaleUrl(state.url);
+  else if (state.status !== "error") setWorkshopTailscaleUrl(null);
+}
+
 export function useExternalConnections(active: boolean, focused = true) {
   const [data, setData] = useState<Connections | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<{ kind: ConnectionKind; action: ConnectionAction } | null>(null);
-  const [savingAutoStart, setSavingAutoStart] = useState(false);
+  const [savingAutoStart, setSavingAutoStart] = useState<AutoStartKind | null>(null);
   const [feedback, setFeedback] = useState<{ kind: ConnectionKind; message: string; error: boolean; enableUrl?: string } | null>(null);
   const busyRef = useRef(false);
   const revision = useRef(0);
@@ -30,7 +96,9 @@ export function useExternalConnections(active: boolean, focused = true) {
     try {
       const value = await illustrationRequest("external-connection/status", undefined, signal ?? AbortSignal.timeout(180000));
       if (current !== revision.current || signal?.aborted) return;
-      setData(value as Connections); setError("");
+      const next = value as Connections;
+      setData(next); setError("");
+      if ("workshop_tailscale" in next) syncWorkshopTailscaleState(next.workshop_tailscale);
     } catch (e) {
       if (current === revision.current && !signal?.aborted) setError((e as Error).message);
     }
@@ -56,10 +124,13 @@ export function useExternalConnections(active: boolean, focused = true) {
     busyRef.current = true; ++revision.current;
     setBusy({ kind, action }); setFeedback(null);
     try {
-      const value = await illustrationRequest(`external-connection/${kind}/${action}`, {}, AbortSignal.timeout(180000));
+      const value = await illustrationRequest(`external-connection/${connectionPathSegment[kind]}/${action}`, {}, AbortSignal.timeout(180000));
       setData(previous => previous ? { ...previous, [kind]: value } : previous);
-      const message = action === "stop" ? "연결이 종료되었습니다."
+      if (kind === "workshop_tailscale") syncWorkshopTailscaleState(value as ConnectionState);
+      const message = action === "stop"
+        ? (kind === "workshop_tailscale" ? "공방 고정 주소 연결이 종료되어 로컬 전용으로 돌아갔습니다." : "연결이 종료되었습니다.")
         : action === "restart" ? "주소가 재발급되었습니다."
+        : kind === "workshop_tailscale" ? "공방 고정 주소가 발급되었습니다. 처음 발급한 경우 HTTPS 인증서 준비로 첫 연결 확인에 수십 초가 걸릴 수 있습니다."
         : kind === "tailscale" ? "고정 주소가 발급되었습니다. 처음 발급한 경우 HTTPS 인증서 준비로 첫 연결 확인에 수십 초가 걸릴 수 있습니다."
         : "주소가 발급되었습니다.";
       setFeedback({ kind, error: false, message });
@@ -70,28 +141,33 @@ export function useExternalConnections(active: boolean, focused = true) {
       busyRef.current = false; setBusy(null);
     }
   }
-  async function setTailscaleAutoStart(tailscaleAutoStart: boolean) {
+  async function setAutoStart(kind: AutoStartKind, enabled: boolean) {
     if (busyRef.current) return;
     busyRef.current = true; ++revision.current;
-    setSavingAutoStart(true); setFeedback(null);
+    setSavingAutoStart(kind); setFeedback(null);
+    const field = autoStartField[kind];
     try {
-      const value = await illustrationRequest("external-connection/tailscale/auto-start", { tailscale_auto_start: tailscaleAutoStart }, AbortSignal.timeout(30000));
-      setData(previous => previous ? { ...previous, tailscale_auto_start: value.tailscale_auto_start } : previous);
-      setFeedback({ kind: "tailscale", error: false, message: value.tailscale_auto_start ? "시작 시 자동 발급을 켰습니다. 다음 공방 시작부터 적용됩니다." : "시작 시 자동 발급을 껐습니다." });
+      const value = await illustrationRequest(`external-connection/${connectionPathSegment[kind]}/auto-start`, { [field]: enabled }, AbortSignal.timeout(30000));
+      const saved = Boolean(value[field]);
+      setData(previous => previous ? { ...previous, [field]: saved } : previous);
+      const message = kind === "workshop_tailscale"
+        ? (saved ? "공방 고정 주소의 시작 시 자동 발급을 켰습니다. 다음 공방 시작부터 적용됩니다." : "공방 고정 주소의 시작 시 자동 발급을 껐습니다. 직접 발급하기 전에는 로컬 전용으로 유지됩니다.")
+        : (saved ? "시작 시 자동 발급을 켰습니다. 다음 공방 시작부터 적용됩니다." : "시작 시 자동 발급을 껐습니다.");
+      setFeedback({ kind, error: false, message });
     } catch (e) {
-      setFeedback({ kind: "tailscale", error: true, message: (e as Error).message });
+      setFeedback({ kind, error: true, message: (e as Error).message });
     } finally {
-      busyRef.current = false; setSavingAutoStart(false);
+      busyRef.current = false; setSavingAutoStart(null);
     }
   }
-  return { data, error, busy, savingAutoStart, feedback, reload, run, setTailscaleAutoStart };
+  return { data, error, busy, savingAutoStart, feedback, reload, run, setAutoStart };
 }
 
 export type ExternalConnections = ReturnType<typeof useExternalConnections>;
 
 export function connectionStatus(connections: ExternalConnections, kind: ConnectionKind) {
   if (connections.busy?.kind === kind) return { text: connections.busy.action === "stop" ? "종료 중" : "연결 중", tone: "pending" };
-  if (connections.error || connections.data?.gateway.status === "error") return { text: "확인 불가", tone: "error" };
+  if (connections.error || (kind !== "workshop_tailscale" && connections.data?.gateway.status === "error")) return { text: "확인 불가", tone: "error" };
   const state = connections.data?.[kind];
   if (!state) return { text: "확인 중", tone: "pending" };
   if (state.status === "running" && state.url) return { text: "연결됨", tone: "connected" };
@@ -101,4 +177,14 @@ export function connectionStatus(connections: ExternalConnections, kind: Connect
   if (feedbackEnableUrl || state.enable_url) return { text: "설정 필요", tone: "error" };
   if (state.status === "error" || state.error) return { text: "확인 불가", tone: "error" };
   return { text: "미연결", tone: "disconnected" };
+}
+
+export function sidebarConnectionStatus(connections: ExternalConnections, kind: ExternalConnectionTab) {
+  const primary = connectionStatus(connections, kind);
+  if (kind !== "tailscale" || primary.tone === "connected") return primary;
+  const workshop = connectionStatus(connections, "workshop_tailscale");
+  if (workshop.tone === "connected") return { text: "공방 연결", tone: "connected" };
+  const workshopPending = connections.busy?.kind === "workshop_tailscale" || !!connections.data?.workshop_tailscale?.auto_starting;
+  if (primary.tone === "pending" || workshopPending) return { text: "연결 중", tone: "pending" };
+  return primary;
 }

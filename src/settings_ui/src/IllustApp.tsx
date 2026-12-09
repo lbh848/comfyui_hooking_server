@@ -9,7 +9,6 @@ import {
   GitBranch,
   Menu,
   PenLine,
-  ShieldCheck,
   Workflow,
   X,
   type LucideIcon,
@@ -34,7 +33,7 @@ import { WorkActivityCount } from "./WorkActivityCount";
 import { workNavigation, type WorkPage } from "./workNavigation";
 import { pageInfo } from "./data";
 import { hasIllustrationWorkSession } from "./illustrationWorkSession";
-import { ProgramShutdown, WorkshopSwitcher } from "./WorkshopControls";
+import { ProgramShutdown, WorkshopAccessPill, WorkshopAccessStatus, WorkshopSwitcher } from "./WorkshopControls";
 import { useWorkshopScreen } from "./WorkshopNavigation";
 import { ExternalConnectionPage, ExternalConnectionStatus } from "./ExternalConnectionPage";
 import { NaiCompatActivity, NaiCompatPage } from "./NaiCompatPage";
@@ -240,10 +239,7 @@ function IllustrationAppContent() {
         </div>
         <div className="topbar-actions">
           <IllustrationQueueMonitor />
-          <div className="illust-local-status"><span className="local-pill">
-            <span />
-            로컬 전용
-          </span>{tab === "workflow" && <IllustrationSaveStatus />}</div>
+          <div className="illust-local-status"><WorkshopAccessPill />{tab === "workflow" && <IllustrationSaveStatus />}</div>
           <ProgramShutdown onOpen={() => setMenuOpen(false)} />
         </div>
       </header>
@@ -277,7 +273,7 @@ function IllustrationAppContent() {
                     </span>
                     {id === "flow" && <IllustrationFlowActivity />}
                     {id === "nai-compat" && <NaiCompatActivity />}
-                    {(id === "tunnel" || id === "tailscale") && <ExternalConnectionStatus connections={connections} kind={id} />}
+                    {(id === "tunnel" || id === "tailscale") && <ExternalConnectionStatus connections={connections} kind={id} sidebar />}
                     {(id === "work-queue" || id === "llm-logs") && <WorkActivityCount page={id} />}
                     {tab === id && <span className="active-dot" />}
                     {(id === "workflow" || id === "bot") && <span className="illust-nav-selection">
@@ -352,8 +348,7 @@ function IllustrationAppContent() {
         <BackgroundModals />
         <div className="statusbar">
           <span>
-            <ShieldCheck size={12} />
-            127.0.0.1:28201 <span className="status-separator">/</span> 로컬 전용
+            <WorkshopAccessStatus />
             {tab === "workflow" && <><span className="status-separator">/</span><IllustrationSaveStatus announce={false} /></>}
           </span>
         </div>

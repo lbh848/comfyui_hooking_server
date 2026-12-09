@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Blend, Bot, ChevronRight, GitBranch, Globe, ImageIcon, Images, Link2, Menu, PenLine, ShieldCheck, Workflow, X, type LucideIcon } from "lucide-react";
+import { Blend, Bot, ChevronRight, GitBranch, Globe, ImageIcon, Images, Link2, Menu, PenLine, Workflow, X, type LucideIcon } from "lucide-react";
 import { pageInfo } from "./data";
 import { IllustBackups, IllustrationFeedback } from "./IllustBackups";
 import { AddIllustrationBot } from "./IllustBots";
@@ -15,7 +15,7 @@ import { IllustrationSaveProvider } from "./IllustrationSaveStatus";
 import { ActiveIllustrationModel, IllustrationModelSelectionProvider, useIllustrationModelSelection } from "./IllustrationModelSelection";
 import { EmotionModelSettingsScope } from "./ModelSettingsScope";
 import { BackgroundModals, useModalWorkspace } from "./ModalWorkspace";
-import { ProgramShutdown, WorkshopSwitcher } from "./WorkshopControls";
+import { ProgramShutdown, WorkshopAccessPill, WorkshopAccessStatus, WorkshopSwitcher } from "./WorkshopControls";
 import { useWorkshopScreen } from "./WorkshopNavigation";
 import { WorkQueuePage } from "./WorkQueuePage";
 import { LlmLogsPage } from "./LlmLogsPage";
@@ -196,7 +196,7 @@ function EmotionAppContent() {
         </div>
       </div>
       <div className="topbar-actions">
-        <span className="local-pill"><span />로컬 전용</span>
+        <WorkshopAccessPill />
         <ProgramShutdown onOpen={() => setMenuOpen(false)} />
       </div>
     </header>
@@ -217,7 +217,7 @@ function EmotionAppContent() {
                 <Icon size={18} strokeWidth={1.7} />
                 <span className="illust-nav-label">{label}</span>
                 {id === "flow" && <IllustrationFlowActivity />}
-                {(id === "tunnel" || id === "tailscale") && <ExternalConnectionStatus connections={connections} kind={id} />}
+                {(id === "tunnel" || id === "tailscale") && <ExternalConnectionStatus connections={connections} kind={id} sidebar />}
                 {(id === "work-queue" || id === "llm-logs") && <WorkActivityCount page={id} />}
                 {tab === id && <span className="active-dot" />}
                 {(id === "bot" || id === "background") && <span className="illust-nav-selection">
@@ -284,7 +284,7 @@ function EmotionAppContent() {
       </main>
       <BackgroundModals />
       <div className="statusbar">
-        <span><ShieldCheck size={12} />127.0.0.1:28201 <span className="status-separator">/</span> 로컬 전용</span>
+        <span><WorkshopAccessStatus /></span>
       </div>
     </div>
   </div>;

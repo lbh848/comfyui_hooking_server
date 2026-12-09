@@ -25,6 +25,7 @@ os.environ.setdefault("AIOHTTP_NOSENDFILE", "1")
 from aiohttp import web
 
 from app_paths import SOURCE_DIR
+from external_connection import WORKSHOP_ACCESS_KEY, WORKSHOP_PORT, WorkshopAccessPolicy
 from settings_store import SettingsStore, SettingsConflict, SettingsDocument, ValidationError
 from settings_resources import ResourceDeleteBlockedError, ResourceMoveBlockedError, ResourceLibrary
 from settings_workflows import WorkflowGroups, WorkflowGroupMoveBlocked, delete_local_workflow, effective_workflow_groups, validate_workflow_group_move, workflow_catalog, workflow_selection
@@ -32,25 +33,25 @@ from llm_settings import LLM_RISU_SLOTS, LLM_SP, LLM_SP_SLOTS, import_llm_settin
 from emotion_preset_groups import EmotionPresetGroups
 
 SETTINGS_HOST = "127.0.0.1"
-SETTINGS_PORT = 28201
+SETTINGS_PORT = WORKSHOP_PORT
 SETTINGS_URL = f"http://{SETTINGS_HOST}:{SETTINGS_PORT}/setting"
 # Bump with incompatible settings UI changes; stale tabs must reload before editing.
 SETTINGS_UI_SCHEMA = "2"
 DIST_DIR = SOURCE_DIR / "settings_ui" / "dist"
+_DEFAULT_WORKSHOP_ACCESS = WorkshopAccessPolicy(SETTINGS_HOST, SETTINGS_PORT)
 
 
 @web.middleware
 async def local_requests_only(request: web.Request, handler):
     # In addition to the loopback bind, reject unexpected Host/Origin values.
-    # Do not trust forwarded headers: the external gateway never proxies here.
-    allowed_hosts = {f"{SETTINGS_HOST}:{SETTINGS_PORT}", f"localhost:{SETTINGS_PORT}"}
-    allowed_origins = {f"http://{host}" for host in allowed_hosts}
-    if request.host not in allowed_hosts:
+    # Port 28201 stays local-only unless the user explicitly enables its Tailscale Serve address.
+    access = request.app.get(WORKSHOP_ACCESS_KEY, _DEFAULT_WORKSHOP_ACCESS)
+    if not access.is_allowed_host(request.host):
         raise web.HTTPForbidden(text="Settings is a local-only service.")
     origin = request.headers.get("Origin")
-    if origin and origin not in allowed_origins:
+    if origin and not access.is_allowed_origin(origin, request.host):
         raise web.HTTPForbidden(text="Cross-origin browser requests are not allowed.")
-    if request.headers.get("Sec-Fetch-Site") == "cross-site":
+    if request.headers.get("Sec-Fetch-Site") == "cross-site" and not access.allows_cross_site_navigation(request):
         raise web.HTTPForbidden(text="Cross-site browser requests are not allowed.")
     response = await handler(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -66,6 +67,8 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
             "Settings UI is not built. Run: cd src/settings_ui && npm ci && npm run build"
         )
     app = web.Application(middlewares=[local_requests_only], client_max_size=12 * 1024 * 1024)
+    workshop_access = WorkshopAccessPolicy(SETTINGS_HOST, SETTINGS_PORT)
+    app[WORKSHOP_ACCESS_KEY] = workshop_access
     store = SettingsStore(project_root)
     resource_library = ResourceLibrary(project_root)
     workflow_groups = WorkflowGroups(project_root)
@@ -857,7 +860,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
     async def status(request: web.Request) -> web.Response:
         return web.json_response(
             {"name": "Comfy공방", "mode": "settings", "host": SETTINGS_HOST,
-             "port": SETTINGS_PORT},
+             "port": SETTINGS_PORT, "workshop_tailscale_url": workshop_access.tailscale_url},
             headers={"Cache-Control": "no-store"},
         )
 

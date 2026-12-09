@@ -16,7 +16,6 @@ import {
   RefreshCw,
   Search,
   Server,
-  ShieldCheck,
   Sparkles,
   WandSparkles,
   Workflow,
@@ -44,7 +43,7 @@ import { MemoPage } from "./MemoPage";
 import { NotificationsPage, useNotifications } from "./NotificationsPage";
 import { WorkActivityCount } from "./WorkActivityCount";
 import { workNavigation } from "./workNavigation";
-import { ProgramShutdown, WorkshopSwitcher } from "./WorkshopControls";
+import { ProgramShutdown, WorkshopAccessPill, WorkshopAccessStatus, WorkshopSwitcher } from "./WorkshopControls";
 import { useWorkshopScreen } from "./WorkshopNavigation";
 
 const navigation: {
@@ -247,10 +246,7 @@ export default function App() {
             <span>메뉴 빠르게 찾기</span>
             <kbd>Ctrl K</kbd>
           </button>
-          <span className="local-pill">
-            <span />
-            로컬 전용
-          </span>
+          <WorkshopAccessPill />
           <ProgramShutdown onOpen={() => setMenuOpen(false)} updateMessage={updateShutdownMessage}
             onDismissUpdate={() => setUpdateShutdownMessage("")} />
         </div>
@@ -363,8 +359,7 @@ export default function App() {
         <BackgroundModals />
         <div className="statusbar">
           <span>
-            <ShieldCheck size={12} />
-            127.0.0.1:28201 <span className="status-separator">/</span> 로컬 전용
+            <WorkshopAccessStatus />
           </span>
           <span role="status">
             {

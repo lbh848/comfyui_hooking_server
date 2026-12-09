@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from "re
 import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, Download, Eye, Images, Layers, ListChecks, ListPlus, LoaderCircle, Menu, Palette, Play, Plus, RefreshCw, Settings2, SlidersHorizontal, Sparkles, SquareDashedMousePointer, Trash2, Upload, UserRound, Users, WandSparkles, Workflow, X } from "lucide-react";
 import { Badge, Empty, Modal, Panel, Toggle } from "./components";
 import { BackgroundModals, ModalPage, useModalWorkspace } from "./ModalWorkspace";
-import { ProgramShutdown, WorkshopSwitcher } from "./WorkshopControls";
+import { ProgramShutdown, WorkshopAccessPill, WorkshopSwitcher } from "./WorkshopControls";
 import { useWorkshopScreen } from "./WorkshopNavigation";
 import { PresetManagementLink } from "./PresetManagementLink";
 import { WorkQueuePage } from "./WorkQueuePage";
@@ -594,7 +594,7 @@ function AssetAppContent() {
   const presetActive = info.id === "style" || info.id === "character" || info.id === "postprocess";
   return <div className={`app-shell asset-shell ${visible ? "sidebar-expanded" : "sidebar-collapsed"}${info.id === "generate" ? " asset-generation-active" : ""}${presetActive ? " asset-preset-active" : ""}${info.id === "export" ? " asset-export-active" : ""}${modals.some(item => item.backgrounded) ? " has-background-modals" : ""}`}>
     <a className="skip-link" href="#asset-main" onClick={event => { event.preventDefault(); document.getElementById("asset-main")?.focus(); }}>본문으로 이동</a>
-    <header className="topbar"><div className="app-heading"><button className="icon-button sidebar-toggle" aria-label={visible ? "사이드바 접기" : "사이드바 펼치기"} aria-controls="asset-sidebar" aria-expanded={visible} onClick={() => mobile ? setMenu(value => !value) : setCollapsed(value => !value)}><Menu size={20} /></button><WorkshopSwitcher current="asset" onOpen={() => setMenu(false)} /><div className="breadcrumb"><span>에셋</span><ChevronRight size={13} /><strong>{info.label}</strong></div></div><div className="topbar-actions"><span className="local-pill"><span />로컬 전용</span><ProgramShutdown onOpen={() => setMenu(false)} /></div></header>
+    <header className="topbar"><div className="app-heading"><button className="icon-button sidebar-toggle" aria-label={visible ? "사이드바 접기" : "사이드바 펼치기"} aria-controls="asset-sidebar" aria-expanded={visible} onClick={() => mobile ? setMenu(value => !value) : setCollapsed(value => !value)}><Menu size={20} /></button><WorkshopSwitcher current="asset" onOpen={() => setMenu(false)} /><div className="breadcrumb"><span>에셋</span><ChevronRight size={13} /><strong>{info.label}</strong></div></div><div className="topbar-actions"><WorkshopAccessPill /><ProgramShutdown onOpen={() => setMenu(false)} /></div></header>
     {mobile && menu && <div className="sidebar-backdrop" aria-hidden="true" />}
     <aside id="asset-sidebar" className="sidebar" inert={!visible}><nav aria-label="에셋 메뉴">
       {[{ label: "에셋", ids: ["generate", "export"] }, { label: "자동화", ids: ["batch", "postprocess"] }, { label: "프리셋 설정", ids: ["style", "character", "workflow"] }].map(group => <details className="nav-group" open key={group.label}>

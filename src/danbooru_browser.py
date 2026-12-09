@@ -19,6 +19,7 @@ import aiohttp
 from aiohttp import web
 
 from app_paths import data_root
+from external_connection import WORKSHOP_ACCESS_KEY
 
 HOME = "https://shima.donmai.us/tags"
 PAGE_CONTROLS = """(() => {
@@ -368,7 +369,13 @@ def register_danbooru_browser(app, root, schema):
         await manager.close()
 
     async def stream(request):
-        if request.headers.get("Origin") != f"{request.scheme}://{request.host}" or request.query.get("schema") != schema:
+        access = request.app.get(WORKSHOP_ACCESS_KEY)
+        origin_allowed = (
+            access.is_allowed_request_origin(request)
+            if access is not None
+            else request.headers.get("Origin") == f"{request.scheme}://{request.host}"
+        )
+        if not origin_allowed or request.query.get("schema") != schema:
             raise web.HTTPForbidden()
         socket = web.WebSocketResponse(heartbeat=20, max_msg_size=1024)
         await socket.prepare(request)

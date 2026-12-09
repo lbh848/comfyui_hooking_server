@@ -8,12 +8,96 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
+WORKSHOP_PORT = 28201
+WORKSHOP_TARGET = f"http://127.0.0.1:{WORKSHOP_PORT}"
 EXTERNAL_PORT = 28202
 EXTERNAL_TARGET = f"http://127.0.0.1:{EXTERNAL_PORT}"
 CONTROL_PREFIX = "/api/external-connection"
+_WORKSHOP_SHELL_PATHS = frozenset({
+    "/",
+    "/setting", "/setting/",
+    "/illust", "/illust/",
+    "/emotion", "/emotion/",
+    "/asset", "/asset/",
+    "/bg-asset", "/bg-asset/",
+    "/lora", "/lora/",
+})
+
+
+class WorkshopAccessPolicy:
+    """Keep port 28201 local-only unless the user explicitly enables its Tailscale Serve address."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = WORKSHOP_PORT) -> None:
+        self.local_hosts = frozenset({f"{host}:{port}".lower(), f"localhost:{port}".lower()})
+        self.local_origins = frozenset({f"http://{item}" for item in self.local_hosts})
+        self._tailscale_authority: str | None = None
+
+    @property
+    def tailscale_authority(self) -> str | None:
+        return self._tailscale_authority
+
+    @property
+    def tailscale_url(self) -> str | None:
+        return f"https://{self._tailscale_authority}" if self._tailscale_authority else None
+
+    def set_tailscale_url(self, url: str | None) -> None:
+        if not isinstance(url, str):
+            self._tailscale_authority = None
+            return
+        parsed = urlsplit(url.strip())
+        if parsed.scheme.lower() != "https" or not parsed.hostname or parsed.username or parsed.password:
+            self._tailscale_authority = None
+            return
+        authority = parsed.netloc.strip().lower()
+        self._tailscale_authority = authority or None
+
+    def is_allowed_host(self, host: str) -> bool:
+        normalized = host.strip().lower()
+        if normalized in self.local_hosts:
+            return True
+        return self._tailscale_authority is not None and normalized == self._tailscale_authority
+
+    def expected_origin_for_host(self, host: str) -> str | None:
+        normalized = host.strip().lower()
+        if normalized in self.local_hosts:
+            return f"http://{normalized}"
+        if self._tailscale_authority is not None and normalized == self._tailscale_authority:
+            return f"https://{self._tailscale_authority}"
+        return None
+
+    def is_allowed_origin(self, origin: str, host: str) -> bool:
+        normalized_origin = origin.strip().lower()
+        normalized_host = host.strip().lower()
+        if normalized_host in self.local_hosts:
+            return normalized_origin in self.local_origins
+        if self._tailscale_authority is not None and normalized_host == self._tailscale_authority:
+            return normalized_origin == f"https://{self._tailscale_authority}"
+        return False
+
+    def is_allowed_request_origin(self, request: web.Request) -> bool:
+        origin = request.headers.get("Origin")
+        if not origin:
+            return False
+        expected = self.expected_origin_for_host(request.host)
+        return expected is not None and origin.strip().lower() == expected
+
+    def allows_cross_site_navigation(self, request: web.Request) -> bool:
+        if self._tailscale_authority is None:
+            return False
+        return (
+            request.host.strip().lower() == self._tailscale_authority
+            and request.method in {"GET", "HEAD"}
+            and request.path in _WORKSHOP_SHELL_PATHS
+            and request.headers.get("Sec-Fetch-Mode") == "navigate"
+            and request.headers.get("Sec-Fetch-Dest") == "document"
+        )
+
+
+WORKSHOP_ACCESS_KEY = web.AppKey("workshop_access", WorkshopAccessPolicy)
 EXTERNAL_ROUTES = (
     ("POST", "/prompt"),
     ("GET", "/history"),
@@ -63,27 +147,39 @@ def allowed_external_path(path: str, method: str) -> bool:
 def allowed_external_control(path: str, method: str) -> bool:
     return (method == "GET" and path == CONTROL_PREFIX + "/status") or (
         method == "POST" and bool(re.fullmatch(
-            re.escape(CONTROL_PREFIX) + r"/(?:tunnel|tailscale)/(?:start|stop|restart)", path,
+            re.escape(CONTROL_PREFIX) + r"/(?:tunnel|tailscale|workshop-tailscale)/(?:start|stop|restart)", path,
         ))
     )
 
 
 def register_external_connection_control(server) -> None:
-    """Reuse the existing tunnel lifecycle in the shared worker, targeting 28202."""
+    """Reuse the existing tunnel lifecycle in the shared worker for 28202 and optional 28201 Tailscale Serve."""
     server._TUNNEL_TARGET = EXTERNAL_TARGET
     server._TAILSCALE_SERVE_HTTPS_PORT = EXTERNAL_PORT
     server._TAILSCALE_SERVE_TARGET = EXTERNAL_TARGET
     lock = asyncio.Lock()
+    unavailable_tailscale = {
+        "status": "unavailable",
+        "url": None,
+        "error": "Tailscale을 설치하고 로그인한 뒤 다시 시도하세요.",
+    }
 
-    async def connection_status(kind):
-        if kind == "tailscale" and not server._tailscale_bin():
-            return {"status": "unavailable", "url": None,
-                    "error": "Tailscale을 설치하고 로그인한 뒤 다시 시도하세요."}
-        response = await getattr(server, f"handle_api_{kind}_status")(None)
+    def parse_json_response(kind: str, response: web.Response) -> dict:
         result = json.loads(response.body)
         if not isinstance(result, dict):
             raise ValueError(f"{kind} 상태 응답이 객체가 아닙니다.")
         return result
+
+    async def connection_status(kind):
+        if kind in {"tailscale", "workshop_tailscale"} and not server._tailscale_bin():
+            return dict(unavailable_tailscale)
+        if kind == "workshop_tailscale":
+            if hasattr(server, "_tailscale_serve_status_for"):
+                response = await server._tailscale_serve_status_for(WORKSHOP_PORT, WORKSHOP_TARGET)
+                return parse_json_response(kind, response)
+            return {"status": "stopped", "url": None}
+        response = await getattr(server, f"handle_api_{kind}_status")(None)
+        return parse_json_response(kind, response)
 
     async def safe_connection_status(kind):
         # One provider being unreachable (for example Tailscale's daemon still
@@ -98,16 +194,79 @@ def register_external_connection_control(server) -> None:
             return {"status": "error", "url": None,
                     "error": str(exc) or f"{kind} 연결 상태를 확인할 수 없습니다."}
 
+    async def safe_tailscale_statuses():
+        if not server._tailscale_bin():
+            return dict(unavailable_tailscale), dict(unavailable_tailscale)
+        if hasattr(server, "_tailscale_serve_status_data") and hasattr(server, "_tailscale_serve_status_for"):
+            try:
+                data = await server._tailscale_serve_status_data()
+            except Exception as exc:
+                print(
+                    "[EXTERNAL] tailscale 상태 조회 실패: "
+                    f"error={type(exc).__name__}: {exc}"
+                )
+                error_state = {
+                    "status": "error",
+                    "url": None,
+                    "error": str(exc) or "tailscale 연결 상태를 확인할 수 없습니다.",
+                }
+                return dict(error_state), dict(error_state)
+            try:
+                external_response = await server._tailscale_serve_status_for(
+                    EXTERNAL_PORT, EXTERNAL_TARGET, data=data,
+                )
+                external_state = parse_json_response("tailscale", external_response)
+            except Exception as exc:
+                external_state = {
+                    "status": "error",
+                    "url": None,
+                    "error": str(exc) or "tailscale 연결 상태를 확인할 수 없습니다.",
+                }
+            try:
+                workshop_response = await server._tailscale_serve_status_for(
+                    WORKSHOP_PORT, WORKSHOP_TARGET, data=data,
+                )
+                workshop_state = parse_json_response("workshop_tailscale", workshop_response)
+            except Exception as exc:
+                workshop_state = {
+                    "status": "error",
+                    "url": None,
+                    "error": str(exc) or "공방 고정 주소 상태를 확인할 수 없습니다.",
+                }
+            return external_state, workshop_state
+        external_state, workshop_state = await asyncio.gather(
+            safe_connection_status("tailscale"),
+            safe_connection_status("workshop_tailscale"),
+        )
+        return external_state, workshop_state
+
     async def status(request):
         # Status reads must not block behind a long-running start/stop lock.
-        tunnel, tailscale = await asyncio.gather(
-            safe_connection_status("tunnel"), safe_connection_status("tailscale")
+        tunnel, (tailscale, workshop_tailscale) = await asyncio.gather(
+            safe_connection_status("tunnel"),
+            safe_tailscale_statuses(),
         )
-        return web.json_response({"tunnel": tunnel, "tailscale": tailscale})
+        return web.json_response({
+            "tunnel": tunnel,
+            "tailscale": tailscale,
+            "workshop_tailscale": workshop_tailscale,
+        })
 
     async def change(request):
         kind, action = request.match_info["kind"], request.match_info["action"]
         async with lock:
+            if kind == "workshop-tailscale":
+                if action == "restart":
+                    response = await server._tailscale_serve_stop_for(WORKSHOP_PORT, WORKSHOP_TARGET)
+                    if response.status >= 400:
+                        return response
+                    action = "start"
+                handler = (
+                    server._tailscale_serve_start_for
+                    if action == "start"
+                    else server._tailscale_serve_stop_for
+                )
+                return await handler(WORKSHOP_PORT, WORKSHOP_TARGET)
             if action != "stop":
                 other = "tailscale" if kind == "tunnel" else "tunnel"
                 try:
@@ -133,4 +292,4 @@ def register_external_connection_control(server) -> None:
             return await getattr(server, f"handle_api_{kind}_{action}")(request)
 
     server.app.router.add_get(CONTROL_PREFIX + "/status", status)
-    server.app.router.add_post(CONTROL_PREFIX + "/{kind:tunnel|tailscale}/{action:start|stop|restart}", change)
+    server.app.router.add_post(CONTROL_PREFIX + "/{kind:tunnel|tailscale|workshop-tailscale}/{action:start|stop|restart}", change)

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Check, ChevronDown, ChevronRight, ChevronUp, Download, Images, Layers, Menu, Mountain, Palette, RefreshCw, Settings2, Sparkles, WandSparkles, Workflow, X } from "lucide-react";
 import { Modal } from "./components";
 import { BackgroundModals, ModalPage, useModalWorkspace } from "./ModalWorkspace";
-import { ProgramShutdown, WorkshopSwitcher } from "./WorkshopControls";
+import { ProgramShutdown, WorkshopAccessPill, WorkshopSwitcher } from "./WorkshopControls";
 import { useWorkshopScreen } from "./WorkshopNavigation";
 import { PresetManagementLink } from "./PresetManagementLink";
 import { WorkQueuePage } from "./WorkQueuePage";
@@ -457,7 +457,7 @@ function BgAssetAppContent() {
       <button type="button" className="icon-button sidebar-toggle" aria-label={visible ? "사이드바 접기" : "사이드바 펼치기"} aria-controls="bg-asset-sidebar" aria-expanded={visible} onClick={() => mobile ? setMenu(value => !value) : setCollapsed(value => !value)}><Menu size={20} /></button>
       <WorkshopSwitcher current="bg-asset" onOpen={() => setMenu(false)} />
       <div className="breadcrumb"><span>배경 에셋</span><ChevronRight size={13} /><strong>{info.label}</strong></div>
-    </div><div className="topbar-actions"><span className="local-pill"><span />로컬 전용</span><ProgramShutdown onOpen={() => setMenu(false)} /></div></header>
+    </div><div className="topbar-actions"><WorkshopAccessPill /><ProgramShutdown onOpen={() => setMenu(false)} /></div></header>
     {mobile && menu && <div className="sidebar-backdrop" aria-hidden="true" />}
     <aside id="bg-asset-sidebar" className="sidebar" inert={!visible}><nav aria-label="배경 에셋 메뉴">
       {[

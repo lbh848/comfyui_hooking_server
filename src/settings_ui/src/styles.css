@@ -547,6 +547,12 @@ button:hover {
   border-radius: 50%;
   background: #88a28f;
 }
+.local-pill.is-tailscale {
+  color: var(--rose-dark);
+}
+.local-pill.is-tailscale > span {
+  background: var(--rose-dark);
+}
 main {
   max-width: 1510px;
   margin: 0 auto;

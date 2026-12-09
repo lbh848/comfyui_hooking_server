@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Check, ChevronDown, Images, LoaderCircle, Mountain, Power, Settings, Sparkles, Layers, Blend, WandSparkles } from "lucide-react";
+import { Check, ChevronDown, Images, LoaderCircle, Mountain, Power, Settings, ShieldCheck, Sparkles, Layers, Blend, WandSparkles } from "lucide-react";
 import { Modal } from "./components";
+import { useWorkshopTailscaleUrl } from "./externalConnection";
 import { disabledWorkshops, useWorkshopNavigation, type Workshop } from "./WorkshopNavigation";
 import { collectUnsavedChanges, type UnsavedChange } from "./unsavedChanges";
 import "./workshop-controls.css";
@@ -58,6 +59,30 @@ export function WorkshopSwitcher({ current, onOpen }: { current: Workshop; onOpe
       })}
     </nav>}
   </div>;
+}
+
+function isRemoteBrowserHost() {
+  const host = window.location.hostname;
+  return Boolean(host && host !== "127.0.0.1" && host !== "localhost");
+}
+
+export function WorkshopAccessPill() {
+  const tailscaleUrl = useWorkshopTailscaleUrl();
+  const tailscaleActive = !!tailscaleUrl || isRemoteBrowserHost();
+  return <span className={`local-pill${tailscaleActive ? " is-tailscale" : ""}`} title={tailscaleUrl ? `공방 고정 주소 허용됨: ${tailscaleUrl}` : undefined}>
+    <span />
+    {tailscaleActive ? "Tailscale 허용" : "로컬 전용"}
+  </span>;
+}
+
+export function WorkshopAccessStatus() {
+  const tailscaleUrl = useWorkshopTailscaleUrl();
+  const tailscaleActive = !!tailscaleUrl || isRemoteBrowserHost();
+  const hostLabel = isRemoteBrowserHost() ? window.location.host : "127.0.0.1:28201";
+  return <>
+    <ShieldCheck size={12} />
+    {hostLabel} <span className="status-separator">/</span> {tailscaleActive ? "Tailscale 허용" : "로컬 전용"}
+  </>;
 }
 
 export function ProgramShutdown({ onOpen, updateMessage, onDismissUpdate }: {
