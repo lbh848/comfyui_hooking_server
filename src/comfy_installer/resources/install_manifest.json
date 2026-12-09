@@ -803,6 +803,510 @@
       "sha256": "3431279fdfff234f62664999fc1fe6bb20f1e8756f7435d0e165ebd4456f7fcd",
       "size": 43696,
       "url": "https://huggingface.co/pixai-labs/pixai-tagger-v1.0/resolve/9fe10addf9326e292da8a85a98ea74cd91b41771/tagger_pipeline.py"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-license",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/LICENSE",
+      "sha256": "57e3460bc137b2490f406933e384f871c42bd553f63c95028f8ced694b2d8985",
+      "size": 43567,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/LICENSE"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-notice",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/NOTICE",
+      "sha256": "25419f9bb964f83d0dedaa753c018ff14bc26ccfa2908525588385b811eaf84f",
+      "size": 2321,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/NOTICE"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-model-index-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/model_index.json",
+      "sha256": "694e1737bd7fadbefbd09cc26f30add5d5101ec0f877f3cc546471b130362ecf",
+      "size": 668,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/model_index.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-scheduler-scheduler-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/scheduler/scheduler_config.json",
+      "sha256": "5e6ec01fb7a66422914d3c082504d0912ba6611aa2b5c6bb1da1038bf58d423e",
+      "size": 992,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/scheduler/scheduler_config.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-text-encoder-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/text_encoder/config.json",
+      "sha256": "1dfd8a8a934ab14483bb5127bc4fe9bd26e3d8aaa6798e6ede950fee54975ebf",
+      "size": 561,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/text_encoder/config.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-text-encoder-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/text_encoder/model.safetensors",
+      "sha256": "e4c36502d1f3fca20e6a8db3af2ab8213bb59178a5ff77aab086f0992cd0237d",
+      "size": 246144352,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/text_encoder/model.safetensors"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-text-encoder-2-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/text_encoder_2/config.json",
+      "sha256": "f441ebed4168e0fde5fbac6fee15da75d65ade0f2f497bd1f8c2ab2640dcb2dd",
+      "size": 571,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/text_encoder_2/config.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-text-encoder-2-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/text_encoder_2/model.safetensors",
+      "sha256": "b361da6fb93514411949c779d3abd7684e19900a6e566eaf64ea5a3697b23a21",
+      "size": 1389382688,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/text_encoder_2/model.safetensors"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-tokenizer-merges-txt",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/tokenizer/merges.txt",
+      "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+      "size": 524619,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/tokenizer/merges.txt"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-tokenizer-special-tokens-map-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/tokenizer/special_tokens_map.json",
+      "sha256": "a46982c1c09487f4ba4118d4d491a01d7e1b3a9e457662aa93f7c7159f11eaf7",
+      "size": 585,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/tokenizer/special_tokens_map.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-tokenizer-tokenizer-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/tokenizer/tokenizer_config.json",
+      "sha256": "d650e9eaa38ed46fc61c1d218f8133101c552ebf4d752d8c1707479d361943ed",
+      "size": 755,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/tokenizer/tokenizer_config.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-tokenizer-vocab-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/tokenizer/vocab.json",
+      "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349",
+      "size": 1059962,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/tokenizer/vocab.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-tokenizer-2-merges-txt",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/tokenizer_2/merges.txt",
+      "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+      "size": 524619,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/tokenizer_2/merges.txt"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-tokenizer-2-special-tokens-map-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/tokenizer_2/special_tokens_map.json",
+      "sha256": "c2d0fb8b86ad86b1f46134d4a5f93fd1e688c932a78efc8d149087c33a53ad06",
+      "size": 574,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/tokenizer_2/special_tokens_map.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-tokenizer-2-tokenizer-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/tokenizer_2/tokenizer_config.json",
+      "sha256": "a7cda9f488d12f08f294d50f65472feb1d74b2e31be386a79ec621d0212f86d9",
+      "size": 906,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/tokenizer_2/tokenizer_config.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-tokenizer-2-vocab-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/tokenizer_2/vocab.json",
+      "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349",
+      "size": 1059962,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/tokenizer_2/vocab.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-trans-vae-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/trans_vae/config.json",
+      "sha256": "4dcb702898f532ecd92be3f9a6b592dd3da25331fbcc7257e3064feb9ef22b8d",
+      "size": 139,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/trans_vae/config.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-trans-vae-diffusion-pytorch-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/trans_vae/diffusion_pytorch_model.safetensors",
+      "sha256": "925ffed4df7b2f57dbb549ac1ef374a26a1ead8d247eaf054dab641f82a8e0b7",
+      "size": 210639792,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/trans_vae/diffusion_pytorch_model.safetensors"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-unet-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/unet/config.json",
+      "sha256": "4eb52473870c393883bf38967b9f3c4cf0883ab86f43458e19e7d0152c6a2e1e",
+      "size": 1985,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/unet/config.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-unet-diffusion-pytorch-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/unet/diffusion_pytorch_model.safetensors",
+      "sha256": "05b5cd5ee2cbd7cd9c23008b7f76918cfc8e75aa0c45e7ce4cd1c741629b8f1d",
+      "size": 8142919672,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/unet/diffusion_pytorch_model.safetensors"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-vae-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/vae/config.json",
+      "sha256": "0084b76f6221d3aa992053b06249fa932bdc55b2fb1b5590560e02bda2f7821c",
+      "size": 932,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/vae/config.json"
+    },
+    {
+      "id": "seethrough-bf16_layerdiff-vae-diffusion-pytorch-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d/vae/diffusion_pytorch_model.safetensors",
+      "sha256": "ce4b137acad050c9072769cfb02fdc6ecb8dc0957586db5f6fab71d18103ccc1",
+      "size": 167335590,
+      "url": "https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d/resolve/main/vae/diffusion_pytorch_model.safetensors"
+    },
+    {
+      "id": "seethrough-bf16_marigold-license",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/LICENSE",
+      "sha256": "14461cde423cb9dd892e8d448fa9b8a8b106329241d35c691db63278c6c28cea",
+      "size": 39470,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/LICENSE"
+    },
+    {
+      "id": "seethrough-bf16_marigold-notice",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/NOTICE",
+      "sha256": "b6e37754c3561b8920412f393409787ef851ac53b7b8143265e32323c4de72b8",
+      "size": 1909,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/NOTICE"
+    },
+    {
+      "id": "seethrough-bf16_marigold-model-index-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/model_index.json",
+      "sha256": "4afb86d401903499497af0d0d9202ecc341b321b23a42e42867e8cc50c1df4cf",
+      "size": 499,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/model_index.json"
+    },
+    {
+      "id": "seethrough-bf16_marigold-scheduler-scheduler-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/scheduler/scheduler_config.json",
+      "sha256": "5cc63ea04344def32977bf0a049a1c4b4f1453f63ce4913afca103c717cc4b5c",
+      "size": 538,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/scheduler/scheduler_config.json"
+    },
+    {
+      "id": "seethrough-bf16_marigold-text-encoder-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/text_encoder/config.json",
+      "sha256": "21b605929e6d88dab311763cc2f0c67aedc05889c143b82614ff681af234d239",
+      "size": 556,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/text_encoder/config.json"
+    },
+    {
+      "id": "seethrough-bf16_marigold-text-encoder-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/text_encoder/model.safetensors",
+      "sha256": "305b018799a2e1dba83e9db17654309814ff4212e40b8096b237ce2e3794a132",
+      "size": 680820760,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/text_encoder/model.safetensors"
+    },
+    {
+      "id": "seethrough-bf16_marigold-tokenizer-merges-txt",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/tokenizer/merges.txt",
+      "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+      "size": 524619,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/tokenizer/merges.txt"
+    },
+    {
+      "id": "seethrough-bf16_marigold-tokenizer-special-tokens-map-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/tokenizer/special_tokens_map.json",
+      "sha256": "f118ab3a983206e4f32583448de6bd6aae4ee21869135cef1f5848a753cdaab6",
+      "size": 460,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/tokenizer/special_tokens_map.json"
+    },
+    {
+      "id": "seethrough-bf16_marigold-tokenizer-tokenizer-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/tokenizer/tokenizer_config.json",
+      "sha256": "cb591546bf1d3135b59adc6da78326e03a3d6b067c26cb81960fef8ef491708f",
+      "size": 886,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/tokenizer/tokenizer_config.json"
+    },
+    {
+      "id": "seethrough-bf16_marigold-tokenizer-vocab-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/tokenizer/vocab.json",
+      "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349",
+      "size": 1059962,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/tokenizer/vocab.json"
+    },
+    {
+      "id": "seethrough-bf16_marigold-unet-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/unet/config.json",
+      "sha256": "0c892bfa328adef668e93abc931ba10449429c8d20e0500d28164c3ef648ff29",
+      "size": 1890,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/unet/config.json"
+    },
+    {
+      "id": "seethrough-bf16_marigold-unet-diffusion-pytorch-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/unet/diffusion_pytorch_model.safetensors",
+      "sha256": "baf19abcc3b59af0e9a32b19781bf062aa99ced5d6f7d661902b59b0b4e1fb29",
+      "size": 2426482432,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/unet/diffusion_pytorch_model.safetensors"
+    },
+    {
+      "id": "seethrough-bf16_marigold-vae-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/vae/config.json",
+      "sha256": "c96018ba17135cf0d34ddc3b73653f75393a3a0406bdc363234cda5b40ae3296",
+      "size": 919,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/vae/config.json"
+    },
+    {
+      "id": "seethrough-bf16_marigold-vae-diffusion-pytorch-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold/vae/diffusion_pytorch_model.safetensors",
+      "sha256": "8d0c34f57abe50f323040f2366c8e22b941068dcdf53c8eb1d6fafb838afecb7",
+      "size": 167335590,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold/resolve/main/vae/diffusion_pytorch_model.safetensors"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-license",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/LICENSE",
+      "sha256": "a303819ffc9b14ff54fe8d5cdd7045e15318d95a383cea96ce0b7f1ee2766615",
+      "size": 43573,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/LICENSE"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-notice",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/NOTICE",
+      "sha256": "b7f7446873464141ca4af4ea1f9e74efad422e21c8c54074a8372e4312a5b82f",
+      "size": 2568,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/NOTICE"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-model-index-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/model_index.json",
+      "sha256": "694e1737bd7fadbefbd09cc26f30add5d5101ec0f877f3cc546471b130362ecf",
+      "size": 668,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/model_index.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-scheduler-scheduler-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/scheduler/scheduler_config.json",
+      "sha256": "5e6ec01fb7a66422914d3c082504d0912ba6611aa2b5c6bb1da1038bf58d423e",
+      "size": 992,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/scheduler/scheduler_config.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-text-encoder-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/text_encoder/config.json",
+      "sha256": "2db23832791cfc56bd56e33c1679fc4fbc5a8f5b030766ea98c38293abebcc47",
+      "size": 1036,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/text_encoder/config.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-text-encoder-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/text_encoder/model.safetensors",
+      "sha256": "2a54f4b63f049d5f219b258c2cbdbc32576d3b99d87406d3c6537706eb7c75a2",
+      "size": 124089024,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/text_encoder/model.safetensors"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-text-encoder-2-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/text_encoder_2/config.json",
+      "sha256": "92a12b2881e89e6b292ad71d174092365021d4c80624a4f0227121f874dcd3a9",
+      "size": 1046,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/text_encoder_2/config.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-text-encoder-2-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/text_encoder_2/model.safetensors",
+      "sha256": "f020fa75fa059f09b666bb4afa75c9637425a304a3e37c03e5fc979c2e07cdf7",
+      "size": 485089576,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/text_encoder_2/model.safetensors"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-tokenizer-merges-txt",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/tokenizer/merges.txt",
+      "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+      "size": 524619,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/tokenizer/merges.txt"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-tokenizer-special-tokens-map-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/tokenizer/special_tokens_map.json",
+      "sha256": "a46982c1c09487f4ba4118d4d491a01d7e1b3a9e457662aa93f7c7159f11eaf7",
+      "size": 585,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/tokenizer/special_tokens_map.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-tokenizer-tokenizer-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/tokenizer/tokenizer_config.json",
+      "sha256": "d650e9eaa38ed46fc61c1d218f8133101c552ebf4d752d8c1707479d361943ed",
+      "size": 755,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/tokenizer/tokenizer_config.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-tokenizer-vocab-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/tokenizer/vocab.json",
+      "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349",
+      "size": 1059962,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/tokenizer/vocab.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-tokenizer-2-merges-txt",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/tokenizer_2/merges.txt",
+      "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+      "size": 524619,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/tokenizer_2/merges.txt"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-tokenizer-2-special-tokens-map-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/tokenizer_2/special_tokens_map.json",
+      "sha256": "c2d0fb8b86ad86b1f46134d4a5f93fd1e688c932a78efc8d149087c33a53ad06",
+      "size": 574,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/tokenizer_2/special_tokens_map.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-tokenizer-2-tokenizer-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/tokenizer_2/tokenizer_config.json",
+      "sha256": "a7cda9f488d12f08f294d50f65472feb1d74b2e31be386a79ec621d0212f86d9",
+      "size": 906,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/tokenizer_2/tokenizer_config.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-tokenizer-2-vocab-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/tokenizer_2/vocab.json",
+      "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349",
+      "size": 1059962,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/tokenizer_2/vocab.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-trans-vae-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/trans_vae/config.json",
+      "sha256": "4dcb702898f532ecd92be3f9a6b592dd3da25331fbcc7257e3064feb9ef22b8d",
+      "size": 139,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/trans_vae/config.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-trans-vae-diffusion-pytorch-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/trans_vae/diffusion_pytorch_model.safetensors",
+      "sha256": "925ffed4df7b2f57dbb549ac1ef374a26a1ead8d247eaf054dab641f82a8e0b7",
+      "size": 210639792,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/trans_vae/diffusion_pytorch_model.safetensors"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-unet-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/unet/config.json",
+      "sha256": "52977a7b6e4aef9498584529d6ffb928c00317765a679af56081158a8a210a84",
+      "size": 2527,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/unet/config.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-unet-diffusion-pytorch-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/unet/diffusion_pytorch_model.safetensors",
+      "sha256": "854ce2d0cb639416b9e5eadf95c4eef3ce6ac00c3bb6eee7e7cf8034723b7565",
+      "size": 2774123207,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/unet/diffusion_pytorch_model.safetensors"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-vae-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/vae/config.json",
+      "sha256": "0084b76f6221d3aa992053b06249fa932bdc55b2fb1b5590560e02bda2f7821c",
+      "size": 932,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/vae/config.json"
+    },
+    {
+      "id": "seethrough-nf4_layerdiff-vae-diffusion-pytorch-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.2_layerdiff3d_nf4/vae/diffusion_pytorch_model.safetensors",
+      "sha256": "ce4b137acad050c9072769cfb02fdc6ecb8dc0957586db5f6fab71d18103ccc1",
+      "size": 167335590,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.2_layerdiff3d_nf4/resolve/main/vae/diffusion_pytorch_model.safetensors"
+    },
+    {
+      "id": "seethrough-nf4_marigold-license",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/LICENSE",
+      "sha256": "a2ae09d229d24f663d1b9a68231b325e68f60a0cb71a3db7762fbf4e551694bb",
+      "size": 39476,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/LICENSE"
+    },
+    {
+      "id": "seethrough-nf4_marigold-notice",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/NOTICE",
+      "sha256": "2596c319492ab6878a45b140b56bff6be2fc36b90e4b6ad28c940cd587c03034",
+      "size": 2126,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/NOTICE"
+    },
+    {
+      "id": "seethrough-nf4_marigold-model-index-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/model_index.json",
+      "sha256": "4afb86d401903499497af0d0d9202ecc341b321b23a42e42867e8cc50c1df4cf",
+      "size": 499,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/model_index.json"
+    },
+    {
+      "id": "seethrough-nf4_marigold-scheduler-scheduler-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/scheduler/scheduler_config.json",
+      "sha256": "5cc63ea04344def32977bf0a049a1c4b4f1453f63ce4913afca103c717cc4b5c",
+      "size": 538,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/scheduler/scheduler_config.json"
+    },
+    {
+      "id": "seethrough-nf4_marigold-text-encoder-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/text_encoder/config.json",
+      "sha256": "e729538f56658a35ee04ee19343d7220eefe82b5e4c4c82df2e47c92e0c1ff42",
+      "size": 1031,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/text_encoder/config.json"
+    },
+    {
+      "id": "seethrough-nf4_marigold-text-encoder-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/text_encoder/model.safetensors",
+      "sha256": "acae8b5f8324c2bc87ad94a1cfc8495ce2b8d31b25aa6623f8da0bf1677cc95b",
+      "size": 264872716,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/text_encoder/model.safetensors"
+    },
+    {
+      "id": "seethrough-nf4_marigold-tokenizer-merges-txt",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/tokenizer/merges.txt",
+      "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+      "size": 524619,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/tokenizer/merges.txt"
+    },
+    {
+      "id": "seethrough-nf4_marigold-tokenizer-special-tokens-map-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/tokenizer/special_tokens_map.json",
+      "sha256": "f118ab3a983206e4f32583448de6bd6aae4ee21869135cef1f5848a753cdaab6",
+      "size": 460,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/tokenizer/special_tokens_map.json"
+    },
+    {
+      "id": "seethrough-nf4_marigold-tokenizer-tokenizer-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/tokenizer/tokenizer_config.json",
+      "sha256": "cb591546bf1d3135b59adc6da78326e03a3d6b067c26cb81960fef8ef491708f",
+      "size": 886,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/tokenizer/tokenizer_config.json"
+    },
+    {
+      "id": "seethrough-nf4_marigold-tokenizer-vocab-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/tokenizer/vocab.json",
+      "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349",
+      "size": 1059962,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/tokenizer/vocab.json"
+    },
+    {
+      "id": "seethrough-nf4_marigold-unet-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/unet/config.json",
+      "sha256": "b3633ae11b92e7b1cb388ed17f84b643337104986fd53a426c886e04a49a09ec",
+      "size": 2571,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/unet/config.json"
+    },
+    {
+      "id": "seethrough-nf4_marigold-unet-diffusion-pytorch-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/unet/diffusion_pytorch_model.safetensors",
+      "sha256": "b66d2601bed0be56b4e17bc38487baf30f458eb91b2934479a2c75efecab8937",
+      "size": 1494967495,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/unet/diffusion_pytorch_model.safetensors"
+    },
+    {
+      "id": "seethrough-nf4_marigold-vae-config-json",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/vae/config.json",
+      "sha256": "c96018ba17135cf0d34ddc3b73653f75393a3a0406bdc363234cda5b40ae3296",
+      "size": 919,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/vae/config.json"
+    },
+    {
+      "id": "seethrough-nf4_marigold-vae-diffusion-pytorch-model-safetensors",
+      "relative_path": "models/SeeThrough/seethroughv0.0.1_marigold_nf4/vae/diffusion_pytorch_model.safetensors",
+      "sha256": "8d0c34f57abe50f323040f2366c8e22b941068dcdf53c8eb1d6fafb838afecb7",
+      "size": 167335590,
+      "url": "https://huggingface.co/24yearsold/seethroughv0.0.1_marigold_nf4/resolve/main/vae/diffusion_pytorch_model.safetensors"
     }
   ],
   "python": {
@@ -1430,6 +1934,98 @@
           "qwen35-9b-int8",
           "flux2-vae-small"
         ]
+      },
+      {
+        "id": "workflow_pack_extra_paths.experimental_seethrough_bf16",
+        "name": "배포_공방_실험적_SeeThrough_BF16_V1.json",
+        "archive_name": "workflows/배포_공방_실험적_SeeThrough_BF16_V1.json",
+        "bindings": [
+          "workflow_pack_extra_paths.experimental_seethrough_bf16"
+        ],
+        "model_ids": [
+          "seethrough-bf16_layerdiff-license",
+          "seethrough-bf16_layerdiff-notice",
+          "seethrough-bf16_layerdiff-model-index-json",
+          "seethrough-bf16_layerdiff-scheduler-scheduler-config-json",
+          "seethrough-bf16_layerdiff-text-encoder-config-json",
+          "seethrough-bf16_layerdiff-text-encoder-model-safetensors",
+          "seethrough-bf16_layerdiff-text-encoder-2-config-json",
+          "seethrough-bf16_layerdiff-text-encoder-2-model-safetensors",
+          "seethrough-bf16_layerdiff-tokenizer-merges-txt",
+          "seethrough-bf16_layerdiff-tokenizer-special-tokens-map-json",
+          "seethrough-bf16_layerdiff-tokenizer-tokenizer-config-json",
+          "seethrough-bf16_layerdiff-tokenizer-vocab-json",
+          "seethrough-bf16_layerdiff-tokenizer-2-merges-txt",
+          "seethrough-bf16_layerdiff-tokenizer-2-special-tokens-map-json",
+          "seethrough-bf16_layerdiff-tokenizer-2-tokenizer-config-json",
+          "seethrough-bf16_layerdiff-tokenizer-2-vocab-json",
+          "seethrough-bf16_layerdiff-trans-vae-config-json",
+          "seethrough-bf16_layerdiff-trans-vae-diffusion-pytorch-model-safetensors",
+          "seethrough-bf16_layerdiff-unet-config-json",
+          "seethrough-bf16_layerdiff-unet-diffusion-pytorch-model-safetensors",
+          "seethrough-bf16_layerdiff-vae-config-json",
+          "seethrough-bf16_layerdiff-vae-diffusion-pytorch-model-safetensors",
+          "seethrough-bf16_marigold-license",
+          "seethrough-bf16_marigold-notice",
+          "seethrough-bf16_marigold-model-index-json",
+          "seethrough-bf16_marigold-scheduler-scheduler-config-json",
+          "seethrough-bf16_marigold-text-encoder-config-json",
+          "seethrough-bf16_marigold-text-encoder-model-safetensors",
+          "seethrough-bf16_marigold-tokenizer-merges-txt",
+          "seethrough-bf16_marigold-tokenizer-special-tokens-map-json",
+          "seethrough-bf16_marigold-tokenizer-tokenizer-config-json",
+          "seethrough-bf16_marigold-tokenizer-vocab-json",
+          "seethrough-bf16_marigold-unet-config-json",
+          "seethrough-bf16_marigold-unet-diffusion-pytorch-model-safetensors",
+          "seethrough-bf16_marigold-vae-config-json",
+          "seethrough-bf16_marigold-vae-diffusion-pytorch-model-safetensors"
+        ]
+      },
+      {
+        "id": "workflow_pack_extra_paths.experimental_seethrough_nf4",
+        "name": "배포_공방_실험적_SeeThrough_NF4_V1.json",
+        "archive_name": "workflows/배포_공방_실험적_SeeThrough_NF4_V1.json",
+        "bindings": [
+          "workflow_pack_extra_paths.experimental_seethrough_nf4"
+        ],
+        "model_ids": [
+          "seethrough-nf4_layerdiff-license",
+          "seethrough-nf4_layerdiff-notice",
+          "seethrough-nf4_layerdiff-model-index-json",
+          "seethrough-nf4_layerdiff-scheduler-scheduler-config-json",
+          "seethrough-nf4_layerdiff-text-encoder-config-json",
+          "seethrough-nf4_layerdiff-text-encoder-model-safetensors",
+          "seethrough-nf4_layerdiff-text-encoder-2-config-json",
+          "seethrough-nf4_layerdiff-text-encoder-2-model-safetensors",
+          "seethrough-nf4_layerdiff-tokenizer-merges-txt",
+          "seethrough-nf4_layerdiff-tokenizer-special-tokens-map-json",
+          "seethrough-nf4_layerdiff-tokenizer-tokenizer-config-json",
+          "seethrough-nf4_layerdiff-tokenizer-vocab-json",
+          "seethrough-nf4_layerdiff-tokenizer-2-merges-txt",
+          "seethrough-nf4_layerdiff-tokenizer-2-special-tokens-map-json",
+          "seethrough-nf4_layerdiff-tokenizer-2-tokenizer-config-json",
+          "seethrough-nf4_layerdiff-tokenizer-2-vocab-json",
+          "seethrough-nf4_layerdiff-trans-vae-config-json",
+          "seethrough-nf4_layerdiff-trans-vae-diffusion-pytorch-model-safetensors",
+          "seethrough-nf4_layerdiff-unet-config-json",
+          "seethrough-nf4_layerdiff-unet-diffusion-pytorch-model-safetensors",
+          "seethrough-nf4_layerdiff-vae-config-json",
+          "seethrough-nf4_layerdiff-vae-diffusion-pytorch-model-safetensors",
+          "seethrough-nf4_marigold-license",
+          "seethrough-nf4_marigold-notice",
+          "seethrough-nf4_marigold-model-index-json",
+          "seethrough-nf4_marigold-scheduler-scheduler-config-json",
+          "seethrough-nf4_marigold-text-encoder-config-json",
+          "seethrough-nf4_marigold-text-encoder-model-safetensors",
+          "seethrough-nf4_marigold-tokenizer-merges-txt",
+          "seethrough-nf4_marigold-tokenizer-special-tokens-map-json",
+          "seethrough-nf4_marigold-tokenizer-tokenizer-config-json",
+          "seethrough-nf4_marigold-tokenizer-vocab-json",
+          "seethrough-nf4_marigold-unet-config-json",
+          "seethrough-nf4_marigold-unet-diffusion-pytorch-model-safetensors",
+          "seethrough-nf4_marigold-vae-config-json",
+          "seethrough-nf4_marigold-vae-diffusion-pytorch-model-safetensors"
+        ]
       }
     ],
     "optional_bindings": [
@@ -1459,7 +2055,9 @@
       "workflow_pack_extra_paths.lora_training_anima_v2_1",
       "workflow_pack_extra_paths.style_lora_training_anima_v2",
       "lora_training_workflow_source_paths.moss",
-      "style_lora_training_workflow_source_paths.moss"
+      "style_lora_training_workflow_source_paths.moss",
+      "workflow_pack_extra_paths.experimental_seethrough_bf16",
+      "workflow_pack_extra_paths.experimental_seethrough_nf4"
     ],
     "release_version": "v6",
     "required_bindings": [

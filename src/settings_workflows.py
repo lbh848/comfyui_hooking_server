@@ -63,6 +63,8 @@ WORKFLOW_GROUPS = {
     "utility_workflow_source_path": ("공통", "삽화 유틸리티"),
     "debug_workflow_source_path": ("공통", "디버깅"),
     "gemma4_workflow_source_path": ("공통", "Gemma4 이미지 분석"),
+    "workflow_pack_extra_paths.experimental_seethrough_bf16": ("실험적", "See-through"),
+    "workflow_pack_extra_paths.experimental_seethrough_nf4": ("실험적", "See-through"),
 }
 
 
@@ -75,7 +77,7 @@ def default_workflow_groups(items: list[dict]) -> list[dict]:
             paths = {("삽화", "기본")} if "comfy_workflow_source_path" in item.get("bindings", []) else {("기타", "미분류")}
         for path in sorted(paths):
             grouped.setdefault(path, []).append(item["id"])
-    order = {name: index for index, name in enumerate(("삽화", "에셋", "배경", "이미지 편집", "LoRA 학습", "영상", "공통", "기타", "미분류"))}
+    order = {name: index for index, name in enumerate(("삽화", "에셋", "배경", "이미지 편집", "LoRA 학습", "영상", "공통", "실험적", "기타", "미분류"))}
     return [{"id": "default-" + hashlib.sha256((category + "/" + name).encode()).hexdigest()[:16],
              "category": category, "name": name, "itemIds": identities}
             for (category, name), identities in sorted(grouped.items(), key=lambda item: (order[item[0][0]], item[0][1]))]

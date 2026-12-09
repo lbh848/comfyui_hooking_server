@@ -851,6 +851,9 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
     async def lora_redirect(request: web.Request) -> web.Response:
         raise web.HTTPFound("/lora/")
 
+    async def lab_redirect(request: web.Request) -> web.Response:
+        raise web.HTTPFound("/lab/")
+
     async def index(request: web.Request) -> web.FileResponse:
         return web.FileResponse(dist_dir / "index.html", headers={"Cache-Control": "no-store"})
 
@@ -877,6 +880,8 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
     app.router.add_get("/bg-asset/", index)
     app.router.add_get("/lora", lora_redirect)
     app.router.add_get("/lora/", index)
+    app.router.add_get("/lab", lab_redirect)
+    app.router.add_get("/lab/", index)
     app.router.add_get("/setting/favicon.svg", favicon)
     app.router.add_static("/setting/assets/", dist_dir / "assets", show_index=False)
     app.router.add_get("/api/setting/status", status)
@@ -918,6 +923,8 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
     register_notifications(app, project_root, schema=SETTINGS_UI_SCHEMA)
     from settings_project_migration import register_project_migration
     register_project_migration(app, project_root, SETTINGS_UI_SCHEMA)
+    from settings_live2d_lab import register_live2d_lab
+    register_live2d_lab(app, project_root, runtime, SETTINGS_UI_SCHEMA)
     app.router.add_get("/api/setting/autocomplete", autocomplete)
     app.router.add_get("/api/setting/presets", preset_requests)
     app.router.add_post("/api/setting/presets/{action:save|delete|hide|restore|commit|validate|compare|trace|analyze|classify|unlock|lock}", preset_requests)

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, FolderInput, Plus, Play, RefreshCw, Search, ShieldCheck, Square, Trash2, Workflow } from "lucide-react";
 import { Badge, Empty, Modal, Panel } from "./components";
 import { bytes } from "./formatBytes";
+import { useOptionalWorkshopScreen } from "./WorkshopNavigation";
 
 type WorkflowItem = {
   id: string; name: string; filename: string; bindings: string[];
@@ -28,7 +29,7 @@ type RunStatus = {
     workflow_skipped?: { binding: string; reason: string }[]; duration_seconds?: number; result_path?: string };
 };
 type Group = { id: string; category: string; name: string; itemIds: string[] };
-const workflowTabs = ["삽화", "에셋", "배경", "편집", "학습", "유틸리티", "미분류"] as const;
+const workflowTabs = ["삽화", "에셋", "배경", "편집", "학습", "유틸리티", "실험적", "미분류"] as const;
 type WorkflowTab = typeof workflowTabs[number];
 type WorkflowAssignment = { id: string; category: WorkflowTab; name: string };
 type WorkflowGroupMove = { item: WorkflowItem; assignments: WorkflowAssignment[] };
@@ -43,6 +44,7 @@ function workflowTab(category: string): WorkflowTab {
   if (["배경", "배경 에셋"].includes(category)) return "배경";
   if (["이미지 편집", "편집"].includes(category)) return "편집";
   if (["LoRA 학습", "학습"].includes(category)) return "학습";
+  if (category === "실험적") return "실험적";
   if (category === "미분류") return "미분류";
   return "유틸리티";
 }
@@ -62,6 +64,7 @@ async function request<T>(path = "", body?: unknown, method = "POST", revision?:
 }
 
 export function WorkflowsPage({ notify }: { notify: (message: string) => void }) {
+  const screen = useOptionalWorkshopScreen();
   const [catalog, setCatalog] = useState<Catalog>({ releaseVersion: "", items: [], defaultGroups: [], e2eError: "", workflowFolder: "", folderError: "" });
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -70,7 +73,18 @@ export function WorkflowsPage({ notify }: { notify: (message: string) => void })
   const [validationItem, setValidationItem] = useState<WorkflowItem | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("");
-  const [category, setCategory] = useState<WorkflowTab>("삽화");
+  const [category, setCategory] = useState<WorkflowTab>(() => {
+    const requested = new URLSearchParams(screen?.search ?? location.search).get("tab");
+    return requested && (workflowTabs as readonly string[]).includes(requested) ? requested as WorkflowTab : "삽화";
+  });
+  useEffect(() => {
+    const requested = new URLSearchParams(screen?.search ?? "").get("tab");
+    if (requested && (workflowTabs as readonly string[]).includes(requested)) {
+      setCategory(requested as WorkflowTab);
+      setFilter("");
+      setQuery("");
+    }
+  }, [screen?.search]);
   const [pending, setPending] = useState("");
   const [status, setStatus] = useState<RunStatus | null>(null);
   const [report, setReport] = useState<IntegrityReport | null>(null);

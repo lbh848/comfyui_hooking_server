@@ -7,6 +7,7 @@ import EmotionApp from "./EmotionApp";
 import AssetApp from "./AssetApp";
 import BgAssetApp from "./BgAssetApp";
 import LoraApp from "./LoraApp";
+import LabApp from "./LabApp";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { ModalWorkspace } from "./ModalWorkspace";
 import { WorkshopNavigation, WorkshopScreen } from "./WorkshopNavigation";
@@ -34,6 +35,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
         <WorkshopScreen workshop="asset"><AssetApp /></WorkshopScreen>
         <WorkshopScreen workshop="bg-asset"><BgAssetApp /></WorkshopScreen>
         <WorkshopScreen workshop="lora"><LoraApp /></WorkshopScreen>
+        <WorkshopScreen workshop="lab"><LabApp /></WorkshopScreen>
       </ModalWorkspace></WorkshopNavigation>
     </ErrorBoundary>
   </React.StrictMode>,

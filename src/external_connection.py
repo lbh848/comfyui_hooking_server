@@ -25,6 +25,7 @@ _WORKSHOP_SHELL_PATHS = frozenset({
     "/asset", "/asset/",
     "/bg-asset", "/bg-asset/",
     "/lora", "/lora/",
+    "/lab", "/lab/",
 })
 
 

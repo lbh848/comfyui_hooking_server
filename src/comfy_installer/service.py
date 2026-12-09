@@ -1425,6 +1425,8 @@ class ComfyInstallerService:
             "video_workflow_source_paths.i2v_fast": 210,
             "video_workflow_source_paths.first_last_fast": 220,
             "video_workflow_source_paths.ref2v_fast": 230,
+            "workflow_pack_extra_paths.experimental_seethrough_bf16": 240,
+            "workflow_pack_extra_paths.experimental_seethrough_nf4": 241,
         }
         return (
             min((priorities.get(key, 999) for key in keys), default=999),

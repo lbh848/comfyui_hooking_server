@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Check, ChevronDown, Images, LoaderCircle, Mountain, Power, Settings, ShieldCheck, Sparkles, Layers, Blend, WandSparkles } from "lucide-react";
+import { Check, ChevronDown, FlaskConical, Images, LoaderCircle, Mountain, Power, Settings, ShieldCheck, Sparkles, Layers, Blend, WandSparkles } from "lucide-react";
 import { Modal } from "./components";
 import { useWorkshopTailscaleUrl } from "./externalConnection";
 import { disabledWorkshops, useWorkshopNavigation, type Workshop } from "./WorkshopNavigation";
@@ -13,6 +13,7 @@ const workspaces = [
   { id: "asset", label: "에셋", description: "에셋 생성 · 에셋 일괄 생성", href: "/asset/", icon: Layers },
   { id: "bg-asset", label: "배경 에셋", description: "배경 생성 · 배경 일괄 생성 · 익스포트", href: "/bg-asset/", icon: Mountain },
   { id: "lora", label: "로라", description: "에셋 · 봇 · 그림체 LoRA", href: "/lora/", icon: WandSparkles },
+  { id: "lab", label: "실험실", description: "실험적 기능 · LiVE 2D 화", href: "/lab/", icon: FlaskConical },
 ] as const;
 
 export function WorkshopSwitcher({ current, onOpen }: { current: Workshop; onOpen: () => void }) {
