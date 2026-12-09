@@ -6765,6 +6765,11 @@ def _parse_call2_keyvis_output(
         unassigned_manga_pages = []
         for document in documents:
             candidate = _json_object_from_text(document)
+            if candidate is None and moss:
+                from modes.illustration_simple_pipeline import _repair_simple_cut_page_boundary
+                repaired_doc = _repair_simple_cut_page_boundary(document)
+                if repaired_doc != document:
+                    candidate = _json_object_from_text(repaired_doc)
             if candidate is None:
                 candidate, _ = _recover_structured_scene_document(document, streaming=False)
             if isinstance(candidate, dict) and isinstance(candidate.get("keyvis"), dict):
@@ -6775,7 +6780,7 @@ def _parse_call2_keyvis_output(
             if moss and allow_scenes and isinstance(candidate, dict):
                 pages = candidate.get("scenes")
                 if not isinstance(pages, list):
-                    pages = [candidate]
+                    pages = [candidate["scene"]] if isinstance(candidate.get("scene"), dict) else [candidate]
                 keyvis_page = next((page for page in pages if isinstance(page, dict)
                                     and page.get("slot") in (-1, "-1")), None)
                 if keyvis_page is not None:
@@ -6784,11 +6789,23 @@ def _parse_call2_keyvis_output(
                 # Split manga responses sometimes omit the representative
                 # page's slot as well as its old keyvis wrapper. Recover the
                 # single unassigned page without borrowing an ordinary slot.
+                unassigned_candidate = (
+                    candidate["scene"]
+                    if isinstance(candidate.get("scene"), dict) and "scenes" not in candidate
+                    else candidate
+                )
                 if (toggles.get("illustration_output_mode") in MANGA_ILLUSTRATION_OUTPUT_MODES
-                        and "slot" not in candidate and "scenes" not in candidate
-                        and isinstance(candidate.get("page"), dict)
-                        and isinstance(candidate.get("panels"), list) and candidate["panels"]):
-                    unassigned_manga_pages.append(candidate)
+                        and isinstance(unassigned_candidate, dict)
+                        and "slot" not in unassigned_candidate and "scenes" not in candidate
+                        and isinstance(unassigned_candidate.get("page"), dict)
+                        and isinstance(unassigned_candidate.get("panels"), list)
+                        and unassigned_candidate["panels"]):
+                    unassigned_manga_pages.append(unassigned_candidate)
+            elif (allow_scenes and source == "CALL2-KEYVIS" and isinstance(candidate, dict)
+                  and isinstance(candidate.get("scene"), dict) and "scenes" not in candidate
+                  and candidate["scene"].get("slot") in (-1, "-1", None)):
+                raw = {"keyvis": candidate["scene"]}
+                break
         if raw is None and len(unassigned_manga_pages) == 1:
             raw = {"keyvis": unassigned_manga_pages[0]}
             print(f"[ILLUST_CONTEXT:{source}] slot 없는 단일 대표 만화 페이지를 KEYVIS로 복구")

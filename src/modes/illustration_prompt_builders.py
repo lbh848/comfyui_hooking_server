@@ -472,7 +472,8 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
                     prior_status=None, prior_time_place=None, mask_inline=False,
                     mask_prompt="", canvas_sizes=None, keyvis_messages=None, registered_names=None,
                     plan_profiles=None, tracking=None, time_place=None, segment_slots=None,
-                    moss=False, single_cut=False, raw_json=False, cache_friendly_order=False):
+                    moss=False, single_cut=False, raw_json=False, cache_friendly_order=False,
+                    always_include_reference_instruction=False):
     if moss or (toggles or {}).get("illustration_model_family") == "moss":
         return detail_moss_messages(
             detail_system, batch, toggles=toggles, canvas_sizes=canvas_sizes,
@@ -482,6 +483,7 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
             segment_slots=segment_slots, keyvis_messages=keyvis_messages,
             single_cut=single_cut, raw_json=raw_json,
             cache_friendly_order=cache_friendly_order,
+            always_include_reference_instruction=always_include_reference_instruction,
         )
     from modes import illustration_composite
     if illustration_composite.enabled(toggles):
@@ -823,7 +825,8 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                          plan_profiles=None, tracking=None, time_place=None,
                          prior_status=None, prior_time_place=None, segment_slots=None,
                          keyvis_messages=None, single_cut=False, raw_json=False,
-                         cache_friendly_order=False):
+                         cache_friendly_order=False,
+                         always_include_reference_instruction=False):
     """DETAIL-MOSS input.
 
     The MOSS layout node needs absolute centered yxyx boxes, so the scene input
@@ -883,7 +886,7 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                            if str(name).casefold() in available]
         if not reference_names:
             reference_names = list(available.values())
-        if reference_names:
+        if reference_names or always_include_reference_instruction:
             detail_system = prompt_join("\n\n", (detail_system, _moss_reference_instruction(manga, natural)))
     anchors = {f"SLOT{slot}": anchor for anchor, slot in (segment_slots or {}).items()}
     prepared = []

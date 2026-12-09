@@ -1856,6 +1856,433 @@ def _simple_scene_shape_spec(
     return scene_shape_hint, scene_extra_rules, user_scene_reminder
 
 
+def build_simple_keyvis_segmented(
+    last_cut_segmented: str,
+    full_text: str,
+    last_cut: dict | None = None,
+) -> str:
+    """Extend the last SIMPLE-CUT's segmented source strictly append-only for KEYVIS.
+
+    Preserves ``last_cut_segmented`` byte-for-byte at the front so KV prefix caches
+    warmed by the final SIMPLE-CUT hit through the entire accumulated narrative, while
+    appending any trailing post-cut text under ``[AFTER_LAST_CUT]``.
+    """
+    prefix = str(last_cut_segmented or "").strip()
+    cleaned_full = strip_simple_cut_markers(str(full_text or ""))
+    if not prefix:
+        return cleaned_full
+    if not cleaned_full:
+        return prefix
+
+    trailing = ""
+    raw_delta = str((last_cut or {}).get("delta_text") or "").strip()
+    search_anchors: list[str] = []
+    if raw_delta:
+        search_anchors.append(raw_delta)
+        if len(raw_delta) > 80:
+            search_anchors.append(raw_delta[-80:].strip())
+    tail_lines = [line.strip() for line in prefix.splitlines() if line.strip() and not line.strip().startswith("[C")]
+    if tail_lines:
+        last_line = tail_lines[-1]
+        if last_line and last_line not in search_anchors:
+            search_anchors.append(last_line)
+        if len(last_line) > 80:
+            tail_frag = last_line[-80:].strip()
+            if tail_frag and tail_frag not in search_anchors:
+                search_anchors.append(tail_frag)
+
+    for probe in search_anchors:
+        if not probe:
+            continue
+        idx = cleaned_full.rfind(probe)
+        if idx != -1:
+            candidate = cleaned_full[idx + len(probe) :].strip()
+            if candidate:
+                trailing = candidate
+            break
+
+    if trailing:
+        return f"{prefix}\n\n[AFTER_LAST_CUT]\n{trailing}"
+    return prefix
+
+
+def _build_session_delta_user_blocks(
+    *,
+    registered_names: list[str] | None,
+    session_registered_names: list[str] | None,
+    baseline_moss_reference_names: list[str] | None,
+    session_moss_reference_names: list[str] | None,
+    moss: bool,
+    toggles: dict,
+) -> list:
+    """Build dynamic tail blocks for mid-session NPC additions without mutating prefix blocks."""
+    blocks: list = []
+    base_reg_folded = {
+        str(name).strip().casefold()
+        for name in (registered_names or ())
+        if str(name or "").strip()
+    }
+    extra_reg: list[str] = []
+    seen_reg = set(base_reg_folded)
+    for raw_name in session_registered_names or ():
+        cleaned = str(raw_name or "").strip()
+        if cleaned and cleaned.casefold() not in seen_reg:
+            seen_reg.add(cleaned.casefold())
+            extra_reg.append(cleaned)
+    if extra_reg:
+        blocks.append(
+            "# ADDITIONAL REGISTERED PARTICIPANTS (ADDED IN THIS REPLY; IDENTITY REFERENCE)\n"
+            + variable(json.dumps(extra_reg, ensure_ascii=False), "이번 응답에서 추가된 등록 인물")
+        )
+
+    if moss and toggles.get("moss_reference"):
+        base_ref_folded = {
+            str(name).strip().casefold()
+            for name in (
+                baseline_moss_reference_names
+                if baseline_moss_reference_names is not None
+                else (toggles.get("moss_reference_names") or ())
+            )
+            if str(name or "").strip()
+        }
+        extra_ref: list[str] = []
+        seen_ref = set(base_ref_folded)
+        for raw_name in session_moss_reference_names or ():
+            cleaned = str(raw_name or "").strip()
+            if cleaned and cleaned.casefold() not in seen_ref:
+                seen_ref.add(cleaned.casefold())
+                extra_ref.append(cleaned)
+        if extra_ref:
+            blocks.append(
+                "# ADDITIONAL REFERENCE PICTURES (ADDED IN THIS REPLY; WRITE APPEARANCE WORDS; NO IDENTITY NAMES)\n"
+                + variable(json.dumps(extra_ref, ensure_ascii=False), "이번 응답에서 추가된 참조 이미지 캐릭터")
+            )
+    return blocks
+
+
+def _build_simple_shared_prompt_prefix(
+    *,
+    prompts: dict,
+    toggles: dict,
+    base_scenes: list[dict],
+    slots: list[int],
+    past_text: str,
+    segmented: str,
+    registered_names: list[str],
+    lb_extra_system_prompt: str,
+    canvas_sizes: dict | None,
+    provider: str,
+    include_outfit_zone: bool,
+    multi_cut: bool,
+    baseline_moss_reference_names: list[str] | None = None,
+) -> tuple[PromptText, PromptText, dict]:
+    """Assemble the session-invariant system prompt and cache-ordered user base shared by SIMPLE-CUT & KEYVIS.
+
+    All dynamic per-cut fields (new NPC candidates, outfit state, cut metadata, session-added
+    NPC names/references, and KEYVIS-specific instructions) are excluded from the system prompt
+    and from the user prefix so KV prefix caches stay warm across every cut and KEYVIS.
+    """
+    output_mode = str(toggles.get("illustration_output_mode") or "illustration_simple").strip().lower()
+    manga = pipeline.is_manga_output_mode(output_mode)
+    moss = str(toggles.get("illustration_model_family") or "anima").strip().lower() == "moss"
+    moss_manga = bool(manga and moss)
+    natural = bool(moss and is_moss_natural_detail(toggles))
+    mask_inline = bool(not moss and pipeline.should_enable_multi_char_layout(toggles, provider))
+    npc_enabled = bool(toggles.get("npc_generation_enabled"))
+    keyvis_override_enabled = bool(toggles.get("key_visual"))
+
+    scene_toggles = {
+        **toggles,
+        "illustration_output_mode": "manga" if manga else "illustration",
+        "key_visual": False,
+        "keyvis_in_detail_enabled": False,
+    }
+    if baseline_moss_reference_names is not None:
+        scene_toggles["moss_reference_names"] = list(baseline_moss_reference_names)
+
+    protected = pipeline.render_call2_prompt(
+        prompts.get("call2_jailbreak", ""), scene_toggles, include_server_limits=False,
+    )
+    explicit_policy = ""
+    if scene_toggles.get("nsfw"):
+        explicit_policy = pipeline.render_call2_prompt(
+            prompts.get("call2_explicit", ""), scene_toggles, include_server_limits=False,
+        )
+    detail_prompt_key = select_detail_prompt_key(
+        moss=moss, moss_manga=moss_manga, composite=False, toggles=scene_toggles,
+    )
+    detail_system = prompt_builders.detail_system_prompt(
+        protected,
+        lb_extra_system_prompt,
+        prompts[detail_prompt_key],
+        explicit_policy=explicit_policy,
+        moss_manga=moss_manga,
+        natural=natural,
+        **prompt_builders.genre_role_kwargs(prompts, scene_toggles),
+    )
+    base_messages = prompt_builders.detail_messages(
+        detail_system,
+        base_scenes,
+        slots,
+        past_text=past_text,
+        segmented=segmented,
+        toggles=scene_toggles,
+        prior_status=None,
+        registered_names=registered_names,
+        mask_inline=mask_inline,
+        mask_prompt=prompts.get("multi_char_mask", ""),
+        canvas_sizes=canvas_sizes,
+        moss=moss,
+        single_cut=not multi_cut,
+        raw_json=multi_cut,
+        cache_friendly_order=True,
+        always_include_reference_instruction=bool(
+            moss and scene_toggles.get("moss_reference") and npc_enabled
+        ),
+    )
+    scene_system_raw = base_messages[0]["content"] or ""
+    scene_user_raw = base_messages[1]["content"] or ""
+
+    scene_system_clean = _adapt_scene_system_for_simple_cut(
+        scene_system_raw,
+        moss_manga=moss_manga,
+        moss=moss,
+        multi_cut=multi_cut,
+    )
+
+    outfit_system_clean = ""
+    if include_outfit_zone:
+        outfit_system_clean = _adapt_outfit_system_for_simple(
+            prompts.get("call1_enhance", ""), multi_cut=multi_cut,
+        )
+        outfit_system_clean = prompt_builders._deduplicate_system_paragraphs(
+            scene_system_clean, outfit_system_clean,
+        )
+
+    # Keep NPC CARD RULES permanently mounted in system whenever npc_generation_enabled is ON
+    # so cuts with and without new NPC candidates share an identical system prompt prefix.
+    npc_system_clean = ""
+    if npc_enabled:
+        npc_msgs = prompt_builders.npc_generation_messages(
+            prompts, [], "", "", scene_toggles,
+        )
+        npc_raw = prompt_sub(
+            _NPC_RETURN_HEADER_RE,
+            'NPC object shape for root "npc" (exactly one entry per requested candidate name, copied verbatim):',
+            str(npc_msgs[0]["content"] or ""),
+        ).strip()
+        npc_system_clean = prompt_builders._deduplicate_system_paragraphs(
+            scene_system_clean, npc_raw,
+        )
+
+    composition_hints = bool(moss_manga and scene_toggles.get("manga_composition_hint_enabled"))
+    speak_language = str(scene_toggles.get("speak_language") or "한국어").strip() or "한국어"
+    moss_ref_active = bool(
+        moss
+        and scene_toggles.get("moss_reference")
+        and (
+            any(str(name).strip() for name in (scene_toggles.get("moss_reference_names") or []))
+            or npc_enabled
+        )
+    )
+    scene_shape_hint, scene_extra_rules, user_scene_reminder = _simple_scene_shape_spec(
+        moss_manga=moss_manga,
+        moss=moss,
+        mask_inline=mask_inline,
+        manga=manga,
+        composition_hints=composition_hints,
+        speak_language=speak_language,
+        moss_ref_active=moss_ref_active,
+        multi_cut=multi_cut,
+    )
+
+    nsfw_user_note = (
+        "\n\nNSFW mode enabled; follow the source-based content policy above."
+        if manga and scene_toggles.get("nsfw")
+        else ""
+    )
+
+    if multi_cut:
+        inline_outfit_rule = (
+            '1. "outfit": apply ZONE 1 (OUTFIT) rules chronologically across ALL assigned cuts in this batch '
+            "(in the exact anchor order given in CUT MARKERS METADATA). "
+            "Start from PRIOR_OUTFIT_STATE (loop feedback from the previous batch, or pre-turn baseline for the first batch) "
+            "and apply all outfit/hair changes established up through each cut's narrative in order. If a cut's narrative "
+            "explicitly depicts garments or hair contradicting PRIOR_OUTFIT_STATE—or transitions out of a temporary disguise, "
+            "sleepwear, or bath state to a new day or ordinary public/sect scene—update to what the narrative depicts (or the "
+            "character's profile baseline when silent after such a reset) rather than copying stale state; carry genuinely "
+            "unchanged fields forward verbatim. Never emit skin-tone or complexion tags in outfit or hair. Emit an object "
+            "keyed by the assigned cut anchors from CUT MARKERS METADATA, "
+            'e.g. {"Cxxx": {"CharacterName": {"outfit": "comma-separated tags", "hair": "comma-separated tags"}}, ...} '
+            "(include every character present in this batch at the first assigned anchor, and include any character whose "
+            "outfit or hair changes at later anchors; emit {} if no characters appear).\n"
+        )
+        if include_outfit_zone and npc_enabled:
+            envelope_contract = (
+                "MULTI-CUT SIMPLE OUTPUT CONTRACT\n"
+                "Return ONE valid raw JSON object for all assigned cuts with keys in this EXACT order:\n"
+                + inline_outfit_rule
+                + '2. "npc" (CONDITIONAL — include ONLY when "# NEW_NPC_CANDIDATES" is supplied in the user message; '
+                'OMIT "npc" completely when "# NEW_NPC_CANDIDATES" is absent): apply NPC CARD RULES strictly for '
+                'NEW_NPC_CANDIDATES and emit {"characters": [...]} with one entry per requested candidate name copied verbatim.\n'
+                '3. "scenes": apply SCENE RULES for ALL assigned cuts in exact chronological order '
+                f"(matching CUT MARKERS METADATA) and emit {scene_shape_hint} with one scene object per assigned anchor. "
+                'Every character\'s visible outfit and hair at each cut anchor in "scenes" MUST agree with Zone 1 "outfit" at that anchor, '
+                'and any newly created NPC in "npc" MUST use that exact design across every scene where they appear.'
+                + scene_extra_rules
+                + '\nReturn ONLY the raw JSON object {"outfit":{...},"scenes":[...]} '
+                '(or {"outfit":{...},"npc":{"characters":[...]},"scenes":[...]} ONLY when "# NEW_NPC_CANDIDATES" is supplied). '
+                'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
+            )
+        elif include_outfit_zone:
+            envelope_contract = (
+                "MULTI-CUT OUTFIT + SCENES OUTPUT CONTRACT\n"
+                "Return ONE valid JSON object for all assigned cuts with keys in this EXACT order:\n"
+                + inline_outfit_rule
+                + f'2. "scenes": apply SCENE RULES for ALL assigned cuts in exact chronological order (matching CUT MARKERS METADATA) '
+                f"and emit {scene_shape_hint} with one scene object per assigned anchor. "
+                'Every character\'s visible outfit and hair at each cut anchor in "scenes" MUST agree with "outfit" at that anchor.'
+                + scene_extra_rules
+                + '\nReturn ONLY the raw JSON object {"outfit":{...},"scenes":[...]}. '
+                'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
+            )
+        elif npc_enabled:
+            envelope_contract = (
+                "MULTI-CUT SIMPLE OUTPUT CONTRACT\n"
+                "Return ONE valid raw JSON object for all assigned cuts with keys in this EXACT order:\n"
+                '1. "npc" (CONDITIONAL — include ONLY when "# NEW_NPC_CANDIDATES" is supplied in the user message; '
+                'OMIT "npc" completely when "# NEW_NPC_CANDIDATES" is absent): apply NPC CARD RULES strictly for '
+                'NEW_NPC_CANDIDATES and emit {"characters": [...]} with one entry per requested candidate name copied verbatim.\n'
+                f'2. "scenes": apply SCENE RULES for ALL assigned cuts in exact chronological order (matching CUT MARKERS METADATA) '
+                f"and emit {scene_shape_hint} with one scene object per assigned anchor. "
+                "Respect each cut's CONFIRMED_OUTFIT_STATE for every character's visible outfit and hair, and use the exact "
+                'design from "npc" for any newly created NPC across every scene where they appear.'
+                + scene_extra_rules
+                + '\nReturn ONLY the raw JSON object {"scenes":[...]} '
+                '(or {"npc":{"characters":[...]},"scenes":[...]} ONLY when "# NEW_NPC_CANDIDATES" is supplied). '
+                'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
+            )
+        else:
+            envelope_contract = (
+                "MULTI-CUT SCENES OUTPUT CONTRACT\n"
+                "Apply SCENE RULES for ALL assigned cuts in exact chronological order (matching CUT MARKERS METADATA) and emit "
+                f'{scene_shape_hint} inside {{"scenes": [...]}} with one scene object per assigned anchor. '
+                "Respect each cut's CONFIRMED_OUTFIT_STATE for every character's visible outfit and hair."
+                + scene_extra_rules
+                + '\nReturn ONLY the raw JSON object {"scenes":[...]}. '
+                'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
+            )
+    else:
+        inline_outfit_rule = (
+            '1. "outfit": apply ZONE 1 (OUTFIT) rules strictly for THIS cut\'s assigned anchor (from CUT MARKER METADATA). '
+            "Start from PRIOR_OUTFIT_STATE (loop feedback from the previous cut, or pre-turn baseline for cut 1) "
+            "and apply all outfit/hair changes established up through THIS cut's narrative. If the narrative "
+            "explicitly depicts garments or hair contradicting PRIOR_OUTFIT_STATE—or transitions out of a "
+            "temporary disguise, sleepwear, or bath state to a new day or ordinary public/sect scene—update to "
+            "what the narrative depicts (or the character's profile baseline when silent after such a reset) "
+            "rather than copying stale state; carry genuinely unchanged fields forward verbatim. Never emit "
+            "skin-tone or complexion tags in outfit or hair. Emit "
+            '{"CharacterName": {"outfit": "comma-separated tags", "hair": "comma-separated tags"}} for every '
+            "character appearing in this cut (and any character whose outfit or hair changed in this cut); "
+            "emit {} if no characters appear.\n"
+        )
+        if include_outfit_zone and npc_enabled:
+            envelope_contract = (
+                "SINGLE-CUT SIMPLE OUTPUT CONTRACT\n"
+                "Return ONE valid raw JSON object with keys in this EXACT order:\n"
+                + inline_outfit_rule
+                + '2. "npc" (CONDITIONAL — include ONLY when "# NEW_NPC_CANDIDATES" is supplied in the user message; '
+                'OMIT "npc" completely when "# NEW_NPC_CANDIDATES" is absent): apply NPC CARD RULES strictly for '
+                'NEW_NPC_CANDIDATES and emit {"characters": [...]} with one entry per requested candidate name copied verbatim.\n'
+                '3. "scene": apply SCENE RULES strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit '
+                + scene_shape_hint
+                + '. Every character\'s visible outfit and hair in "scene" MUST agree with Zone 1 "outfit", and any newly '
+                'created NPC in "npc" MUST use that exact design in "scene".'
+                + scene_extra_rules
+                + '\nReturn ONLY the raw JSON object {"outfit":{...},"scene":{...}} '
+                '(or {"outfit":{...},"npc":{"characters":[...]},"scene":{...}} ONLY when "# NEW_NPC_CANDIDATES" is supplied). '
+                'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
+            )
+        elif include_outfit_zone:
+            envelope_contract = (
+                "SINGLE-CUT OUTFIT + SCENE OUTPUT CONTRACT\n"
+                "Return ONE valid JSON object with keys in this EXACT order:\n"
+                + inline_outfit_rule
+                + f'2. "scene": apply SCENE RULES strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit {scene_shape_hint}. '
+                'Every character\'s visible outfit and hair in "scene" MUST agree with "outfit".'
+                + scene_extra_rules
+                + '\nReturn ONLY the raw JSON object {"outfit":{...},"scene":{...}}. '
+                'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
+            )
+        elif npc_enabled:
+            envelope_contract = (
+                "SINGLE-CUT SIMPLE OUTPUT CONTRACT\n"
+                "Return ONE valid raw JSON object with keys in this EXACT order:\n"
+                '1. "npc" (CONDITIONAL — include ONLY when "# NEW_NPC_CANDIDATES" is supplied in the user message; '
+                'OMIT "npc" completely when "# NEW_NPC_CANDIDATES" is absent): apply NPC CARD RULES strictly for '
+                'NEW_NPC_CANDIDATES and emit {"characters": [...]} with one entry per requested candidate name copied verbatim.\n'
+                f'2. "scene": apply SCENE RULES strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit {scene_shape_hint}. '
+                "Respect CONFIRMED_OUTFIT_STATE for every character's visible outfit and hair, and use the exact design from "
+                '"npc" for any newly created NPC.'
+                + scene_extra_rules
+                + '\nReturn ONLY the raw JSON object {"scene":{...}} '
+                '(or {"npc":{"characters":[...]},"scene":{...}} ONLY when "# NEW_NPC_CANDIDATES" is supplied). '
+                'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
+            )
+        else:
+            envelope_contract = (
+                "SINGLE-CUT SCENE OUTPUT CONTRACT\n"
+                f"Apply SCENE RULES strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit {scene_shape_hint} inside "
+                '{"scene": {...}}. Respect CONFIRMED_OUTFIT_STATE for every character\'s visible outfit and hair.'
+                + scene_extra_rules
+                + '\nReturn ONLY the raw JSON object {"scene":{...}}. '
+                'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
+            )
+
+    if keyvis_override_enabled:
+        if moss_manga:
+            envelope_contract += (
+                '\n\nKEY VISUAL OVERRIDE (applies ONLY when "# KEY VISUAL TASK" appears in the user message):\n'
+                'Ignore ordinary cut zones ("outfit", "npc"); follow "# KEY VISUAL RULES (SLOT -1)" and '
+                '"# KEY VISUAL OUTPUT" in the user message to summarize the entire CURRENT section as ONE '
+                'Key Visual manga page at slot -1, and return ONLY the raw JSON object {"scenes":[{...}]} '
+                '(one page object with "slot": -1).'
+            )
+        else:
+            envelope_contract += (
+                '\n\nKEY VISUAL OVERRIDE (applies ONLY when "# KEY VISUAL TASK" appears in the user message):\n'
+                'Ignore ordinary cut zones ("outfit", "npc"); follow "# KEY VISUAL RULES (SLOT -1)" and '
+                '"# KEY VISUAL OUTPUT" in the user message to create ONE standalone Key Visual for the entire '
+                'CURRENT section, and return ONLY the raw JSON object {"keyvis":{...}}.'
+            )
+
+    scene_root_label = 'SCENE RULES (applies to root "scenes")\n\n' if multi_cut else 'SCENE RULES (applies to root "scene")\n\n'
+    system_parts = [
+        scene_root_label + scene_system_clean,
+        'ZONE 1: OUTFIT AND HAIR RULES (applies to root "outfit")\n\n' + outfit_system_clean
+        if outfit_system_clean else "",
+        'NPC CARD RULES (applies to root "npc" when NEW_NPC_CANDIDATES is supplied)\n\n' + npc_system_clean
+        if npc_system_clean else "",
+        envelope_contract,
+    ]
+    combined_system = prompt_join("\n\n", (part for part in system_parts if part))
+
+    flags = {
+        "manga": manga,
+        "moss": moss,
+        "moss_manga": moss_manga,
+        "natural": natural,
+        "mask_inline": mask_inline,
+        "npc_enabled": npc_enabled,
+        "composition_hints": composition_hints,
+        "speak_language": speak_language,
+        "user_scene_reminder": user_scene_reminder,
+        "nsfw_user_note": nsfw_user_note,
+        "explicit_policy": explicit_policy,
+    }
+    return combined_system, scene_user_raw, flags
+
+
 def build_simple_cut_messages(
     *,
     prompts: dict,
@@ -1875,18 +2302,14 @@ def build_simple_cut_messages(
     used_manga_composition_ids: list[int] | None = None,
     include_outfit_zone: bool = False,
     segmented_override: str = "",
+    session_registered_names: list[str] | None = None,
+    baseline_moss_reference_names: list[str] | None = None,
+    session_moss_reference_names: list[str] | None = None,
 ) -> tuple[list[dict], dict, dict[str, dict]]:
     """Build single-cut messages reusing existing DETAIL (and optional NPC / OUTFIT) prompts.
 
     Returns ``(messages, prepared_base_scene, visual_bases_by_name)``.
     """
-    output_mode = str(toggles.get("illustration_output_mode") or "illustration_simple").strip().lower()
-    manga = pipeline.is_manga_output_mode(output_mode)
-    moss = str(toggles.get("illustration_model_family") or "anima").strip().lower() == "moss"
-    moss_manga = bool(manga and moss)
-    natural = bool(moss and is_moss_natural_detail(toggles))
-    mask_inline = bool(not moss and pipeline.should_enable_multi_char_layout(toggles, provider))
-
     anchor = str(cut.get("anchor_segment") or f"C{int(cut.get('slot', 0)) + 1:03d}")
     slot = int(cut.get("slot", cut.get("cut_index", 0)))
     profiles_by_name, bases_by_name = _character_baselines_for_simple(
@@ -1941,138 +2364,30 @@ def build_simple_cut_messages(
         "source_context": source_context,
     }
 
-    # Reuse the EXACT existing DETAIL system & user prompt assembly!
-    scene_toggles = {
-        **toggles,
-        "illustration_output_mode": "manga" if manga else "illustration",
-        "key_visual": False,
-        "keyvis_in_detail_enabled": False,
-    }
-    protected = pipeline.render_call2_prompt(
-        prompts.get("call2_jailbreak", ""), scene_toggles, include_server_limits=False,
-    )
-    explicit_policy = ""
-    if scene_toggles.get("nsfw"):
-        explicit_policy = pipeline.render_call2_prompt(
-            prompts.get("call2_explicit", ""), scene_toggles, include_server_limits=False,
-        )
-    detail_prompt_key = select_detail_prompt_key(
-        moss=moss, moss_manga=moss_manga, composite=False, toggles=scene_toggles,
-    )
-    detail_system = prompt_builders.detail_system_prompt(
-        protected,
-        lb_extra_system_prompt,
-        prompts[detail_prompt_key],
-        explicit_policy=explicit_policy,
-        moss_manga=moss_manga,
-        natural=natural,
-        **prompt_builders.genre_role_kwargs(prompts, scene_toggles),
-    )
-    base_messages = prompt_builders.detail_messages(
-        detail_system,
-        [base_scene],
-        [slot],
+    combined_system, scene_user_raw, flags = _build_simple_shared_prompt_prefix(
+        prompts=prompts,
+        toggles=toggles,
+        base_scenes=[base_scene],
+        slots=[slot],
         past_text=past_text,
         segmented=segmented,
-        toggles=scene_toggles,
-        prior_status=None,
         registered_names=registered_names,
-        mask_inline=mask_inline,
-        mask_prompt=prompts.get("multi_char_mask", ""),
+        lb_extra_system_prompt=lb_extra_system_prompt,
         canvas_sizes=canvas_sizes,
-        moss=moss,
-        single_cut=True,
-        cache_friendly_order=True,
-    )
-    scene_system_raw = base_messages[0]["content"] or ""
-    scene_user_raw = base_messages[1]["content"] or ""
-
-    # Adapt reused DETAIL system prompt for single-cut raw JSON while keeping all field schemas intact.
-    scene_system_clean = _adapt_scene_system_for_simple_cut(
-        scene_system_raw,
-        moss_manga=moss_manga,
-        moss=moss,
-    )
-
-    # Include OUTFIT prompt inside SIMPLE-CUT only when explicitly requested (separate SIMPLE-OUTF node is preferred).
-    outfit_system_clean = ""
-    if include_outfit_zone:
-        outfit_system_clean = _adapt_outfit_system_for_simple(prompts.get("call1_enhance", ""), multi_cut=False)
-        outfit_system_clean = prompt_builders._deduplicate_system_paragraphs(
-            scene_system_clean, outfit_system_clean,
-        )
-
-    # Reuse the EXACT existing NPC prompt (npc_generation(_moss).txt) ONLY when new NPCs are requested.
-    include_npc_prompt = bool(new_npc_candidates) and bool(toggles.get("npc_generation_enabled"))
-    npc_system_clean = ""
-    if include_npc_prompt:
-        npc_msgs = prompt_builders.npc_generation_messages(
-            prompts, new_npc_candidates, "", "", scene_toggles,
-            name_tag_candidates=name_tag_candidates,
-        )
-        # Preserve the NPC entry JSON example while scoping it under root "npc".
-        npc_raw = prompt_sub(
-            _NPC_RETURN_HEADER_RE,
-            'NPC object shape for root "npc" (exactly one entry per requested candidate name, copied verbatim):',
-            str(npc_msgs[0]["content"] or ""),
-        ).strip()
-        npc_system_clean = prompt_builders._deduplicate_system_paragraphs(
-            scene_system_clean, npc_raw,
-        )
-
-    composition_hints = bool(moss_manga and scene_toggles.get("manga_composition_hint_enabled"))
-    speak_language = str(scene_toggles.get("speak_language") or "한국어").strip() or "한국어"
-    moss_ref_active = bool(
-        moss
-        and scene_toggles.get("moss_reference")
-        and any(str(name).strip() for name in (scene_toggles.get("moss_reference_names") or []))
-    )
-    scene_shape_hint, scene_extra_rules, user_scene_reminder = _simple_scene_shape_spec(
-        moss_manga=moss_manga,
-        moss=moss,
-        mask_inline=mask_inline,
-        manga=manga,
-        composition_hints=composition_hints,
-        speak_language=speak_language,
-        moss_ref_active=moss_ref_active,
+        provider=provider,
+        include_outfit_zone=include_outfit_zone,
         multi_cut=False,
+        baseline_moss_reference_names=baseline_moss_reference_names,
     )
-
-    nsfw_user_note = (
-        "\n\nNSFW mode enabled; follow the source-based content policy above."
-        if manga and scene_toggles.get("nsfw")
-        else ""
-    )
-
-    inline_outfit_rule = (
-        '1. "outfit": apply ZONE 1 (OUTFIT) rules strictly for THIS cut\'s assigned anchor (from CUT MARKER METADATA). '
-        "Start from PRIOR_OUTFIT_STATE (loop feedback from the previous cut, or pre-turn baseline for cut 1) "
-        "and apply all outfit/hair changes established up through THIS cut's narrative. If the narrative "
-        "explicitly depicts garments or hair contradicting PRIOR_OUTFIT_STATE—or transitions out of a "
-        "temporary disguise, sleepwear, or bath state to a new day or ordinary public/sect scene—update to "
-        "what the narrative depicts (or the character's profile baseline when silent after such a reset) "
-        "rather than copying stale state; carry genuinely unchanged fields forward verbatim. Never emit "
-        "skin-tone or complexion tags in outfit or hair. Emit "
-        '{"CharacterName": {"outfit": "comma-separated tags", "hair": "comma-separated tags"}} for every '
-        "character appearing in this cut (and any character whose outfit or hair changed in this cut); "
-        "emit {} if no characters appear.\n"
-    )
+    manga = flags["manga"]
+    moss = flags["moss"]
+    npc_enabled = flags["npc_enabled"]
+    user_scene_reminder = flags["user_scene_reminder"]
+    nsfw_user_note = flags["nsfw_user_note"]
+    include_npc_prompt = bool(new_npc_candidates) and npc_enabled
+    omit_npc_note = ' Omit "npc" (no NEW_NPC_CANDIDATES supplied).' if (npc_enabled and not include_npc_prompt) else ""
 
     if include_outfit_zone and include_npc_prompt:
-        envelope_contract = (
-            "COMBINED 3-ZONE SIMPLE OUTPUT CONTRACT\n"
-            "This single-cut pass executes all three zones in ONE valid JSON object with keys in this EXACT order:\n"
-            + inline_outfit_rule
-            + '2. "npc": apply ZONE 2 (NPC) rules strictly for NEW_NPC_CANDIDATES and emit {"characters": [...]} with one entry '
-            "per requested candidate name copied verbatim.\n"
-            '3. "scene": apply ZONE 3 (SCENE) rules strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit '
-            + scene_shape_hint
-            + '. Every character\'s visible outfit and hair in "scene" MUST agree with Zone 1 "outfit", and any newly '
-            'created NPC in Zone 2 "npc" MUST use that exact design in "scene".'
-            + scene_extra_rules
-            + '\nReturn ONLY the raw JSON object {"outfit":{...},"npc":{"characters":[...]},"scene":{...}}. '
-            'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
-        )
         return_tail = (
             "Return ONLY ONE valid JSON object with keys in exact order: "
             '{"outfit": {...}, "npc": {"characters": [...]}, "scene": {...}}. '
@@ -2080,66 +2395,24 @@ def build_simple_cut_messages(
             + nsfw_user_note
         )
     elif include_outfit_zone:
-        envelope_contract = (
-            "SINGLE-CUT OUTFIT + SCENE OUTPUT CONTRACT\n"
-            "Return ONE valid JSON object with keys in this EXACT order:\n"
-            + inline_outfit_rule
-            + f'2. "scene": apply SCENE RULES strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit {scene_shape_hint}. '
-            'Every character\'s visible outfit and hair in "scene" MUST agree with "outfit".'
-            + scene_extra_rules
-            + '\nReturn ONLY the raw JSON object {"outfit":{...},"scene":{...}}. '
-            'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
-        )
         return_tail = (
             "Return ONLY ONE valid JSON object with keys in exact order: "
-            '{"outfit": {...}, "scene": {...}}. '
-            f'Use slot "{anchor}" inside "scene".{user_scene_reminder} No prose, no markdown fences, no <lb-xnai> wrapper.'
+            '{"outfit": {...}, "scene": {...}}.'
+            f'{omit_npc_note} Use slot "{anchor}" inside "scene".{user_scene_reminder} No prose, no markdown fences, no <lb-xnai> wrapper.'
             + nsfw_user_note
         )
     elif include_npc_prompt:
-        envelope_contract = (
-            "SINGLE-CUT NPC + SCENE OUTPUT CONTRACT\n"
-            "Return ONE valid JSON object with keys in this EXACT order:\n"
-            '1. "npc": apply NPC CARD RULES strictly for NEW_NPC_CANDIDATES and emit {"characters": [...]} with one '
-            "entry per requested candidate name copied verbatim.\n"
-            f'2. "scene": apply SCENE RULES strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit {scene_shape_hint}. '
-            "Respect CONFIRMED_OUTFIT_STATE for every character's visible outfit and hair, and use the exact design from "
-            '"npc" for any newly created NPC.'
-            + scene_extra_rules
-            + '\nReturn ONLY the raw JSON object {"npc":{"characters":[...]},"scene":{...}}. '
-            'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
-        )
         return_tail = (
             'Return ONLY ONE valid JSON object: {"npc": {"characters": [...]}, "scene": {...}}. '
             f'Use slot "{anchor}" inside "scene".{user_scene_reminder} No prose, no markdown fences, no <lb-xnai> wrapper.'
             + nsfw_user_note
         )
     else:
-        envelope_contract = (
-            "SINGLE-CUT SCENE OUTPUT CONTRACT\n"
-            f"Apply SCENE RULES strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit {scene_shape_hint} inside "
-            '{"scene": {...}}. Respect CONFIRMED_OUTFIT_STATE for every character\'s visible outfit and hair.'
-            + scene_extra_rules
-            + '\nReturn ONLY the raw JSON object {"scene":{...}}. '
-            'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
-        )
         return_tail = (
-            'Return ONLY ONE valid JSON object: {"scene": {...}}. '
-            f'Use slot "{anchor}" inside "scene".{user_scene_reminder} No prose, no markdown fences, no <lb-xnai> wrapper.'
+            'Return ONLY ONE valid JSON object: {"scene": {...}}.'
+            f'{omit_npc_note} Use slot "{anchor}" inside "scene".{user_scene_reminder} No prose, no markdown fences, no <lb-xnai> wrapper.'
             + nsfw_user_note
         )
-
-    # Order system sections by prefix-cache stability: always-present SCENE RULES first,
-    # session-stable OUTFIT rules second, occasional NPC rules last before the output contract.
-    system_parts = [
-        'SCENE RULES (applies to root "scene")\n\n' + scene_system_clean,
-        'ZONE 1: OUTFIT AND HAIR RULES (applies to root "outfit")\n\n' + outfit_system_clean
-        if outfit_system_clean else "",
-        'NPC CARD RULES (applies to root "npc")\n\n' + npc_system_clean
-        if npc_system_clean else "",
-        envelope_contract,
-    ]
-    combined_system = prompt_join("\n\n", (part for part in system_parts if part))
 
     # Build user content with static/append-only blocks first (inside scene_user_body)
     # and per-cut dynamic blocks at the tail so prefix caches hit across cuts.
@@ -2151,6 +2424,14 @@ def build_simple_cut_messages(
     )
     outfit_var_label = "이전 컷·턴 복장·헤어 기준 상태" if include_outfit_zone else "현재 확정 복장·헤어 상태"
     extra_user_blocks: list = [
+        *_build_session_delta_user_blocks(
+            registered_names=registered_names,
+            session_registered_names=session_registered_names,
+            baseline_moss_reference_names=baseline_moss_reference_names,
+            session_moss_reference_names=session_moss_reference_names,
+            moss=moss,
+            toggles=toggles,
+        ),
         outfit_header
         + variable(json.dumps(prior_outfit_state or {}, ensure_ascii=False), outfit_var_label),
         "# CUT MARKER METADATA\n"
@@ -2211,6 +2492,10 @@ def build_simple_cut_batch_messages(
     used_manga_composition_ids: list[int] | None = None,
     include_outfit_zone: bool = False,
     segmented_override: str = "",
+    session_registered_names: list[str] | None = None,
+    baseline_moss_reference_names: list[str] | None = None,
+    session_moss_reference_names: list[str] | None = None,
+    force_multi_cut: bool = False,
 ) -> tuple[list[dict], list[dict], dict[int, dict[str, dict]]]:
     """Build single- or multi-cut SIMPLE-CUT messages reusing existing DETAIL/NPC/OUTFIT prompts.
 
@@ -2222,7 +2507,7 @@ def build_simple_cut_batch_messages(
     )
     if not ordered:
         raise ValueError("SIMPLE-CUT 배치가 비어 있습니다")
-    if len(ordered) == 1:
+    if len(ordered) == 1 and not force_multi_cut:
         only = ordered[0]
         cidx = int(only.get("cut_index", only.get("slot", 0)))
         cut_outfit = (
@@ -2248,15 +2533,11 @@ def build_simple_cut_batch_messages(
             used_manga_composition_ids=used_manga_composition_ids,
             include_outfit_zone=include_outfit_zone,
             segmented_override=segmented_override,
+            session_registered_names=session_registered_names,
+            baseline_moss_reference_names=baseline_moss_reference_names,
+            session_moss_reference_names=session_moss_reference_names,
         )
         return msgs, [base_scene], {cidx: bases_by_name}
-
-    output_mode = str(toggles.get("illustration_output_mode") or "illustration_simple").strip().lower()
-    manga = pipeline.is_manga_output_mode(output_mode)
-    moss = str(toggles.get("illustration_model_family") or "anima").strip().lower() == "moss"
-    moss_manga = bool(manga and moss)
-    natural = bool(moss and is_moss_natural_detail(toggles))
-    mask_inline = bool(not moss and pipeline.should_enable_multi_char_layout(toggles, provider))
 
     all_batch_chars = list(dict.fromkeys([
         name
@@ -2329,212 +2610,62 @@ def build_simple_cut_batch_messages(
                 if isinstance(cut_confirmed.get(name), dict) and cut_confirmed[name]
             }
 
-    scene_toggles = {
-        **toggles,
-        "illustration_output_mode": "manga" if manga else "illustration",
-        "key_visual": False,
-        "keyvis_in_detail_enabled": False,
-    }
-    protected = pipeline.render_call2_prompt(
-        prompts.get("call2_jailbreak", ""), scene_toggles, include_server_limits=False,
-    )
-    explicit_policy = ""
-    if scene_toggles.get("nsfw"):
-        explicit_policy = pipeline.render_call2_prompt(
-            prompts.get("call2_explicit", ""), scene_toggles, include_server_limits=False,
-        )
-    detail_prompt_key = select_detail_prompt_key(
-        moss=moss, moss_manga=moss_manga, composite=False, toggles=scene_toggles,
-    )
-    detail_system = prompt_builders.detail_system_prompt(
-        protected,
-        lb_extra_system_prompt,
-        prompts[detail_prompt_key],
-        explicit_policy=explicit_policy,
-        moss_manga=moss_manga,
-        natural=natural,
-        **prompt_builders.genre_role_kwargs(prompts, scene_toggles),
-    )
-    base_messages = prompt_builders.detail_messages(
-        detail_system,
-        base_scenes,
-        slots,
+    combined_system, scene_user_raw, flags = _build_simple_shared_prompt_prefix(
+        prompts=prompts,
+        toggles=toggles,
+        base_scenes=base_scenes,
+        slots=slots,
         past_text=past_text,
         segmented=segmented,
-        toggles=scene_toggles,
-        prior_status=None,
         registered_names=registered_names,
-        mask_inline=mask_inline,
-        mask_prompt=prompts.get("multi_char_mask", ""),
+        lb_extra_system_prompt=lb_extra_system_prompt,
         canvas_sizes=canvas_sizes,
-        moss=moss,
-        single_cut=False,
-        raw_json=True,
-        cache_friendly_order=True,
-    )
-    scene_system_raw = base_messages[0]["content"] or ""
-    scene_user_raw = base_messages[1]["content"] or ""
-
-    scene_system_clean = _adapt_scene_system_for_simple_cut(
-        scene_system_raw,
-        moss_manga=moss_manga,
-        moss=moss,
+        provider=provider,
+        include_outfit_zone=include_outfit_zone,
         multi_cut=True,
+        baseline_moss_reference_names=baseline_moss_reference_names,
     )
-
-    outfit_system_clean = ""
-    if include_outfit_zone:
-        outfit_system_clean = _adapt_outfit_system_for_simple(prompts.get("call1_enhance", ""), multi_cut=True)
-        outfit_system_clean = prompt_builders._deduplicate_system_paragraphs(
-            scene_system_clean, outfit_system_clean,
-        )
-
-    include_npc_prompt = bool(new_npc_candidates) and bool(toggles.get("npc_generation_enabled"))
-    npc_system_clean = ""
-    if include_npc_prompt:
-        npc_msgs = prompt_builders.npc_generation_messages(
-            prompts, new_npc_candidates, "", "", scene_toggles,
-            name_tag_candidates=name_tag_candidates,
-        )
-        npc_raw = prompt_sub(
-            _NPC_RETURN_HEADER_RE,
-            'NPC object shape for root "npc" (exactly one entry per requested candidate name, copied verbatim):',
-            str(npc_msgs[0]["content"] or ""),
-        ).strip()
-        npc_system_clean = prompt_builders._deduplicate_system_paragraphs(
-            scene_system_clean, npc_raw,
-        )
-
-    composition_hints = bool(moss_manga and scene_toggles.get("manga_composition_hint_enabled"))
-    speak_language = str(scene_toggles.get("speak_language") or "한국어").strip() or "한국어"
-    moss_ref_active = bool(
-        moss
-        and scene_toggles.get("moss_reference")
-        and any(str(name).strip() for name in (scene_toggles.get("moss_reference_names") or []))
-    )
+    manga = flags["manga"]
+    moss = flags["moss"]
+    npc_enabled = flags["npc_enabled"]
+    user_scene_reminder = flags["user_scene_reminder"]
+    nsfw_user_note = flags["nsfw_user_note"]
+    include_npc_prompt = bool(new_npc_candidates) and npc_enabled
+    omit_npc_note = ' Omit "npc" (no NEW_NPC_CANDIDATES supplied).' if (npc_enabled and not include_npc_prompt) else ""
     anchors_json = json.dumps(anchors, ensure_ascii=False)
-    scene_shape_hint, scene_extra_rules, user_scene_reminder = _simple_scene_shape_spec(
-        moss_manga=moss_manga,
-        moss=moss,
-        mask_inline=mask_inline,
-        manga=manga,
-        composition_hints=composition_hints,
-        speak_language=speak_language,
-        moss_ref_active=moss_ref_active,
-        multi_cut=True,
-    )
-
-    nsfw_user_note = (
-        "\n\nNSFW mode enabled; follow the source-based content policy above."
-        if manga and scene_toggles.get("nsfw")
-        else ""
-    )
-
-    inline_outfit_rule = (
-        '1. "outfit": apply ZONE 1 (OUTFIT) rules chronologically across ALL assigned cuts in this batch '
-        "(in the exact anchor order given in CUT MARKERS METADATA). "
-        "Start from PRIOR_OUTFIT_STATE (loop feedback from the previous batch, or pre-turn baseline for the first batch) "
-        "and apply all outfit/hair changes established up through each cut's narrative in order. If a cut's narrative "
-        "explicitly depicts garments or hair contradicting PRIOR_OUTFIT_STATE—or transitions out of a temporary disguise, "
-        "sleepwear, or bath state to a new day or ordinary public/sect scene—update to what the narrative depicts (or the "
-        "character's profile baseline when silent after such a reset) rather than copying stale state; carry genuinely "
-        "unchanged fields forward verbatim. Never emit skin-tone or complexion tags in outfit or hair. Emit an object "
-        "keyed by the assigned cut anchors from CUT MARKERS METADATA, "
-        'e.g. {"Cxxx": {"CharacterName": {"outfit": "comma-separated tags", "hair": "comma-separated tags"}}, ...} '
-        "(include every character present in this batch at the first assigned anchor, and include any character whose "
-        "outfit or hair changes at later anchors; emit {} if no characters appear).\n"
-    )
-
     count_str = str(len(ordered))
+    scene_noun = "scene" if len(ordered) == 1 else "scenes"
+
     if include_outfit_zone and include_npc_prompt:
-        envelope_contract = (
-            "COMBINED 3-ZONE MULTI-CUT SIMPLE OUTPUT CONTRACT\n"
-            "This multi-cut batch executes all three zones in ONE valid JSON object with keys in this EXACT order:\n"
-            + inline_outfit_rule
-            + '2. "npc": apply ZONE 2 (NPC) rules strictly for NEW_NPC_CANDIDATES and emit {"characters": [...]} with one entry '
-            "per requested candidate name copied verbatim.\n"
-            '3. "scenes": apply ZONE 3 (SCENE) rules for ALL assigned cuts in exact chronological order '
-            f"(matching CUT MARKERS METADATA) and emit {scene_shape_hint} with one scene object per assigned anchor. "
-            'Every character\'s visible outfit and hair at each cut anchor in "scenes" MUST agree with Zone 1 "outfit" at that anchor, '
-            'and any newly created NPC in Zone 2 "npc" MUST use that exact design across every scene where they appear.'
-            + scene_extra_rules
-            + '\nReturn ONLY the raw JSON object {"outfit":{...},"npc":{"characters":[...]},"scenes":[...]}. '
-            'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
-        )
         return_tail = (
             "Return ONLY ONE valid JSON object with keys in exact order: "
             '{"outfit": {...}, "npc": {"characters": [...]}, "scenes": [...]}. '
-            f'Emit EXACTLY {count_str} scenes in "scenes" matching these anchors in order: {anchors_json}.'
+            f'Emit EXACTLY {count_str} {scene_noun} in "scenes" matching these anchors in order: {anchors_json}.'
             f"{user_scene_reminder} No prose, no markdown fences, no <lb-xnai> wrapper."
             + nsfw_user_note
         )
     elif include_outfit_zone:
-        envelope_contract = (
-            "MULTI-CUT OUTFIT + SCENES OUTPUT CONTRACT\n"
-            "Return ONE valid JSON object for all assigned cuts with keys in this EXACT order:\n"
-            + inline_outfit_rule
-            + f'2. "scenes": apply SCENE RULES for ALL assigned cuts in exact chronological order (matching CUT MARKERS METADATA) '
-            f"and emit {scene_shape_hint} with one scene object per assigned anchor. "
-            'Every character\'s visible outfit and hair at each cut anchor in "scenes" MUST agree with "outfit" at that anchor.'
-            + scene_extra_rules
-            + '\nReturn ONLY the raw JSON object {"outfit":{...},"scenes":[...]}. '
-            'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
-        )
         return_tail = (
             "Return ONLY ONE valid JSON object with keys in exact order: "
-            '{"outfit": {...}, "scenes": [...]}. '
-            f'Emit EXACTLY {count_str} scenes in "scenes" matching these anchors in order: {anchors_json}.'
+            '{"outfit": {...}, "scenes": [...]}.'
+            f'{omit_npc_note} Emit EXACTLY {count_str} {scene_noun} in "scenes" matching these anchors in order: {anchors_json}.'
             f"{user_scene_reminder} No prose, no markdown fences, no <lb-xnai> wrapper."
             + nsfw_user_note
         )
     elif include_npc_prompt:
-        envelope_contract = (
-            "MULTI-CUT NPC + SCENES OUTPUT CONTRACT\n"
-            "Return ONE valid JSON object for all assigned cuts with keys in this EXACT order:\n"
-            '1. "npc": apply NPC CARD RULES strictly for NEW_NPC_CANDIDATES and emit {"characters": [...]} with one '
-            "entry per requested candidate name copied verbatim.\n"
-            f'2. "scenes": apply SCENE RULES for ALL assigned cuts in exact chronological order (matching CUT MARKERS METADATA) '
-            f"and emit {scene_shape_hint} with one scene object per assigned anchor. "
-            "Respect each cut's CONFIRMED_OUTFIT_STATE for every character's visible outfit and hair, and use the exact "
-            'design from "npc" for any newly created NPC across every scene where they appear.'
-            + scene_extra_rules
-            + '\nReturn ONLY the raw JSON object {"npc":{"characters":[...]},"scenes":[...]}. '
-            'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
-        )
         return_tail = (
             'Return ONLY ONE valid JSON object: {"npc": {"characters": [...]}, "scenes": [...]}. '
-            f'Emit EXACTLY {count_str} scenes in "scenes" matching these anchors in order: {anchors_json}.'
+            f'Emit EXACTLY {count_str} {scene_noun} in "scenes" matching these anchors in order: {anchors_json}.'
             f"{user_scene_reminder} No prose, no markdown fences, no <lb-xnai> wrapper."
             + nsfw_user_note
         )
     else:
-        envelope_contract = (
-            "MULTI-CUT SCENES OUTPUT CONTRACT\n"
-            "Apply SCENE RULES for ALL assigned cuts in exact chronological order (matching CUT MARKERS METADATA) and emit "
-            f'{scene_shape_hint} inside {{"scenes": [...]}} with one scene object per assigned anchor. '
-            "Respect each cut's CONFIRMED_OUTFIT_STATE for every character's visible outfit and hair."
-            + scene_extra_rules
-            + '\nReturn ONLY the raw JSON object {"scenes":[...]}. '
-            'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
-        )
         return_tail = (
-            'Return ONLY ONE valid JSON object: {"scenes": [...]}. '
-            f'Emit EXACTLY {count_str} scenes in "scenes" matching these anchors in order: {anchors_json}.'
+            'Return ONLY ONE valid JSON object: {"scenes": [...]}.'
+            f'{omit_npc_note} Emit EXACTLY {count_str} {scene_noun} in "scenes" matching these anchors in order: {anchors_json}.'
             f"{user_scene_reminder} No prose, no markdown fences, no <lb-xnai> wrapper."
             + nsfw_user_note
         )
-
-    # Order system sections by prefix-cache stability: always-present SCENE RULES first,
-    # session-stable OUTFIT rules second, occasional NPC rules last before the output contract.
-    system_parts = [
-        'SCENE RULES (applies to root "scenes")\n\n' + scene_system_clean,
-        'ZONE 1: OUTFIT AND HAIR RULES (applies to root "outfit")\n\n' + outfit_system_clean
-        if outfit_system_clean else "",
-        'NPC CARD RULES (applies to root "npc")\n\n' + npc_system_clean
-        if npc_system_clean else "",
-        envelope_contract,
-    ]
-    combined_system = prompt_join("\n\n", (part for part in system_parts if part))
 
     scene_user_body = prompt_sub(_DETAIL_USER_TAIL_RE, "", scene_user_raw).strip()
     if include_outfit_zone:
@@ -2551,6 +2682,14 @@ def build_simple_cut_batch_messages(
             )
         )
     extra_user_blocks: list = [
+        *_build_session_delta_user_blocks(
+            registered_names=registered_names,
+            session_registered_names=session_registered_names,
+            baseline_moss_reference_names=baseline_moss_reference_names,
+            session_moss_reference_names=session_moss_reference_names,
+            moss=moss,
+            toggles=toggles,
+        ),
         outfit_block,
         "# CUT MARKERS METADATA (IN ORDER)\n"
         + variable(json.dumps(cuts_meta, ensure_ascii=False), "현재 배치 컷 마커 목록"),
@@ -2583,6 +2722,200 @@ def build_simple_cut_batch_messages(
         {"role": "user", "content": final_user},
     ])
     return messages, base_scenes, visual_bases_by_cut
+
+
+def build_simple_keyvis_messages(
+    *,
+    prompts: dict,
+    toggles: dict,
+    keyvis_messages: list[dict],
+    prior_status: dict | None,
+    registered_names: list[str],
+    past_text: str,
+    segmented: str,
+    lb_extra_system_prompt: str = "",
+    canvas_sizes: dict | None = None,
+    provider: str = "comfy",
+    used_manga_composition_ids: list[int] | None = None,
+    include_outfit_zone: bool = False,
+    multi_cut: bool = False,
+    session_registered_names: list[str] | None = None,
+    baseline_moss_reference_names: list[str] | None = None,
+    session_moss_reference_names: list[str] | None = None,
+) -> list[dict]:
+    """Build Simple Mode CALL2-KEYVIS messages sharing the exact SIMPLE-CUT system & user prefix.
+
+    Reuses ``_build_simple_shared_prompt_prefix`` so ``messages[0]`` and the user prefix through
+    the last SIMPLE-CUT's accumulated ``[C001]..[C00N]`` segments match byte-for-byte, placing all
+    KEYVIS-specific rules, authoritative profiles, confirmed outfits, and output specs in the tail.
+    """
+    placeholder_scenes = [{"anchor_segment": "C001", "slot": 0, "characters": []}]
+    combined_system, scene_user_raw, flags = _build_simple_shared_prompt_prefix(
+        prompts=prompts,
+        toggles=toggles,
+        base_scenes=placeholder_scenes,
+        slots=[0],
+        past_text=past_text,
+        segmented=segmented,
+        registered_names=registered_names,
+        lb_extra_system_prompt=lb_extra_system_prompt,
+        canvas_sizes=canvas_sizes,
+        provider=provider,
+        include_outfit_zone=include_outfit_zone,
+        multi_cut=multi_cut,
+        baseline_moss_reference_names=baseline_moss_reference_names,
+    )
+    manga = flags["manga"]
+    moss = flags["moss"]
+    moss_manga = flags["moss_manga"]
+    natural = flags["natural"]
+    mask_inline = flags["mask_inline"]
+    composition_hints = flags["composition_hints"]
+    speak_language = flags["speak_language"]
+    nsfw_user_note = flags["nsfw_user_note"]
+
+    # Keep ONLY the static/append-only prefix ending right after FULL CURRENT SOURCE SEGMENTS.
+    prepared_marker = "\n\n# ONLY THIS BATCH'S PREPARED SCENES"
+    marker_idx = scene_user_raw.find(prepared_marker)
+    if marker_idx != -1:
+        scene_user_prefix = scene_user_raw[:marker_idx].strip()
+    else:
+        scene_user_prefix = prompt_sub(_DETAIL_USER_TAIL_RE, "", scene_user_raw).strip()
+
+    raw_kv_system = str((keyvis_messages[0] or {}).get("content") or "") if keyvis_messages else ""
+    kv_policy = prompt_sub(_OUTPUT_FORMAT_SECTION_RE, "", raw_kv_system).strip()
+    if moss and not manga:
+        kv_policy = prompt_builders.moss_instruction_fields(kv_policy, natural=natural)
+    kv_policy = prompt_builders._deduplicate_system_paragraphs(combined_system, kv_policy).strip()
+
+    authoritative_profiles_block = ""
+    for msg in (keyvis_messages or [])[1:]:
+        content = msg.get("content") or ""
+        first_line = str(content).strip().splitlines()[0].strip() if str(content).strip() else ""
+        if first_line == "# AUTHORITATIVE FIXED APPEARANCE BY STORY INSTANT":
+            authoritative_profiles_block = content
+            break
+
+    keyvis_canvas = {
+        profile: [int(canvas_sizes[profile][0]), int(canvas_sizes[profile][1])]
+        for profile in ("solo", "group")
+        if canvas_sizes and canvas_sizes.get(profile)
+    }
+
+    if moss_manga:
+        kv_output_block = (
+            "# KEY VISUAL OUTPUT\n"
+            "Include slot -1 in the scenes array: one representative MANGA PAGE summarizing the entire CURRENT section. "
+            "It uses the exact layered SCENE OBJECT FIELDS above; do not add a separate keyvis field. "
+            "Follow the KEY VISUAL-specific section coverage and five-panel preference above. "
+            "Choose image_size from these page_size_options (already scaled):\n"
+            + variable(
+                json.dumps(
+                    {"page_size_options": prompt_builders.manga_page_size_options(canvas_sizes)},
+                    ensure_ascii=False,
+                ),
+                "KEYVIS 만화 페이지 크기",
+            )
+        )
+        comp_note = (
+            ' Include "summary" as an unused integer composition ID (excluding ALREADY USED MANGA COMPOSITION IDS).'
+            if composition_hints else ""
+        )
+        return_tail = (
+            'Return ONLY ONE valid raw JSON object: {"scenes": [{...}]} containing EXACTLY ONE Key Visual manga page '
+            'with "slot": -1. Omit "outfit" and "npc". '
+            'Choose image_size as {"width": W, "height": H} from page_size_options; include integer [y0,x0,y1,x1] '
+            'bbox on EVERY panel in panels[] (NO bbox on actors/cross_panel_actors); close "page": {...} with "}" '
+            'before "panels": [...] directly under the scene object, and keep dialogue[] inside each panel.'
+            + comp_note
+            + f" Write all captions and instructions in English; ONLY dialogue[].text uses the dialogue output language: {speak_language}. "
+            "No prose, no markdown fences, no <lb-xnai> wrapper."
+            + nsfw_user_note
+        )
+    elif moss:
+        kv_output_block = (
+            "# KEY VISUAL OUTPUT\n"
+            'Return {"keyvis": {...}} using the ordinary single-image MOSS layout fields: image_size, '
+            "summary {caption}, items (character items use {label, name, caption} with NO bbox; optional object items "
+            'use {label, name, caption, bbox}), and bbox_coord_space "abs_centralized", bbox_format "yxyx" when object '
+            "bboxes are emitted. Choose keyvis image_size from the supplied key visual canvases (use group when depicting "
+            "two or more people, otherwise solo):\n"
+            + variable(
+                json.dumps(keyvis_canvas or {"solo": [1024, 1024], "group": [1024, 1024]}, ensure_ascii=False),
+                "KEYVIS 캔버스 크기 (solo/group)",
+            )
+        )
+        return_tail = (
+            'Return ONLY ONE valid raw JSON object: {"keyvis": {...}}. Omit "outfit", "npc", and "scenes". '
+            'Close "summary": {"caption": "..."} before "items": [...], and omit "bbox" on "character" items. '
+            "No prose, no markdown fences, no <lb-xnai> wrapper."
+            + nsfw_user_note
+        )
+    elif mask_inline:
+        kv_output_block = (
+            "# KEY VISUAL OUTPUT\n"
+            'Return {"keyvis": {"background_prompt": "...", "composition_prompt": "...", '
+            '"regions": [{"name": "...", "character_prompt": "...", "ref": "body"|"face", '
+            '"x": number, "y": number, "width": number, "height": number}]}}.\n'
+            + (
+                "Available canvases:\n"
+                + variable(json.dumps(keyvis_canvas, ensure_ascii=False), "KEYVIS 캔버스 크기 (solo/group)")
+                if keyvis_canvas else ""
+            )
+        ).strip()
+        return_tail = (
+            'Return ONLY ONE valid raw JSON object: {"keyvis": {...}}. Omit "outfit", "npc", and "scenes". '
+            "No prose, no markdown fences, no <lb-xnai> wrapper."
+            + nsfw_user_note
+        )
+    else:
+        kv_output_block = (
+            "# KEY VISUAL OUTPUT\n"
+            'Return {"keyvis": {"camera": "...", "characters": [{"name": "...", "positive": "...", '
+            '"position": "...", "outfit_state": {"body_state": "...", "worn": [...], "removed": [...]}}], '
+            '"scene": "...", "supplement": "..."}}.'
+        )
+        return_tail = (
+            'Return ONLY ONE valid raw JSON object: {"keyvis": {...}}. Omit "outfit", "npc", and "scenes". '
+            "No prose, no markdown fences, no <lb-xnai> wrapper."
+            + nsfw_user_note
+        )
+
+    tail_blocks: list = [
+        *_build_session_delta_user_blocks(
+            registered_names=registered_names,
+            session_registered_names=session_registered_names,
+            baseline_moss_reference_names=baseline_moss_reference_names,
+            session_moss_reference_names=session_moss_reference_names,
+            moss=moss,
+            toggles=toggles,
+        ),
+        "# KEY VISUAL TASK\nThis call generates ONLY the Key Visual (slot -1) summarizing the entire CURRENT section above.",
+    ]
+    if kv_policy:
+        tail_blocks.append("# KEY VISUAL RULES (SLOT -1)\n" + kv_policy)
+    if authoritative_profiles_block:
+        tail_blocks.append(authoritative_profiles_block)
+    if prior_status:
+        tail_blocks.append(
+            "# PREVIOUS SAVED OUTFIT (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
+            + variable(json.dumps(prior_status, ensure_ascii=False), "이전 저장 복장")
+        )
+    tail_blocks.append(kv_output_block)
+    if moss_manga and composition_hints and used_manga_composition_ids:
+        tail_blocks.append(
+            "# ALREADY USED MANGA COMPOSITION IDS IN THIS REPLY (DO NOT REUSE)\n"
+            + json.dumps(sorted(set(int(x) for x in used_manga_composition_ids)))
+        )
+
+    final_user = prompt_join(
+        "\n\n",
+        (scene_user_prefix, *tail_blocks, return_tail),
+    )
+    return pipeline._normalize_messages([
+        {"role": "system", "content": combined_system},
+        {"role": "user", "content": final_user},
+    ])
 
 
 _STRAY_PAGE_CLOSE_QUOTE_RE = re.compile(
@@ -2805,7 +3138,15 @@ def parse_simple_cut_response(
         descriptor["scene_brief"] = str(base_scene["brief"])
     descriptor["visual_base_snapshot"] = deepcopy(visual_bases_by_name)
 
-    normalized_outfit_patch = normalize_outfit_patch(raw_outfit) or {}
+    batch_outfit = normalize_batch_outfit_patches(
+        raw_outfit,
+        [{"cut_index": expected_slot, "slot": expected_slot, "anchor_segment": expected_anchor}],
+    )
+    normalized_outfit_patch = (
+        (batch_outfit.get(expected_slot) if isinstance(batch_outfit, dict) else None)
+        or normalize_outfit_patch(raw_outfit)
+        or {}
+    )
     merged_outfit = merge_outfit_state(
         previous_outfit_state,
         normalized_outfit_patch,

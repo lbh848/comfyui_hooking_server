@@ -534,11 +534,14 @@ def group_line_boxes(
 def _merge_blocks_by_attention(
     blocks: list[dict],
     attn_by_item: dict[int, list[dict]],
+    items: Optional[list[dict]] = None,
 ) -> list[dict]:
     """같은 아이템의 단독 어텐션 영역 안에 들어온 같은 말풍선 조각 블록을 하나로 합친다.
 
     예: ``흐으응……♥ 조, 조운아……`` 처럼 하트/구두점 때문에 한 줄이 좌우 두 박스로
     쪼개졌을 때 ``group_line_boxes`` 가 분리해 둔 오른쪽 조각을 같은 말풍선으로 묶는다.
+    OCR 인식 결과가 있는 경우, 합쳤을 때 기대 대사와의 일치도가 실제로 높아지는
+    조각만 병합해 말풍선 바깥의 오검출 문양이 글자 박스에 흡수되는 일을 막는다.
     """
     if len(blocks) <= 1 or not attn_by_item:
         return blocks
@@ -558,20 +561,78 @@ def _merge_blocks_by_attention(
         if best_str - second_str >= 0.20:
             owner_groups.setdefault(best_item, []).append(bi)
 
-    merged_indices: set[int] = set()
+    def _sim(expected_norm: str, actual_norm: str) -> float:
+        if len(expected_norm) <= 2:
+            return _short_text_similarity(expected_norm, actual_norm)
+        return _text_match_score(expected_norm, actual_norm)
+
+    def _combine(member_indices: list[int]) -> dict:
+        members = [blocks[idx] for idx in member_indices]
+        line_heights = [
+            max(1.0, float(box[3] - box[1]))
+            for m in members
+            for box in m["boxes"]
+        ]
+        med_h = float(np.median(line_heights)) if line_heights else 24.0
+        order = _reading_order_indices([m["bbox"] for m in members], med_h * 0.65)
+        ordered = [members[idx] for idx in order]
+        combined_boxes = [box for m in ordered for box in m["boxes"]]
+        merged_block: dict = {"bbox": _union(combined_boxes), "boxes": combined_boxes}
+        if any("recognized_text" in m for m in ordered):
+            merged_block["recognized_text"] = "\n".join(
+                text for m in ordered if (text := str(m.get("recognized_text") or "").strip())
+            )
+            merged_block["recognition_score"] = min(
+                (float(m.get("recognition_score", 0.0)) for m in ordered),
+                default=0.0,
+            )
+        return merged_block
+
+    merged_groups: dict[int, dict] = {}
+    absorbed: set[int] = set()
+    for item_idx, group in owner_groups.items():
+        if len(group) <= 1:
+            continue
+        has_ocr = (
+            items is not None
+            and 0 <= item_idx < len(items)
+            and any("recognized_text" in blocks[gi] for gi in group)
+        )
+        if not has_ocr:
+            selected = list(group)
+        else:
+            expected_norm = _matching_text(items[item_idx]["text"])
+            if not expected_norm:
+                continue
+
+            def _anchor_key(gi: int) -> tuple[float, float, float]:
+                b = blocks[gi]
+                actual_norm = _matching_text(b.get("recognized_text", ""))
+                area = max(0.0, (b["bbox"][2] - b["bbox"][0]) * (b["bbox"][3] - b["bbox"][1]))
+                return (_sim(expected_norm, actual_norm), float(b.get("recognition_score", 0.0)), area)
+
+            ranked = sorted(group, key=_anchor_key, reverse=True)
+            selected = [ranked[0]]
+            cur_sim = _sim(expected_norm, _matching_text(blocks[selected[0]].get("recognized_text", "")))
+            for gi in ranked[1:]:
+                cand_actual = _matching_text(blocks[gi].get("recognized_text", ""))
+                if not cand_actual:
+                    continue
+                trial = _combine([*selected, gi])
+                trial_sim = _sim(expected_norm, _matching_text(trial.get("recognized_text", "")))
+                if trial_sim > cur_sim + 1e-6:
+                    selected.append(gi)
+                    cur_sim = trial_sim
+        if len(selected) > 1:
+            first_idx = min(selected)
+            merged_groups[first_idx] = _combine(selected)
+            absorbed.update(selected)
+
     out: list[dict] = []
     for bi, block in enumerate(blocks):
-        if bi in merged_indices:
-            continue
-        group = next((g for g in owner_groups.values() if bi in g), None)
-        if group is not None and len(group) > 1:
-            combined_boxes: list[list[float]] = []
-            for gi in group:
-                merged_indices.add(gi)
-                combined_boxes.extend(blocks[gi]["boxes"])
-            out.append({"bbox": _union(combined_boxes), "boxes": combined_boxes})
-        else:
-            merged_indices.add(bi)
+        if bi in merged_groups:
+            out.append(merged_groups[bi])
+        elif bi not in absorbed:
             out.append(block)
     return out
 
@@ -1056,8 +1117,27 @@ def _refine_text_region(arr: np.ndarray, block: dict):
                 # 반투명 말풍선 뒤를 가로지르는 얇은 패널 경계선으로 나뉜 두 조각을 이어준다.
                 merged = cv2.morphologyEx(merged, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
             contours, _ = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            inside = np.zeros_like(merged)
-            cv2.drawContours(inside, contours, -1, 255, cv2.FILLED)
+            filled = np.zeros_like(merged)
+            cv2.drawContours(filled, contours, -1, 255, cv2.FILLED)
+            # 테두리에 틈이 있어 바깥 배경과 이어진 경우, cv2.FILLED가 말풍선 테두리·꼬리까지
+            # 내부 구멍으로 삼키지 않도록 OCR 글자 블록 안에 완전히 들어오는 구멍만 채운다.
+            text_zone = np.zeros_like(merged, dtype=bool)
+            tz_x0 = max(0, x0 - 2 - rx0)
+            tz_y0 = max(0, y0 - 2 - ry0)
+            tz_x1 = min(merged.shape[1], x1 + 2 - rx0)
+            tz_y1 = min(merged.shape[0], y1 + 2 - ry0)
+            if tz_x1 > tz_x0 and tz_y1 > tz_y0:
+                text_zone[tz_y0:tz_y1, tz_x0:tz_x1] = True
+            holes = ((filled > 0) & (merged == 0)).astype(np.uint8)
+            inside = np.where(merged > 0, np.uint8(255), np.uint8(0))
+            hole_count, hole_labels, hole_stats, _ = cv2.connectedComponentsWithStats(
+                holes, connectivity=8
+            )
+            for h_idx in range(1, hole_count):
+                hl, ht, hw, hh, _hpix = (int(value) for value in hole_stats[h_idx])
+                sub_hole = hole_labels[ht:ht + hh, hl:hl + hw] == h_idx
+                if np.all(text_zone[ht:ht + hh, hl:hl + hw][sub_hole]):
+                    inside[ht:ht + hh, hl:hl + hw][sub_hole] = 255
             # 말풍선 마스크가 확인된 대사 글자 자체를 잘라내면 부분 분할 실패로 보고 쓰지 않는다.
             reg_in = inside[y0 - ry0:y1 - ry0, x0 - rx0:x1 - rx0] > 0
             ink_count, ink_labels, ink_stats, _ = cv2.connectedComponentsWithStats(
@@ -1149,60 +1229,30 @@ def _erase_in_place(
 
     for index, boxes in assigned.items():
         region = (regions or {}).get(index)
-        erase_boxes = list(boxes)
-        # 말풍선 내부 마스크가 확인된 경우, OCR 박스에서 누락된 줄 조각·하트(♥)·구두점이
-        # 말풍선 안에 남지 않도록 말풍선 안전 내부 전체를 함께 스캔해 잔여 잉크를 지운다.
-        sweep_box = None
-        if _HAS_CV2 and region is not None and boxes:
-            (rx0, ry0), rmask = region
-            safe_rmask = cv2.erode(rmask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-            ys, xs = np.nonzero(safe_rmask > 0)
-            if len(ys) > 0:
-                sweep_box = [
-                    float(rx0 + int(xs.min())),
-                    float(ry0 + int(ys.min())),
-                    float(rx0 + int(xs.max()) + 1),
-                    float(ry0 + int(ys.max()) + 1),
-                ]
-        ref_line_h = max(
-            12.0,
-            float(np.median([max(12.0, float(b[3] - b[1])) for b in boxes])) if boxes else 24.0,
-        )
-        targets = [(b, False) for b in erase_boxes]
-        if sweep_box is not None:
-            targets.append((sweep_box, True))
-
-        for box, is_sweep in targets:
+        for box in boxes:
             bg, std = _background(arr, box, max(6, pad * 2))
             bg_lum = _luminance(bg)
-            box_pad = 0 if is_sweep else pad
-            x0 = max(0, int(math.floor(box[0])) - box_pad)
-            y0 = max(0, int(math.floor(box[1])) - box_pad)
-            x1 = min(w, int(math.ceil(box[2])) + box_pad)
-            y1 = min(h, int(math.ceil(box[3])) + box_pad)
+            x0 = max(0, int(math.floor(box[0])) - pad)
+            y0 = max(0, int(math.floor(box[1])) - pad)
+            x1 = min(w, int(math.ceil(box[2])) + pad)
+            y1 = min(h, int(math.ceil(box[3])) + pad)
             if x1 <= x0 or y1 <= y0:
                 continue
             ink = _detect_text_ink(
                 arr,
                 (x0, y0, x1, y1),
                 bg_lum,
-                ref_line_h if is_sweep else max(12.0, float(box[3] - box[1])),
-                include_solid_dark=not is_sweep,
-                contrast_threshold=24.0 if is_sweep else 26.0,
+                max(12.0, float(box[3] - box[1])),
+                include_solid_dark=True,
+                contrast_threshold=26.0,
                 include_colored_symbols=True,
             )
             allowed = _region_mask(region, (x0, y0, x1, y1)) > 0 if region is not None else None
-            if is_sweep and _HAS_CV2 and region is not None:
-                (rx0, ry0), rmask = region
-                safe_rmask = cv2.erode(rmask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-                allowed = _region_mask(((rx0, ry0), safe_rmask), (x0, y0, x1, y1)) > 0
             if allowed is not None:
                 ink &= allowed
-            if not is_sweep and ink.mean() < 0.004:
+            if ink.mean() < 0.004:
                 # 글자색이 배경보다 밝은 경우 등 — 박스(말풍선 내부) 전체를 대상으로 한다.
                 ink = np.ones_like(ink) if allowed is None else allowed.copy()
-            if is_sweep and not ink.any():
-                continue
             if mode == "flat":
                 use_flat = True
             elif mode == "inpaint":
@@ -1228,15 +1278,7 @@ def _erase_in_place(
                 if _HAS_CV2:
                     grown = cv2.dilate(local, dil_kernel, iterations=1)
                     if region is not None:
-                        clip_mask = (
-                            _region_mask(
-                                (region[0], cv2.erode(region[1], cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))),
-                                (0, 0, w, h),
-                            )
-                            if is_sweep
-                            else _region_mask(region, (0, 0, w, h))
-                        )
-                        grown &= clip_mask
+                        grown &= _region_mask(region, (0, 0, w, h))
                     inpaint_mask = np.maximum(inpaint_mask, grown)
                 else:
                     flat_targets.append(([x0, y0, x1, y1], ink))
@@ -1659,11 +1701,11 @@ def compose_manga_text(
             else filter_text_boxes(raw_boxes, image.size)
         )
         blocks = group_line_boxes(boxes)
-        if attn_by_item:
-            blocks = _merge_blocks_by_attention(blocks, attn_by_item)
         if not blocks:
             return image_bytes
         blocks = (recognizer or recognize_text_blocks)(image, blocks, items, effective)
+        if attn_by_item:
+            blocks = _merge_blocks_by_attention(blocks, attn_by_item, items)
         matched = match_blocks_to_items(
             blocks,
             items,

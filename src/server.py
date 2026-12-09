@@ -11577,6 +11577,10 @@ class _SimpleLiveSession:
         self.bot_record = bot_record or {}
         self.visual_profiles = copy.deepcopy(visual_profiles or {})
         self.registered_names = list(registered_names or [])
+        self.initial_moss_reference_names: list[str] = list(
+            illust_toggles.get("moss_reference_names") or []
+        )
+        self.last_simple_cut_multi_cut: bool | None = None
         self.extra_instruction = extra_instruction
         self.extra_costume = extra_costume
         self.canvas_sizes = copy.deepcopy(canvas_sizes or {})
@@ -11676,6 +11680,28 @@ class _SimpleLiveSession:
             return
         self.session_npc_names.add(cleaned)
         self.session_npc_order.append(cleaned)
+
+    def _uses_multi_cut_envelope(self, cut_count: int) -> bool:
+        if cut_count > 1:
+            return True
+        return self.simple_llm_call_mode == "per_llm" and self.cuts_per_llm > 1
+
+    def _session_moss_reference_delta(self, extra_names: list[str] | None = None) -> list[str]:
+        if not self.illust_toggles.get("moss_reference"):
+            return []
+        initial_folded = {
+            str(n).strip().casefold()
+            for n in self.initial_moss_reference_names
+            if str(n or "").strip()
+        }
+        delta: list[str] = []
+        seen = set(initial_folded)
+        for raw in (*(self.illust_toggles.get("moss_reference_names") or ()), *(extra_names or ())):
+            cleaned = str(raw or "").strip()
+            if cleaned and cleaned.casefold() not in seen:
+                seen.add(cleaned.casefold())
+                delta.append(cleaned)
+        return delta
 
     def _outfit_event(self, index: int) -> asyncio.Event:
         ev = self.outfit_events.get(index)
@@ -12237,6 +12263,7 @@ class _SimpleLiveSession:
             )
         if not ordered_cuts:
             raise ValueError(f"심플 배치 {batch_index}에 실행할 컷이 없습니다")
+        self.last_simple_cut_multi_cut = self._uses_multi_cut_envelope(len(ordered_cuts))
         self._reserve_batch_llm_node(batch_index, ordered_cuts)
         task = asyncio.create_task(self._run_cut_batch(batch_index, ordered_cuts))
         self.batch_tasks[batch_index] = task
@@ -12838,6 +12865,11 @@ class _SimpleLiveSession:
                     for cidx in cut_indices:
                         self.cut_prior_outfits[cidx] = copy.deepcopy(prior_outfit)
                         confirmed_outfit_by_cut[cidx] = copy.deepcopy(prior_outfit)
+                use_multi_cut = self._uses_multi_cut_envelope(len(ordered_cuts))
+                self.last_simple_cut_multi_cut = use_multi_cut
+                batch_session_ref_delta = self._session_moss_reference_delta(
+                    [cand["name"] for cand in truly_new_npcs] if (truly_new_npcs and npc_enabled) else None
+                )
                 messages, base_scenes, visual_bases_by_cut = illustration_simple_pipeline.build_simple_cut_batch_messages(
                     prompts=self.prompts_map,
                     toggles=batch_toggles,
@@ -12847,7 +12879,7 @@ class _SimpleLiveSession:
                     prior_outfit_state=prior_outfit,
                     confirmed_outfit_by_cut=confirmed_outfit_by_cut,
                     visual_profiles=self.visual_profiles,
-                    registered_names=list(dict.fromkeys([*self.registered_names, *self.session_npc_order])),
+                    registered_names=self.registered_names,
                     past_text=self.past_text,
                     lb_extra_system_prompt=self.extra_instruction,
                     extra_reference=self.extra_costume,
@@ -12857,6 +12889,10 @@ class _SimpleLiveSession:
                     used_manga_composition_ids=list(self.used_manga_composition_ids),
                     include_outfit_zone=inline_outfit_zone,
                     segmented_override=batch_segmented,
+                    session_registered_names=list(self.session_npc_order),
+                    baseline_moss_reference_names=self.initial_moss_reference_names,
+                    session_moss_reference_names=batch_session_ref_delta,
+                    force_multi_cut=use_multi_cut,
                 )
                 active_cuts_ref = [ordered_cuts]
                 active_base_scenes_ref = [base_scenes]
@@ -12926,6 +12962,9 @@ class _SimpleLiveSession:
 
                     retry_require_outfit = inline_outfit_zone and not outfit_unlocked
                     retry_npcs = truly_new_npcs if (truly_new_npcs and npc_enabled and not npc_started) else []
+                    retry_session_ref_delta = self._session_moss_reference_delta(
+                        [cand["name"] for cand in retry_npcs] if (retry_npcs and npc_enabled) else None
+                    )
                     retry_msgs, retry_base_scenes, retry_bases = illustration_simple_pipeline.build_simple_cut_batch_messages(
                         prompts=self.prompts_map,
                         toggles=batch_toggles,
@@ -12935,7 +12974,7 @@ class _SimpleLiveSession:
                         prior_outfit_state=prior_outfit,
                         confirmed_outfit_by_cut=confirmed_outfit_by_cut,
                         visual_profiles=self.visual_profiles,
-                        registered_names=list(dict.fromkeys([*self.registered_names, *self.session_npc_order])),
+                        registered_names=self.registered_names,
                         past_text=self.past_text,
                         lb_extra_system_prompt=self.extra_instruction,
                         extra_reference=self.extra_costume,
@@ -12945,6 +12984,10 @@ class _SimpleLiveSession:
                         used_manga_composition_ids=list(self.used_manga_composition_ids),
                         include_outfit_zone=retry_require_outfit,
                         segmented_override=batch_segmented,
+                        session_registered_names=list(self.session_npc_order),
+                        baseline_moss_reference_names=self.initial_moss_reference_names,
+                        session_moss_reference_names=retry_session_ref_delta,
+                        force_multi_cut=use_multi_cut,
                     )
                     messages[:] = retry_msgs
                     active_cuts_ref[0] = remaining
@@ -13350,6 +13393,25 @@ async def _get_or_create_simple_live_session(
         return live
 
 
+def _simple_keyvis_shares_cut_llm_route() -> bool:
+    """Return True when CALL2-KEYVIS and SIMPLE-CUT route to the same primary LLM model."""
+    try:
+        cut_slot = llm_service.routing_primary_slot("illustration_call2")
+        kv_slot = llm_service.routing_primary_slot("illustration_call2_keyvis")
+        if cut_slot == kv_slot:
+            return True
+        cut_model = str(llm_service.routing_primary_model("illustration_call2") or "").strip()
+        kv_model = str(llm_service.routing_primary_model("illustration_call2_keyvis") or "").strip()
+        return (
+            bool(cut_model)
+            and cut_model == kv_model
+            and llm_service.routing_primary_service("illustration_call2")
+            == llm_service.routing_primary_service("illustration_call2_keyvis")
+        )
+    except Exception:
+        return False
+
+
 async def _run_simple_keyvis_for_live_session(
     live: _SimpleLiveSession,
     *,
@@ -13419,6 +13481,17 @@ async def _run_simple_keyvis_for_live_session(
             if isinstance(state, dict) and state and str(name).strip().casefold() in names_folded
         }
 
+        share_simple_prefix = (
+            last_cut_index >= 0
+            and live.last_simple_cut_multi_cut is not None
+            and _simple_keyvis_shares_cut_llm_route()
+        )
+        effective_past_text = live.past_text if (share_simple_prefix and live.past_text) else past_text
+        kv_toggles_for_context = (
+            {**toggles, "keyvis_in_detail_enabled": True}
+            if share_simple_prefix else toggles
+        )
+
         explicit_policy = ""
         if toggles.get("nsfw"):
             explicit_policy = illustration_context_pipeline.render_call2_prompt(
@@ -13430,7 +13503,7 @@ async def _run_simple_keyvis_for_live_session(
                 explicit_policy=explicit_policy,
                 moss=moss,
                 moss_manga=moss_manga,
-                combined_in_detail=moss,
+                combined_in_detail=bool(moss or share_simple_prefix),
             ),
             toggles,
             include_scene_count_limit=False,
@@ -13441,21 +13514,76 @@ async def _run_simple_keyvis_for_live_session(
             live.extra_instruction,
             keyvis_profiles,
             None,
-            past_text,
+            effective_past_text,
             slotted_text,
             prior_status=prior_status or None,
             mask_inline=mask_inline,
             mask_prompt=live.prompts_map.get("multi_char_mask", ""),
             canvas_sizes=live.canvas_sizes,
             positive_note=str(toggles.get("positive_note") or ""),
-            toggles=toggles,
+            toggles=kv_toggles_for_context,
             genre_prompt=live.prompts_map.get("genre", ""),
             genre_secondary_prompt=live.prompts_map.get("genre_secondary", ""),
             genre_secondary_crossover_prompt=live.prompts_map.get("genre_secondary_crossover", ""),
             moss=moss,
         )
 
-        if moss:
+        if share_simple_prefix:
+            last_cut = live.cut_inputs.get(last_cut_index) or {}
+            last_cut_segmented = (
+                str(last_cut.get("accumulated_segmented") or "").strip()
+                or illustration_simple_pipeline.build_live_accumulated_segmented(
+                    live.cut_inputs, last_cut_index,
+                )
+            )
+            kv_segmented = illustration_simple_pipeline.build_simple_keyvis_segmented(
+                last_cut_segmented, slotted_text, last_cut,
+            )
+            shared_kv_msgs = illustration_simple_pipeline.build_simple_keyvis_messages(
+                prompts=live.prompts_map,
+                toggles=toggles,
+                keyvis_messages=keyvis_messages,
+                prior_status=prior_status or None,
+                registered_names=live.registered_names,
+                past_text=effective_past_text,
+                segmented=kv_segmented,
+                lb_extra_system_prompt=live.extra_instruction,
+                canvas_sizes=live.canvas_sizes,
+                provider=provider,
+                used_manga_composition_ids=list(live.used_manga_composition_ids),
+                include_outfit_zone=not live.outfit_enabled,
+                multi_cut=bool(live.last_simple_cut_multi_cut),
+                session_registered_names=list(live.session_npc_order),
+                baseline_moss_reference_names=live.initial_moss_reference_names,
+                session_moss_reference_names=live._session_moss_reference_delta(),
+            )
+
+            def _validate_shared_kv(resp: str) -> tuple[bool, str]:
+                desc, err = illustration_context_pipeline._parse_call2_keyvis_output(
+                    resp, toggles, names, "CALL2-KEYVIS",
+                    mask_inline=mask_inline, allow_scenes=True,
+                    moss=moss, canvas_sizes=live.canvas_sizes,
+                )
+                return (desc is not None), (err or "")
+
+            if reserved_kv_node_id and reserved_kv_node_id in (live.flow_run.get("nodes") or {}):
+                illustration_flow._reserved.set(reserved_kv_node_id)
+            kv_out = await illustration_context_pipeline._call_pipeline_llm(
+                "CALL2-KEYVIS",
+                shared_kv_msgs,
+                live._stream_notify,
+                result_validator=_validate_shared_kv,
+                json_mode=True,
+                history_ids_sink=live.llm_trace,
+            )
+            descriptor, err = illustration_context_pipeline._parse_call2_keyvis_output(
+                kv_out, toggles, names, "CALL2-KEYVIS",
+                mask_inline=mask_inline, allow_scenes=True,
+                moss=moss, canvas_sizes=live.canvas_sizes,
+            )
+            if descriptor is None:
+                raise RuntimeError(err or "KEYVIS 파싱 실패")
+        elif moss:
             from modes.moss_prompt_contract import is_moss_natural_detail, select_detail_prompt_key
 
             protected = illustration_context_pipeline.render_call2_prompt(
@@ -13615,7 +13743,9 @@ async def _run_and_finalize_simple_live_session(
                 or str(payload.get("target_slotted") or "")
                 or "\n\n".join(cut.get("delta_text") or "" for cut in normalized_cuts)
             )
-            if bounded_past_for_kv is not None:
+            if live.past_text:
+                past_for_kv = live.past_text
+            elif bounded_past_for_kv is not None:
                 past_for_kv = bounded_past_for_kv
             elif chats:
                 _, past_for_kv = await asyncio.to_thread(
@@ -34928,6 +35058,8 @@ async def _run_tailscale_serve_start(
     ts: str,
     *,
     timeout: float,
+    https_port: int | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """`tailscale serve`를 실행하며 tailnet 활성화 주소가 나오는 즉시 감지한다.
 
@@ -34935,12 +35067,14 @@ async def _run_tailscale_serve_start(
     출력한 뒤 사용자 승인을 기다리며 끝나지 않는다. 출력을 실시간으로 읽지 않으면
     그 주소를 잃고 단순 시간 초과로만 보인다.
     """
+    port = _TAILSCALE_SERVE_HTTPS_PORT if https_port is None else https_port
+    serve_target = _TAILSCALE_SERVE_TARGET if target is None else target
     proc = await asyncio.create_subprocess_exec(
         ts,
         "serve",
         "--bg",
-        f"--https={_TAILSCALE_SERVE_HTTPS_PORT}",
-        _TAILSCALE_SERVE_TARGET,
+        f"--https={port}",
+        serve_target,
         **_tailscale_subprocess_kwargs(),
     )
     stdout = bytearray()
@@ -35023,12 +35157,17 @@ async def _run_tailscale_serve_start(
 
 def _parse_tailscale_serve_state(
     data: dict[str, Any],
+    *,
+    https_port: int | None = None,
+    target: str | None = None,
 ) -> tuple[bool, str | None, str | None]:
     """Identify only this manager's configured port and target in Serve JSON.
 
     반환값은 ``(active, url, conflict)``이다. 지정 포트가 다른 대상으로 이미
     설정돼 있으면 conflict를 반환하여 기존 사용자 설정을 덮어쓰지 않는다.
     """
+    port = _TAILSCALE_SERVE_HTTPS_PORT if https_port is None else https_port
+    serve_target = _TAILSCALE_SERVE_TARGET if target is None else target
     web_config = data.get("Web") or {}
     if not isinstance(web_config, dict):
         raise ValueError("tailscale serve status의 Web 값이 객체가 아닙니다.")
@@ -35037,7 +35176,7 @@ def _parse_tailscale_serve_state(
     for raw_authority, site_config in web_config.items():
         authority = str(raw_authority).split("://", 1)[-1].rstrip("/")
         _host, separator, port_text = authority.rpartition(":")
-        if separator and port_text == str(_TAILSCALE_SERVE_HTTPS_PORT):
+        if separator and port_text == str(port):
             port_entries.append((authority, site_config))
 
     owned_authority: str | None = None
@@ -35056,7 +35195,7 @@ def _parse_tailscale_serve_state(
         )
         if (
             isinstance(proxy, str)
-            and proxy.rstrip("/") == _TAILSCALE_SERVE_TARGET.rstrip("/")
+            and proxy.rstrip("/") == serve_target.rstrip("/")
         ):
             owned_authority = authority
         else:
@@ -35066,13 +35205,13 @@ def _parse_tailscale_serve_state(
     tcp_config = data.get("TCP") or {}
     tcp_port_present = (
         isinstance(tcp_config, dict)
-        and str(_TAILSCALE_SERVE_HTTPS_PORT) in tcp_config
+        and str(port) in tcp_config
     )
 
     if conflicting_descriptions or (tcp_port_present and owned_authority is None):
         detail = ", ".join(conflicting_descriptions) or "기존 TCP/HTTPS 설정"
         conflict = (
-            f"Tailscale HTTPS {_TAILSCALE_SERVE_HTTPS_PORT} 포트가 이미 다른 "
+            f"Tailscale HTTPS {port} 포트가 이미 다른 "
             f"용도로 사용 중입니다: {detail}. 기존 설정은 변경하지 않았습니다."
         )
         return False, None, conflict
@@ -35081,8 +35220,8 @@ def _parse_tailscale_serve_state(
     return False, None, None
 
 
-async def _tailscale_serve_state() -> tuple[bool, str | None, str | None]:
-    """`tailscale serve status --json`에서 매니저 소유 매핑을 조회한다."""
+async def _tailscale_serve_status_data() -> dict[str, Any]:
+    """`tailscale serve status --json` 원시 객체를 한 번 조회한다."""
     ts = _tailscale_bin()
     if not ts:
         msg = "tailscale CLI를 찾을 수 없습니다."
@@ -35118,11 +35257,34 @@ async def _tailscale_serve_state() -> tuple[bool, str | None, str | None]:
         data = json.loads(text or "{}")
         if not isinstance(data, dict):
             raise ValueError("최상위 JSON 값이 객체가 아닙니다.")
-        return _parse_tailscale_serve_state(data)
+        return data
     except Exception as exc:
         print(
             "[TAILSCALE] Serve 상태 JSON 파싱 실패: "
             f"error={type(exc).__name__}: {exc}, stdout={text.strip()!r}"
+        )
+        traceback.print_exc()
+        raise RuntimeError(f"tailscale serve status JSON 파싱 실패: {exc}") from exc
+
+
+async def _tailscale_serve_state(
+    *,
+    https_port: int | None = None,
+    target: str | None = None,
+    data: dict[str, Any] | None = None,
+) -> tuple[bool, str | None, str | None]:
+    """`tailscale serve status --json`에서 지정 포트 매핑을 조회한다."""
+    status_data = await _tailscale_serve_status_data() if data is None else data
+    try:
+        return _parse_tailscale_serve_state(
+            status_data,
+            https_port=https_port,
+            target=target,
+        )
+    except Exception as exc:
+        print(
+            "[TAILSCALE] Serve 상태 JSON 해석 실패: "
+            f"error={type(exc).__name__}: {exc}"
         )
         traceback.print_exc()
         raise RuntimeError(f"tailscale serve status JSON 파싱 실패: {exc}") from exc
@@ -35263,18 +35425,41 @@ async def _tailscale_status_preflight(ts: str) -> dict[str, Any]:
 
 async def _wait_tailscale_serve_state(
     timeout: float,
+    *,
+    https_port: int | None = None,
+    target: str | None = None,
 ) -> tuple[bool, str | None, str | None]:
     """serve 상태가 늦게 반영되는 경우를 위해 짧게 재확인한다."""
     deadline = asyncio.get_running_loop().time() + timeout
     while True:
-        active, url, conflict = await _tailscale_serve_state()
+        active, url, conflict = await _tailscale_serve_state(
+            https_port=https_port,
+            target=target,
+        )
         if active or conflict or asyncio.get_running_loop().time() >= deadline:
             return active, url, conflict
         await asyncio.sleep(1.0)
 
 
-async def handle_api_tailscale_start(request: web.Request) -> web.Response:
+def _sync_default_tailscale_globals(
+    https_port: int,
+    target: str,
+    active: bool,
+    url: str | None,
+) -> None:
     global _tailscale_active, _tailscale_url
+    if (
+        https_port == _TAILSCALE_SERVE_HTTPS_PORT
+        and target.rstrip("/") == _TAILSCALE_SERVE_TARGET.rstrip("/")
+    ):
+        _tailscale_active = active
+        _tailscale_url = url if active else None
+
+
+async def _tailscale_serve_start_for(
+    https_port: int,
+    target: str,
+) -> web.Response:
     ts = _tailscale_bin()
     if not ts:
         msg = "tailscale CLI를 찾을 수 없습니다. Tailscale을 설치하고 로그인한 뒤 다시 시도하세요."
@@ -35290,7 +35475,7 @@ async def handle_api_tailscale_start(request: web.Request) -> web.Response:
             if preflight["enable_url"]:
                 payload["enable_url"] = preflight["enable_url"]
             print(
-                f"[TAILSCALE] Serve 시작 사전 확인 실패: {preflight['error']}"
+                f"[TAILSCALE] Serve {https_port} 시작 사전 확인 실패: {preflight['error']}"
                 + (
                     f" ({preflight['enable_url']})"
                     if preflight["enable_url"]
@@ -35299,13 +35484,15 @@ async def handle_api_tailscale_start(request: web.Request) -> web.Response:
             )
             return web.json_response(payload, status=preflight["status"])
 
-        active, url, conflict = await _tailscale_serve_state()
+        active, url, conflict = await _tailscale_serve_state(
+            https_port=https_port,
+            target=target,
+        )
         if active and url:
-            _tailscale_active = True
-            _tailscale_url = url
+            _sync_default_tailscale_globals(https_port, target, True, url)
             return web.json_response({"status": "running", "url": url})
         if conflict:
-            print(f"[TAILSCALE] Serve 시작 거부: {conflict}")
+            print(f"[TAILSCALE] Serve {https_port} 시작 거부: {conflict}")
             return web.json_response(
                 {"status": "error", "error": conflict, "conflict": True},
                 status=409,
@@ -35315,7 +35502,10 @@ async def handle_api_tailscale_start(request: web.Request) -> web.Response:
         confirm_timeout = 1.0
         result = await _run_on_tunnel_subprocess_loop(
             _run_tailscale_serve_start(
-                ts, timeout=_TAILSCALE_SERVE_START_TIMEOUT
+                ts,
+                timeout=_TAILSCALE_SERVE_START_TIMEOUT,
+                https_port=https_port,
+                target=target,
             )
         )
         command_output = (
@@ -35363,19 +35553,22 @@ async def handle_api_tailscale_start(request: web.Request) -> web.Response:
                 fallback_enable_url = _TAILSCALE_ADMIN_DNS_URL
             confirm_timeout = 2.0
             print(
-                f"[TAILSCALE] Serve 시작 실패 rc={result['returncode']}: "
+                f"[TAILSCALE] Serve {https_port} 시작 실패 rc={result['returncode']}: "
                 f"{command_error}"
             )
         # The CLI can fail or time out while the daemon still applies the
         # mapping, so the authoritative result is the serve state itself.
-        active, url, conflict = await _wait_tailscale_serve_state(confirm_timeout)
+        active, url, conflict = await _wait_tailscale_serve_state(
+            confirm_timeout,
+            https_port=https_port,
+            target=target,
+        )
         if active and url:
-            _tailscale_active = True
-            _tailscale_url = url
-            print(f"[TAILSCALE] Serve 고정 주소 발급: {url}")
+            _sync_default_tailscale_globals(https_port, target, True, url)
+            print(f"[TAILSCALE] Serve HTTPS {https_port} 고정 주소 발급: {url}")
             return web.json_response({"status": "running", "url": url})
         if conflict:
-            print(f"[TAILSCALE] Serve 시작 후 충돌: {conflict}")
+            print(f"[TAILSCALE] Serve {https_port} 시작 후 충돌: {conflict}")
             return web.json_response(
                 {"status": "error", "error": conflict, "conflict": True},
                 status=409,
@@ -35395,59 +35588,73 @@ async def handle_api_tailscale_start(request: web.Request) -> web.Response:
             "Serve 주소를 확인하지 못했습니다. "
             "`tailscale serve status --json` 출력을 확인하세요."
         )
-        print(f"[TAILSCALE] Serve 시작 후 주소 확인 실패: {msg}")
+        print(f"[TAILSCALE] Serve {https_port} 시작 후 주소 확인 실패: {msg}")
         return web.json_response({"status": "error", "error": msg}, status=500)
     except Exception as exc:
-        print(f"[TAILSCALE] Serve 시작 중 예외: {exc}")
+        print(f"[TAILSCALE] Serve {https_port} 시작 중 예외: {exc}")
         traceback.print_exc()
         return web.json_response({"status": "error", "error": str(exc)}, status=500)
-async def handle_api_tailscale_status(request: web.Request) -> web.Response:
-    global _tailscale_active, _tailscale_url
+
+
+async def _tailscale_serve_status_for(
+    https_port: int,
+    target: str,
+    *,
+    data: dict[str, Any] | None = None,
+) -> web.Response:
     try:
-        active, url, conflict = await _tailscale_serve_state()
-        _tailscale_active = active
-        _tailscale_url = url if active else None
+        active, url, conflict = await _tailscale_serve_state(
+            https_port=https_port,
+            target=target,
+            data=data,
+        )
+        _sync_default_tailscale_globals(https_port, target, active, url)
         payload: dict[str, Any] = {
             "status": "running" if active else "stopped",
             "url": url if active else None,
         }
         if conflict:
-            print(f"[TAILSCALE] Serve 상태 충돌: {conflict}")
+            print(f"[TAILSCALE] Serve {https_port} 상태 충돌: {conflict}")
             payload.update({"error": conflict, "conflict": True})
         return web.json_response(payload)
     except Exception as exc:
-        print(f"[TAILSCALE] Serve 상태 API 실패: {exc}")
+        print(f"[TAILSCALE] Serve {https_port} 상태 API 실패: {exc}")
         traceback.print_exc()
         return web.json_response(
             {"status": "error", "error": str(exc)}, status=500
         )
 
-async def handle_api_tailscale_stop(request: web.Request) -> web.Response:
-    global _tailscale_active, _tailscale_url
+
+async def _tailscale_serve_stop_for(
+    https_port: int,
+    target: str,
+) -> web.Response:
     ts = _tailscale_bin()
     if not ts:
         msg = "tailscale CLI를 찾을 수 없어 Serve 연결을 종료할 수 없습니다."
         print(f"[TAILSCALE] {msg}")
         return web.json_response({"status": "error", "error": msg}, status=500)
     try:
-        active, _url, conflict = await _tailscale_serve_state()
+        active, _url, conflict = await _tailscale_serve_state(
+            https_port=https_port,
+            target=target,
+        )
         if conflict:
-            print(f"[TAILSCALE] Serve 종료 거부: {conflict}")
+            print(f"[TAILSCALE] Serve {https_port} 종료 거부: {conflict}")
             return web.json_response(
                 {"status": "error", "error": conflict, "conflict": True},
                 status=409,
             )
         if not active:
-            _tailscale_active = False
-            _tailscale_url = None
-            print(f"[TAILSCALE] 종료할 매니저 소유 Serve {_TAILSCALE_SERVE_HTTPS_PORT} 설정이 없음")
+            _sync_default_tailscale_globals(https_port, target, False, None)
+            print(f"[TAILSCALE] 종료할 매니저 소유 Serve {https_port} 설정이 없음")
             return web.json_response({"status": "stopped"})
 
         out, err, returncode = await _run_on_tunnel_subprocess_loop(
             _communicate_tailscale_on_subprocess_loop(
                 ts,
                 "serve",
-                f"--https={_TAILSCALE_SERVE_HTTPS_PORT}",
+                f"--https={https_port}",
                 "off",
                 timeout=10.0,
             )
@@ -35460,29 +35667,52 @@ async def handle_api_tailscale_stop(request: web.Request) -> web.Response:
                 f"tailscale serve off 실패 (code {returncode})",
             )
             print(
-                f"[TAILSCALE] Serve {_TAILSCALE_SERVE_HTTPS_PORT} 종료 실패: "
+                f"[TAILSCALE] Serve {https_port} 종료 실패: "
                 f"returncode={returncode}, stderr={err_text!r}, stdout={out_text!r}"
             )
             return web.json_response(
                 {"status": "error", "error": msg}, status=500
             )
-        active, _url, conflict = await _tailscale_serve_state()
+        active, _url, conflict = await _tailscale_serve_state(
+            https_port=https_port,
+            target=target,
+        )
         if active or conflict:
-            msg = conflict or f"Serve {_TAILSCALE_SERVE_HTTPS_PORT} 설정이 종료 후에도 활성 상태입니다."
-            print(f"[TAILSCALE] Serve {_TAILSCALE_SERVE_HTTPS_PORT} 종료 확인 실패: {msg}")
+            msg = conflict or f"Serve {https_port} 설정이 종료 후에도 활성 상태입니다."
+            print(f"[TAILSCALE] Serve {https_port} 종료 확인 실패: {msg}")
             return web.json_response(
                 {"status": "error", "error": msg}, status=500
             )
     except Exception as exc:
-        print(f"[TAILSCALE] Serve {_TAILSCALE_SERVE_HTTPS_PORT} 종료 중 예외: {exc}")
+        print(f"[TAILSCALE] Serve {https_port} 종료 중 예외: {exc}")
         traceback.print_exc()
         return web.json_response(
             {"status": "error", "error": str(exc)}, status=500
         )
-    _tailscale_active = False
-    _tailscale_url = None
-    print(f"[TAILSCALE] Serve HTTPS {_TAILSCALE_SERVE_HTTPS_PORT} 연결 종료 완료")
+    _sync_default_tailscale_globals(https_port, target, False, None)
+    print(f"[TAILSCALE] Serve HTTPS {https_port} 연결 종료 완료")
     return web.json_response({"status": "stopped"})
+
+
+async def handle_api_tailscale_start(request: web.Request) -> web.Response:
+    return await _tailscale_serve_start_for(
+        _TAILSCALE_SERVE_HTTPS_PORT,
+        _TAILSCALE_SERVE_TARGET,
+    )
+
+
+async def handle_api_tailscale_status(request: web.Request) -> web.Response:
+    return await _tailscale_serve_status_for(
+        _TAILSCALE_SERVE_HTTPS_PORT,
+        _TAILSCALE_SERVE_TARGET,
+    )
+
+
+async def handle_api_tailscale_stop(request: web.Request) -> web.Response:
+    return await _tailscale_serve_stop_for(
+        _TAILSCALE_SERVE_HTTPS_PORT,
+        _TAILSCALE_SERVE_TARGET,
+    )
 
 # ─── 공유 모달 연결 가이드 이미지 서빙 ──────────────────
 # frontend/guide 폴더의 img1.jpg, img2.jpg 만 브라우저에 노출한다.
