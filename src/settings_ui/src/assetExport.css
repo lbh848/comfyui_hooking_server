@@ -63,6 +63,25 @@
 .asset-export-batch-result .asset-export-toolbar > strong { overflow-wrap: anywhere; }
 .asset-export-batch-result .asset-export-toolbar > span { font-size: 12px; color: var(--muted); }
 .asset-export-batch-result .asset-export-toolbar > button { margin-left: auto; }
+.asset-export-progress-card { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--rose); border-radius: 10px; background: color-mix(in srgb, var(--rose-soft) 45%, var(--panel)); min-width: 0; }
+.asset-export-progress-card.is-completed { border-color: color-mix(in srgb, var(--green) 45%, var(--line)); background: color-mix(in srgb, var(--green) 8%, var(--panel)); }
+.asset-export-progress-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }
+.asset-export-progress-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.asset-export-progress-title > svg { flex-shrink: 0; color: var(--green); }
+.asset-export-progress-title > strong { font-size: 13px; color: var(--ink); }
+.asset-export-progress-percent { font-variant-numeric: tabular-nums; }
+.asset-export-progress-head > .button { min-height: 32px; padding: 5px 12px; font-size: 12px; }
+.asset-export-progress-track { height: 8px; border-radius: 999px; background: color-mix(in srgb, var(--line) 85%, var(--panel)); overflow: hidden; }
+.asset-export-progress-track > span { display: block; height: 100%; border-radius: inherit; background: var(--rose); transition: width .22s ease; }
+.asset-export-progress-track.is-completed > span { background: var(--green); }
+.asset-export-progress-meta { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; color: var(--secondary); font-variant-numeric: tabular-nums; }
+.asset-export-progress-counts { min-width: 0; overflow-wrap: anywhere; }
+.asset-export-progress-counts strong { color: var(--ink); }
+.asset-export-progress-elapsed { color: var(--muted); white-space: nowrap; }
+.asset-export-progress-current { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 12px; min-width: 0; }
+.asset-export-progress-current-label { flex-shrink: 0; font-weight: 600; color: var(--muted); }
+.asset-export-progress-current-value { flex: 1 1 180px; min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
+.asset-export-progress-current > .badge { flex-shrink: 0; }
 .asset-export-page input[type="checkbox"] { width: 16px; height: 16px; min-height: 0; flex-shrink: 0; accent-color: var(--rose-dark); }
 .asset-export-summary { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; min-width: 0; }
 .asset-export-summary > .panel { min-width: 0; }
@@ -159,6 +178,8 @@
   .asset-export-footer { padding: 12px; gap: 8px; }
   .asset-export-footer > span { flex: 1; text-align: right; }
   .asset-export-footer > .asset-actions { width: 100%; justify-content: flex-end; }
+  .asset-export-progress-card { padding: 12px; }
+  .asset-export-progress-head > .button { width: 100%; justify-content: center; }
 }
 @media (max-height: 600px) {
   .asset-export-active .workspace { height: auto; min-height: 100dvh; }

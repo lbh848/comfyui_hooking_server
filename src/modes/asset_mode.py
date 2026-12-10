@@ -23,7 +23,7 @@ import traceback
 import re
 import threading
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait as wait_futures
 from typing import Optional, Callable, Awaitable
 import workflow_profiles
 
@@ -50,7 +50,16 @@ EXPORT_VIDEO_SESSION_TTL_SECONDS = 24 * 60 * 60
 EXPORT_NAMING_BLOCKS = ("character", "outfit", "expression")
 ASSET_MEDIA_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".avif")
 ASSET_ANIMATION_EXTENSIONS = (".webp", ".avif")
+_UNCOMPRESSED_ZIP_EXTENSIONS = {
+    ".webp", ".png", ".jpg", ".jpeg", ".avif", ".gif",
+    ".webm", ".mp4", ".mov", ".m4v", ".zip",
+}
+EXPORT_CONVERSION_MAX_WORKERS = max(1, min(8, os.cpu_count() or 1))
 _INVALID_EXPORT_TOKEN_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+class AssetExportCancelledError(Exception):
+    """Raised when an in-progress asset ZIP export is cancelled."""
 _WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
     *(f"COM{i}" for i in range(1, 10)),
@@ -5459,6 +5468,288 @@ class AssetMode:
         self._save_name_mapping(data)
         return {"success": True}
 
+    def write_character_export_entries(
+        self,
+        zf,
+        character: str,
+        *,
+        export_plan: dict,
+        video_overrides: dict | None = None,
+        postprocess_settings: dict | None = None,
+        used_names: set[str] | None = None,
+        on_file_start: Callable[[dict, str], None] | None = None,
+        on_file_done: Callable[[dict, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        executor: ThreadPoolExecutor | None = None,
+        max_workers: int | None = None,
+    ) -> int:
+        """Write a validated character export plan directly into an open ZipFile."""
+        import zipfile, io, logging
+        from PIL import Image
+        from asset_postprocess import apply_postprocess, has_active_postprocess
+
+        log = logging.getLogger("asset_export")
+        postprocess_active = has_active_postprocess(
+            self.asset_workspace, postprocess_settings
+        )
+        mapping = export_plan["mapping"]
+        export_format = mapping["export_format"]
+        export_quality = mapping["export_quality"]
+        pil_format = mapping["pil_format"]
+        ext = mapping["extension"]
+
+        # 로컬 저장 품질 (90) 대비 보정값 계산
+        # 사용자가 80 설정 → PIL quality = round(80/0.9) ≈ 89 → 유효 품질 ~80%
+        LOCAL_QUALITY = 90
+        if export_quality >= LOCAL_QUALITY:
+            pil_quality = LOCAL_QUALITY
+            need_recompress = False
+        else:
+            pil_quality = min(100, round(export_quality / (LOCAL_QUALITY / 100)))
+            need_recompress = True
+
+        abort_event = threading.Event()
+
+        def check_cancelled() -> None:
+            if abort_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                raise AssetExportCancelledError("ZIP 내보내기가 취소되었습니다.")
+
+        seen_names = used_names if used_names is not None else set()
+        entries: list[tuple[dict, str, int]] = []
+        for item in export_plan["files"]:
+            check_cancelled()
+            rep_file = item["source_filename"]
+            zip_name = item["filename"]
+            collision_key = self._normalize_export_collision_key(zip_name)
+            if collision_key in seen_names:
+                print(f"[ZIP 내보내기] 내부 충돌 감지: {zip_name}")
+                raise RuntimeError(f"사전 검증 후 파일명 충돌이 다시 감지되었습니다: {zip_name}")
+            seen_names.add(collision_key)
+
+            orig_ext = os.path.splitext(rep_file)[1].lower()
+            target_ext = os.path.splitext(zip_name)[1].lower()
+            compress_type = (
+                zipfile.ZIP_STORED
+                if target_ext in _UNCOMPRESSED_ZIP_EXTENSIONS
+                else zipfile.ZIP_DEFLATED
+            )
+            if item.get("is_video_animation"):
+                action = "video"
+            elif orig_ext == ext and not need_recompress and not postprocess_active:
+                action = "copy"
+            elif postprocess_active:
+                action = "postprocess"
+            else:
+                action = "convert"
+            entries.append((item, action, compress_type))
+
+        conversion_count = sum(1 for _, action, _ in entries if action in ("convert", "postprocess"))
+        configured_workers = EXPORT_CONVERSION_MAX_WORKERS if max_workers is None else max(1, int(max_workers))
+        worker_count = max(1, min(configured_workers, conversion_count)) if conversion_count > 1 else 1
+
+        log.info(
+            f"[ZIP 내보내기] 시작 — 캐릭터: {character}, "
+            f"선택 복장={export_plan['selection']['outfits']}, 선택 표정={export_plan['selection']['expressions']}, "
+            f"파일={export_plan['file_count']}개, 포맷={export_format}, 품질={export_quality}, 스레드={worker_count}"
+        )
+
+        def _prepare_entry(entry: tuple[dict, str, int]):
+            item, action, compress_type = entry
+            check_cancelled()
+            rep_file = item["source_filename"]
+            img_path = item["image_path"]
+            zip_name = item["filename"]
+            orig_ext = os.path.splitext(rep_file)[1].lower()
+
+            if action == "video":
+                override = (
+                    video_overrides.get(item.get("slot_id", ""))
+                    if isinstance(video_overrides, dict)
+                    else None
+                )
+                override_path = os.path.realpath(
+                    str((override or {}).get("path") or "")
+                )
+                source_for_zip = img_path
+                if override_path and os.path.isfile(override_path):
+                    source_for_zip = override_path
+                elif override:
+                    print(
+                        f"[ZIP 내보내기] 영상 임시 결과 누락: "
+                        f"slot={item.get('slot_id', '')!r}, path={override_path!r}, "
+                        f"source={img_path!r}"
+                    )
+                    raise FileNotFoundError(
+                        "영상 후처리 임시 결과 파일이 없어 ZIP을 만들 수 없습니다"
+                    )
+                return ("video", item, action, compress_type, source_for_zip, source_for_zip != img_path)
+
+            if action == "copy":
+                return ("copy", item, action, compress_type, img_path, False)
+
+            try:
+                log.info(
+                    f"[ZIP 내보내기] 변환 중: "
+                    f"{rep_file} → {zip_name} ({pil_format}, q={pil_quality}"
+                    f"{', 후처리' if postprocess_active else ''})"
+                )
+                with Image.open(img_path) as opened:
+                    opened.load()
+                    img = opened
+                    created_images = []
+                    try:
+                        applied_postprocess = False
+                        if postprocess_active:
+                            processed, applied_postprocess = apply_postprocess(
+                                img, self.asset_workspace, postprocess_settings
+                            )
+                            if processed is not img:
+                                created_images.append(processed)
+                            img = processed
+                        check_cancelled()
+                        if not applied_postprocess and orig_ext == ext and not need_recompress:
+                            return ("copy_unmodified", item, action, compress_type, img_path, False)
+
+                        if pil_format == "JPEG" and img.mode in ("RGBA", "LA", "P"):
+                            converted = img.convert("RGB")
+                            created_images.append(converted)
+                            img = converted
+                        elif pil_format != "AVIF" and img.mode not in ("RGB", "RGBA"):
+                            converted = img.convert("RGBA") if pil_format != "JPEG" else img.convert("RGB")
+                            created_images.append(converted)
+                            img = converted
+
+                        save_kwargs = {"format": pil_format}
+                        if pil_format in ("WEBP", "JPEG", "AVIF"):
+                            save_kwargs["quality"] = pil_quality
+                        if pil_format == "WEBP":
+                            save_kwargs["method"] = 6
+                        with io.BytesIO() as img_buf:
+                            img.save(img_buf, **save_kwargs)
+                            check_cancelled()
+                            encoded = img_buf.getvalue()
+                        return ("bytes", item, action, compress_type, encoded, False)
+                    finally:
+                        for temp_img in created_images:
+                            try:
+                                temp_img.close()
+                            except Exception:
+                                pass
+            except AssetExportCancelledError:
+                raise
+            except Exception as e:
+                print(
+                    f"[ZIP 내보내기] 이미지 변환 실패: source={img_path}, "
+                    f"target={zip_name}, format={pil_format}, error={e}"
+                )
+                traceback.print_exc()
+                raise RuntimeError(
+                    f"이미지 변환에 실패했습니다: {rep_file} → {zip_name} ({e})"
+                ) from e
+
+        added = 0
+
+        def _write_prepared(prepared) -> None:
+            nonlocal added
+            kind, item, action, compress_type, payload, is_video_override = prepared
+            zip_name = item["filename"]
+            if kind == "video":
+                zf.write(payload, zip_name, compress_type=compress_type)
+                log.info(
+                    f"[ZIP 내보내기] [{added + 1}] 영상 "
+                    f"{'후처리 결과' if is_video_override else '원본'} 추가: "
+                    f"{zip_name} (포맷·품질 설정 무시)"
+                )
+            elif kind == "copy":
+                zf.write(payload, zip_name, compress_type=compress_type)
+                log.info(f"[ZIP 내보내기] [{added + 1}] 원본 그대로 추가: {zip_name}")
+            elif kind == "copy_unmodified":
+                zf.write(payload, zip_name, compress_type=compress_type)
+                log.info(
+                    f"[ZIP 내보내기] [{added + 1}] 후처리 미적용 대상 원본 그대로 추가: {zip_name}"
+                )
+            else:
+                zf.writestr(zip_name, payload, compress_type=compress_type)
+                log.info(
+                    f"[ZIP 내보내기] [{added + 1}] 변환 완료: "
+                    f"{zip_name} ({len(payload)} bytes)"
+                )
+            added += 1
+            if on_file_done is not None:
+                on_file_done(item, action)
+
+        if worker_count <= 1:
+            for entry in entries:
+                check_cancelled()
+                item, action, _ = entry
+                if on_file_start is not None:
+                    on_file_start(item, action)
+                _write_prepared(_prepare_entry(entry))
+            return added
+
+        # Initialize Pillow format plugins on the calling thread before spawning workers.
+        Image.init()
+        if pil_format == "AVIF":
+            try:
+                import pillow_avif  # noqa: F401
+            except ImportError:
+                pass
+
+        owns_executor = executor is None
+        pool = executor or ThreadPoolExecutor(
+            max_workers=worker_count,
+            thread_name_prefix="asset-export-worker",
+        )
+        pending: dict = {}
+
+        def _drain_one_batch() -> None:
+            while pending:
+                check_cancelled()
+                done, _ = wait_futures(
+                    pending.keys(),
+                    timeout=0.2,
+                    return_when=FIRST_COMPLETED,
+                )
+                if not done:
+                    continue
+                for future in done:
+                    pending.pop(future, None)
+                    prepared = future.result()
+                    check_cancelled()
+                    _write_prepared(prepared)
+                return
+
+        try:
+            for entry in entries:
+                check_cancelled()
+                item, action, _ = entry
+                if action in ("video", "copy"):
+                    if on_file_start is not None:
+                        on_file_start(item, action)
+                    _write_prepared(_prepare_entry(entry))
+                    continue
+                while len(pending) >= worker_count:
+                    _drain_one_batch()
+                check_cancelled()
+                if on_file_start is not None:
+                    on_file_start(item, action)
+                pending[pool.submit(_prepare_entry, entry)] = entry
+
+            while pending:
+                _drain_one_batch()
+        except BaseException:
+            abort_event.set()
+            for future in list(pending):
+                future.cancel()
+            if pending:
+                wait_futures(pending.keys())
+            raise
+        finally:
+            if owns_executor:
+                pool.shutdown(wait=True)
+
+        return added
+
     def export_character_zip(
         self,
         character: str,
@@ -5473,13 +5764,8 @@ class AssetMode:
         selected_outfits / selected_expressions(디렉터리명 리스트)가 주어지면 해당 항목만 내보낸다.
         None이면 전체 내보내기(기존 동작)."""
         import zipfile, io, logging
-        from PIL import Image
-        from asset_postprocess import apply_postprocess, has_active_postprocess
 
         log = logging.getLogger("asset_export")
-        postprocess_active = has_active_postprocess(
-            self.asset_workspace, postprocess_settings
-        )
         plan = export_plan or self.build_character_export_plan(
             character,
             selected_outfits,
@@ -5495,124 +5781,15 @@ class AssetMode:
                 )
             return None
 
-        mapping = plan["mapping"]
-        export_format = mapping["export_format"]
-        export_quality = mapping["export_quality"]
-        pil_format = mapping["pil_format"]
-        ext = mapping["extension"]
-        log.info(
-            f"[ZIP 내보내기] 시작 — 캐릭터: {character}, "
-            f"선택 복장={plan['selection']['outfits']}, 선택 표정={plan['selection']['expressions']}, "
-            f"파일={plan['file_count']}개, 포맷={export_format}, 품질={export_quality}"
-        )
-
-        # 로컬 저장 품질 (90) 대비 보정값 계산
-        # 사용자가 80 설정 → PIL quality = round(80/0.9) ≈ 89 → 유효 품질 ~80%
-        LOCAL_QUALITY = 90
-        if export_quality >= LOCAL_QUALITY:
-            pil_quality = LOCAL_QUALITY
-            need_recompress = False
-        else:
-            pil_quality = min(100, round(export_quality / (LOCAL_QUALITY / 100)))
-            need_recompress = True
-
         buf = io.BytesIO()
-        added = 0
-        used_names = set()
-
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            for item in plan["files"]:
-                rep_file = item["source_filename"]
-                img_path = item["image_path"]
-                zip_name = item["filename"]
-                collision_key = self._normalize_export_collision_key(zip_name)
-                if collision_key in used_names:
-                    print(f"[ZIP 내보내기] 내부 충돌 감지: {zip_name}")
-                    raise RuntimeError(f"사전 검증 후 파일명 충돌이 다시 감지되었습니다: {zip_name}")
-                used_names.add(collision_key)
-
-                orig_ext = os.path.splitext(rep_file)[1].lower()
-                if item.get("is_video_animation"):
-                    override = (
-                        video_overrides.get(item.get("slot_id", ""))
-                        if isinstance(video_overrides, dict)
-                        else None
-                    )
-                    override_path = os.path.realpath(
-                        str((override or {}).get("path") or "")
-                    )
-                    source_for_zip = img_path
-                    if override_path and os.path.isfile(override_path):
-                        source_for_zip = override_path
-                    elif override:
-                        print(
-                            f"[ZIP 내보내기] 영상 임시 결과 누락: "
-                            f"slot={item.get('slot_id', '')!r}, path={override_path!r}, "
-                            f"source={img_path!r}"
-                        )
-                        raise FileNotFoundError(
-                            "영상 후처리 임시 결과 파일이 없어 ZIP을 만들 수 없습니다"
-                        )
-                    zf.write(source_for_zip, zip_name)
-                    log.info(
-                        f"[ZIP 내보내기] [{added + 1}] 영상 "
-                        f"{'후처리 결과' if source_for_zip != img_path else '원본'} 추가: "
-                        f"{zip_name} (포맷·품질 설정 무시)"
-                    )
-                elif orig_ext == ext and not need_recompress and not postprocess_active:
-                    zf.write(img_path, zip_name)
-                    log.info(f"[ZIP 내보내기] [{added + 1}] 원본 그대로 추가: {zip_name}")
-                else:
-                    try:
-                        log.info(
-                            f"[ZIP 내보내기] [{added + 1}] 변환 중: "
-                            f"{rep_file} → {zip_name} ({pil_format}, q={pil_quality}"
-                            f"{', 후처리' if postprocess_active else ''})"
-                        )
-                        with Image.open(img_path) as opened:
-                            opened.load()
-                            img = opened
-                            applied_postprocess = False
-                            if postprocess_active:
-                                img, applied_postprocess = apply_postprocess(
-                                    img, self.asset_workspace, postprocess_settings
-                                )
-                            if not applied_postprocess and orig_ext == ext and not need_recompress:
-                                zf.write(img_path, zip_name)
-                                log.info(
-                                    f"[ZIP 내보내기] [{added + 1}] 후처리 미적용 대상 원본 그대로 추가: {zip_name}"
-                                )
-                                added += 1
-                                continue
-                            if pil_format == "JPEG" and img.mode in ("RGBA", "LA", "P"):
-                                img = img.convert("RGB")
-                            elif pil_format != "AVIF" and img.mode not in ("RGB", "RGBA"):
-                                img = img.convert("RGBA") if pil_format != "JPEG" else img.convert("RGB")
-
-                            img_buf = io.BytesIO()
-                            save_kwargs = {"format": pil_format}
-                            if pil_format in ("WEBP", "JPEG", "AVIF"):
-                                save_kwargs["quality"] = pil_quality
-                            if pil_format == "WEBP":
-                                save_kwargs["method"] = 6
-                            img.save(img_buf, **save_kwargs)
-                        img_buf.seek(0)
-                        zf.writestr(zip_name, img_buf.read())
-                        log.info(
-                            f"[ZIP 내보내기] [{added + 1}] 변환 완료: "
-                            f"{zip_name} ({len(img_buf.getvalue())} bytes)"
-                        )
-                    except Exception as e:
-                        print(
-                            f"[ZIP 내보내기] 이미지 변환 실패: source={img_path}, "
-                            f"target={zip_name}, format={pil_format}, error={e}"
-                        )
-                        traceback.print_exc()
-                        raise RuntimeError(
-                            f"이미지 변환에 실패했습니다: {rep_file} → {zip_name} ({e})"
-                        ) from e
-
-                added += 1
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            added = self.write_character_export_entries(
+                zf,
+                character,
+                export_plan=plan,
+                video_overrides=video_overrides,
+                postprocess_settings=postprocess_settings,
+            )
 
         if added == 0:
             print(f"[ZIP 내보내기] 추가된 파일 없음: character={character!r}")

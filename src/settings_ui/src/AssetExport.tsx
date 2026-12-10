@@ -2,12 +2,15 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronLeft, ChevronRight, CopyCheck, Download, Eye, RefreshCw, Sparkles, SquaresIntersect, Upload } from "lucide-react";
 import { Empty, Modal, Note, Panel, SettingsTabs } from "./components";
 import { AssetExportCharacters } from "./AssetExportCharacters";
+import { AssetExportProgress } from "./AssetExportProgress";
 import { ExportPostprocessChoice } from "./AssetPostprocessPage";
 import type { PostprocessPreviewBannerState } from "./assetPostprocess";
 import { assetMedia, assetRequest, assetResponse, useAssetResource, type AssetRecord } from "./asset";
 import { applyAssetChainRangeSelection } from "./assetBatch";
-import { applyAssetSelectionBatch, applyOutfitDirectBatch, applyTokenMappingBatch, assetExportFormats, assetNameMapping, assetNamingLabels, buildExpressionMappingExport, downloadAssetExport, expressionMappingExportFilename, getNameMappingSaveError, importExpressionMapping, summarizeAssetSelection, summarizeExpressionMapping, summarizeTokenMapping, validateAssetExport, validateAssetExportBatch, validateExportToken, type AssetExportBatchPlan, type AssetExportIssue, type AssetExportPlan, type AssetNameMapping } from "./assetNameMapping";
+import { applyAssetSelectionBatch, applyOutfitDirectBatch, applyTokenMappingBatch, assetExportFormats, assetNameMapping, assetNamingLabels, buildExpressionMappingExport, downloadAssetExport, expressionMappingExportFilename, getNameMappingSaveError, importExpressionMapping, summarizeAssetSelection, summarizeExpressionMapping, summarizeTokenMapping, validateAssetExport, validateAssetExportBatch, validateExportToken, type AssetExportBatchPlan, type AssetExportCharacter, type AssetExportIssue, type AssetExportPlan, type AssetNameMapping } from "./assetNameMapping";
 import "./assetExport.css";
+import { bytes } from "./formatBytes";
+import { formatAssetExportStatusSummary, useAssetExportJob } from "./useAssetExportJob";
 import { isExportMappingDirty, useExportNameMappingAutosave } from "./useExportNameMappingAutosave";
 
 type ExportDraft = {
@@ -259,7 +262,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
   const stepContent = useRef<HTMLDivElement>(null);
   const stepHeading = useRef<HTMLHeadingElement>(null);
   const expressionMappingInputRef = useRef<HTMLInputElement>(null);
-  const [busy, setBusy] = useState("");
+  const [actionBusy, setActionBusy] = useState("");
   const writing = useRef(false);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
@@ -313,6 +316,32 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
     return draft ? [{ character: name, mapping: draft.mapping, outfits: draft.outfits, expressions: draft.expressions }] : [];
   });
   const batchKey = JSON.stringify(batchCharacters);
+  const batchKeyRef = useRef(batchKey);
+  batchKeyRef.current = batchKey;
+  const exportJob = useAssetExportJob<
+    { characters: AssetExportCharacter[]; apply_postprocess: boolean },
+    AssetExportBatchPlan
+  >({
+    fetchResponse: assetResponse,
+    jobsPath: "asset/export/jobs",
+    downloadPathPrefix: "/api/asset/asset/export/download",
+    conflictMessage: "내보낼 에셋이 변경되었습니다. 캐릭터별 오류를 확인하세요.",
+    onValidationConflict: conflictPlan => {
+      setBatchValidation({ key: batchKeyRef.current, plan: conflictPlan });
+    },
+    onCompleted: completedJob => {
+      notify(completedJob.apply_postprocess
+        ? `${completedJob.total_items}명 에셋 ZIP(후처리 적용 · ${bytes(completedJob.size)}) 다운로드를 시작했습니다.`
+        : `${completedJob.total_items}명 에셋 ZIP(${bytes(completedJob.size)}) 다운로드를 시작했습니다.`);
+    },
+    onCancelled: () => {
+      notify("에셋 ZIP 내보내기를 취소했습니다.");
+    },
+    onFailed: message => {
+      setError(message);
+    },
+  });
+  const busy = actionBusy || formatAssetExportStatusSummary(exportJob.job);
   const batchReady = !!selectedCharacters.length && batchCharacters.length === selectedCharacters.length;
   const batchPlan = batchReady && batchValidation?.key === batchKey ? batchValidation.plan : null;
   const mappingBatchLabel = mappingBatchKind === "outfit" ? "복장" : "표정";
@@ -470,6 +499,9 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
   useEffect(() => {
     if (entry) setQualityDraft(String(entry.mapping.export_quality));
   }, [entry?.mapping.export_quality, character]);
+  useEffect(() => {
+    exportJob.clear();
+  }, [batchKey, applyPostprocessOnExport, exportJob.clear]);
 
   function updateDraft(target: string, patch: Partial<ExportDraft>) {
     setDrafts(previous => previous[target] ? ({ ...previous, [target]: { ...previous[target], ...patch } }) : previous);
@@ -637,10 +669,10 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
   }
   function changeStep(next: number) { setStep(next); setError(""); setValidationError(""); }
   async function run(label: string, action: () => Promise<void>) {
-    if (writing.current) return;
-    writing.current = true; setBusy(label); setError("");
+    if (writing.current || exportJob.isRunning) return;
+    writing.current = true; setActionBusy(label); setError("");
     try { await action(); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
-    finally { writing.current = false; setBusy(""); }
+    finally { writing.current = false; setActionBusy(""); }
   }
   async function validate() {
     const result = await validateAssetExport(character, entry.mapping, entry.outfits, entry.expressions);
@@ -660,15 +692,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
       if (failed) editCharacter(failed.character);
       throw new Error("선택한 캐릭터의 내보내기 오류를 확인하세요.");
     }
-    const response = await assetResponse("asset/export", { characters: batchCharacters, apply_postprocess: applyPostprocessOnExport }, undefined, "POST", [409]);
-    if (response.status === 409) {
-      setBatchValidation({ key: batchKey, plan: await response.json() });
-      throw new Error("내보낼 에셋이 변경되었습니다. 캐릭터별 오류를 확인하세요.");
-    }
-    downloadAssetExport(await response.blob(), selectedCharacters.length === 1 ? `${selectedCharacters[0]}.zip` : "에셋 익스포트.zip");
-    notify(applyPostprocessOnExport
-      ? `${selectedCharacters.length}명 에셋 ZIP(후처리 적용) 다운로드를 시작했습니다.`
-      : `${selectedCharacters.length}명 에셋 ZIP 다운로드를 시작했습니다.`);
+    await exportJob.start({ characters: batchCharacters, apply_postprocess: applyPostprocessOnExport });
   }
   async function llm(mode: "auto_fix" | "full") {
     const result = await assetRequest("asset_mode/name_mapping/llm", { mode, character, mapping: entry.mapping, outfits: entry.outfits, expressions: entry.expressions });
@@ -723,7 +747,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
       : `일치하는 표정 매핑 ${result.matchedCount}개 중 ${result.changedCount}개를 변경했습니다.${ignoredSuffix}`);
   }
   function refresh() {
-    characters.reload(); setError(""); setLoadError(""); setValidation(null); setBatchValidation(null); setLoadRevision(value => value + 1);
+    exportJob.clear(); characters.reload(); setError(""); setLoadError(""); setValidation(null); setBatchValidation(null); setLoadRevision(value => value + 1);
     setDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([, draft]) => isExportMappingDirty(draft))));
   }
   async function refreshExpressions() {
@@ -905,6 +929,14 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
           onChange={setPreferPostprocess}
           onOpenPostprocess={onOpenPostprocess}
         />
+        <AssetExportProgress
+          job={exportJob.job}
+          cancelling={exportJob.cancelling}
+          itemLabel="캐릭터"
+          itemUnit="명"
+          downloadUrl={exportJob.downloadUrl}
+          onCancel={() => void exportJob.cancel()}
+        />
         {batchPlan ? <><p className="asset-export-count">{batchPlan.success && <Check size={16} />}{batchPlan.character_count}명 · 내보낼 파일 {batchPlan.file_count}개</p>
           {batchPlan.characters.map(item => <div className="asset-export-batch-result" key={item.character}>
             <div className="asset-export-toolbar"><strong>{item.character}</strong><span>{item.file_count}개 · {item.success ? "내보내기 가능" : "확인 필요"}</span><button className="button" disabled={!!busy} onClick={() => editCharacter(item.character)}>설정 보기</button></div>
@@ -922,7 +954,7 @@ export function AssetExport({ active, initialCharacter, notify, postprocess, onO
       <div className="asset-actions">
         {step < 4 ? <button type="button" className="button primary" disabled={nextDisabled} onClick={() => changeStep(step + 1)}>다음 단계<ChevronRight size={15} /></button>
           : <><button type="button" className="button" disabled={!!busy || !batchReady} onClick={() => void run("선택한 캐릭터 확인 중…", async () => { await validateBatch(); })}><RefreshCw size={15} />선택한 캐릭터 확인</button>
-            <button type="button" className="button primary" disabled={!!busy || !batchReady} onClick={() => void run("ZIP 생성 중…", exportZip)}><Download size={15} />선택한 {selectedCharacters.length}명 ZIP 내보내기</button></>}
+            <button type="button" className="button primary" disabled={!!busy || !batchReady} onClick={() => void run("내보내기 준비 중…", exportZip)}><Download size={15} />선택한 {selectedCharacters.length}명 ZIP 내보내기</button></>}
       </div>
     </footer>
   </div>

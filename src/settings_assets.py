@@ -26,10 +26,10 @@ WRITE_PATHS = {
     "asset_mode/qwen_edit/enqueue", "asset_mode/qwen_edit/translate",
     "asset_mode/qwen_edit/composite_items", "asset_mode/qwen_edit/composite_items/background_remove",
     "asset_mode/name_mapping", "asset_mode/name_mapping/validate", "asset_mode/name_mapping/llm",
-    "asset_mode/export", "asset/export", "asset/export/validate",
+    "asset_mode/export", "asset/export", "asset/export/validate", "asset/export/jobs",
     "chain_presets/save", "chain_presets/delete", "chain_presets/manage",
 }
-MEDIA_PATTERN = r"/api/(?:asset/character-maker/image|asset/style-ref/image/[a-f0-9]{24}\.png|asset_mode/characters/[^/]+/outfits/[^/]+/expressions/[^/]+/images/[^/]+|asset_mode/qwen_edit/composite_items/[^/]+\.[pP][nN][gG])"
+MEDIA_PATTERN = r"/api/(?:asset/character-maker/image|asset/style-ref/image/[a-f0-9]{24}\.png|asset/export/download/[A-Za-z0-9_-]{8,64}|asset_mode/characters/[^/]+/outfits/[^/]+/expressions/[^/]+/images/[^/]+|asset_mode/qwen_edit/composite_items/[^/]+\.[pP][nN][gG])"
 
 
 def allowed_asset_path(path: str, method: str) -> bool:
@@ -38,11 +38,11 @@ def allowed_asset_path(path: str, method: str) -> bool:
     name = path[5:]
     if method in {"GET", "HEAD"}:
         return name in READ_PATHS or bool(re.fullmatch(MEDIA_PATTERN, path)) or bool(re.fullmatch(
-            r"(?:asset_mode/characters/[^/]+/(?:gallery|outfits/[^/]+/expressions/[^/]+/images)|asset_mode/name_mapping/[^/]+|chain_presets/[^/]+)", name,
+            r"(?:asset/export/jobs/[A-Za-z0-9_-]{8,64}|asset_mode/characters/[^/]+/(?:gallery|outfits/[^/]+/expressions/[^/]+/images)|asset_mode/name_mapping/[^/]+|chain_presets/[^/]+)", name,
         ))
     if method == "DELETE":
         return bool(re.fullmatch(r"asset_mode/qwen_edit/composite_items/[^/]+\.[pP][nN][gG]", name))
-    return method == "POST" and name in WRITE_PATHS
+    return method == "POST" and (name in WRITE_PATHS or bool(re.fullmatch(r"asset/export/jobs/[A-Za-z0-9_-]{8,64}/cancel", name)))
 
 
 def register_assets(app: web.Application, runtime, schema: str) -> None:

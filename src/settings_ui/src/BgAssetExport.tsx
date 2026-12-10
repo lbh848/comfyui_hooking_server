@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronLeft, ChevronRight, Download, Eye, RefreshCw, Sparkles, SquaresIntersect } from "lucide-react";
 import { Empty, Modal, Panel } from "./components";
 import { BgAssetExportThemes } from "./BgAssetExportThemes";
+import { AssetExportProgress } from "./AssetExportProgress";
 import { ExportPostprocessChoice } from "./AssetPostprocessPage";
 import type { PostprocessPreviewBannerState } from "./assetPostprocess";
 import { bgAssetMedia, bgAssetRequest, bgAssetResponse, useBgAssetResource, type AssetRecord } from "./bgAsset";
@@ -13,7 +14,6 @@ import {
   bgAssetPlaceAtmospheres,
   commonAtmospheresForSelection,
   countAtmospherePlaces,
-  downloadAssetExport,
   getBgNameMappingSaveError,
   reconcileSelectedAtmospheres,
   validateBgAssetExport,
@@ -21,9 +21,12 @@ import {
   type AssetExportIssue,
   type BgAssetExportBatchPlan,
   type BgAssetExportPlan,
+  type BgAssetExportTheme,
   type BgAssetNameMapping,
 } from "./bgAssetNameMapping";
 import "./assetExport.css";
+import { bytes } from "./formatBytes";
+import { formatAssetExportStatusSummary, useAssetExportJob } from "./useAssetExportJob";
 import { isExportMappingDirty, useExportNameMappingAutosave } from "./useExportNameMappingAutosave";
 
 type ExportDraft = {
@@ -104,7 +107,7 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
   const [step, setStep] = useState(0);
   const stepContent = useRef<HTMLDivElement>(null);
   const stepHeading = useRef<HTMLHeadingElement>(null);
-  const [busy, setBusy] = useState("");
+  const [actionBusy, setActionBusy] = useState("");
   const writing = useRef(false);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
@@ -150,6 +153,32 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
     return draft ? [{ theme: name, mapping: draft.mapping, places: draft.places, atmospheres: draft.atmospheres }] : [];
   });
   const batchKey = JSON.stringify(batchThemes);
+  const batchKeyRef = useRef(batchKey);
+  batchKeyRef.current = batchKey;
+  const exportJob = useAssetExportJob<
+    { themes: BgAssetExportTheme[]; apply_postprocess: boolean },
+    BgAssetExportBatchPlan
+  >({
+    fetchResponse: bgAssetResponse,
+    jobsPath: "export/jobs",
+    downloadPathPrefix: "/api/bg-asset/export/download",
+    conflictMessage: "내보낼 배경 에셋이 변경되었습니다. 테마별 오류를 확인하세요.",
+    onValidationConflict: conflictPlan => {
+      setBatchValidation({ key: batchKeyRef.current, plan: conflictPlan });
+    },
+    onCompleted: completedJob => {
+      notify(completedJob.apply_postprocess
+        ? `${completedJob.total_items}개 테마의 배경 ZIP(후처리 적용 · ${bytes(completedJob.size)}) 다운로드를 시작했습니다.`
+        : `${completedJob.total_items}개 테마의 배경 ZIP(${bytes(completedJob.size)}) 다운로드를 시작했습니다.`);
+    },
+    onCancelled: () => {
+      notify("배경 ZIP 내보내기를 취소했습니다.");
+    },
+    onFailed: message => {
+      setError(message);
+    },
+  });
+  const busy = actionBusy || formatAssetExportStatusSummary(exportJob.job);
   const batchReady = !!selectedThemes.length && batchThemes.length === selectedThemes.length;
   const batchPlan = batchReady && batchValidation?.key === batchKey ? batchValidation.plan : null;
 
@@ -199,6 +228,7 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
   useEffect(() => { if (active) stepHeading.current?.focus({ preventScroll: true }); }, [active, step]);
   useEffect(() => { setAtmospherePreview(null); setImportSource(""); setImportError(""); }, [theme]);
   useEffect(() => { if (entry) setQualityDraft(String(entry.mapping.export_quality)); }, [entry?.mapping.export_quality, theme]);
+  useEffect(() => { exportJob.clear(); }, [batchKey, applyPostprocessOnExport, exportJob.clear]);
 
   function updateDraft(target: string, patch: Partial<ExportDraft>) {
     setDrafts(previous => previous[target] ? ({ ...previous, [target]: { ...previous[target], ...patch } }) : previous);
@@ -271,10 +301,10 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
   }
 
   async function run(label: string, action: () => Promise<void>) {
-    if (writing.current) return;
-    writing.current = true; setBusy(label); setError("");
+    if (writing.current || exportJob.isRunning) return;
+    writing.current = true; setActionBusy(label); setError("");
     try { await action(); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
-    finally { writing.current = false; setBusy(""); }
+    finally { writing.current = false; setActionBusy(""); }
   }
 
   async function validate() {
@@ -297,15 +327,7 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
       if (failed) editTheme(failed.theme);
       throw new Error("선택한 테마의 내보내기 오류를 확인하세요.");
     }
-    const response = await bgAssetResponse("export", { themes: batchThemes, apply_postprocess: applyPostprocessOnExport }, undefined, "POST", [409]);
-    if (response.status === 409) {
-      setBatchValidation({ key: batchKey, plan: await response.json() });
-      throw new Error("내보낼 배경 에셋이 변경되었습니다. 테마별 오류를 확인하세요.");
-    }
-    downloadAssetExport(await response.blob(), selectedThemes.length === 1 ? `${selectedThemes[0]}.zip` : "배경 에셋 익스포트.zip");
-    notify(applyPostprocessOnExport
-      ? `${selectedThemes.length}개 테마의 배경 ZIP(후처리 적용) 다운로드를 시작했습니다.`
-      : `${selectedThemes.length}개 테마의 배경 ZIP 다운로드를 시작했습니다.`);
+    await exportJob.start({ themes: batchThemes, apply_postprocess: applyPostprocessOnExport });
   }
 
   async function llm(mode: "auto_fix" | "full") {
@@ -319,7 +341,7 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
   }
 
   function refresh() {
-    themes.reload(); setError(""); setLoadError(""); setValidation(null); setBatchValidation(null); setLoadRevision(value => value + 1);
+    exportJob.clear(); themes.reload(); setError(""); setLoadError(""); setValidation(null); setBatchValidation(null); setLoadRevision(value => value + 1);
     setDrafts(previous => Object.fromEntries(Object.entries(previous).filter(([, draft]) => isExportMappingDirty(draft))));
   }
 
@@ -515,6 +537,14 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
               onChange={setPreferPostprocess}
               onOpenPostprocess={onOpenPostprocess}
             />
+            <AssetExportProgress
+              job={exportJob.job}
+              cancelling={exportJob.cancelling}
+              itemLabel="테마"
+              itemUnit="개"
+              downloadUrl={exportJob.downloadUrl}
+              onCancel={() => void exportJob.cancel()}
+            />
             {batchPlan ? <><p className="asset-export-count">{batchPlan.success && <Check size={16} />}{batchPlan.theme_count}개 테마 · 내보낼 파일 {batchPlan.file_count}개</p>
               {batchPlan.themes.map(item => <div className="asset-export-batch-result" key={item.theme}>
                 <div className="asset-export-toolbar"><strong>{item.theme}</strong><span>{item.file_count}개 · {item.success ? "내보내기 가능" : "확인 필요"}</span><button type="button" className="button" disabled={!!busy} onClick={() => editTheme(item.theme)}>설정 보기</button></div>
@@ -532,7 +562,7 @@ export function BgAssetExport({ active, initialTheme, notify, postprocess, onOpe
         <div className="asset-actions">
           {step < 4 ? <button type="button" className="button primary" disabled={nextDisabled} onClick={() => changeStep(step + 1)}>다음 단계<ChevronRight size={15} /></button>
             : <><button type="button" className="button" disabled={!!busy || !batchReady} onClick={() => void run("선택한 테마 확인 중…", async () => { await validateBatch(); })}><RefreshCw size={15} />선택한 테마 확인</button>
-              <button type="button" className="button primary" disabled={!!busy || !batchReady} onClick={() => void run("ZIP 생성 중…", exportZip)}><Download size={15} />선택한 {selectedThemes.length}개 ZIP 내보내기</button></>}
+              <button type="button" className="button primary" disabled={!!busy || !batchReady} onClick={() => void run("내보내기 준비 중…", exportZip)}><Download size={15} />선택한 {selectedThemes.length}개 ZIP 내보내기</button></>}
         </div>
       </footer>
     </div>

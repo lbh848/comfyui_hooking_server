@@ -39,9 +39,9 @@ WRITE_PATHS = {
     "preview", "enqueue",
     "set_representative", "delete_image", "delete_combination", "delete_place", "delete_non_representative",
     "name_mapping", "name_mapping/validate", "name_mapping/llm",
-    "export", "export/validate",
+    "export", "export/validate", "export/jobs",
 }
-MEDIA_PATTERN = r"/api/bg-asset/(?:theme-maker/image|i2i-reference/[^/]+|model/style-ref/image/[a-f0-9]{24}\.png|themes/[^/]+/places/[^/]+/atmospheres/[^/]+/images/[^/]+)"
+MEDIA_PATTERN = r"/api/bg-asset/(?:theme-maker/image|i2i-reference/[^/]+|model/style-ref/image/[a-f0-9]{24}\.png|export/download/[A-Za-z0-9_-]{8,64}|themes/[^/]+/places/[^/]+/atmospheres/[^/]+/images/[^/]+)"
 
 _BG_TO_ASSET_BLOCK = {"theme": "character", "place": "outfit", "atmosphere": "expression"}
 _ASSET_TO_BG_BLOCK = {value: key for key, value in _BG_TO_ASSET_BLOCK.items()}
@@ -56,11 +56,11 @@ def allowed_bg_asset_path(path: str, method: str) -> bool:
             name in READ_PATHS
             or bool(re.fullmatch(MEDIA_PATTERN, path))
             or bool(re.fullmatch(
-                r"(?:themes/[^/]+/(?:gallery|places/[^/]+/atmospheres/[^/]+/images)|name_mapping/[^/]+|base-link/[^/]+)",
+                r"(?:export/jobs/[A-Za-z0-9_-]{8,64}|themes/[^/]+/(?:gallery|places/[^/]+/atmospheres/[^/]+/images)|name_mapping/[^/]+|base-link/[^/]+)",
                 name,
             ))
         )
-    return method == "POST" and name in WRITE_PATHS
+    return method == "POST" and (name in WRITE_PATHS or bool(re.fullmatch(r"export/jobs/[A-Za-z0-9_-]{8,64}/cancel", name)))
 
 
 def _to_asset_mapping(mapping: dict | None) -> dict:
@@ -180,7 +180,7 @@ def register_bg_asset_runtime(server) -> None:
     )
     from asset_style_presets import AssetStylePresets
     from illustration_model_presets import register_model_preset_runtime
-    from settings_asset_export import build_asset_export_plans, export_asset_zip, public_asset_export_plans
+    from settings_asset_export import register_export_routes
 
     presets = BgAssetModelPresets(server.CONFIG_FILE)
     asset_styles = AssetStylePresets(server.CONFIG_FILE)
@@ -803,45 +803,22 @@ def register_bg_asset_runtime(server) -> None:
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             return web.json_response({"success": False, "error": _localize_bg_text(str(exc))}, status=400)
 
-    async def export_handler(request: web.Request) -> web.Response:
-        try:
-            body = await request.json()
-            raw_themes = body.get("themes") if isinstance(body, dict) else None
-            if not isinstance(raw_themes, list) or not raw_themes:
-                raise ValueError("내보낼 테마를 하나 이상 선택하세요.")
-            adapted = {
-                "characters": [
-                    {
-                        "character": entry.get("theme", ""),
-                        "outfits": entry.get("places"),
-                        "expressions": entry.get("atmospheres"),
-                        "mapping": _to_asset_mapping(entry.get("mapping")),
-                    }
-                    for entry in raw_themes
-                    if isinstance(entry, dict)
-                ]
-            }
-            plans = await asyncio.to_thread(build_asset_export_plans, bg_mode, adapted)
-            public = _to_bg_plan(public_asset_export_plans(bg_mode, plans))
-            if not public["success"] or request.path.endswith("/validate"):
-                return web.json_response(public, status=200 if public["success"] else 409, headers={"Cache-Control": "no-store"})
-            postprocess_settings = None
-            if isinstance(body, dict) and bool(body.get("apply_postprocess", False)):
-                postprocess_settings = await asyncio.to_thread(bg_postprocess_store.read)
-            content = await asyncio.to_thread(
-                export_asset_zip,
-                bg_mode,
-                plans,
-                postprocess_settings=postprocess_settings,
-            )
-            filename = f"{plans[0][0]}.zip" if len(plans) == 1 else "배경 에셋 익스포트.zip"
-            return web.Response(
-                body=content,
-                content_type="application/zip",
-                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
-            )
-        except (ValueError, TypeError, OSError, RuntimeError) as exc:
-            return web.json_response({"success": False, "error": _localize_bg_text(str(exc))}, status=400)
+    def _adapt_bg_export_body(body: dict) -> dict:
+        raw_themes = body.get("themes") if isinstance(body, dict) else None
+        if not isinstance(raw_themes, list) or not raw_themes:
+            raise ValueError("내보낼 테마를 하나 이상 선택하세요.")
+        return {
+            "characters": [
+                {
+                    "character": entry.get("theme", ""),
+                    "outfits": entry.get("places"),
+                    "expressions": entry.get("atmospheres"),
+                    "mapping": _to_asset_mapping(entry.get("mapping")),
+                }
+                for entry in raw_themes
+                if isinstance(entry, dict)
+            ]
+        }
 
     async def upload_reference(request: web.Request) -> web.Response:
         import hashlib
@@ -1036,8 +1013,17 @@ def register_bg_asset_runtime(server) -> None:
     server.app.router.add_post("/api/bg-asset/name_mapping", name_mapping_post)
     server.app.router.add_post("/api/bg-asset/name_mapping/validate", name_mapping_validate)
     server.app.router.add_post("/api/bg-asset/name_mapping/llm", name_mapping_llm)
-    server.app.router.add_post("/api/bg-asset/export/validate", export_handler)
-    server.app.router.add_post("/api/bg-asset/export", export_handler)
+    register_export_routes(
+        server,
+        workspace="bg_asset",
+        prefix="/api/bg-asset/export",
+        mode=bg_mode,
+        multi_filename="배경 에셋 익스포트.zip",
+        get_postprocess_store=lambda: bg_postprocess_store,
+        adapt_body=_adapt_bg_export_body,
+        adapt_plan=_to_bg_plan,
+        format_error=_localize_bg_text,
+    )
 
     from bg_asset_lore_theme import register_bg_lore_theme_runtime
     register_bg_lore_theme_runtime(server)

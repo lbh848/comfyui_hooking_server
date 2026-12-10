@@ -190,7 +190,14 @@ class InternalLoraRuntime:
             if request.content_type:
                 headers["Content-Type"] = request.headers.get("Content-Type", "application/json")
             timeout = (aiohttp.ClientTimeout(total=None, sock_connect=30)
-                       if external or path.startswith(("/api/bot_mode/export/", "/api/bot_mode/import/", "/api/internal-lora/export/")) or path in {"/api/bot_mode/character_cards/suggest_metadata",
+                       if external or path.startswith((
+                           "/api/bot_mode/export/",
+                           "/api/bot_mode/import/",
+                           "/api/internal-lora/export/",
+                           "/api/asset/export",
+                           "/api/asset_mode/export",
+                           "/api/bg-asset/export",
+                       )) or path in {"/api/bot_mode/character_cards/suggest_metadata",
                                                "/api/bot_mode/auto_batch", "/api/bot_lora/allocate",
                                                "/api/bot_mode/character_lore_auto_link",
                                                "/api/bot_mode/lore_npcs/analyze", "/api/bot_mode/lore_npcs/create",
@@ -246,7 +253,15 @@ class InternalLoraRuntime:
                 await response.write_eof()
                 return response
         except (RuntimeError, OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            return web.json_response({"success": False, "error": "삽화 서버에 연결할 수 없습니다." if external else str(exc) or "작업 서버에 연결할 수 없습니다."}, status=503)
+            default_error = (
+                "작업 서버 응답 시간이 초과되었습니다."
+                if isinstance(exc, asyncio.TimeoutError)
+                else "작업 서버에 연결할 수 없습니다."
+            )
+            return web.json_response(
+                {"success": False, "error": "삽화 서버에 연결할 수 없습니다." if external else str(exc) or default_error},
+                status=503,
+            )
 
     async def close(self, app: web.Application) -> None:
         await asyncio.to_thread(self.stop)
