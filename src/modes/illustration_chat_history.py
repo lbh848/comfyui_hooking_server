@@ -1651,12 +1651,19 @@ def update_history_character_state(
     *,
     character_state: dict | None = None,
     state_before: dict | None = None,
+    remove_character_state: bool = False,
+    remove_state_before: bool = False,
 ) -> dict | None:
     """Update a single character's tracked state in one history without clobbering other characters."""
     target_name = str(character_name or "").strip()
     if not target_name:
         raise ValueError("캐릭터 이름이 필요합니다.")
-    if character_state is None and state_before is None:
+    if (
+        character_state is None
+        and state_before is None
+        and not remove_character_state
+        and not remove_state_before
+    ):
         raise ValueError("저장할 캐릭터 상태가 필요합니다.")
     if character_state is not None and not isinstance(character_state, dict):
         raise ValueError("캐릭터 상태는 JSON 객체여야 합니다.")
@@ -1679,12 +1686,16 @@ def update_history_character_state(
             return None
         next_characters = deepcopy(record.get("characters") or {})
         next_state_before = deepcopy((record.get("active_turn") or {}).get("state_before") or {})
-        if character_state is not None:
+        if remove_character_state:
+            next_characters.pop(_find_key(next_characters), None)
+        elif character_state is not None:
             key = _find_key(next_characters)
             entry = deepcopy(character_state)
             entry.setdefault("canonical_name", target_name)
             next_characters[key] = entry
-        if state_before is not None:
+        if remove_state_before:
+            next_state_before.pop(_find_key(next_state_before), None)
+        elif state_before is not None:
             key = _find_key(next_state_before)
             entry = deepcopy(state_before)
             entry.setdefault("canonical_name", target_name)

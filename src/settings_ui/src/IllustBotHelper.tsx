@@ -39,7 +39,8 @@ type MentionCandidate =
 type HelperStep = { id: string; tool: string; label: string; summary: string; status: "running" | "done" | "error" };
 type HelperSnapshotMeta = {
   id: string; created_at: string; summary: string; rolled_back: boolean;
-  characters: string[]; lore_characters: string[]; has_word_rules: boolean; has_positive_rules: boolean;
+  characters: string[]; lore_characters: string[]; tracked_characters?: string[];
+  only_tracked_states?: boolean; has_word_rules: boolean; has_positive_rules: boolean;
 };
 
 type CharacterRow = {
@@ -66,7 +67,11 @@ type LoreEntryRow = {
 const QUICK_PROMPTS = [
   {
     label: "최근 백업 진단",
-    prompt: "첨부한 삽화 백업(선택한 백업이 없으면 가장 최근 삽화 세션 백업)의 이미지와 생성 프롬프트를 확인해서 캐릭터 외형·복장·얼굴 태그, 프로필 선택 기준, 로어북, 매칭 규칙 중 어긋나거나 빠진 원인을 진단하고 수정안을 만들어줘.",
+    prompt: "첨부한 삽화 백업(선택한 백업이 없으면 가장 최근 삽화 세션 백업)의 이미지와 생성 프롬프트를 확인해서 캐릭터 외형·복장·얼굴 태그, 최근 추적 상태(복장·머리·적용 프로필), 프로필 선택 기준, 로어북, 매칭 규칙 중 어긋나거나 빠진 원인을 진단하고 수정안을 만들어줘.",
+  },
+  {
+    label: "추적 중인 복장 점검",
+    prompt: "최근 채팅 히스토리에서 추적 중인 캐릭터별 복장·머리·적용 프로필 카드 상태를 확인하고, 불필요하게 남아 있거나 어긋난 태그가 있으면 최근 추적 상태 수정안을 만들어줘.",
   },
   {
     label: "로어북 연결·정리",
@@ -179,6 +184,14 @@ function ProposalStatusBadge({ status }: { status?: string }) {
   if (status === "partial") return <Badge tone="lavender">일부 적용</Badge>;
   if (status === "rolled_back") return <Badge tone="neutral">되돌림</Badge>;
   return <Badge tone="rose">검토 대기</Badge>;
+}
+
+function isOpApplicable(op: IllustrationData | null | undefined, readOnly: boolean): boolean {
+  return Boolean(op?.valid) && (!readOnly || op?.kind === "update_tracked_state");
+}
+
+function canRollbackSnapshot(snap: HelperSnapshotMeta | null | undefined, readOnly: boolean): boolean {
+  return Boolean(snap && !snap.rolled_back && (!readOnly || snap.only_tracked_states));
 }
 
 const HelperSidebar = memo(function HelperSidebar({
@@ -763,9 +776,10 @@ const HelperFeed = memo(function HelperFeed({
           <h3>무엇을 도와드릴까요?</h3>
           <p>
             왼쪽에서 캐릭터·로어북·최근 삽화 백업을 고르거나 <code>@이름</code>으로 지목해서 편하게 지시해 보세요.<br />
-            필요할 때 헬퍼가 알아서 백업 이미지·프롬프트·카드·로어북·매칭 규칙·대표 이미지를 확인하고 변경 전/후 카드로 정리해 드립니다.
+            필요할 때 헬퍼가 알아서 백업 이미지·프롬프트·최근 추적 상태·카드·로어북·매칭 규칙·대표 이미지를 확인하고 변경 전/후 카드로 정리해 드립니다.
           </p>
           <div className="illust-helper-welcome-caps">
+            <Badge>최근 추적 상태(복장·머리·프로필) 수정</Badge>
             <Badge>최근 삽화 백업 불러오기·진단</Badge>
             <Badge>태그 추가·정리 (한글 툴팁)</Badge>
             <Badge>로어북 검색·연결·요약</Badge>
@@ -784,7 +798,7 @@ const HelperFeed = memo(function HelperFeed({
               <span><Check size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />{msg.text}</span>
               <div className="illust-actions">
                 <time>{formatTime(msg.created_at)}</time>
-                {msg.kind === "apply" && snap && !snap.rolled_back && !readOnly && (
+                {msg.kind === "apply" && canRollbackSnapshot(snap, readOnly) && snap && (
                   <button type="button" className="button secondary small" disabled={busy || running} onClick={() => onRollbackSnapshot(snap.id)}>
                     <RotateCcw size={12} />되돌리기
                   </button>
@@ -847,7 +861,10 @@ const HelperFeed = memo(function HelperFeed({
         const prop = msg.proposal;
         const steps: HelperStep[] = msg.steps || [];
         const checkedIds = prop ? (selectedOps[prop.id] || []) : [];
+        const appliedIdSet = new Set<string>(prop?.applied_ids || []);
         const validOps: IllustrationData[] = prop ? (prop.operations || []).filter((op: IllustrationData) => op.valid) : [];
+        const applicableOps: IllustrationData[] = validOps.filter((op: IllustrationData) => isOpApplicable(op, readOnly) && !appliedIdSet.has(op.id));
+        const checkedApplicableIds = checkedIds.filter(id => applicableOps.some((op: IllustrationData) => op.id === id));
         const isApplied = prop?.status === "applied" || prop?.status === "rolled_back";
         const snapForProp = prop?.rollback_snapshot_id ? snapshotsById.get(prop.rollback_snapshot_id) || null : null;
 
@@ -882,9 +899,9 @@ const HelperFeed = memo(function HelperFeed({
               <section className="illust-helper-proposal" aria-label="변경 제안 검토">
                 <div className="illust-helper-proposal-head">
                   <h4><Sparkles size={14} />{prop.summary || "변경 제안"} <ProposalStatusBadge status={prop.status} /></h4>
-                  {!isApplied && validOps.length > 1 && (
+                  {!isApplied && applicableOps.length > 1 && (
                     <div className="illust-actions">
-                      <button type="button" className="button secondary small" disabled={busy || running} onClick={() => onSelectProposalOps(prop.id, validOps.map(o => o.id))}>모두 선택</button>
+                      <button type="button" className="button secondary small" disabled={busy || running} onClick={() => onSelectProposalOps(prop.id, applicableOps.map(o => o.id))}>모두 선택</button>
                       <button type="button" className="button small" disabled={busy || running} onClick={() => onSelectProposalOps(prop.id, [])}>선택 해제</button>
                     </div>
                   )}
@@ -892,7 +909,8 @@ const HelperFeed = memo(function HelperFeed({
 
                 <div className="illust-helper-op-list">
                   {prop.operations.map((op: IllustrationData) => {
-                    const checked = checkedIds.includes(op.id);
+                    const opApplicable = isOpApplicable(op, readOnly);
+                    const checked = opApplicable && checkedIds.includes(op.id);
                     const opApplied = (prop.applied_ids || []).includes(op.id);
                     const composite = `${prop.id}:${op.id}`;
                     const opOv = tagOverrides[composite] || {};
@@ -902,11 +920,11 @@ const HelperFeed = memo(function HelperFeed({
                       <div key={op.id} className={`illust-helper-op-card${op.valid ? "" : " invalid"}`}>
                         <div className="illust-helper-op-head">
                           <label className="illust-helper-op-title">
-                            {op.valid && !opApplied && !isApplied && (
+                            {opApplicable && !opApplied && !isApplied && (
                               <input
                                 type="checkbox"
                                 checked={checked}
-                                disabled={busy || running || readOnly}
+                                disabled={busy || running}
                                 onChange={event => onToggleProposalOp(prop.id, op.id, event.target.checked)}
                               />
                             )}
@@ -927,12 +945,21 @@ const HelperFeed = memo(function HelperFeed({
                         </div>
 
                         {op.reason && <p className="illust-helper-op-reason">{op.reason}</p>}
+                        {op.kind === "update_tracked_state" && (preview.history_title || preview.target_label) && (
+                          <div className="illust-helper-op-context">
+                            {preview.history_title && <span title={preview.history_id || preview.history_title}>채팅: {preview.history_title}</span>}
+                            {preview.target_label && <span>대상: {preview.target_label}</span>}
+                          </div>
+                        )}
+                        {op.valid && readOnly && !opApplicable && !opApplied && (
+                          <p className="field-help" style={{ margin: 0 }}>배포 봇 읽기 전용 항목으로 적용할 수 없습니다. 최근 추적 상태 변경안만 적용할 수 있습니다.</p>
+                        )}
                         {!!op.warnings?.length && op.warnings.map((w: string, i: number) => <p key={i} className="field-error" style={{ margin: 0 }}>{w}</p>)}
 
                         {/* Tag Diff Chips */}
                         {preview.tag_diffs && Object.entries(preview.tag_diffs as Record<string, IllustrationData>).map(([fieldKey, diff]) => {
                           const fOv = opOv[fieldKey] || { exclude_add: [], exclude_remove: [] };
-                          const interactive = !opApplied && !isApplied && !readOnly && op.valid && op.kind !== "add_character_profile";
+                          const interactive = !opApplied && !isApplied && opApplicable && op.kind !== "add_character_profile";
                           return (
                             <div key={fieldKey} className="illust-helper-tag-diff-row">
                               <div className="illust-helper-tag-diff-label">
@@ -1044,20 +1071,26 @@ const HelperFeed = memo(function HelperFeed({
                   <span className="field-help">
                     {isApplied
                       ? prop.status === "rolled_back" ? "이 변경안은 되돌려졌습니다." : "변경안이 저장되었습니다."
-                      : readOnly ? "배포 봇 읽기 전용 상태에서는 적용할 수 없습니다." : `유효한 항목 ${validOps.length}건 중 ${checkedIds.length}건 선택됨`}
+                      : readOnly
+                        ? applicableOps.length
+                          ? `적용 가능한 추적 상태 ${applicableOps.length}건 중 ${checkedApplicableIds.length}건 선택됨`
+                          : appliedIdSet.size > 0
+                            ? "적용 가능한 추적 상태가 반영되었습니다. (배포 봇 읽기 전용 항목 제외)"
+                            : "배포 봇 읽기 전용 상태에서는 적용할 수 없습니다."
+                        : `유효한 항목 ${validOps.length}건 중 ${checkedApplicableIds.length}건 선택됨`}
                   </span>
                   <div className="illust-actions">
                     {!isApplied && (
                       <button
                         type="button"
                         className="button primary"
-                        disabled={readOnly || busy || running || !checkedIds.length}
+                        disabled={busy || running || !checkedApplicableIds.length}
                         onClick={() => onApplyProposal(prop.id)}
                       >
-                        <Check size={14} />선택 항목 적용 ({checkedIds.length}건)
+                        <Check size={14} />선택 항목 적용 ({checkedApplicableIds.length}건)
                       </button>
                     )}
-                    {snapForProp && !snapForProp.rolled_back && !readOnly && (
+                    {canRollbackSnapshot(snapForProp, readOnly) && snapForProp && (
                       <button
                         type="button"
                         className="button secondary"
@@ -1439,7 +1472,7 @@ const HelperComposer = memo(function HelperComposer({
         </button>
       </div>
       <div className="illust-helper-composer-hint">
-        <span>헬퍼는 캐릭터 카드·태그·로어북·매칭 기반 규칙만 조회/수정하며 소스 코드는 건드리지 않습니다.</span>
+        <span>헬퍼는 캐릭터 카드·태그·최근 추적 상태·로어북·매칭 기반 규칙만 조회/수정하며 소스 코드는 건드리지 않습니다.</span>
         <span>대표·얼굴 이미지는 헬퍼가 필요할 때 자동으로 열람합니다.</span>
       </div>
     </form>
@@ -1601,12 +1634,12 @@ export function IllustBotHelper({
       for (const msg of messages) {
         const prop = msg.proposal;
         if (!prop?.id || next[prop.id]) continue;
-        next[prop.id] = (prop.operations || []).filter((op: IllustrationData) => op.valid).map((op: IllustrationData) => op.id);
+        next[prop.id] = (prop.operations || []).filter((op: IllustrationData) => isOpApplicable(op, readOnly)).map((op: IllustrationData) => op.id);
         changed = true;
       }
       return changed ? next : current;
     });
-  }, [session?.messages]);
+  }, [session?.messages, readOnly]);
 
   // Auto-scroll conversation log when following bottom
   useEffect(() => {
@@ -1832,8 +1865,19 @@ export function IllustBotHelper({
   }, [api, botName, applySessionState]);
 
   const applyProposal = useCallback(async (proposalId: string) => {
-    if (readOnlyRef.current || Boolean(sessionRef.current?.pending) || busyRef.current) return;
-    const ids = selectedOpsRef.current[proposalId] || [];
+    if (Boolean(sessionRef.current?.pending) || busyRef.current) return;
+    const rawIds = selectedOpsRef.current[proposalId] || [];
+    const targetMsg = ((sessionRef.current?.messages || EMPTY_LIST) as IllustrationData[]).find(
+      msg => msg?.proposal?.id === proposalId,
+    );
+    const propOps: IllustrationData[] = targetMsg?.proposal?.operations || EMPTY_LIST;
+    const appliedSet = new Set<string>(targetMsg?.proposal?.applied_ids || []);
+    const applicableSet = new Set(
+      propOps
+        .filter(op => isOpApplicable(op, readOnlyRef.current) && !appliedSet.has(String(op.id || "")))
+        .map(op => String(op.id || "")),
+    );
+    const ids = rawIds.filter(id => applicableSet.has(id));
     if (!ids.length) return;
     setBusy(true); setActionError(""); setNotice("");
     try {
@@ -1862,7 +1906,11 @@ export function IllustBotHelper({
   }, [api, botName, onChanged, loreRes.reload, wordRulesRes.reload, positiveRulesRes.reload, applySessionState]);
 
   const rollbackSnapshot = useCallback(async (snapshotId: string) => {
-    if (readOnlyRef.current || Boolean(sessionRef.current?.pending) || busyRef.current) return;
+    if (Boolean(sessionRef.current?.pending) || busyRef.current) return;
+    const targetSnap = ((sessionRef.current?.snapshots || EMPTY_LIST) as HelperSnapshotMeta[]).find(
+      item => item.id === snapshotId,
+    );
+    if (!canRollbackSnapshot(targetSnap, readOnlyRef.current)) return;
     setBusy(true); setActionError(""); setNotice("");
     try {
       const result = await api.request("bot_mode/helper/rollback", { bot_name: botName, snapshot_id: snapshotId });
@@ -1971,7 +2019,7 @@ export function IllustBotHelper({
               onChange={value => void updateHelperSettings({ auto_apply: value })}
             />
           </div>
-          {readOnly && <Badge tone="lavender">배포 봇 · 읽기 전용 (조회·진단·제안만 가능)</Badge>}
+          {readOnly && <Badge tone="lavender">배포 봇 · 읽기 전용 (최근 추적 상태만 적용 가능)</Badge>}
         </div>
         <div className="illust-helper-toolbar-group">
           <button type="button" className="button secondary small" disabled={busy || running || !snapshots.length} onClick={() => setSnapshotsOpen(true)}>
@@ -2114,6 +2162,7 @@ export function IllustBotHelper({
                     <div className="field-help">
                       {formatTime(snap.created_at)}
                       {snap.characters.length > 0 && ` · 캐릭터: ${snap.characters.join(", ")}`}
+                      {(snap.tracked_characters?.length || 0) > 0 && ` · 최근 추적 상태: ${snap.tracked_characters!.join(", ")}`}
                       {snap.lore_characters.length > 0 && ` · 로어북: ${snap.lore_characters.join(", ")}`}
                       {snap.has_word_rules && " · 단어 기반 규칙"}
                       {snap.has_positive_rules && " · POSITIVE 규칙"}
@@ -2122,7 +2171,7 @@ export function IllustBotHelper({
                   <button
                     type="button"
                     className="button secondary small"
-                    disabled={readOnly || busy || running || snap.rolled_back}
+                    disabled={busy || running || !canRollbackSnapshot(snap, readOnly)}
                     onClick={() => void rollbackSnapshot(snap.id)}
                   >
                     <RotateCcw size={12} />이 시점으로 되돌리기

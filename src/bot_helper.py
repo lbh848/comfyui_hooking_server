@@ -1,9 +1,11 @@
 """Interactive LLM Helper for Illustration Bot Settings.
 
-Strictly limited to user-editable bot configuration:
+Strictly limited to user-editable bot configuration and local tracked chat states:
 - Character cards & tags (appearance, default_outfit, face_tags, eye_tags,
   absolute_tags, character_negative, shared_character_negative, gender_tag,
   label, aliases, selection_guide, visual_context, adding profile cards)
+- Recent chat-history tracked character states (active visual profile card,
+  tracked outfit, tracked hair for next-turn continuation and reroll start)
 - Character lorebook linking, unlinking, cleanup, editing, and creation
   (reading uploaded bot/module archives read-only)
 - Matching-based rules (per-bot word rules and global POSITIVE rules),
@@ -79,6 +81,23 @@ SKILL_LABELS = {
     "list_recent_generations": "최근 삽화 백업 목록 조회",
     "inspect_backup": "삽화 백업 이미지·프롬프트 열람",
     "get_bot_instructions": "봇 지침 참고 조회",
+    "get_tracked_states": "최근 추적 상태 조회",
+}
+
+TRACKED_SIDE_LABELS = {
+    "current": "다음 대화에 적용할 저장 상태",
+    "before": "리롤·현재 장면 재생성에 적용할 시작 상태",
+}
+
+TRACKED_TARGET_LABELS = {
+    "both": "다음 대화·리롤 시작 상태",
+    "current": "다음 대화에 적용할 저장 상태",
+    "before": "리롤·현재 장면 재생성에 적용할 시작 상태",
+}
+
+TRACKED_FIELD_LABELS = {
+    "outfit": "복장",
+    "hair": "머리",
 }
 
 TAG_FIELD_LABELS = {
@@ -508,6 +527,429 @@ def _character_thumbnail_url(bot_name: str, char_name: str, profile: dict) -> st
     if not fname:
         return ""
     return f"/api/bot_mode/image/{quote(bot_name, safe='')}/{quote(char_name, safe='')}/{quote(fname, safe='')}"
+
+
+# ─── Tracked Chat-History State Helpers (Mirrors IllustCharacterTrackedState) ─
+
+def _normalize_tracked_target(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if not val or val in {"both", "all"}:
+        return "both"
+    if val in {"current", "characters", "next", "after", "state_after"}:
+        return "current"
+    if val in {"before", "state_before", "reroll"}:
+        return "before"
+    raise ValueError(f"지원하지 않는 추적 상태 대상입니다: {raw!r}")
+
+
+def _find_tracked_character(states: Any, char_name: str) -> tuple[str, dict] | None:
+    if not isinstance(states, dict):
+        return None
+    wanted = str(char_name or "").strip().casefold()
+    if not wanted:
+        return None
+    for key, value in states.items():
+        if not isinstance(value, dict):
+            continue
+        canonical = str(value.get("canonical_name") or key).strip().casefold()
+        if canonical == wanted or str(key).strip().casefold() == wanted:
+            return str(key), value
+    return None
+
+
+def _parse_tracked_status_tags(tracked: Any) -> dict[str, Any]:
+    """Parse tracked call1_status_history / call1_status matching IllustHistory.latestTrackedTags."""
+    if not isinstance(tracked, dict):
+        return {"outfit": "", "hair": "", "raw": "", "is_json": True}
+    raw_hist = tracked.get("call1_status_history")
+    if isinstance(raw_hist, list) and raw_hist:
+        chain = [item for item in raw_hist if isinstance(item, str) and item.strip()]
+    elif isinstance(tracked.get("call1_status"), str) and str(tracked.get("call1_status")).strip():
+        chain = [str(tracked.get("call1_status"))]
+    else:
+        chain = []
+    if not chain:
+        return {"outfit": "", "hair": "", "raw": "", "is_json": True}
+    merged: dict[str, str] | None = {}
+    for entry in chain:
+        try:
+            parsed = json.loads(entry)
+        except Exception:
+            merged = None
+            break
+        if (
+            not isinstance(parsed, dict)
+            or not any(isinstance(parsed.get(field), str) for field in ("outfit", "hair"))
+            or any(field not in ("outfit", "hair") or not isinstance(val, str) for field, val in parsed.items())
+        ):
+            merged = None
+            break
+        merged.update(parsed)
+    if merged is not None:
+        return {
+            "outfit": str(merged.get("outfit") or "").strip(),
+            "hair": str(merged.get("hair") or "").strip(),
+            "raw": chain[-1],
+            "is_json": True,
+        }
+    return {"outfit": "", "hair": "", "raw": chain[-1], "is_json": False}
+
+
+def _format_time_place(value: Any) -> str:
+    if not isinstance(value, dict):
+        return ""
+    parts = []
+    for key in ("time", "place", "lighting"):
+        txt = str(value.get(key) or "").strip()
+        if txt and txt.lower() != "unknown":
+            parts.append(txt)
+    return " · ".join(parts)
+
+
+def _serialize_tracked_side(
+    original: dict | None,
+    character_name: str,
+    *,
+    profile_id: str,
+    profile_changed: bool,
+    outfit_tags: list[dict],
+    hair_tags: list[dict],
+    raw_text: str | None = None,
+    is_json: bool = True,
+) -> dict:
+    """Serialize one tracked state side matching IllustCharacterTrackedState.applyEditableSide."""
+    base: dict[str, Any] = {"canonical_name": character_name, **(deepcopy(original) if isinstance(original, dict) else {})}
+    base["canonical_name"] = str(base.get("canonical_name") or character_name)
+    base["active_visual_profile_id"] = profile_id
+    if profile_changed:
+        base["active_visual_profile_state"] = ""
+    if is_json:
+        outfit_str = ", ".join(item["tag"] for item in outfit_tags)
+        hair_str = ", ".join(item["tag"] for item in hair_tags)
+        serialized = json.dumps({"outfit": outfit_str, "hair": hair_str}, ensure_ascii=False)
+        has_any = bool(
+            outfit_str
+            or hair_str
+            or (isinstance(original, dict) and (original.get("call1_status") or original.get("call1_status_history")))
+        )
+        if has_any:
+            base["call1_status"] = serialized
+            base["call1_status_history"] = [serialized]
+        else:
+            base.pop("call1_status", None)
+            base.pop("call1_status_history", None)
+    else:
+        raw_val = str(raw_text or "").strip()
+        if raw_val:
+            base["call1_status"] = raw_val
+            base["call1_status_history"] = [raw_val]
+        else:
+            base.pop("call1_status", None)
+            base.pop("call1_status_history", None)
+    return base
+
+
+def _resolve_tracked_history(bot_name: str, char_name: str = "", history_id: Any = None) -> dict:
+    from modes import illustration_chat_history
+
+    requested_id = str(history_id or "").strip()
+    if requested_id:
+        record = illustration_chat_history.get_history(requested_id)
+        if record is None:
+            raise ValueError(f"채팅 히스토리를 찾을 수 없습니다: {requested_id}")
+        source = record.get("source") or {}
+        rec_bot = str(source.get("bot_name") or "").strip()
+        rec_ws = str(source.get("workshop") or "illustration").strip().lower()
+        if rec_bot != bot_name or rec_ws != "illustration":
+            raise ValueError(f"이 봇의 삽화 채팅 히스토리가 아닙니다: {requested_id}")
+        return illustration_chat_history._tracked_history_summary(record)
+
+    histories = illustration_chat_history.list_bot_recent_character_states(
+        bot_name,
+        workshop="illustration",
+        limit=15,
+    )
+    if not histories:
+        raise ValueError("이 봇의 최근 채팅 히스토리가 없어 추적 상태를 수정할 수 없습니다.")
+    if char_name:
+        for hist in histories:
+            if _find_tracked_character(hist.get("characters"), char_name) or _find_tracked_character(hist.get("state_before"), char_name):
+                return hist
+    return histories[0]
+
+
+def _compute_tracked_state_change(
+    bot_name: str,
+    bot: dict,
+    op: dict,
+    *,
+    op_overrides: dict | None = None,
+) -> dict[str, Any]:
+    """Shared preview & apply calculation for update_tracked_state."""
+    target = _normalize_tracked_target(op.get("target"))
+    raw_char = str(op.get("character") or "").strip()
+    if not raw_char:
+        raise ValueError("추적 상태를 수정할 캐릭터 이름(character)이 필요합니다.")
+
+    history = _resolve_tracked_history(bot_name, raw_char, op.get("history_id"))
+    history_id = str(history.get("history_id") or "")
+    history_title = str(history.get("title") or history_id)
+
+    ch = _find_character(bot, raw_char)
+    profiles: list[dict] = []
+    thumbnail_url = ""
+    if ch is not None:
+        canonical = str(ch["name"])
+        try:
+            view = _get_character_card_view(bot_name, canonical, include_lore=False)
+            profiles = list((view.get("character") or {}).get("profiles") or [])
+            if profiles:
+                thumbnail_url = _character_thumbnail_url(bot_name, canonical, profiles[0])
+        except Exception:
+            profiles = []
+    else:
+        matched = (
+            _find_tracked_character(history.get("characters"), raw_char)
+            or _find_tracked_character(history.get("state_before"), raw_char)
+        )
+        if matched is None:
+            raise ValueError(f"캐릭터를 찾을 수 없습니다: {raw_char}")
+        canonical = str(matched[1].get("canonical_name") or matched[0]).strip()
+
+    profile_label_map = {
+        str(p.get("id") or ""): str(p.get("label") or p.get("id") or "")
+        for p in profiles
+        if str(p.get("id") or "")
+    }
+    known_tags: list[dict] = []
+    for p in profiles:
+        known_tags.extend(p.get("appearance") or [])
+        known_tags.extend(p.get("default_outfit") or [])
+
+    has_profile_spec = "profile_id" in op
+    target_profile_id = ""
+    if has_profile_spec:
+        raw_pid = op.get("profile_id")
+        if raw_pid is None or str(raw_pid).strip() == "":
+            target_profile_id = ""
+        elif profiles:
+            _p_idx, matched_profile = _resolve_profile(profiles, raw_pid)
+            target_profile_id = str(matched_profile.get("id") or "")
+        else:
+            target_profile_id = str(raw_pid).strip()
+
+    cur_match = _find_tracked_character(history.get("characters"), canonical)
+    bef_match = _find_tracked_character(history.get("state_before"), canonical)
+    orig_current = cur_match[1] if cur_match else None
+    orig_before = bef_match[1] if bef_match else None
+
+    overrides = op_overrides if isinstance(op_overrides, dict) else {}
+
+    def _side_ov_sets(side_key: str, field_name: str) -> tuple[set[str], set[str]]:
+        ex_add: set[str] = set()
+        ex_rem: set[str] = set()
+        for key in (field_name, f"{side_key}_{field_name}"):
+            f_ov = overrides.get(key)
+            if isinstance(f_ov, dict):
+                for t in (f_ov.get("exclude_add") or []):
+                    tid = _tag_identity_key(t)
+                    if tid:
+                        ex_add.add(tid)
+                for t in (f_ov.get("exclude_remove") or []):
+                    tid = _tag_identity_key(t)
+                    if tid:
+                        ex_rem.add(tid)
+        return ex_add, ex_rem
+
+    def _compute_side(orig_side: dict | None, side_key: str) -> dict[str, Any]:
+        parsed = _parse_tracked_status_tags(orig_side)
+        old_pid = str((orig_side or {}).get("active_visual_profile_id") or "").strip()
+        new_pid = target_profile_id if has_profile_spec else old_pid
+        old_outfit = _normalize_tag_list(parsed["outfit"], known_tags) if parsed["is_json"] else []
+        old_hair = _normalize_tag_list(parsed["hair"], known_tags) if parsed["is_json"] else []
+
+        if "outfit" in op:
+            ea, er = _side_ov_sets(side_key, "outfit")
+            new_outfit = _apply_tag_delta(old_outfit, op["outfit"], known=known_tags, exclude_add_keys=ea, exclude_remove_keys=er)
+        else:
+            new_outfit = old_outfit
+
+        if "hair" in op:
+            ea, er = _side_ov_sets(side_key, "hair")
+            new_hair = _apply_tag_delta(old_hair, op["hair"], known=known_tags, exclude_add_keys=ea, exclude_remove_keys=er)
+        else:
+            new_hair = old_hair
+
+        switching_from_prose = (not parsed["is_json"]) and ("outfit" in op or "hair" in op)
+        use_json = parsed["is_json"] or switching_from_prose
+        next_side = _serialize_tracked_side(
+            orig_side,
+            canonical,
+            profile_id=new_pid,
+            profile_changed=(new_pid != old_pid),
+            outfit_tags=new_outfit,
+            hair_tags=new_hair,
+            raw_text=(None if use_json else parsed["raw"]),
+            is_json=use_json,
+        )
+        return {
+            "orig": orig_side,
+            "next": next_side,
+            "old_pid": old_pid,
+            "new_pid": new_pid,
+            "old_outfit": old_outfit,
+            "new_outfit": new_outfit,
+            "old_hair": old_hair,
+            "new_hair": new_hair,
+            "parsed": parsed,
+            "switching_from_prose": switching_from_prose,
+        }
+
+    cur_res: dict[str, Any] | None = None
+    bef_res: dict[str, Any] | None = None
+    bef_seeded_from_current = False
+
+    if target == "current":
+        cur_res = _compute_side(orig_current, "current")
+    elif target == "before":
+        bef_res = _compute_side(orig_before, "before")
+    else:
+        cur_res = _compute_side(orig_current, "current")
+        if orig_before is None and orig_current is not None:
+            bef_seeded_from_current = True
+            bef_res = {
+                "orig": None,
+                "next": deepcopy(cur_res["next"]),
+                "old_pid": "",
+                "new_pid": cur_res["new_pid"],
+                "old_outfit": [],
+                "new_outfit": cur_res["new_outfit"],
+                "old_hair": [],
+                "new_hair": cur_res["new_hair"],
+                "parsed": {"outfit": "", "hair": "", "raw": "", "is_json": True},
+                "switching_from_prose": False,
+            }
+        else:
+            bef_res = _compute_side(orig_before, "before")
+
+    def _profile_display(pid: str) -> str:
+        if not pid:
+            return "대화와 설정으로 판단"
+        lbl = profile_label_map.get(pid)
+        return f"{lbl} ({pid})" if lbl and lbl != pid else pid
+
+    tag_diffs: dict[str, dict] = {}
+    meta_diffs: list[dict] = []
+
+    for field_name in ("outfit", "hair"):
+        old_key = f"old_{field_name}"
+        new_key = f"new_{field_name}"
+        flabel = TRACKED_FIELD_LABELS[field_name]
+        if target == "both":
+            assert cur_res is not None and bef_res is not None
+            if bef_seeded_from_current:
+                d = _diff_tag_entries(cur_res[old_key], cur_res[new_key])
+                if d["changed"]:
+                    tag_diffs[field_name] = {**d, "label": f"{flabel} · 다음 대화·리롤 공통"}
+            else:
+                d_cur = _diff_tag_entries(cur_res[old_key], cur_res[new_key])
+                d_bef = _diff_tag_entries(bef_res[old_key], bef_res[new_key])
+                if d_cur["before_text"] == d_bef["before_text"] and d_cur["after_text"] == d_bef["after_text"]:
+                    if d_cur["changed"]:
+                        tag_diffs[field_name] = {**d_cur, "label": f"{flabel} · 다음 대화·리롤 공통"}
+                else:
+                    if d_cur["changed"]:
+                        tag_diffs[f"current_{field_name}"] = {**d_cur, "label": f"{flabel} · {TRACKED_SIDE_LABELS['current']}"}
+                    if d_bef["changed"]:
+                        tag_diffs[f"before_{field_name}"] = {**d_bef, "label": f"{flabel} · {TRACKED_SIDE_LABELS['before']}"}
+        else:
+            res = cur_res if target == "current" else bef_res
+            assert res is not None
+            d = _diff_tag_entries(res[old_key], res[new_key])
+            if d["changed"]:
+                tag_diffs[f"{target}_{field_name}"] = {**d, "label": f"{flabel} · {TRACKED_SIDE_LABELS[target]}"}
+
+    if target == "both":
+        assert cur_res is not None and bef_res is not None
+        if bef_seeded_from_current:
+            if cur_res["new_pid"] != cur_res["old_pid"]:
+                meta_diffs.append({
+                    "field": "profile_id",
+                    "label": "적용 프로필 카드 · 다음 대화·리롤 공통",
+                    "before": _profile_display(cur_res["old_pid"]),
+                    "after": _profile_display(cur_res["new_pid"]),
+                })
+            meta_diffs.append({
+                "field": "state_before_init",
+                "label": TRACKED_SIDE_LABELS["before"],
+                "before": "기록 없음 (첫 등장)",
+                "after": "다음 대화에 적용할 저장 상태와 동일하게 생성",
+            })
+        else:
+            cur_pid_changed = cur_res["new_pid"] != cur_res["old_pid"]
+            bef_pid_changed = bef_res["new_pid"] != bef_res["old_pid"]
+            if (
+                cur_pid_changed
+                and bef_pid_changed
+                and cur_res["old_pid"] == bef_res["old_pid"]
+                and cur_res["new_pid"] == bef_res["new_pid"]
+            ):
+                meta_diffs.append({
+                    "field": "profile_id",
+                    "label": "적용 프로필 카드 · 다음 대화·리롤 공통",
+                    "before": _profile_display(cur_res["old_pid"]),
+                    "after": _profile_display(cur_res["new_pid"]),
+                })
+            else:
+                if cur_pid_changed:
+                    meta_diffs.append({
+                        "field": "current_profile_id",
+                        "label": f"적용 프로필 카드 · {TRACKED_SIDE_LABELS['current']}",
+                        "before": _profile_display(cur_res["old_pid"]),
+                        "after": _profile_display(cur_res["new_pid"]),
+                    })
+                if bef_pid_changed:
+                    meta_diffs.append({
+                        "field": "before_profile_id",
+                        "label": f"적용 프로필 카드 · {TRACKED_SIDE_LABELS['before']}",
+                        "before": _profile_display(bef_res["old_pid"]),
+                        "after": _profile_display(bef_res["new_pid"]),
+                    })
+    else:
+        res = cur_res if target == "current" else bef_res
+        assert res is not None
+        if res["new_pid"] != res["old_pid"]:
+            meta_diffs.append({
+                "field": f"{target}_profile_id",
+                "label": f"적용 프로필 카드 · {TRACKED_SIDE_LABELS[target]}",
+                "before": _profile_display(res["old_pid"]),
+                "after": _profile_display(res["new_pid"]),
+            })
+
+    for side_key, res in (("current", cur_res), ("before", bef_res)):
+        if res and res["switching_from_prose"]:
+            meta_diffs.append({
+                "field": f"{side_key}_legacy_raw",
+                "label": f"저장된 상태 원문 · {TRACKED_SIDE_LABELS[side_key]}",
+                "before": res["parsed"]["raw"],
+                "after": "구조화 복장·머리 태그로 전환",
+            })
+
+    return {
+        "canonical": canonical,
+        "history_id": history_id,
+        "history_title": history_title,
+        "target": target,
+        "target_label": TRACKED_TARGET_LABELS[target],
+        "thumbnail_url": thumbnail_url,
+        "orig_current": orig_current,
+        "orig_before": orig_before,
+        "next_current": cur_res["next"] if cur_res is not None else None,
+        "next_before": bef_res["next"] if bef_res is not None else None,
+        "tag_diffs": tag_diffs,
+        "meta_diffs": meta_diffs,
+        "changed": bool(tag_diffs or meta_diffs),
+    }
 
 
 def _encode_image_file(path: Path, max_dim: int = 1024) -> tuple[str, str]:
@@ -1645,6 +2087,134 @@ def _execute_skill(
             "asset_output_instruction": asset_instruction[:4000],
         }, "봇 지침 참고 조회"
 
+    if tool_name == "get_tracked_states":
+        from modes import illustration_chat_history
+
+        _data, bot = _load_bot_context(bot_mode_obj, bot_name)
+        raw_chars = args.get("characters") if "characters" in args else args.get("character")
+        if isinstance(raw_chars, str):
+            filter_chars = [raw_chars.strip()] if raw_chars.strip() else []
+        elif isinstance(raw_chars, list):
+            filter_chars = [str(c).strip() for c in raw_chars if str(c).strip()]
+        else:
+            filter_chars = []
+        filter_cf = {c.casefold() for c in filter_chars}
+        requested_hid = str(args.get("history_id") or "").strip()
+        limit = max(1, min(15, int(args.get("limit") or 5)))
+
+        if requested_hid:
+            raw_histories = [_resolve_tracked_history(bot_name, "", requested_hid)]
+        else:
+            raw_histories = illustration_chat_history.list_bot_recent_character_states(
+                bot_name,
+                workshop="illustration",
+                limit=limit,
+            )
+
+        profile_labels_cache: dict[str, dict[str, str]] = {}
+
+        def _profile_labels_for(char_name: str) -> dict[str, str]:
+            key = char_name.casefold()
+            if key in profile_labels_cache:
+                return profile_labels_cache[key]
+            mapping: dict[str, str] = {}
+            ch = _find_character(bot, char_name)
+            if ch is not None:
+                try:
+                    view = _get_character_card_view(bot_name, ch["name"], include_lore=False)
+                    for p in (view.get("character") or {}).get("profiles") or []:
+                        pid = str(p.get("id") or "").strip()
+                        if pid:
+                            mapping[pid] = str(p.get("label") or pid)
+                except Exception:
+                    pass
+            profile_labels_cache[key] = mapping
+            return mapping
+
+        def _summarize_side(tracked: dict | None, pmap: dict[str, str]) -> dict[str, Any]:
+            if not isinstance(tracked, dict):
+                return {"present": False, "profile_id": "", "profile_label": "", "outfit": [], "hair": [], "is_json": True}
+            parsed = _parse_tracked_status_tags(tracked)
+            pid = str(tracked.get("active_visual_profile_id") or "").strip()
+            out_side: dict[str, Any] = {
+                "present": True,
+                "profile_id": pid,
+                "profile_label": pmap.get(pid, pid) if pid else "대화와 설정으로 판단",
+                "outfit": [item["tag"] for item in _normalize_tag_list(parsed["outfit"])] if parsed["is_json"] else [],
+                "hair": [item["tag"] for item in _normalize_tag_list(parsed["hair"])] if parsed["is_json"] else [],
+                "is_json": parsed["is_json"],
+            }
+            if not parsed["is_json"]:
+                out_side["raw_text"] = parsed["raw"]
+            tp = _format_time_place(tracked.get("time_place"))
+            if tp:
+                out_side["time_place"] = tp
+            return out_side
+
+        formatted_histories = []
+        unique_tracked_chars: set[str] = set()
+        for hist in raw_histories:
+            cur_map = hist.get("characters") or {}
+            bef_map = hist.get("state_before") or {}
+            seen_cf: dict[str, str] = {}
+            for src_map in (cur_map, bef_map):
+                if not isinstance(src_map, dict):
+                    continue
+                for k, v in src_map.items():
+                    cname = str((v.get("canonical_name") if isinstance(v, dict) else None) or k).strip()
+                    if not cname:
+                        continue
+                    cf = cname.casefold()
+                    if cf not in seen_cf:
+                        ch = _find_character(bot, cname)
+                        seen_cf[cf] = str(ch["name"]) if ch is not None else cname
+
+            char_entries = []
+            for cf, cname in seen_cf.items():
+                if filter_cf and cf not in filter_cf:
+                    continue
+                pmap = _profile_labels_for(cname)
+                cur_m = _find_tracked_character(cur_map, cname)
+                bef_m = _find_tracked_character(bef_map, cname)
+                cur_summary = _summarize_side(cur_m[1] if cur_m else None, pmap)
+                bef_summary = _summarize_side(bef_m[1] if bef_m else None, pmap)
+                sides_match = (
+                    cur_summary["present"] == bef_summary["present"]
+                    and cur_summary["profile_id"] == bef_summary["profile_id"]
+                    and cur_summary["outfit"] == bef_summary["outfit"]
+                    and cur_summary["hair"] == bef_summary["hair"]
+                    and cur_summary.get("raw_text", "") == bef_summary.get("raw_text", "")
+                )
+                char_entries.append({
+                    "character": cname,
+                    "current": cur_summary,
+                    "before": bef_summary,
+                    "sides_match": sides_match,
+                })
+                unique_tracked_chars.add(cname)
+
+            if filter_cf and not char_entries and not requested_hid:
+                continue
+            updated_ts = float(hist.get("updated_at") or 0)
+            formatted_histories.append({
+                "history_id": str(hist.get("history_id") or ""),
+                "title": str(hist.get("title") or hist.get("history_id") or ""),
+                "updated_at": datetime.fromtimestamp(updated_ts, tz=timezone.utc).isoformat() if updated_ts else "",
+                "operation": str(hist.get("operation") or ""),
+                "reroll_index": int(hist.get("reroll_index") or 0),
+                "characters": char_entries,
+            })
+
+        if not formatted_histories:
+            summary = "최근 추적 상태 기록 없음"
+        else:
+            summary = f"최근 채팅 히스토리 {len(formatted_histories)}건 · 캐릭터 {len(unique_tracked_chars)}명 추적 상태 조회"
+        return {
+            "bot_name": bot_name,
+            "count": len(formatted_histories),
+            "histories": formatted_histories,
+        }, summary
+
     raise ValueError(f"지원하지 않는 스킬입니다: {tool_name}")
 
 
@@ -2118,6 +2688,31 @@ def _build_operation_preview(bot_mode_obj, bot_name: str, raw_op: dict, index: i
                 },
             }
 
+        if kind == "update_tracked_state":
+            computed = _compute_tracked_state_change(bot_name, bot, op)
+            if not computed["changed"]:
+                warnings.append("실제 변경되는 추적 상태 항목이 없습니다.")
+            op["character"] = computed["canonical"]
+            op["history_id"] = computed["history_id"]
+            op["target"] = computed["target"]
+            return {
+                **op,
+                "valid": computed["changed"],
+                "warnings": warnings,
+                "title": f"{computed['canonical']} · 최근 추적 상태 수정",
+                "badge": "최근 추적 상태",
+                "thumbnail_url": computed["thumbnail_url"],
+                "preview": {
+                    "character": computed["canonical"],
+                    "history_id": computed["history_id"],
+                    "history_title": computed["history_title"],
+                    "target": computed["target"],
+                    "target_label": computed["target_label"],
+                    "tag_diffs": computed["tag_diffs"],
+                    "meta_diffs": computed["meta_diffs"],
+                },
+            }
+
         raise ValueError(f"지원하지 않는 작업 종류입니다: {kind}")
     except Exception as exc:
         return {
@@ -2163,6 +2758,7 @@ async def _apply_operations(
         "bot_name": bot_name,
         "characters": {},
         "lore": {},
+        "tracked_states": {},
         "word_rules": None,
         "positive_rules": None,
         "summary": "",
@@ -2523,6 +3119,34 @@ async def _apply_operations(
                     bot_data_dirty = True
                     results.append({"id": op_id, "ok": True, "title": op.get("title") or "POSITIVE 규칙 저장 완료"})
 
+                elif kind == "update_tracked_state":
+                    from modes import illustration_chat_history
+
+                    computed = _compute_tracked_state_change(bot_name, bot, op, op_overrides=op_ov)
+                    hid = computed["history_id"]
+                    cname = computed["canonical"]
+                    hist_bucket = snapshot["tracked_states"].setdefault(
+                        hid,
+                        {"title": computed["history_title"], "characters": {}},
+                    )
+                    if cname not in hist_bucket["characters"]:
+                        hist_bucket["characters"][cname] = {
+                            "character_state": deepcopy(computed["orig_current"]),
+                            "state_before": deepcopy(computed["orig_before"]),
+                            "character_existed": computed["orig_current"] is not None,
+                            "before_existed": computed["orig_before"] is not None,
+                        }
+                    updated_hist = await asyncio.to_thread(
+                        illustration_chat_history.update_history_character_state,
+                        hid,
+                        cname,
+                        character_state=computed["next_current"],
+                        state_before=computed["next_before"],
+                    )
+                    if updated_hist is None:
+                        raise ValueError(f"채팅 히스토리를 찾을 수 없습니다: {hid}")
+                    results.append({"id": op_id, "ok": True, "title": op.get("title") or f"{cname} 최근 추적 상태 저장 완료"})
+
                 else:
                     raise ValueError(f"지원하지 않는 작업입니다: {kind}")
             except Exception as exc:
@@ -2618,6 +3242,30 @@ async def _rollback_snapshot(bot_mode_obj, bot_name: str, snapshot: dict) -> dic
             bot_data_dirty = True
             restored_parts.append("POSITIVE 규칙")
 
+        tracked_snap = snapshot.get("tracked_states") or {}
+        if tracked_snap:
+            from modes import illustration_chat_history
+
+            restored_tracked: list[str] = []
+            for hid, hdata in tracked_snap.items():
+                for cname, saved_st in (hdata.get("characters") or {}).items():
+                    char_existed = bool(saved_st.get("character_existed"))
+                    before_existed = bool(saved_st.get("before_existed"))
+                    updated_hist = await asyncio.to_thread(
+                        illustration_chat_history.update_history_character_state,
+                        hid,
+                        cname,
+                        character_state=deepcopy(saved_st.get("character_state")) if char_existed else None,
+                        state_before=deepcopy(saved_st.get("state_before")) if before_existed else None,
+                        remove_character_state=not char_existed,
+                        remove_state_before=not before_existed,
+                    )
+                    if updated_hist is not None:
+                        restored_tracked.append(cname)
+            if restored_tracked:
+                unique_tracked = list(dict.fromkeys(restored_tracked))
+                restored_parts.append(f"최근 추적 상태 ({', '.join(unique_tracked)})")
+
         if bot_data_dirty:
             synchronized, portable_changed = sync_primary_cards_to_portable_data(bot, portable_value)
             await asyncio.to_thread(bm._save_bot_data, data)
@@ -2633,8 +3281,8 @@ BOT_HELPER_SYSTEM_PROMPT = """You are the Illustration Bot Helper inside the Ill
 Your job is to help the user inspect, diagnose, clean up, and edit their illustration bot's user-configurable data faster and more accurately than manual editing or CLI workflows.
 
 STRICT SCOPE BOUNDARY:
-- You may ONLY inspect and propose edits to user-configurable bot settings via the provided skills and operation schema: character cards & tags, character lorebooks (reading uploaded archives read-only), per-bot word matching rules, and global POSITIVE rules.
-- You CANNOT read, modify, or execute application source code, shell commands, or arbitrary files. If the user asks for a source-code change, explain clearly in Korean that Helper only manages user-editable bot settings.
+- You may ONLY inspect and propose edits to user-configurable bot settings and local tracked chat states via the provided skills and operation schema: character cards & tags, recent chat-history tracked character states (active visual profile card, tracked outfit, tracked hair), character lorebooks (reading uploaded archives read-only), per-bot word matching rules, and global POSITIVE rules.
+- You CANNOT read, modify, or execute application source code, shell commands, or arbitrary files. If the user asks for a source-code change, explain clearly in Korean that Helper only manages user-editable bot settings and tracked states.
 
 AVAILABLE SKILLS (TOOLS):
 1. list_characters(filter?: "no_lore"|"no_appearance"|"no_face"|"no_guide")
@@ -2661,9 +3309,18 @@ AVAILABLE SKILLS (TOOLS):
    - On-demand visual & prompt diagnostic skill for specific illustration backups (up to 4). Loads each backup's generated image (when include_image is true, default), full assembled positive/negative prompts, raw LLM output, character list, and chosen profile card IDs so you can pinpoint why a generation had visual/tag/outfit/profile/rule issues and compare against character cards, lorebooks, and matching rules.
 12. get_bot_instructions()
    - Reads the bot's asset output instruction and custom system prompt (read-only context).
+13. get_tracked_states(characters?: string[], history_id?: string, limit?: number)
+   - Reads recent chat-history tracked character states for this bot: each history's ID, title, updated timestamp, and per-character continuation state ("current": saved state applied to the next turn) and turn-start state ("before": starting state applied when rerolling or regenerating the current scene), including active visual profile card ID/label, tracked outfit tags, tracked hair tags, and time/place.
+
+TRACKED STATE VS DEFAULT OUTFIT (CRITICAL):
+- A character card's default_outfit is the character's permanent default clothing baseline, used mainly on first appearance or when no tracked outfit exists.
+- During an ongoing chat, the illustration pipeline tracks each character's current outfit, hair, and active profile card in the chat history's tracked state (two sides: "current" for the next turn, and "before" for rerolling/regenerating the current scene).
+- Whenever the user asks to inspect, fix, remove, or change what a character is currently wearing, currently tracked as wearing, wearing in the active chat/scene, or wearing in a recent illustration backup (for example, a lingering garment/accessory, a wrong tracked outfit/hair, or the active profile card in the current chat), ALWAYS call get_tracked_states first and propose update_tracked_state.
+- Do NOT edit default_outfit (update_character_card) unless the user explicitly asks to change the character's permanent default outfit or fix card tags against the representative image or lorebook baseline.
+- When diagnosing an attached backup with an outfit, hair, or profile mismatch, inspect BOTH get_tracked_states AND get_character_cards to distinguish a stale or wrong tracked state in chat history from a wrong default_outfit on the character card.
 
 BACKUP DIAGNOSIS WORKFLOW:
-- When the user attaches illustration backups or asks to fix a defect in a recent illustration session, inspect the attached backup image(s), raw LLM output, final prompt, and selected visual profile IDs, then cross-check the involved character cards (and representative images via inspect_character_images when helpful), linked lorebooks, and matching rules to identify the root cause before proposing targeted fixes.
+- When the user attaches illustration backups or asks to fix a defect in a recent illustration session, inspect the attached backup image(s), raw LLM output, final prompt, and selected visual profile IDs, then cross-check the involved character cards (and representative images via inspect_character_images when helpful), recent tracked states (via get_tracked_states), linked lorebooks, and matching rules to identify the root cause before proposing targeted fixes.
 
 TAGGING DOMAIN RULES:
 - Danbooru tags are lowercase comma-separated English tags (e.g., "long hair", "blue eyes", "school uniform"). Use search_danbooru_tags when uncertain.
@@ -2774,8 +3431,21 @@ STAGED OPERATION SCHEMAS (all fields optional except required identifiers):
      "whitelist_add": [...], "whitelist_remove": [...],
      "blacklist_add": [...], "blacklist_remove": [...]
    }
+9. update_tracked_state (edits a character's tracked outfit, hair, or active profile card in a recent chat history; works even on read-only distributed bots):
+   {
+     "kind": "update_tracked_state",
+     "character": "<exact character name>",
+     "history_id": "<exact history_id from get_tracked_states; optional, defaults to the most recent matching history>",
+     "target": "both" | "current" | "before",
+     "reason": "Short Korean reason",
+     "profile_id": "<card id or label, or \"\" to reset to automatic selection; omit to keep unchanged>",
+     "outfit": { "add": ["..."], "remove": ["..."] } OR { "set": ["..."] },
+     "hair": { "add": ["..."], "remove": ["..."] } OR { "set": ["..."] }
+   }
+   - Default target is "both" (updates both next-turn saved state and reroll start state). Use "current" or "before" only when the user specifically wants one side updated.
+   - Prefer granular add/remove patches over full set replacement unless the user asks to replace the entire tracked outfit or hair.
 
-Always inspect the real current data with skills before proposing edits. Never invent character names, card IDs, lore entry IDs, or rule IDs. Write user-facing explanations in clear, concise Korean, using plain user-facing UI labels instead of internal tool/skill function names."""
+Always inspect the real current data with skills before proposing edits. Never invent character names, card IDs, history IDs, lore entry IDs, or rule IDs. Write user-facing explanations in clear, concise Korean, using plain user-facing UI labels instead of internal tool/skill function names."""
 
 
 def _parse_helper_json(raw_text: str) -> dict | None:
@@ -2878,6 +3548,18 @@ class BotHelperManager:
                 "rolled_back": bool(s.get("rolled_back", False)),
                 "characters": list((s.get("characters") or {}).keys()),
                 "lore_characters": list((s.get("lore") or {}).keys()),
+                "tracked_characters": list(dict.fromkeys(
+                    cname
+                    for hdata in (s.get("tracked_states") or {}).values()
+                    for cname in (hdata.get("characters") or {}).keys()
+                )),
+                "only_tracked_states": bool(
+                    (s.get("tracked_states") or {})
+                    and not (s.get("characters") or {})
+                    and not (s.get("lore") or {})
+                    and s.get("word_rules") is None
+                    and s.get("positive_rules") is None
+                ),
                 "has_word_rules": s.get("word_rules") is not None,
                 "has_positive_rules": s.get("positive_rules") is not None,
             }
@@ -2931,6 +3613,31 @@ class BotHelperManager:
             f"Total characters ({len(char_names)}): {', '.join(char_names[:80])}" + (" ..." if len(char_names) > 80 else ""),
             f"Per-bot word rules count: {rules_count}",
         ]
+        try:
+            from modes import illustration_chat_history
+            recent_tracked = illustration_chat_history.list_bot_recent_character_states(
+                bot_name, workshop="illustration", limit=3
+            )
+            if recent_tracked:
+                hist_parts = []
+                for hist in recent_tracked:
+                    tracked_names = []
+                    seen_names: set[str] = set()
+                    for side_map in (hist.get("characters") or {}, hist.get("state_before") or {}):
+                        if not isinstance(side_map, dict):
+                            continue
+                        for k, v in side_map.items():
+                            nm = str((v.get("canonical_name") if isinstance(v, dict) else None) or k).strip()
+                            if nm and nm.casefold() not in seen_names:
+                                seen_names.add(nm.casefold())
+                                tracked_names.append(nm)
+                    title_short = str(hist.get("title") or hist.get("history_id") or "")[:40]
+                    hid = str(hist.get("history_id") or "")
+                    names_str = ", ".join(tracked_names[:8]) + (" ..." if len(tracked_names) > 8 else "")
+                    hist_parts.append(f"{title_short} (id={hid}; tracked: {names_str or 'none'})")
+                context_lines.append(f"Recent tracked chat histories ({len(recent_tracked)}): {'; '.join(hist_parts)}")
+        except Exception:
+            pass
         focus_chars = [str(c).strip() for c in (focus.get("characters") or []) if str(c).strip()]
         focus_lore = [item for item in (focus.get("lore") or []) if isinstance(item, dict)]
         focus_backups_raw = focus.get("backups") if isinstance(focus.get("backups"), list) else []
@@ -3284,15 +3991,16 @@ class BotHelperManager:
                         proposal["applied_ids"] = ok_ids
                         proposal["apply_errors"] = apply_errors
                         proposal["rollback_snapshot_id"] = snap["id"]
-                        # Publish to distribution store if this bot is an unlocked builtin bot
-                        try:
-                            from illustration_bot_distribution import bot_distributions
-                            dist = bot_distributions["illust"]
-                            async with dist.request_lock:
-                                if bot_name in set(dist._runtime_shared().get("_distribution_bot_names", [])):
-                                    await asyncio.to_thread(dist.publish, bot_name)
-                        except Exception:
-                            pass
+                        # Publish to distribution store only when bot-level data changed
+                        if any(op.get("kind") != "update_tracked_state" for op in valid_ops):
+                            try:
+                                from illustration_bot_distribution import bot_distributions
+                                dist = bot_distributions["illust"]
+                                async with dist.request_lock:
+                                    if bot_name in set(dist._runtime_shared().get("_distribution_bot_names", [])):
+                                        await asyncio.to_thread(dist.publish, bot_name)
+                            except Exception:
+                                pass
                         apply_event = {
                             "id": f"evt_{uuid.uuid4().hex[:10]}",
                             "role": "event",
@@ -3554,44 +4262,52 @@ class BotHelperManager:
             if not chosen:
                 return web.json_response({"success": False, "error": "적용할 유효한 항목을 하나 이상 선택하세요."}, status=400)
 
-            snapshot, results, errors = await _apply_operations(
-                self.bot_mode, bot_name, chosen, tag_overrides=tag_overrides
-            )
-            ok_ids = [r["id"] for r in results if r.get("ok")]
+            touches_bot_data = any(op.get("kind") != "update_tracked_state" for op in chosen)
 
-            with _HELPER_LOCK:
-                latest = self._read_session(bot_name)
-                msg = next(
-                    (m for m in (latest.get("messages") or [])
-                     if isinstance(m.get("proposal"), dict) and m["proposal"].get("id") == proposal_id),
-                    None,
+            async def _execute_apply(_req: web.Request) -> web.Response:
+                snapshot, results, errors = await _apply_operations(
+                    self.bot_mode, bot_name, chosen, tag_overrides=tag_overrides
                 )
-                if msg and ok_ids:
-                    prop = msg["proposal"]
-                    prop["applied_at"] = _now_iso()
-                    prop["applied_ids"] = list(dict.fromkeys([*(prop.get("applied_ids") or []), *ok_ids]))
-                    prop["apply_errors"] = errors
-                    prop["rollback_snapshot_id"] = snapshot["id"]
-                    prop["status"] = "applied" if not errors and len(prop["applied_ids"]) >= sum(1 for o in all_ops if o.get("valid")) else "partial"
-                    latest["snapshots"].append(snapshot)
-                    latest["messages"].append({
-                        "id": f"evt_{uuid.uuid4().hex[:10]}",
-                        "role": "event",
-                        "kind": "apply",
-                        "created_at": _now_iso(),
-                        "text": f"변경안 {len(ok_ids)}건을 적용했습니다." + (f" ({len(errors)}건 실패)" if errors else ""),
-                        "snapshot_id": snapshot["id"],
-                        "operation_count": len(ok_ids),
-                    })
-                saved = self._write_session(bot_name, latest)
+                ok_ids = [r["id"] for r in results if r.get("ok")]
 
-            return web.json_response({
-                "success": True,
-                "applied_count": len(ok_ids),
-                "errors": errors,
-                "snapshot_id": snapshot["id"] if ok_ids else "",
-                **self._public_state(saved),
-            })
+                with _HELPER_LOCK:
+                    latest = self._read_session(bot_name)
+                    msg = next(
+                        (m for m in (latest.get("messages") or [])
+                         if isinstance(m.get("proposal"), dict) and m["proposal"].get("id") == proposal_id),
+                        None,
+                    )
+                    if msg and ok_ids:
+                        prop = msg["proposal"]
+                        prop["applied_at"] = _now_iso()
+                        prop["applied_ids"] = list(dict.fromkeys([*(prop.get("applied_ids") or []), *ok_ids]))
+                        prop["apply_errors"] = errors
+                        prop["rollback_snapshot_id"] = snapshot["id"]
+                        prop["status"] = "applied" if not errors and len(prop["applied_ids"]) >= sum(1 for o in all_ops if o.get("valid")) else "partial"
+                        latest["snapshots"].append(snapshot)
+                        latest["messages"].append({
+                            "id": f"evt_{uuid.uuid4().hex[:10]}",
+                            "role": "event",
+                            "kind": "apply",
+                            "created_at": _now_iso(),
+                            "text": f"변경안 {len(ok_ids)}건을 적용했습니다." + (f" ({len(errors)}건 실패)" if errors else ""),
+                            "snapshot_id": snapshot["id"],
+                            "operation_count": len(ok_ids),
+                        })
+                    saved = self._write_session(bot_name, latest)
+
+                return web.json_response({
+                    "success": True,
+                    "applied_count": len(ok_ids),
+                    "errors": errors,
+                    "snapshot_id": snapshot["id"] if ok_ids else "",
+                    **self._public_state(saved),
+                })
+
+            publish_guard = request.get("bot_helper_publish")
+            if touches_bot_data and callable(publish_guard):
+                return await publish_guard(_execute_apply)
+            return await _execute_apply(request)
         except ValueError as exc:
             return web.json_response({"success": False, "error": str(exc)}, status=400)
         except Exception as exc:
@@ -3611,27 +4327,40 @@ class BotHelperManager:
             if snap is None:
                 return web.json_response({"success": False, "error": "되돌릴 스냅샷을 찾을 수 없습니다."}, status=404)
 
-            restored = await _rollback_snapshot(self.bot_mode, bot_name, snap)
+            touches_bot_data = bool(
+                (snap.get("characters") or {})
+                or (snap.get("lore") or {})
+                or snap.get("word_rules") is not None
+                or snap.get("positive_rules") is not None
+            )
 
-            with _HELPER_LOCK:
-                latest = self._read_session(bot_name)
-                for s in latest.get("snapshots") or []:
-                    if s.get("id") == snapshot_id:
-                        s["rolled_back"] = True
-                for m in latest.get("messages") or []:
-                    if isinstance(m.get("proposal"), dict) and m["proposal"].get("rollback_snapshot_id") == snapshot_id:
-                        m["proposal"]["status"] = "rolled_back"
-                latest["messages"].append({
-                    "id": f"evt_{uuid.uuid4().hex[:10]}",
-                    "role": "event",
-                    "kind": "rollback",
-                    "created_at": _now_iso(),
-                    "text": f"스냅샷을 되돌렸습니다 · {', '.join(restored['restored']) or '복원 완료'}",
-                    "snapshot_id": snapshot_id,
-                })
-                saved = self._write_session(bot_name, latest)
+            async def _execute_rollback(_req: web.Request) -> web.Response:
+                restored = await _rollback_snapshot(self.bot_mode, bot_name, snap)
 
-            return web.json_response({"success": True, **restored, **self._public_state(saved)})
+                with _HELPER_LOCK:
+                    latest = self._read_session(bot_name)
+                    for s in latest.get("snapshots") or []:
+                        if s.get("id") == snapshot_id:
+                            s["rolled_back"] = True
+                    for m in latest.get("messages") or []:
+                        if isinstance(m.get("proposal"), dict) and m["proposal"].get("rollback_snapshot_id") == snapshot_id:
+                            m["proposal"]["status"] = "rolled_back"
+                    latest["messages"].append({
+                        "id": f"evt_{uuid.uuid4().hex[:10]}",
+                        "role": "event",
+                        "kind": "rollback",
+                        "created_at": _now_iso(),
+                        "text": f"스냅샷을 되돌렸습니다 · {', '.join(restored['restored']) or '복원 완료'}",
+                        "snapshot_id": snapshot_id,
+                    })
+                    saved = self._write_session(bot_name, latest)
+
+                return web.json_response({"success": True, **restored, **self._public_state(saved)})
+
+            publish_guard = request.get("bot_helper_publish")
+            if touches_bot_data and callable(publish_guard):
+                return await publish_guard(_execute_rollback)
+            return await _execute_rollback(request)
         except ValueError as exc:
             return web.json_response({"success": False, "error": str(exc)}, status=400)
         except Exception as exc:

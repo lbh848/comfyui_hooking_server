@@ -433,6 +433,11 @@ async def bot_distribution_middleware(request: web.Request, handler):
             # distribution changes remain serialized with the final file replace.
             request["bot_upload_publish"] = lambda publish: _handle_bot_distribution_write(request, body, publish)
             return await handler(request)
+        if request.path in {"/api/bot_mode/helper/apply", "/api/bot_mode/helper/rollback"}:
+            # Local tracked chat-history edits are allowed on locked builtin bots;
+            # bot_helper invokes this guard whenever an operation/snapshot touches bot data.
+            request["bot_helper_publish"] = lambda publish: _handle_bot_distribution_write(request, body, publish)
+            return await handler(request)
         return await _handle_bot_distribution_write(request, body, handler)
     except (ValueError, KeyError, TypeError, OSError) as exc:
         return web.json_response({"error": str(exc)}, status=400)

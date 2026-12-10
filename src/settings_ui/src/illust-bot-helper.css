@@ -733,6 +733,17 @@
   font-size: 12px;
   color: var(--muted);
 }
+.illust-helper-op-context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 11px;
+  color: var(--secondary);
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--lavender);
+}
 
 /* Interactive tag diff chips */
 .illust-helper-tag-diff-row {
