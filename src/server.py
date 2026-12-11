@@ -14804,6 +14804,7 @@ async def handle_api_illustration_context_short_slots(request: web.Request) -> w
             )
             animated_slots = []
             asset_slots = []
+            slot_dimensions = {}
             for slot in slots:
                 descriptor = illustration_context_pipeline.session_item_by_slot(
                     session_id,
@@ -14817,10 +14818,14 @@ async def handle_api_illustration_context_short_slots(request: web.Request) -> w
                     descriptor=descriptor,
                 ):
                     animated_slots.append(slot)
+                dimensions = _illustration_session_slot_dimensions(session_id, slot)
+                if dimensions is not None:
+                    slot_dimensions[str(slot)] = [dimensions[0], dimensions[1]]
             return web.json_response({
                 "slots": slots,
                 "animated": animated_slots,
                 "assets": asset_slots,
+                "dimensions": slot_dimensions,
             })
         return web.json_response(slots)
     except ValueError as e:
@@ -14853,6 +14858,7 @@ async def handle_api_illustration_context_bridge_health(request: web.Request) ->
         "short_slot_manifest": True,
         "slot_animation_metadata": True,
         "asset_display_metadata": True,
+        "slot_dimensions_metadata": True,
         "asset_reroll": True,
         "session_cancel": True,
         "simple_live": True,
@@ -15189,6 +15195,51 @@ def _illustration_session_slot_is_animated(
         )
         return False
     return _detect_illustration_bridge_image_animation(image_bytes)
+
+
+def _detect_illustration_bridge_image_dimensions(
+    image_bytes: bytes,
+) -> tuple[int, int] | None:
+    """Return display-oriented (width, height) for allowed illustration bytes."""
+    content_type = _detect_illustration_bridge_image_content_type(image_bytes)
+    if content_type is None:
+        return None
+    try:
+        with Image.open(BytesIO(image_bytes)) as image:
+            width, height = image.size
+            try:
+                orientation = image.getexif().get(274)
+            except Exception:
+                orientation = None
+            if orientation in (5, 6, 7, 8):
+                width, height = height, width
+        width_int = int(width)
+        height_int = int(height)
+        if width_int > 0 and height_int > 0:
+            return (width_int, height_int)
+    except Exception as e:
+        print(
+            f"[ILLUST_CONTEXT:MEDIA] 이미지 크기 판별 실패: "
+            f"content_type={content_type}, bytes={len(image_bytes)}, error={e}"
+        )
+    return None
+
+
+def _illustration_session_slot_dimensions(
+    session_id: str,
+    slot: int,
+) -> tuple[int, int] | None:
+    """Inspect current slot bytes so regenerated or edited images report fresh dimensions."""
+    if int(slot) == -1 and os.environ.get("ILLUST_KEYVIS_GIF_TEST") == "1":
+        image_bytes = _test_keyvis_gif_bytes()
+    else:
+        image_bytes = illustration_context_pipeline.session_image_by_slot(
+            session_id,
+            slot,
+        )
+    if not image_bytes:
+        return None
+    return _detect_illustration_bridge_image_dimensions(image_bytes)
 
 
 async def handle_api_illustration_context_bridge_simple_roster(
