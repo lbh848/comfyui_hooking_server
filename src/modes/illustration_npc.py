@@ -212,11 +212,14 @@ def is_generated_image(filename: str, metadata: dict, *, npc_generated: bool = F
     )
 
 
-def character_image_descriptor(root: dict, *, emotion_tags=None) -> dict:
+def character_image_descriptor(root: dict, *, emotion_tags=None, npc: bool = True) -> dict:
     """Use the current card for both the first image and explicit regeneration.
 
     ``emotion_tags`` carries the emotion workshop's starred outfit-representative
     expression so a new NPC representative is not rendered in a free pose.
+    Regular characters get a name tag only from the card's image name tag
+    (secondary-bot setting); NPCs fall back to their name because they may be
+    existing characters the image model knows.
     """
     card = root["visual_cards"][0]
     gender_tag = normalize_bot_gender_tag(card.get("gender_tag")) or card["gender_tag"]
@@ -229,8 +232,9 @@ def character_image_descriptor(root: dict, *, emotion_tags=None) -> dict:
     from modes.illust_prompt_builder import IllustPromptBuilder
 
     appearance = tag_values(card["appearance"])
-    name = (card.get("image_name_tag") if card.get("use_image_name_tag") else "") or root["name"]
-    if all(tag.casefold() != name.casefold() for tag in appearance):
+    name = (str(card.get("image_name_tag") or "").strip() if card.get("use_image_name_tag") else "") or (
+        root["name"] if npc else "")
+    if name and all(tag.casefold() != name.casefold() for tag in appearance):
         appearance.insert(0, name)
     tags = [
         card["gender_tag"], *appearance,

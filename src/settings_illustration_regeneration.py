@@ -83,7 +83,7 @@ async def render_character_image(server, root, render_bot, snapshot, *, npc_gene
             pipeline.npc_representative_emotion_tags(
                 toggles, str(snapshot.get("workshop") or "illustration"))
             if npc_generated else [])
-        descriptor = character_image_descriptor(root, emotion_tags=emotion_tags)
+        descriptor = character_image_descriptor(root, emotion_tags=emotion_tags, npc=npc_generated)
         positive, negative = pipeline.build_raw_prompt(
             descriptor, "", pipeline.load_prompt_files(snapshot.get("workshop")), toggles,
         )
