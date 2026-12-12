@@ -12,7 +12,7 @@ const categories = {
   asset: "에셋",
 } as const;
 type Kind = keyof typeof categories;
-type Item = { id: string; kind: Kind; label: string; target: string; detail: string; imported: boolean; size: number };
+type Item = { id: string; kind: Kind; label: string; target: string; detail: string; imported: boolean; size: number; repair: string };
 type Result = { id: string; label: string; target: string; state: string; message: string };
 type Job = { id?: string; state: "idle" | "running" | "finished" | "stopped"; source?: string; total: number; bytes: number; current: string; results: Result[] };
 type Status = { default_source?: string; job: Job };
@@ -62,7 +62,7 @@ export function MigrationPage() {
   }, [pending, running]);
 
   const completed = new Set(job?.id !== previousJob ? job?.results.filter(r => r.state !== "error").map(r => r.id) : []);
-  const available = (item: Item) => !item.imported && !completed.has(item.id);
+  const available = (item: Item) => (!item.imported || !!item.repair) && !completed.has(item.id);
   const selected = scan?.items.filter(i => available(i) && chosen.includes(i.id)) || [];
   function choose(items: Item[], checked: boolean) {
     const ids = new Set(items.filter(available).map(i => i.id));
@@ -112,7 +112,8 @@ export function MigrationPage() {
                 <input type="checkbox" checked={available(item) && chosen.includes(item.id)} disabled={busy || !available(item)}
                   onChange={e => choose([item], e.target.checked)} />
                 <span><strong>{item.label}</strong>{item.label !== item.target && <small>가져올 이름 · {item.target}</small>}
-                  <small>{[item.detail, available(item) ? bytes(item.size) : "이미 가져옴"].filter(Boolean).join(" · ")}</small></span>
+                  <small>{[item.detail, item.imported && "이미 가져옴", available(item) && item.repair && `${item.repair} 가능`,
+                    available(item) && (!item.imported || item.size > 0) && bytes(item.size)].filter(Boolean).join(" · ")}</small></span>
               </label>)}</div></> : <p>가져올 항목이 없습니다.</p>}
           </details>;
         })}

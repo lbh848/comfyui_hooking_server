@@ -48,6 +48,31 @@ def contained(root, path):
     return path
 
 
+def legacy_lora_roots(source):
+    """V5 saved training outputs in its configured ComfyUI install, often outside the project."""
+    config = read_document(source / "config.json")
+    embedded = source / "comfy" / "models" / "loras" / MANAGED_LORA_ROOT
+
+    def configured(key):
+        text = str(config.get(key) or "").strip()
+        if not text:
+            return None
+        path = Path(text)
+        return (path if path.is_absolute() else source / path).resolve()
+
+    def first_existing(*candidates):
+        candidates = [path for path in candidates if path is not None]
+        return next((path for path in candidates if path.is_dir()), candidates[0])
+
+    asset = first_existing(configured("lora_load_path"), embedded)
+    return {
+        "asset": asset,
+        "bot": first_existing(configured("bot_lora_load_path"), asset / "SOYA_BOT_LORA", embedded / "SOYA_BOT_LORA"),
+        "style": first_existing(configured("style_lora_load_path"), asset / "SOYA_STYLE_LORA",
+                                embedded / "SOYA_STYLE_LORA"),
+    }
+
+
 def project_name(value, fallback):
     name = re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("_.-")
     return fallback if validate_lora_storage_name(name) else name
@@ -112,9 +137,10 @@ class Resource:
     detail: str = ""
     imported: bool = False
     size: int = 0
+    repair: str = ""
 
     def public(self):
-        return {key: getattr(self, key) for key in ("id", "kind", "label", "target", "detail", "imported", "size")}
+        return {key: getattr(self, key) for key in ("id", "kind", "label", "target", "detail", "imported", "size", "repair")}
 
 
 @dataclass
@@ -123,8 +149,10 @@ class Tree:
     target: Path
     exclude: tuple[str, ...] = ()
     staged: Path | None = None
+    root: Path | None = None
 
     def files(self, root):
+        root = self.root or root
         contained(root, self.source)
         if self.source.exists() and not self.source.is_dir():
             raise ValueError(f"원본 폴더를 확인하세요: {self.source}")
@@ -147,6 +175,7 @@ class Tree:
             yield from visit(self.source)
 
     def copy(self, stack, source_root, progress):
+        source_root = self.root or source_root
         contained(source_root, self.source)
         if not self.source.exists():
             return
@@ -186,6 +215,32 @@ def preview_url(route, *parts):
     return "/api/" + route + "/trained/preview/" + "/".join(quote(part, safe="") for part in parts)
 
 
+def merge_missing(current, restored):
+    """Fill empty values without replacing edits made after the first import."""
+    for key, value in restored.items():
+        if isinstance(value, dict) and isinstance(current.get(key), dict):
+            merge_missing(current[key], value)
+        elif value and not current.get(key):
+            current[key] = deepcopy(value)
+
+
+def merge_trained_outputs(kind, record, meta):
+    """Publish representatives and sessions for restored training outputs."""
+    if kind == "asset_lora":
+        merge_missing(record, {key: meta.get(key) for key in ("session_representatives", "representative")})
+    elif kind == "style_lora":
+        merge_missing(record, {key: meta.get(key) for key in ("trained_manage", "sessions")})
+    else:
+        for name, project in meta.items():
+            characters = (record.get(name) or {}).get("characters") or {}
+            for char, cfg in project.get("characters", {}).items():
+                profiles = (characters.get(char) or {}).get("profiles") or {}
+                for card_id, profile in cfg.get("profiles", {}).items():
+                    if isinstance(profiles.get(card_id), dict):
+                        merge_missing(profiles[card_id], {key: profile.get(key) for key in
+                                                          ("session_representatives", "session_priority")})
+
+
 class ProjectMigration:
     def __init__(self, project_root, source):
         if not isinstance(source, str) or not source.strip() or not Path(source).is_absolute():
@@ -201,7 +256,7 @@ class ProjectMigration:
             raise ValueError("원본 관리 파일을 찾을 수 없습니다. asset_data가 들어 있는 프로젝트 폴더를 선택하세요.")
         self.catalog = contained(self.data, self.data / "asset_data")
         self.outputs = resolve_lora_load_paths(read_config(config_path(self.root)), self.root)
-        self.old_outputs = self.source / "comfy" / "models" / "loras" / MANAGED_LORA_ROOT
+        self.old_outputs = legacy_lora_roots(self.source)
         self.resources = {}
         self.original = {}
         for kind, (file, key) in CATALOGS.items():
@@ -210,6 +265,9 @@ class ProjectMigration:
         self.load_resources()
         self.imported_loras = {(i.kind, i.key): i.target for i in self.resources.values()
                                if i.kind.endswith("_lora") and i.imported}
+        for item in self.resources.values():
+            if item.imported:
+                item.repair = self.repair_label(item)
 
     def catalog_path(self, kind):
         return contained(self.data, self.catalog / (CATALOGS[kind][0] + ".json"))
@@ -225,11 +283,12 @@ class ProjectMigration:
     def asset_loras(self):
         entries = {(owner, entry): meta for owner, projects in self.original["asset_lora"].get("loras", {}).items()
                    for entry, meta in projects.items()}
-        for parent in (self.source / "asset", self.old_outputs):
-            for owner in folders(contained(self.source, parent)):
-                base = contained(self.source, owner / "Lora")
+        outputs = self.old_outputs["asset"]
+        for root, parent in ((self.source, self.source / "asset"), (outputs, outputs)):
+            for owner in folders(contained(root, parent)):
+                base = contained(root, owner / "Lora")
                 for path in folders(base):
-                    flat = parent != self.old_outputs and path.name in IMAGE_FOLDERS
+                    flat = parent != outputs and path.name in IMAGE_FOLDERS
                     key = (owner.name,) if flat else (owner.name, path.name)
                     if key not in entries and has_media(path, lora_mode.IMAGE_EXTENSIONS | lora_mode.LORA_EXTENSIONS):
                         entries[key] = {}
@@ -243,9 +302,10 @@ class ProjectMigration:
 
     def bot_loras(self):
         bots = deepcopy(self.original["bot_lora"].get("bot_loras", {}))
-        for parent in (self.source / "bot", self.old_outputs / "SOYA_BOT_LORA"):
-            for owner in folders(contained(self.source, parent)):
-                for path in folders(contained(self.source, owner / "Lora")):
+        outputs = self.old_outputs["bot"]
+        for root, parent in ((self.source, self.source / "bot"), (outputs, outputs)):
+            for owner in folders(contained(root, parent)):
+                for path in folders(contained(root, owner / "Lora")):
                     projects = bots.setdefault(owner.name, {})
                     found = projects.get(path.name)
                     if found is None:
@@ -260,7 +320,7 @@ class ProjectMigration:
                         extensions = lora_mode.IMAGE_EXTENSIONS if parent == self.source / "bot" else lora_mode.LORA_EXTENSIONS
                         if has_media(folder, extensions):
                             cfg = {"trigger": folder.name}
-                            profiles = folders(contained(self.source, folder / "_visual_profiles"))
+                            profiles = folders(contained(root, folder / "_visual_profiles"))
                             if profiles:
                                 cfg["profiles"] = {p.name: {"label": p.name, "visual_card_index": n}
                                                    for n, p in enumerate(profiles, start=1)}
@@ -325,9 +385,73 @@ class ProjectMigration:
 
     def preview(self):
         for item in self.resources.values():
-            if not item.imported:
-                item.size = sum(size for tree in self.trees(item) for _, size in tree.files(self.source) if size is not None)
+            trees = self.missing_outputs(item) if item.imported else self.trees(item)
+            item.size = sum(size for tree in trees for _, size in tree.files(self.source) if size is not None)
         return {"source": str(self.source), "items": [item.public() for item in self.resources.values()]}
+
+    def missing_outputs(self, item):
+        """Training output folders an earlier import could not find in the original install."""
+        if not item.kind.endswith("_lora"):
+            return []
+        return [tree for tree in self.trees(item)[1:] if tree.source.is_dir() and not tree.target.exists()]
+
+    def imported_bot(self, document, item):
+        bot = self.records("bot", document).get(item.target)
+        return bot if isinstance(bot, dict) and bot.get("migration_id") == item.id else None
+
+    def repair_label(self, item):
+        if self.missing_outputs(item):
+            return "학습 결과 복구"
+        if item.kind == "bot":
+            bot = self.imported_bot(read_document(self.catalog_path("bot")), item)
+            if bot and self.relink_bot_loras(item, deepcopy(bot), planned=True):
+                return "카드 LoRA 다시 연결"
+        return ""
+
+    def repair_item(self, item, progress):
+        """Complete an earlier import whose trained LoRA files were not found."""
+        if item.kind == "bot":
+            file = self.catalog_path("bot")
+            with settings_lock(file):
+                doc = read_document(file)
+                bot = self.imported_bot(doc, item)
+                linked = self.relink_bot_loras(item, bot) if bot else 0
+                if linked:
+                    write_scope_documents({file: doc})
+            return "이미 가져옴" + (f" · 카드 LoRA {linked}개 다시 연결" if linked else " · 연결할 LoRA 파일 없음")
+        trees = self.trees(item)
+        missing = [tree for tree in trees[1:] if tree.source.is_dir() and not tree.target.exists()]
+        if not missing:
+            return "이미 가져옴"
+        file = self.catalog_path(item.kind)
+        with ExitStack() as staging:
+            for tree in missing:
+                self.check_target(tree)
+                tree.copy(staging, self.source, progress)
+            meta = deepcopy(item.meta)
+            getattr(self, item.kind)(item, meta, trees)
+            with settings_lock(file):
+                doc = read_document(file)
+                record = self.records(item.kind, doc).get(item.target)
+                if not isinstance(record, dict):
+                    raise ValueError("가져온 항목을 찾을 수 없습니다. 원본을 다시 조회하세요.")
+                merge_trained_outputs(item.kind, record, meta)
+                with ExitStack() as rollback:
+                    for tree in missing:
+                        if tree.target.exists():
+                            raise ValueError(f"대상 폴더가 이미 있습니다: {tree.target}")
+                        tree.staged.rename(tree.target)
+                        rollback.callback(tree.target.rename, tree.staged)
+                    write_scope_documents({file: doc})
+                    rollback.pop_all()
+        return f"이미 가져옴 · 학습 결과 폴더 {len(missing)}개 복구"
+
+    def check_target(self, tree):
+        if (tree.target.resolve() != tree.target.absolute() or tree.target.is_relative_to(self.source)
+                or self.source.is_relative_to(tree.target)):
+            raise ValueError(f"복사 대상 경로를 확인하세요: {tree.target}")
+        if tree.target.exists():
+            raise ValueError(f"대상 폴더가 이미 있습니다: {tree.target}")
 
     def trees(self, item):
         source, data = self.source, self.data
@@ -343,31 +467,31 @@ class ProjectMigration:
                 new = Path(lora_mode.LORA_PROJECT_OWNER) / "Lora" / target
                 trees = [Tree(source / "asset" / old, data / "lora_data" / "projects" / target, exclude)]
                 if len(item.key) == 2:
-                    trees.append(Tree(self.old_outputs / old, Path(self.outputs["lora_load_path"]) / new))
+                    outputs = self.old_outputs["asset"]
+                    trees.append(Tree(outputs / old, Path(self.outputs["lora_load_path"]) / new, root=outputs))
                 return trees
             case "bot_lora":
+                outputs = self.old_outputs["bot"]
                 return [Tree(source / "bot" / name / "Lora", data / "bot" / target / "Lora"),
-                        Tree(self.old_outputs / "SOYA_BOT_LORA" / name / "Lora",
-                             Path(self.outputs["bot_lora_load_path"]) / target / "Lora")]
+                        Tree(outputs / name / "Lora", Path(self.outputs["bot_lora_load_path"]) / target / "Lora",
+                             root=outputs)]
             case "style_lora":
+                outputs = self.old_outputs["style"]
                 return [Tree(source.joinpath("style_lora_data", *item.key), data / "style_lora_data" / target),
-                        *(Tree(self.old_outputs.joinpath("SOYA_STYLE_LORA", profile, *item.key),
-                               Path(self.outputs["style_lora_load_path"]) / profile / target) for profile in PROFILES)]
+                        *(Tree(outputs.joinpath(profile, *item.key),
+                               Path(self.outputs["style_lora_load_path"]) / profile / target, root=outputs)
+                          for profile in PROFILES)]
             case "bot" | "asset":
                 return [Tree(source / item.kind / name, data / item.kind / target, ("lora",))]
 
     def import_item(self, item, progress):
         if item.imported:
-            return "이미 가져옴"
+            return self.repair_item(item, progress) if item.repair else "이미 가져옴"
         trees = self.trees(item)
         notes = []
         with ExitStack() as staging:
             for tree in trees:
-                if (tree.target.resolve() != tree.target.absolute() or tree.target.is_relative_to(self.source)
-                        or self.source.is_relative_to(tree.target)):
-                    raise ValueError(f"복사 대상 경로를 확인하세요: {tree.target}")
-                if tree.target.exists():
-                    raise ValueError(f"대상 폴더가 이미 있습니다: {tree.target}")
+                self.check_target(tree)
                 tree.copy(staging, self.source, progress)
             meta = deepcopy(item.meta)
             if item.kind == "asset_lora":
@@ -672,8 +796,12 @@ class ProjectMigration:
                         sessions[folder.name] = {"profile": profile, "representative": reps.get(folder.name)}
         meta["sessions"] = sessions
 
-    def character_lora(self, entry):
-        """Translate a card binding only when the chosen destination has its file."""
+    def character_lora(self, entry, planned=False):
+        """Translate a card binding only when the chosen destination has its file.
+
+        ``planned`` also accepts a file that is still in the original install's
+        training outputs and will be copied by a selected LoRA repair.
+        """
         if not isinstance(entry, dict):
             return None
         parts = str(entry.get("lora_path", "")).replace("\\", "/").split("/")
@@ -704,7 +832,9 @@ class ProjectMigration:
                     relative = Path(target, "Lora", name, char, "_visual_profiles", "card_1", *parts[4:])
                 route = ("bot_lora", target, name, char)
             if not (root / relative).is_file():
-                return None
+                legacy = self.old_outputs["asset" if source == "asset" else "bot"].joinpath(*parts)
+                if not (planned and legacy.is_file()):
+                    return None
             model = Path(MANAGED_LORA_ROOT, category, relative)
             old_preview = unquote(urlsplit(entry.get("preview_url") or "").path.split("/")[-1])
             if old_preview and Path(old_preview).name == old_preview and (root / relative.parent / old_preview).is_file():
@@ -722,10 +852,47 @@ class ProjectMigration:
         result = {k: entry[k] for k in ("strength", "BASE", "trigger", "name") if k in entry}
         return {**result, "source": "library", "lora_path": model.as_posix(), "preview_url": preview}
 
-    def bot(self, item, tree, notes):
-        extra_path = contained(self.source, tree.source / "_lb_extra.json")
+    def bot_extras(self, folder):
+        extra_path = contained(self.source, folder / "_lb_extra.json")
         extras = json.loads(extra_path.read_text(encoding="utf-8-sig")) if extra_path.exists() else []
-        extras = {c["name"].casefold(): c for c in extras if isinstance(c, dict) and c.get("name")}
+        return {c["name"].casefold(): c for c in extras if isinstance(c, dict) and c.get("name")}
+
+    def relink_bot_loras(self, item, bot, planned=False):
+        """Fill card LoRA lists left empty because their files were missing at import time."""
+        extras = self.bot_extras(self.source / "bot" / item.key[0])
+        current = {c.get("name"): c for c in bot.get("characters", []) if isinstance(c, dict)}
+        linked = 0
+        for original in item.meta.get("characters", []):
+            char = current.get(original.get("name")) if isinstance(original, dict) else None
+            if char is None:
+                continue
+            try:
+                old_cards, _ = effective_character_cards(deepcopy(original), extras.get(str(original["name"]).casefold()))
+                cards, _ = effective_character_cards(char)
+                by_id = {card["id"]: card for card in cards}
+                count = 0
+                for old_card in old_cards:
+                    card = by_id.get(old_card["id"])
+                    if card is None:
+                        continue
+                    old_loras = (old_card.get("loras") or old_card.get("loras_solo")
+                                 or old_card.get("loras_group") or [])
+                    for key, old in (("loras", old_loras), ("face_loras", old_card.get("face_loras") or [])):
+                        if card.get(key):
+                            continue
+                        new = [value for entry in old if (value := self.character_lora(entry, planned))]
+                        if new:
+                            card[key] = new
+                            count += len(new)
+                if count:
+                    store_visual_cards(char, cards)
+                    linked += count
+            except (KeyError, TypeError, ValueError):
+                continue
+        return linked
+
+    def bot(self, item, tree, notes):
+        extras = self.bot_extras(tree.source)
         source = item.meta
         bot = {key: deepcopy(source[key]) for key in ("asset_output_instruction", "persona_character_name",
                "system_prompt", "system_prompt_preset", "preset_scope", "illust_settings_solo", "illust_settings_group")

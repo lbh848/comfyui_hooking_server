@@ -34,7 +34,7 @@ def register_project_migration(app, project_root: Path, schema: str):
                 job["current"] = item.label
                 try:
                     message = await asyncio.to_thread(migration.import_item, item, progress)
-                    state = "skipped" if item.imported else "done"
+                    state = "skipped" if item.imported and not item.repair else "done"
                 except Exception as exc:
                     if cancel.is_set():
                         break
