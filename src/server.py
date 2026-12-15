@@ -8709,8 +8709,9 @@ async def process_illustration_context_queue_item(item) -> dict:
         runtime_snapshot = _capture_illustration_runtime_snapshot(
             workshop=payload.get("workshop") or session.get("workshop"),
         )
+        workshop = str(runtime_snapshot.get("workshop") or "illustration")
         if session:
-            session["workshop"] = runtime_snapshot["workshop"]
+            session["workshop"] = workshop
         active_bot = str(runtime_snapshot.get("bot_name") or "")
         illustration_provider_snapshot = str(runtime_snapshot.get("provider") or "comfy")
         illustration_workflow_type_snapshot = workflow_profiles.normalize_illustration_workflow_type(
@@ -10002,7 +10003,7 @@ async def process_illustration_context_queue_item(item) -> dict:
                             [candidate], illustration_context_pipeline.load_prompt_files(
                                 str(runtime_snapshot.get("workshop") or "illustration")
                             ).get("multi_char_mask", ""),
-                            stream_notify=stream_notify, canvas_sizes=_illustration_mask_canvas_sizes(active_bot),
+                            stream_notify=stream_notify, canvas_sizes=_illustration_mask_canvas_sizes(active_bot, workshop=workshop),
                             single_char_mask_enabled=illust_toggles["single_char_mask_enabled"],
                             mask_inline="multi_char_layout" in candidate)
                         if "multi_char_layout" not in candidate:
