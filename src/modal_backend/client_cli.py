@@ -1305,6 +1305,8 @@ def generate(payload: dict) -> dict:
         "face_positions": list(remote_result.get("face_positions") or []),
         "text_positions": list(remote_result.get("text_positions") or []),
         "mask_url": remote_result.get("mask_url") or "",
+        "moss_mask_chars": list(remote_result.get("moss_mask_chars") or []),
+        "moss_mask_entries": list(remote_result.get("moss_mask_entries") or []),
         "artifacts": artifacts,
         "video_artifacts": video_artifacts,
         "text_outputs": list(remote_result.get("text_outputs") or []),

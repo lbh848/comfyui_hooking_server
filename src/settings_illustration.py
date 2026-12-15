@@ -11,6 +11,7 @@ import aiohttp
 
 from aiohttp import web
 
+from illustration_image_sizes import llm_image_size_config
 from manga_page_sizes import MANGA_PAGE_SIZES
 
 API_PREFIX = "/api/illust"
@@ -49,7 +50,7 @@ WRITE_PATHS = {
     "bot_mode/archive",
     "bot_mode/export/preview", "bot_mode/export/prepare",
     "bot_mode/import/inspect", "bot_mode/import/commit", "bot_mode/import/discard",
-    "bot_mode/helper/chat", "bot_mode/helper/cancel", "bot_mode/helper/settings",
+    "bot_mode/helper/search_cards", "bot_mode/helper/chat", "bot_mode/helper/cancel", "bot_mode/helper/settings",
     "bot_mode/helper/apply", "bot_mode/helper/rollback", "bot_mode/helper/reset",
     "bot_mode/suggest_name_tag",
     "bot_mode/auto_batch",
@@ -456,6 +457,7 @@ def register_illustration_config(server, *, model_presets=None, background_prese
                  "label": f"{width}×{height}"}
                 for width, height in MANGA_PAGE_SIZES
             ],
+            "llm_image_size_config": llm_image_size_config(),
             "capabilities": workflow_profiles.illustration_capabilities(
                 server.app_config.get("illustration_workflow_type"),
                 server.app_config.get("chansub_workflow_type", "anima"),

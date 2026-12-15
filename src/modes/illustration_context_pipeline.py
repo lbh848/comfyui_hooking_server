@@ -8,6 +8,10 @@ RisuAI는 Comfy history에 이미지가 여러 장 있어도 첫 장만 소비�
 from __future__ import annotations
 
 from app_paths import data_root
+from illustration_image_sizes import (
+    is_llm_image_size_enabled,
+    resolve_llm_chosen_image_size,
+)
 
 import asyncio
 from bisect import bisect_left
@@ -170,28 +174,35 @@ EMOTION_ONLY_PROMPT_KEYS = frozenset({
     "background_card",
 })
 
-# 삽화 출력 모드. UI의 단일 드롭박스 원천이며 merged_toggles가 아래 두 불린으로
-# 전개해 server.py 기존 분기 로직이 그대로 동작하게 한다.
-#   illustration    -> 일반 삽화(OUTFIT/CALL2/CALL3 + Comfy)만
-#   original_asset  -> 업로드 원본 에셋 선택만
-#   both            -> 일반 삽화 + 원본 에셋 병행
+# 삽화 출력 모드. UI의 출력 모드 드롭박스 원천이며 원본 에셋 출력 여부는
+# 별도 original_asset_enabled 토글로 독립 제어한다.
+#   illustration         -> 일반 삽화(OUTFIT/CALL2/CALL3 + Comfy)
+#   illustration_simple  -> 일반 삽화(심플)
+#   manga                -> 만화 삽화
+#   manga_simple         -> 일반 만화(심플)
+#   composite            -> 배경 합성 모드 (감정 삽화 공방)
 ILLUSTRATION_OUTPUT_MODES = (
     "illustration",
     "illustration_simple",
-    "original_asset",
-    "both",
     "manga",
     "manga_simple",
-    "manga_both",
     "composite",
-    "composite_both",
 )
 _ILLUSTRATION_OUTPUT_MODE_SET = frozenset(ILLUSTRATION_OUTPUT_MODES)
+# 이전 버전에서 출력 모드에 결합돼 저장된 값을 현재 출력 모드 + 원본 에셋 토글로 변환한다.
+_LEGACY_OUTPUT_MODE_MAP = {
+    "both": ("illustration", True),
+    "original_asset": ("illustration", True),
+    "manga_both": ("manga", True),
+    "composite_both": ("composite", True),
+}
 SIMPLE_ILLUSTRATION_OUTPUT_MODES = frozenset({"illustration_simple", "manga_simple"})
 MANGA_ILLUSTRATION_OUTPUT_MODES = frozenset({"manga", "manga_both", "manga_simple"})
 DEFAULT_ILLUSTRATION_OUTPUT_MODE = "illustration"
 SIMPLE_LLM_CALL_MODES = ("single", "per_llm")
 DEFAULT_SIMPLE_LLM_CALL_MODE = "per_llm"
+CHARACTER_PROFILE_PREDICTION_MODES = ("llm", "decision_model")
+DEFAULT_CHARACTER_PROFILE_PREDICTION_MODE = "llm"
 
 
 def is_simple_output_mode(mode: object) -> bool:
@@ -209,32 +220,52 @@ def normalize_simple_llm_call_mode(value: object) -> str:
     return DEFAULT_SIMPLE_LLM_CALL_MODE
 
 
+def normalize_character_profile_prediction_mode(value: object) -> str:
+    raw = str(value or "").strip().lower()
+    if raw in CHARACTER_PROFILE_PREDICTION_MODES:
+        return raw
+    return DEFAULT_CHARACTER_PROFILE_PREDICTION_MODE
+
+
+def is_decision_model_prediction_mode(toggles_or_value: object) -> bool:
+    if isinstance(toggles_or_value, dict):
+        value = toggles_or_value.get("character_profile_prediction_mode")
+    else:
+        value = toggles_or_value
+    return normalize_character_profile_prediction_mode(value) == "decision_model"
+
+
 def _normalize_illustration_output_mode(
     value: object,
     *,
-    legacy_booleans: tuple[bool, bool],
-) -> str:
-    """정규화된 출력 모드를 반환. 잘못된 값/과거 불륀 저장값은 안전하게 추론한다."""
+    original_asset_enabled: object = None,
+) -> tuple[str, bool]:
+    """정규화된 (출력 모드, 원본 에셋 활성화) 쌍을 반환한다.
+
+    이전 버전의 결합/단독 에셋 모드(both, original_asset, manga_both, composite_both)는
+    대응하는 출력 모드와 original_asset_enabled=True로 안전하게 변환한다.
+    """
     raw = str(value or "").strip().lower()
+    explicit_asset = None if original_asset_enabled is None else _bool(original_asset_enabled)
     if raw in _ILLUSTRATION_OUTPUT_MODE_SET:
-        return raw
+        return raw, bool(explicit_asset) if explicit_asset is not None else False
+    if raw in _LEGACY_OUTPUT_MODE_MAP:
+        mapped_mode, legacy_asset = _LEGACY_OUTPUT_MODE_MAP[raw]
+        return mapped_mode, legacy_asset if explicit_asset is None else explicit_asset
     if value not in (None, ""):
         print(
             f"[ILLUST_CONTEXT] 지원하지 않는 출력 모드 {raw!r}, "
-            f"기존 토글 상태에서 추론"
+            f"{DEFAULT_ILLUSTRATION_OUTPUT_MODE} 사용"
         )
-    illustration_enabled, original_asset_enabled = legacy_booleans
-    if illustration_enabled and original_asset_enabled:
-        return "both"
-    if original_asset_enabled:
-        return "original_asset"
-    return "illustration"
+    return DEFAULT_ILLUSTRATION_OUTPUT_MODE, bool(explicit_asset) if explicit_asset is not None else False
 
 
 DEFAULT_TOGGLES = {
     "local_llm_load_after_generation": False,
     "image_model_load_at_detail": False,
     "illustration_output_mode": DEFAULT_ILLUSTRATION_OUTPUT_MODE,
+    "original_asset_enabled": False,
+    "character_profile_prediction_mode": DEFAULT_CHARACTER_PROFILE_PREDICTION_MODE,
     "simple_llm_call_mode": DEFAULT_SIMPLE_LLM_CALL_MODE,
     "simple_cuts_per_llm": 1,
     "genre": "",
@@ -334,6 +365,8 @@ DEFAULT_TOGGLES = {
     # 문서에 남고, 비활성 교정 분기는 실행 시 우회한다.
     "moss_dialogue_repair_enabled": False,
     "moss_reference_names": [],
+    "moss_reference_delivery": "",
+    "anima_reference_delivery": "",
     "positive_note": "",
     "negative_note": "",
     "compat_comfy": True,
@@ -772,23 +805,31 @@ def merged_toggles(value: dict | None, *, for_generation: bool = False) -> dict:
             print(f"[ILLUST_CONTEXT:DETAIL] 느린 요청 조건 보정 실패: key={key}, value={out[key]!r}, error={e}")
             traceback.print_exc()
             out[key] = DEFAULT_TOGGLES[key]
-    # 출력 모드 단일 드롭박스 -> illustration_enabled/original_asset_enabled 전개.
-    # 입력에 모드가 없으면(구버전 저장값) 두 불린 조합에서 모드를 추론한다.
+    # 출력 모드 드롭박스와 독립 원본 에셋 토글을 정규화한다.
+    # 이전 결합/단독 에셋 모드(both, original_asset, manga_both, composite_both)도
+    # 대응하는 출력 모드와 original_asset_enabled=True로 호환 변환한다.
     raw_output_mode = (
         value.get("illustration_output_mode")
         if isinstance(value, dict) else None
     )
-    legacy_illust = bool(
-        value.get("illustration_enabled", True)
-    ) if isinstance(value, dict) else True
-    legacy_asset = bool(
-        value.get("original_asset_enabled", False)
-    ) if isinstance(value, dict) else False
-    output_mode = _normalize_illustration_output_mode(
+    raw_original_asset = (
+        value.get("original_asset_enabled")
+        if isinstance(value, dict) and "original_asset_enabled" in value
+        else None
+    )
+    output_mode, original_asset_enabled = _normalize_illustration_output_mode(
         raw_output_mode,
-        legacy_booleans=(legacy_illust, legacy_asset),
+        original_asset_enabled=raw_original_asset,
     )
     out["illustration_output_mode"] = output_mode
+    raw_prediction_mode = out.get("character_profile_prediction_mode")
+    normalized_prediction_mode = normalize_character_profile_prediction_mode(raw_prediction_mode)
+    if str(raw_prediction_mode or "").strip().lower() not in ("", *CHARACTER_PROFILE_PREDICTION_MODES):
+        print(
+            f"[ILLUST_CONTEXT] 지원하지 않는 캐릭터·프로필 예측 모드 "
+            f"{raw_prediction_mode!r}, {normalized_prediction_mode} 사용"
+        )
+    out["character_profile_prediction_mode"] = normalized_prediction_mode
     raw_simple_llm_call_mode = out.get("simple_llm_call_mode")
     normalized_simple_llm_call_mode = normalize_simple_llm_call_mode(raw_simple_llm_call_mode)
     if str(raw_simple_llm_call_mode or "").strip().lower() not in ("", *SIMPLE_LLM_CALL_MODES):
@@ -803,12 +844,8 @@ def merged_toggles(value: dict | None, *, for_generation: bool = False) -> dict:
         print(f"[ILLUST_CONTEXT:SIMPLE] 심플 LLM당 출력 수 보정 실패: value={out.get('simple_cuts_per_llm')!r}, error={e}")
         traceback.print_exc()
         out["simple_cuts_per_llm"] = DEFAULT_TOGGLES["simple_cuts_per_llm"]
-    out["illustration_enabled"] = output_mode in (
-        "illustration", "illustration_simple", "both",
-        "manga", "manga_simple", "manga_both",
-        "composite", "composite_both",
-    )
-    out["original_asset_enabled"] = output_mode in ("original_asset", "both", "manga_both", "composite_both")
+    out["illustration_enabled"] = True
+    out["original_asset_enabled"] = original_asset_enabled
     instruction = str(out.get("original_asset_instruction") or "")
     if len(instruction) > illustration_original_assets.MAX_ORIGINAL_ASSET_INSTRUCTION_CHARS:
         print(
@@ -3145,7 +3182,7 @@ _JSON_STRING_OR_TRAILING_COMMA_RE = re.compile(
 )
 _JSON_SLOT_HINT_RE = re.compile(r'"slot"\s*:\s*(?:"([^"]+)"|([+-]?\d+))')
 _JSON_NEXT_SCENE_RESYNC_RE = re.compile(r',\s*(?=\{\s*"slot"\s*:)')
-_JSON_SCENE_ROOT_RE = re.compile(r'\{\s*"(?:scenes|backgrounds|keyvis)"\s*:')
+_JSON_SCENE_ROOT_RE = re.compile(r'\{\s*"(?:audit|scenes|backgrounds|keyvis)"\s*:')
 
 
 def _strip_structured_document_wrappers(text: str) -> str:
@@ -6663,7 +6700,7 @@ def _normalize_toon(text: str) -> str:
     return "\n".join(normalized_lines) + ("\n" if text.endswith("\n") else "")
 
 
-def _descriptor(raw: dict, kind: str, fallback_slot: int) -> dict:
+def _descriptor(raw: dict, kind: str, fallback_slot: int, *, canvas_sizes: dict | None = None) -> dict:
     chars = []
     for ch in raw.get("characters") or []:
         if not isinstance(ch, dict):
@@ -6700,7 +6737,7 @@ def _descriptor(raw: dict, kind: str, fallback_slot: int) -> dict:
         slot_value = int(slot_value)
     except Exception:
         slot_value = fallback_slot
-    return {
+    result = {
         "kind": kind,
         "plan_id": str(raw.get("plan_id") or "").strip(),
         "slot": slot_value,
@@ -6710,9 +6747,20 @@ def _descriptor(raw: dict, kind: str, fallback_slot: int) -> dict:
         "speak": "",
         "characters": chars,
     }
+    if is_llm_image_size_enabled(canvas_sizes):
+        raw_size_value = raw.get("image_size")
+        if raw_size_value is None:
+            raw_size_value = raw.get("canvas")
+        chosen_w, chosen_h = resolve_llm_chosen_image_size(
+            raw_size_value, canvas_sizes, character_count=len(chars),
+        )
+        result["canvas"] = [chosen_w, chosen_h]
+    return result
 
 
-def parse_toon_plan(text: str, toggles: dict, source: str = "CALL2") -> list[dict]:
+def parse_toon_plan(
+    text: str, toggles: dict, source: str = "CALL2", *, canvas_sizes: dict | None = None,
+) -> list[dict]:
     source = re.sub(r"[^A-Za-z0-9_-]", "", str(source or "TOON").upper()) or "TOON"
     data = _json_object_from_text(text)
     if not isinstance(data, dict):
@@ -6721,7 +6769,7 @@ def parse_toon_plan(text: str, toggles: dict, source: str = "CALL2") -> list[dic
     out = []
     keyvis = data.get("keyvis")
     if toggles.get("key_visual") and isinstance(keyvis, dict):
-        out.append(_descriptor(keyvis, "keyvis", -1))
+        out.append(_descriptor(keyvis, "keyvis", -1, canvas_sizes=canvas_sizes))
     scenes = data.get("scenes") or []
     if not isinstance(scenes, list):
         print(f"[ILLUST_CONTEXT:{source}] scenes가 list가 아님: {type(scenes).__name__}")
@@ -6732,7 +6780,7 @@ def parse_toon_plan(text: str, toggles: dict, source: str = "CALL2") -> list[dic
     capped = scenes[:scene_cap]
     for index, raw in enumerate(capped, start=1):
         if isinstance(raw, dict):
-            out.append(_descriptor(raw, "scene", index))
+            out.append(_descriptor(raw, "scene", index, canvas_sizes=canvas_sizes))
     if not out:
         print(f"[ILLUST_CONTEXT:{source}] 유효한 keyvis/scene 결과가 없음")
     return out
@@ -6873,6 +6921,7 @@ def _parse_call2_keyvis_output(
                 {**raw["keyvis"], "slot": -1}, {"slot": -1},
                 mask_inline=True,
                 single_char_mask_enabled=bool(toggles.get("single_char_mask_enabled", True)),
+                canvas_sizes=canvas_sizes,
             )
             descriptor["kind"] = "keyvis"
             descriptors = [descriptor]
@@ -6882,10 +6931,10 @@ def _parse_call2_keyvis_output(
             return None, str(exc)
     elif allow_scenes:
         # Preserve a usable Key Visual even when an ordinary scene is malformed.
-        descriptors = ([_descriptor(raw["keyvis"], "keyvis", -1)]
+        descriptors = ([_descriptor(raw["keyvis"], "keyvis", -1, canvas_sizes=canvas_sizes)]
                        if isinstance(raw, dict) and isinstance(raw.get("keyvis"), dict) else [])
     else:
-        descriptors = parse_toon_plan(text, local_toggles, source)
+        descriptors = parse_toon_plan(text, local_toggles, source, canvas_sizes=canvas_sizes)
     keyvis = [
         item for item in descriptors
         if str(item.get("kind") or "") == "keyvis"
@@ -6965,6 +7014,7 @@ async def _run_call2_keyvis(
     toggles: dict,
     stream_notify,
     mask_inline: bool = False,
+    canvas_sizes: dict | None = None,
 ) -> tuple[dict, str]:
     """Generate a promotional composition using supplied shared wardrobe continuity."""
     messages = deepcopy(call2_context_messages)
@@ -6984,7 +7034,7 @@ async def _run_call2_keyvis(
         keyvis_limit = min(len(multi_char_mask.MASK_CHANNELS), keyvis_limit)
     messages.append(prompt_builders.keyvis_task_message(
         keyvis_limit, roster_text, allowed,
-        mask_inline=mask_inline))
+        mask_inline=mask_inline, canvas_sizes=canvas_sizes))
     try:
         print(
             "[ILLUST_CONTEXT:CALL2_KEYVIS] 독립 입력 준비: "
@@ -7003,6 +7053,7 @@ async def _run_call2_keyvis(
             allowed,
             "CALL2-KEYVIS-RETRY-CHECK",
             mask_inline=mask_inline,
+            canvas_sizes=canvas_sizes,
         )
         return bool(descriptor), reason or "CALL2-KEYVIS 검증 실패"
 
@@ -7018,6 +7069,7 @@ async def _run_call2_keyvis(
         allowed,
         "CALL2-KEYVIS",
         mask_inline=mask_inline,
+        canvas_sizes=canvas_sizes,
     )
     if descriptor is None:
         print(
@@ -7855,8 +7907,11 @@ _CALL_TASK_KEYS = {
     "배경 카드 예측": "illustration_background_generation",
     "CHARACTER-RESOLVE": "illustration_character_resolve",
     "CHARACTER-RESOLVE-REPAIR": "illustration_character_resolve",
+    "DECISION-CHARACTER": "illustration_character_resolve",
     "PROFILE-RESOLVE": "illustration_profile_resolve",
     "PROFILE-RESOLVE-REPAIR": "illustration_profile_resolve",
+    "DECISION-PROFILE": "illustration_profile_resolve",
+    "DECISION-PROFILE-TIMELINE": "illustration_profile_resolve",
     "EMOTION-RESOLVE": "illustration_emotion_resolve",
     "EMOTION-ASSET": "illustration_emotion_resolve",
     PROFILE_CONTEXT_TRANSLATE_CALL_NAME: PROFILE_CONTEXT_TRANSLATE_TASK_KEY,
@@ -7901,8 +7956,11 @@ _CALL_QUEUE_SUBTASK_GROUPS = {
         "character_resolve",
         "CURRENT 등장인물·장면 교정",
     ),
+    "DECISION-CHARACTER": ("character_resolve", "판단 모델 등장인물 예측"),
     "PROFILE-RESOLVE": ("profile_resolve", "CURRENT 등장인물 프로필 결정"),
     "PROFILE-RESOLVE-REPAIR": ("profile_resolve", "프로필 오류 항목 교정"),
+    "DECISION-PROFILE": ("profile_resolve", "판단 모델 프로필 예측"),
+    "DECISION-PROFILE-TIMELINE": ("profile_resolve", "판단 모델 프로필 변경 시점 예측"),
     "EMOTION-RESOLVE": ("emotion_resolve", "CURRENT 장면별 복장 결정"),
     PROFILE_CONTEXT_TRANSLATE_CALL_NAME: (
         "profile_context_translation",
@@ -10293,6 +10351,7 @@ async def _run_resolution_stage(
     call_name: str = "",
     emotion: bool = False,
     background_context: dict | None = None,
+    pre_resolved_characters: list[str] | None = None,
 ) -> tuple[str, dict]:
     """Run one separated CHARACTER or PROFILE resolution stage.
 
@@ -10348,19 +10407,30 @@ async def _run_resolution_stage(
         if profile_inference_enabled
         else {}
     )
+    decision_split = bool(
+        pre_resolved_characters is not None
+        and not profile_inference_enabled
+        and selection_messages is not None
+    )
     messages = _normalize_messages(prompt_builders.resolution_messages(
         profile_inference_enabled, selected_names, tracked_state, catalog,
         segmented_current, card_identity_context, persona_context, profile_system,
         selection=selection_messages, anchors=list(current_segments),
         draw_point_anchors=[key for key, value in current_segments.items() if value.get("draw_point")],
         emotion=emotion, background_context=background_context,
-        registered_aliases=registered_aliases if not profile_inference_enabled else None))
+        registered_aliases=registered_aliases if not profile_inference_enabled else None,
+        pre_resolved_characters=pre_resolved_characters if decision_split else None))
 
     def validate_shape(result):
         raw = _json_object_from_text(result)
         if raw is None:
             return False, f"{stage_call_name} JSON object 없음"
-        if not isinstance(raw.get("characters"), list):
+        if decision_split:
+            if not isinstance(raw.get("scene_plan"), list):
+                return False, f"{stage_call_name} scene_plan이 list가 아님"
+            if "npc_candidates" in raw and not isinstance(raw.get("npc_candidates"), list):
+                return False, f"{stage_call_name} npc_candidates가 list가 아님"
+        elif not isinstance(raw.get("characters"), list):
             return False, f"{stage_call_name} characters가 list가 아님"
         if background_context and selection_messages is not None:
             from emotion_background_cards import selected_background_cards
@@ -10403,19 +10473,33 @@ async def _run_resolution_stage(
                 ),
             })
     else:
-        # Recover shorthand names before the existing character-item checks.
-        raw_characters = [
-            {"name": item} if isinstance(item, str) else item
-            for item in normalized_raw.get("characters") or []
-        ]
-        normalized_characters = [
-            {
-                "name": str(item.get("name") or "").strip(),
-                "profile_timeline": [],
-            }
-            for item in raw_characters
-            if isinstance(item, dict) and str(item.get("name") or "").strip()
-        ]
+        if decision_split:
+            selected_by_folded = {name.casefold(): name for name in selected_names}
+            normalized_characters = []
+            seen_pre = set()
+            for raw_name in pre_resolved_characters or []:
+                cleaned = str(raw_name or "").strip()
+                canonical = selected_by_folded.get(cleaned.casefold())
+                if canonical and canonical.casefold() not in seen_pre:
+                    seen_pre.add(canonical.casefold())
+                    normalized_characters.append({
+                        "name": canonical,
+                        "profile_timeline": [],
+                    })
+        else:
+            # Recover shorthand names before the existing character-item checks.
+            raw_characters = [
+                {"name": item} if isinstance(item, str) else item
+                for item in normalized_raw.get("characters") or []
+            ]
+            normalized_characters = [
+                {
+                    "name": str(item.get("name") or "").strip(),
+                    "profile_timeline": [],
+                }
+                for item in raw_characters
+                if isinstance(item, dict) and str(item.get("name") or "").strip()
+            ]
         if selection_messages is not None:
             raw_candidates = normalized_raw.get("npc_candidates", [])
             if "npc_candidates" not in normalized_raw:
@@ -10534,6 +10618,7 @@ async def _run_character_resolution(
     toggles: dict | None = None,
     emotion: bool = False,
     background_context: dict | None = None,
+    pre_resolved_characters: list[str] | None = None,
 ) -> tuple[str, dict]:
     """Resolve CURRENT participation and optional source-anchor selection together."""
     raw_output, parsed = await _run_resolution_stage(
@@ -10552,6 +10637,7 @@ async def _run_character_resolution(
                    in MANGA_ILLUSTRATION_OUTPUT_MODES else ""),
         emotion=emotion,
         background_context=background_context,
+        pre_resolved_characters=pre_resolved_characters,
     )
     if selection_messages is None:
         return raw_output, parsed
@@ -11229,6 +11315,99 @@ def segment_payload_current_context(payload: dict) -> dict:
     }
 
 
+async def _run_decision_character_resolution(
+    *,
+    segmented_current: str,
+    candidate_names: list[str],
+    visual_profiles: dict[str, dict] | None,
+    stream_notify=None,
+    history_ids_sink: list[str] | None = None,
+) -> dict:
+    """Resolve registered CURRENT participants using the System One decision model."""
+    from modes import illustration_decision_model
+
+    return await illustration_decision_model.predict_registered_characters_with_decision_model(
+        segmented_current=segmented_current,
+        candidate_names=candidate_names,
+        visual_profiles=visual_profiles,
+        stream_notify=stream_notify,
+        history_ids_sink=history_ids_sink,
+    )
+
+
+async def _run_decision_profile_resolution(
+    *,
+    segmented_current: str,
+    candidate_names: list[str],
+    previous_state: dict | None,
+    visual_profiles: dict[str, dict] | None,
+    anchors: list[str] | None = None,
+    base_state: str | None = None,
+    single_snapshot: bool = False,
+    stream_notify=None,
+    history_ids_sink: list[str] | None = None,
+) -> tuple[str, dict]:
+    """Resolve appearing multi-profile character timelines via the System One decision model."""
+    from modes import illustration_decision_model
+
+    return await illustration_decision_model.predict_profiles_with_decision_model(
+        segmented_current=segmented_current,
+        candidate_names=candidate_names,
+        previous_state=previous_state,
+        visual_profiles=visual_profiles,
+        anchors=anchors,
+        base_state=base_state,
+        single_snapshot=single_snapshot,
+        stream_notify=stream_notify,
+        history_ids_sink=history_ids_sink,
+    )
+
+
+def _combine_profile_resolution_results(
+    first: dict,
+    second: dict,
+    visual_profiles: dict[str, dict] | None,
+    anchors: list[str],
+) -> dict:
+    """Merge two disjoint profile-resolution results while keeping one unified state table."""
+    from modes.illustration_scene_pipeline import fill_state_table
+
+    combined_characters: list[dict] = []
+    seen: set[str] = set()
+    for result in (first, second):
+        for character in (result or {}).get("characters") or []:
+            if not isinstance(character, dict):
+                continue
+            name = str(character.get("name") or "").strip()
+            if not name or name.casefold() in seen:
+                continue
+            seen.add(name.casefold())
+            combined_characters.append(deepcopy(character))
+    merged = _materialize_profile_character_records(
+        combined_characters,
+        visual_profiles,
+        uncertainties=[
+            *list((first or {}).get("uncertainties") or []),
+            *list((second or {}).get("uncertainties") or []),
+        ],
+        warnings=[
+            *list((first or {}).get("validation_warnings") or []),
+            *list((second or {}).get("validation_warnings") or []),
+        ],
+        repair_requests=[
+            *list((first or {}).get("repair_requests") or []),
+            *list((second or {}).get("repair_requests") or []),
+        ],
+    )
+    changes: dict[str, dict[str, dict[str, str]]] = {}
+    for event in merged.get("profile_events") or []:
+        cell = {"profile": event["profile_id"], "reason": event["state"]}
+        changes.setdefault(event["segment_id"], {})[event["character"]] = cell
+    names = [str(item.get("name") or "").strip() for item in merged.get("characters") or [] if isinstance(item, dict) and str(item.get("name") or "").strip()]
+    merged["state_table"] = fill_state_table(changes, names, ["START", *(anchors or [])])
+    return merged
+
+
 async def resolve_profiles_before_generation(
     *,
     payload: dict,
@@ -11304,100 +11483,262 @@ async def resolve_profiles_before_generation(
                 scenes.prior_status_negatives(candidate_names, history_plan, visual_profiles),
             ), _history_messages_text(history_slice), "",
             emotion=emotion)
-    character_output, character_result = await run_stage(_run_character_resolution,
-        character_system=prompts.get("character_resolve", ""),
-        segmented_current=segmented_current,
-        current_context=current_context,
-        current_segments=current_segments,
-        candidate_names=candidate_names,
-        visual_profiles=visual_profiles,
-        stream_notify=stream_notify,
-        history_ids_sink=history_ids_sink,
-        selection_messages=selection,
-        toggles=toggles,
-        emotion=emotion,
-        background_context=background_context if emotion else None,
-    )
     previous_state = (history_plan or {}).get("state_before") or {}
-    character_result = _mark_current_characters_with_tracked_history(
-        character_result,
-        previous_state,
-        visual_profiles,
-    )
-    current_names = [
-        str(item.get("name") or "").strip()
-        for item in character_result.get("characters") or []
-        if isinstance(item, dict) and str(item.get("name") or "").strip()
-    ]
-    current_profiles = _selected_visual_profiles(
-        visual_profiles,
-        current_names,
-        multiple_only=False,
-    )
-    multi_profile_names = [
-        name
-        for name in current_names
-        if len((current_profiles.get(name) or {}).get("profiles") or []) > 1
-    ]
-    skip_profile_stage = is_simple_output_mode(toggles.get("illustration_output_mode"))
-    profile_stage_names = [] if skip_profile_stage else multi_profile_names
+    decision_mode = is_decision_model_prediction_mode(toggles)
     profile_output = ""
-    translated_profiles = current_profiles
-    if profile_stage_names:
-        profile_resolution_inputs = _selected_visual_profiles(
-            current_profiles,
-            profile_stage_names,
-            multiple_only=True,
+    if decision_mode:
+        # Decision-model mode: predict registered characters and their multi-profile
+        # timelines consecutively with shared KV-cache prefix, then call downstream LLM
+        # only for generative tasks selection mode cannot do (npc_candidates & scene_plan).
+        if progress:
+            await progress(1, "character_resolve", "판단 모델 · CURRENT 등장인물 예측")
+        decision_char = await run_stage(
+            _run_decision_character_resolution,
+            segmented_current=segmented_current,
+            candidate_names=candidate_names,
+            visual_profiles=visual_profiles,
+            stream_notify=stream_notify,
+            history_ids_sink=history_ids_sink,
         )
-        if toggles["profile_context_translate"]:
+        confirmed_registered_names = list(decision_char.get("selected_names") or [])
+        decision_base_state = str(decision_char.get("base_state") or "")
+        decision_registered_profiles = _selected_visual_profiles(
+            visual_profiles,
+            confirmed_registered_names,
+            multiple_only=False,
+        )
+        profile_stage_names = [
+            name
+            for name in confirmed_registered_names
+            if len((decision_registered_profiles.get(name) or {}).get("profiles") or []) > 1
+        ]
+        profile_result = _empty_profile_result()
+        resolved_profile_folded: set[str] = set()
+        if profile_stage_names:
+            profile_resolution_inputs = _selected_visual_profiles(
+                decision_registered_profiles,
+                profile_stage_names,
+                multiple_only=True,
+            )
+            if toggles["profile_context_translate"]:
+                if progress:
+                    await progress(2, "profile_context_translation", "프로필 영어 컨텍스트 준비")
+                translated_profiles, _translation_summary = (
+                    await run_stage(
+                        prepare_profile_context_translations,
+                        profile_resolution_inputs,
+                        cache_namespace=profile_translation_namespace,
+                        stream_notify=stream_notify,
+                        history_ids_sink=history_ids_sink,
+                    )
+                )
+                await run_stage(_record_profile_context_cache_summary, _translation_summary)
+            else:
+                translated_profiles = profile_resolution_inputs
             if progress:
-                await progress(2, "profile_context_translation", "프로필 영어 컨텍스트 준비")
-            translated_profiles, _translation_summary = (
-                await run_stage(prepare_profile_context_translations,
-                    profile_resolution_inputs,
+                await progress(2.5, "profile_resolve", "판단 모델 · 다중 프로필 연속 예측")
+            profile_output, profile_result = await run_stage(
+                _run_decision_profile_resolution,
+                segmented_current=segmented_current,
+                candidate_names=profile_stage_names,
+                previous_state=previous_state,
+                visual_profiles=translated_profiles,
+                anchors=list(current_segments),
+                base_state=decision_base_state,
+                stream_notify=stream_notify,
+                history_ids_sink=history_ids_sink,
+            )
+            resolved_profile_folded = {name.casefold() for name in profile_stage_names}
+        else:
+            print(
+                "[ILLUST_DECISION:PROFILE] 등장 캐릭터 중 다중 프로필 대상이 없어 "
+                f"프로필 판단 모델 호출 건너뜀: characters={confirmed_registered_names}"
+            )
+
+        if selection is not None:
+            if progress:
+                await progress(3, "character_resolve", "후단 LLM · 미등록 인물·장면 선택")
+            character_output, character_result = await run_stage(
+                _run_character_resolution,
+                character_system=prompts.get("character_resolve", ""),
+                segmented_current=segmented_current,
+                current_context=current_context,
+                current_segments=current_segments,
+                candidate_names=candidate_names,
+                visual_profiles=visual_profiles,
+                stream_notify=stream_notify,
+                history_ids_sink=history_ids_sink,
+                selection_messages=selection,
+                toggles=toggles,
+                emotion=emotion,
+                background_context=background_context if emotion else None,
+                pre_resolved_characters=confirmed_registered_names,
+            )
+        else:
+            character_output = str(decision_char.get("raw_output") or "")
+            character_result = deepcopy(decision_char.get("parsed") or _empty_profile_result())
+
+        character_result = _mark_current_characters_with_tracked_history(
+            character_result,
+            previous_state,
+            visual_profiles,
+        )
+        current_names = [
+            str(item.get("name") or "").strip()
+            for item in character_result.get("characters") or []
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]
+        current_profiles = _selected_visual_profiles(
+            visual_profiles,
+            current_names,
+            multiple_only=False,
+        )
+        # If alias remapping from npc_candidates discovered an additional registered
+        # multi-profile character missed by Call 1, resolve its profile on the same base_state.
+        extra_multi_names = [
+            name
+            for name in current_names
+            if name.casefold() not in resolved_profile_folded
+            and len((current_profiles.get(name) or {}).get("profiles") or []) > 1
+        ]
+        if extra_multi_names:
+            extra_inputs = _selected_visual_profiles(
+                current_profiles,
+                extra_multi_names,
+                multiple_only=True,
+            )
+            if toggles["profile_context_translate"]:
+                extra_inputs, _extra_summary = await run_stage(
+                    prepare_profile_context_translations,
+                    extra_inputs,
                     cache_namespace=profile_translation_namespace,
                     stream_notify=stream_notify,
                     history_ids_sink=history_ids_sink,
                 )
+                await run_stage(_record_profile_context_cache_summary, _extra_summary)
+            extra_output, extra_profile_result = await run_stage(
+                _run_decision_profile_resolution,
+                segmented_current=segmented_current,
+                candidate_names=extra_multi_names,
+                previous_state=previous_state,
+                visual_profiles=extra_inputs,
+                anchors=list(current_segments),
+                base_state=decision_base_state,
+                stream_notify=stream_notify,
+                history_ids_sink=history_ids_sink,
             )
-            await run_stage(_record_profile_context_cache_summary, _translation_summary)
+            if profile_result.get("characters"):
+                profile_result = _combine_profile_resolution_results(
+                    profile_result,
+                    extra_profile_result,
+                    current_profiles,
+                    list(current_segments),
+                )
+            else:
+                profile_result = extra_profile_result
+                profile_output = extra_output
+
+        if profile_result.get("characters"):
+            base_result = _merge_character_and_profile_stage_results(
+                character_result,
+                profile_result,
+                current_profiles,
+            )
         else:
-            print(
-                "[ILLUST_CONTEXT:PROFILE_CONTEXT_TRANSLATE] 토글 OFF, 프로필 영어 번역 생략: "
-                f"characters={profile_stage_names}"
-            )
-            translated_profiles = profile_resolution_inputs
-        if progress:
-            await progress(3, "profile_resolve", "CURRENT 다중 프로필 결정")
-        profile_output, profile_result = await run_stage(_run_profile_resolution,
-            profile_resolve_mode=toggles["profile_resolve_mode"],
-            profile_system=prompts.get("profile_resolve", ""),
+            base_result = character_result
+    else:
+        character_output, character_result = await run_stage(_run_character_resolution,
+            character_system=prompts.get("character_resolve", ""),
             segmented_current=segmented_current,
             current_context=current_context,
             current_segments=current_segments,
-            candidate_names=profile_stage_names,
-            previous_state=previous_state,
-            visual_profiles=translated_profiles,
+            candidate_names=candidate_names,
+            visual_profiles=visual_profiles,
             stream_notify=stream_notify,
             history_ids_sink=history_ids_sink,
+            selection_messages=selection,
+            toggles=toggles,
+            emotion=emotion,
+            background_context=background_context if emotion else None,
         )
-        base_result = _merge_character_and_profile_stage_results(
+        character_result = _mark_current_characters_with_tracked_history(
             character_result,
-            profile_result,
-            current_profiles,
+            previous_state,
+            visual_profiles,
         )
-    else:
-        if skip_profile_stage and multi_profile_names:
-            print(
-                "[ILLUST_CONTEXT:PROFILE_RESOLVE] 심플 모드는 별도 PROFILE-RESOLVE를 생략하고 "
-                f"기본 프로필을 사용합니다: characters={current_names}"
+        current_names = [
+            str(item.get("name") or "").strip()
+            for item in character_result.get("characters") or []
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]
+        current_profiles = _selected_visual_profiles(
+            visual_profiles,
+            current_names,
+            multiple_only=False,
+        )
+        multi_profile_names = [
+            name
+            for name in current_names
+            if len((current_profiles.get(name) or {}).get("profiles") or []) > 1
+        ]
+        skip_profile_stage = is_simple_output_mode(toggles.get("illustration_output_mode"))
+        profile_stage_names = [] if skip_profile_stage else multi_profile_names
+        translated_profiles = current_profiles
+        if profile_stage_names:
+            profile_resolution_inputs = _selected_visual_profiles(
+                current_profiles,
+                profile_stage_names,
+                multiple_only=True,
+            )
+            if toggles["profile_context_translate"]:
+                if progress:
+                    await progress(2, "profile_context_translation", "프로필 영어 컨텍스트 준비")
+                translated_profiles, _translation_summary = (
+                    await run_stage(prepare_profile_context_translations,
+                        profile_resolution_inputs,
+                        cache_namespace=profile_translation_namespace,
+                        stream_notify=stream_notify,
+                        history_ids_sink=history_ids_sink,
+                    )
+                )
+                await run_stage(_record_profile_context_cache_summary, _translation_summary)
+            else:
+                print(
+                    "[ILLUST_CONTEXT:PROFILE_CONTEXT_TRANSLATE] 토글 OFF, 프로필 영어 번역 생략: "
+                    f"characters={profile_stage_names}"
+                )
+                translated_profiles = profile_resolution_inputs
+            if progress:
+                await progress(3, "profile_resolve", "CURRENT 다중 프로필 결정")
+            profile_output, profile_result = await run_stage(_run_profile_resolution,
+                profile_resolve_mode=toggles["profile_resolve_mode"],
+                profile_system=prompts.get("profile_resolve", ""),
+                segmented_current=segmented_current,
+                current_context=current_context,
+                current_segments=current_segments,
+                candidate_names=profile_stage_names,
+                previous_state=previous_state,
+                visual_profiles=translated_profiles,
+                stream_notify=stream_notify,
+                history_ids_sink=history_ids_sink,
+            )
+            base_result = _merge_character_and_profile_stage_results(
+                character_result,
+                profile_result,
+                current_profiles,
             )
         else:
-            print(
-                "[ILLUST_CONTEXT:PROFILE_RESOLVE] CURRENT 다중 프로필 판정 대상이 없어 "
-                f"프로필 LLM 호출 건너뜀: characters={current_names}"
-            )
-        base_result = character_result
+            if skip_profile_stage and multi_profile_names:
+                print(
+                    "[ILLUST_CONTEXT:PROFILE_RESOLVE] 심플 모드는 별도 PROFILE-RESOLVE를 생략하고 "
+                    f"기본 프로필을 사용합니다: characters={current_names}"
+                )
+            else:
+                print(
+                    "[ILLUST_CONTEXT:PROFILE_RESOLVE] CURRENT 다중 프로필 판정 대상이 없어 "
+                    f"프로필 LLM 호출 건너뜀: characters={current_names}"
+                )
+            base_result = character_result
 
     if emotion and toggles["illustration_enabled"]:
         emotion_scene_plan = base_result.get("scene_plan") or []
@@ -11734,7 +12075,7 @@ async def calculate_multi_char_layouts(
             } for character in characters],
         }
         clean_positive_note = str(positive_note or "").strip()
-        canvas = (canvas_sizes or {}).get("group" if len(characters) >= 2 else "solo")
+        canvas = descriptor.get("canvas") or (canvas_sizes or {}).get("group" if len(characters) >= 2 else "solo")
         if canvas:
             scene_payload["canvas"] = (
                 f"The generation canvas is {canvas[0]} pixels wide and {canvas[1]} pixels tall. "
@@ -11809,6 +12150,9 @@ async def calculate_multi_char_layouts(
                 by_name[name.casefold()]
                 for name in layout["character_order"]
             ]
+            if descriptor.get("canvas"):
+                layout["mask_width"] = int(descriptor["canvas"][0])
+                layout["mask_height"] = int(descriptor["canvas"][1])
             descriptor["multi_char_layout"] = layout
             descriptor.pop("multi_char_layout_error", None)
             print(

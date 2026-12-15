@@ -90,6 +90,8 @@ STAGE_PROMPT_KEYS_BY_TASK_KEY = {
 # Explicit allowlist of non-sensitive structural toggles safe for anonymous reports.
 NON_SENSITIVE_TOGGLE_KEYS = (
     "illustration_output_mode",
+    "original_asset_enabled",
+    "character_profile_prediction_mode",
     "illustration_model_family",
     "moss_detail_prompt_mode",
     "moss_reference",

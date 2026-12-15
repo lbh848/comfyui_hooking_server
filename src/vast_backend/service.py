@@ -5249,6 +5249,14 @@ class VastService:
                      and output["soya_moss_mask_chars"]),
                     [],
                 )
+                moss_mask_entries = next(
+                    (list(output["soya_moss_mask_entries"])
+                     for output in outputs.values()
+                     if isinstance(output, dict)
+                     and isinstance(output.get("soya_moss_mask_entries"), list)
+                     and output["soya_moss_mask_entries"]),
+                    [],
+                )
                 return {
                     "prompt_id": prompt_id,
                     "model_sync": {},
@@ -5260,6 +5268,7 @@ class VastService:
                                        for position in output.get("soya_text_positions", [])],
                     "mask_url": mask_url,
                     "moss_mask_chars": moss_mask_chars,
+                    "moss_mask_entries": moss_mask_entries,
                     "artifacts": [],
                     "deferred_artifacts": artifacts,
                     "video_artifacts": videos,
@@ -5299,6 +5308,8 @@ class VastService:
             "face_positions": list(result.get("face_positions") or []),
             "text_positions": list(result.get("text_positions") or []),
             "mask_url": result.get("mask_url") or "",
+            "moss_mask_chars": list(result.get("moss_mask_chars") or []),
+            "moss_mask_entries": list(result.get("moss_mask_entries") or []),
         }
 
     async def generate_video(

@@ -1,6 +1,9 @@
 {
   "id": "llm_sp",
   "service": "comfy_gemma4",
+  "default_workflow": "gemma4_workflow_source_path",
+  "default_thinking_mode": "off",
+  "default_reasoning_effort": "off",
   "workflow_name": "배포_공방_Gemma4_이미지분석",
   "workflow_filename": "배포_공방_Gemma4_이미지분석_V1_0.json",
   "workflow_binding": "gemma4_workflow_source_path",
@@ -18,8 +21,45 @@
     204800, 212992, 221184, 229376, 237568, 245760, 253952, 262144
   ],
   "reasoning_budgets": [1024, 2048, 4096],
+  "thinking_modes": [
+    {"id": "off", "label": "비추론"},
+    {"id": "on", "label": "추론"}
+  ],
+  "reasoning_efforts": [
+    {"id": "off", "label": "off (비추론)"},
+    {"id": "low", "label": "low"},
+    {"id": "high", "label": "high"},
+    {"id": "xhigh", "label": "xhigh"}
+  ],
+  "workflows": [
+    {
+      "id": "gemma4_workflow_source_path",
+      "workflow_binding": "gemma4_workflow_source_path",
+      "workflow_name": "배포_공방_Gemma4_이미지분석",
+      "workflow_filename": "배포_공방_Gemma4_이미지분석_V1_0.json",
+      "node_type": "SoyaGemma4Vision_mdsoya",
+      "backend": "llamacpp",
+      "reasoning_control": "budget",
+      "model_name": "Gemma 4 12B Uncensored",
+      "quantization": "Q4_K_M",
+      "default_context_size": 12288,
+      "supports_vram_headroom": true
+    },
+    {
+      "id": "qwen4_strata_workflow_source_path",
+      "workflow_binding": "qwen4_strata_workflow_source_path",
+      "workflow_name": "배포_공방_Qwen4_35B_A3B_Strata",
+      "workflow_filename": "배포_공방_Qwen4_35B_A3B_Strata_V1_0.json",
+      "node_type": "SoyaStrataVision_mdsoya",
+      "backend": "strata",
+      "reasoning_control": "effort",
+      "model_name": "Qwen4 35B-A3B Uncensored (Strata · MTP)",
+      "quantization": "UD-IQ4_XS (4-bit) + PLE-IQ4_NL",
+      "default_context_size": 32768,
+      "supports_vram_headroom": false
+    }
+  ],
   "slots": [
-    {"id": "llm_sp", "label": "공방-로컬 LLM (추론)", "alias": "공방-로컬 LLM (추론)", "thinking_mode": "on", "reasoning_budget_tokens": 2048},
-    {"id": "llm_sp2", "label": "공방-로컬 LLM (비추론)", "alias": "공방-로컬 LLM (비추론)", "thinking_mode": "off", "reasoning_budget_tokens": 0}
+    {"id": "llm_sp", "label": "공방-로컬 LLM", "alias": "공방-로컬 LLM", "thinking_mode": "off", "reasoning_budget_tokens": 2048}
   ]
 }

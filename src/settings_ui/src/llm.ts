@@ -4,11 +4,46 @@ export const llmRisuSlots = [
   { id: "llm_risu", label: "RisuAI 연동 LLM 1", risu_model_mode: "model" as const },
   { id: "llm_risu2", label: "RisuAI 연동 LLM 2", risu_model_mode: "submodel" as const },
 ];
+export const LLM_DECISION_SERVICE = "systemone";
+export const LLM_DECISION_DEFAULT_URL = "https://ollama.com";
+export const LLM_DECISION_DEFAULT_MODEL = "clef:cloud";
+export const llmDecisionSlots = [
+  { id: "llm_decision", label: "판단 모델", default_model: LLM_DECISION_DEFAULT_MODEL },
+] as const;
 export const llmSpProfile = (id: string) => llmSp.slots.find((slot) => slot.id === id);
+export const llmSpWorkflow = (id?: string) =>
+  llmSp.workflows.find((wf) => wf.id === id)
+  ?? llmSp.workflows.find((wf) => wf.id === llmSp.default_workflow)
+  ?? llmSp.workflows[0];
+export type LocalReasoningEffort = "off" | "low" | "high" | "xhigh";
+export const llmSpThinkingLabel = (mode?: string) =>
+  llmSp.thinking_modes.find((item) => item.id === mode)?.label ?? llmSp.thinking_modes[0].label;
+export const llmSpEffortLabel = (effort?: string) =>
+  llmSp.reasoning_efforts.find((item) => item.id === effort)?.label ?? llmSp.reasoning_efforts[0].label;
+export const llmSpReasoningSummary = (
+  slot: Pick<LlmSlot, "local_workflow" | "local_thinking_mode" | "local_reasoning_effort">,
+) =>
+  llmSpWorkflow(slot.local_workflow).reasoning_control === "effort"
+    ? llmSpEffortLabel(slot.local_reasoning_effort)
+    : llmSpThinkingLabel(slot.local_thinking_mode);
 export const llmRisuProfile = (id?: string) => llmRisuSlots.find((slot) => slot.id === id);
 export const isRisuSlot = (id?: string) => Boolean(llmRisuProfile(id));
+export const llmDecisionProfile = (id?: string) => llmDecisionSlots.find((slot) => slot.id === id);
+export const isDecisionSlot = (id?: string) => Boolean(llmDecisionProfile(id));
+export const isDecisionService = (service?: string) => service === LLM_DECISION_SERVICE;
 export const risuModelModeLabel = (mode?: string) => mode === "submodel" ? "Risu 보조 모델" : "Risu 메인 모델";
-export const llmSlotLabel = (id?: string) => id ? (llmRisuProfile(id)?.label || llmSpProfile(id)?.label || id.toUpperCase()) : "LLM";
+export const llmSlotLabel = (id?: string) => {
+  if (!id) return "LLM";
+  const decision = llmDecisionProfile(id);
+  if (decision) return decision.label;
+  const risu = llmRisuProfile(id);
+  if (risu) return risu.label;
+  const sp = llmSpProfile(id);
+  if (sp) return sp.label;
+  if (id === "llm_sp1" || id === "llm_sp2") return llmSp.slots[0]?.label || "공방-로컬 LLM";
+  if (id === "llm_risu1") return llmRisuSlots[0].label;
+  return id.toUpperCase();
+};
 
 export interface LlmProvider {
   id: string;
@@ -23,6 +58,9 @@ export interface LlmSlot {
   model: string;
   alias: string;
   risu_model_mode: "model" | "submodel";
+  local_workflow: string;
+  local_thinking_mode: "off" | "on";
+  local_reasoning_effort: LocalReasoningEffort;
   stream: boolean;
   vision_compress: boolean;
   gemini_base64: boolean;
@@ -56,8 +94,20 @@ export const llmProviders: LlmProvider[] = [
   { id: "gemini", name: "Gemini AI Studio", service: "gemini", url: "", maxConcurrency: 1 },
   { id: "claude", name: "Claude", service: "claude", url: "", maxConcurrency: 1 },
   { id: "vertex", name: "Vertex Gemini", service: "vertex", url: "", maxConcurrency: 1 },
+  {
+    id: LLM_DECISION_SERVICE,
+    name: "커스텀 판단모델 URL",
+    service: LLM_DECISION_SERVICE,
+    url: LLM_DECISION_DEFAULT_URL,
+    maxConcurrency: 1,
+  },
 ];
-export const llmSlotIds = [...Array.from({ length: 10 }, (_, index) => `llm${index + 1}`), ...llmSp.slots.map((slot) => slot.id), ...llmRisuSlots.map((slot) => slot.id)];
+export const llmSlotIds = [
+  ...Array.from({ length: 10 }, (_, index) => `llm${index + 1}`),
+  ...llmSp.slots.map((slot) => slot.id),
+  ...llmRisuSlots.map((slot) => slot.id),
+  ...llmDecisionSlots.map((slot) => slot.id),
+];
 export const imagePdfDefaults = {
   pdf_image_media_resolution: "medium" as const,
   pdf_image_page_width: 1191,
@@ -73,11 +123,16 @@ export const imagePdfDefaults = {
   pdf_image_preserve_system_prompt: true,
 };
 export const llms: LlmSlot[] = llmSlotIds.map((id) => ({
-  id, providerId: llmSpProfile(id) || isRisuSlot(id) ? "" : "openai",
-  model: llmSpProfile(id) ? llmSp.workflow_name : "",
+  id, providerId: llmSpProfile(id) || isRisuSlot(id) ? "" : isDecisionSlot(id) ? LLM_DECISION_SERVICE : "openai",
+  model: llmSpProfile(id)
+    ? llmSpWorkflow(llmSp.default_workflow).workflow_name
+    : llmDecisionProfile(id)?.default_model ?? "",
   alias: llmSpProfile(id)?.alias || "",
   risu_model_mode: llmRisuProfile(id)?.risu_model_mode ?? "model",
-  stream: true, vision_compress: isRisuSlot(id), gemini_base64: false, pdf_prompt: false,
+  local_workflow: llmSp.default_workflow,
+  local_thinking_mode: llmSp.default_thinking_mode as "off" | "on",
+  local_reasoning_effort: llmSp.default_reasoning_effort as LocalReasoningEffort,
+  stream: !isDecisionSlot(id), vision_compress: isRisuSlot(id), gemini_base64: false, pdf_prompt: false,
   pdf_prompt_format: "pdf", ...imagePdfDefaults, max_tokens: llmSpProfile(id) ? 8196 : 0,
   stream_idle_timeout_seconds: llmSpProfile(id) ? 0 : isRisuSlot(id) ? 120 : 90,
   context_size: llmSp.context_size,
@@ -88,6 +143,7 @@ export const llms: LlmSlot[] = llmSlotIds.map((id) => ({
 export const services = [
   ["vertex", "Vertex Gemini"], ["gemini", "Gemini AI Studio"],
   ["openai", "OpenAI 호환 URL"], ["claude", "Claude"],
+  [LLM_DECISION_SERVICE, "커스텀 판단모델 URL"],
 ];
 export function serviceName(service: string) {
   return services.find(([id]) => id === service)?.[1] ?? service;

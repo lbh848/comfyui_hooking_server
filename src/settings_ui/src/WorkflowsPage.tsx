@@ -3,6 +3,7 @@ import { Download, FolderInput, Plus, Play, RefreshCw, Search, ShieldCheck, Squa
 import { Badge, Empty, Modal, Panel } from "./components";
 import { bytes } from "./formatBytes";
 import { useOptionalWorkshopScreen } from "./WorkshopNavigation";
+import { workflowTab, workflowTabFromSearch, workflowTabs, type WorkflowTab } from "./WorkflowInstallShortcut";
 
 type WorkflowItem = {
   id: string; name: string; filename: string; bindings: string[];
@@ -29,24 +30,12 @@ type RunStatus = {
     workflow_skipped?: { binding: string; reason: string }[]; duration_seconds?: number; result_path?: string };
 };
 type Group = { id: string; category: string; name: string; itemIds: string[] };
-const workflowTabs = ["삽화", "에셋", "배경", "편집", "학습", "유틸리티", "실험적", "미분류"] as const;
-type WorkflowTab = typeof workflowTabs[number];
 type WorkflowAssignment = { id: string; category: WorkflowTab; name: string };
 type WorkflowGroupMove = { item: WorkflowItem; assignments: WorkflowAssignment[] };
 function usesModelGroups(tab: string) { return ["삽화", "에셋", "배경", "학습"].includes(tab); }
 function workflowGroupsForItem(item: WorkflowItem, groups: Group[], defaults: Group[]) {
   const memberships = (item.source === "pack" ? defaults : groups).filter(group => group.itemIds.includes(item.id));
   return memberships.length ? memberships : defaults.filter(group => group.itemIds.includes(item.id));
-}
-function workflowTab(category: string): WorkflowTab {
-  if (category === "삽화") return "삽화";
-  if (["에셋", "에셋 및 수정"].includes(category)) return "에셋";
-  if (["배경", "배경 에셋"].includes(category)) return "배경";
-  if (["이미지 편집", "편집"].includes(category)) return "편집";
-  if (["LoRA 학습", "학습"].includes(category)) return "학습";
-  if (category === "실험적") return "실험적";
-  if (category === "미분류") return "미분류";
-  return "유틸리티";
 }
 const integrityLabels: Record<string, string> = { clean: "정상", needs_repair: "원본과 다름", unconfigured: "현재 미사용", distribution_error: "배포 원본 오류" };
 const headers = { "X-Comfy-Settings": "1", "X-Comfy-Settings-Schema": "2" };
@@ -73,18 +62,20 @@ export function WorkflowsPage({ notify }: { notify: (message: string) => void })
   const [validationItem, setValidationItem] = useState<WorkflowItem | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("");
-  const [category, setCategory] = useState<WorkflowTab>(() => {
-    const requested = new URLSearchParams(screen?.search ?? location.search).get("tab");
-    return requested && (workflowTabs as readonly string[]).includes(requested) ? requested as WorkflowTab : "삽화";
-  });
+  const [category, setCategory] = useState<WorkflowTab>(() => workflowTabFromSearch(screen?.search ?? location.search) ?? "삽화");
   useEffect(() => {
-    const requested = new URLSearchParams(screen?.search ?? "").get("tab");
-    if (requested && (workflowTabs as readonly string[]).includes(requested)) {
-      setCategory(requested as WorkflowTab);
-      setFilter("");
-      setQuery("");
+    if (screen && !screen.active) return;
+    const requested = workflowTabFromSearch(screen?.search ?? location.search);
+    if (!requested) return;
+    if (screen) {
+      const nextParams = new URLSearchParams(screen.search);
+      nextParams.delete("tab");
+      screen.replaceSearch(nextParams.toString());
     }
-  }, [screen?.search]);
+    setCategory(requested);
+    setFilter("");
+    setQuery("");
+  }, [screen?.active, screen?.search, screen?.replaceSearch]);
   const [pending, setPending] = useState("");
   const [status, setStatus] = useState<RunStatus | null>(null);
   const [report, setReport] = useState<IntegrityReport | null>(null);

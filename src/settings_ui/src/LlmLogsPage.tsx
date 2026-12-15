@@ -150,7 +150,7 @@ export function LlmLogsPage({ notify }: { notify: Notify }) {
   }, [pageVisible, live.data, live.error]);
   const search = query.trim().toLocaleLowerCase();
   const visible = records.filter((record) => (!status || (record.status || "ok") === status)
-    && (!slot || record.llm_slot === slot)
+    && (!slot || (slot === "llm_sp" ? (record.llm_slot === "llm_sp" || record.llm_slot === "llm_sp2") : record.llm_slot === slot))
     && (!search || [record.call_name, record.task_key, record.model, record.llm_alias, record.preview, record.ts].join(" ").toLocaleLowerCase().includes(search)));
   const connected = !!live.data && !live.error && !live.data.errors.length;
   const refresh = () => setRevision((value) => value + 1);

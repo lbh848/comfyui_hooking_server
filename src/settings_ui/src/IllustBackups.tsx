@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { CalendarClock, Check, ChevronLeft, ChevronRight, Clock3, Download, FileText, Flag, GitBranch, History, Images, LoaderCircle, PencilLine, Plus, RefreshCw, Search, Sparkles, Trash2, X, ZoomIn } from "lucide-react";
 import { Badge, Empty, Modal, Panel, Toggle } from "./components";
 import { IllustBackupEditor } from "./IllustBackupEditor";
@@ -14,18 +14,27 @@ import { clearWorkSession, manualDrawSession, useWorkSession } from "./illustrat
 import { InfiniteScrollTrigger, WindowedGallery, normalizeImageSearch } from "./ScrollGallery";
 import { enc, illustrationMedia, illustrationRequest, query, useIllustrationAction, useIllustrationResource, type IllustrationData } from "./illustration";
 import { subscribeQueueStatus, subscribeWorkshopEvents } from "./workshopEvents";
+import { isMissingWorkflowFileError, WorkflowInstallShortcut, type WorkflowTab } from "./WorkflowInstallShortcut";
 
-export function IllustrationFeedback({ error, message }: { error?: string; message?: string }) {
+export function IllustrationFeedback({ error, message, workflowTab }: { error?: string; message?: string; workflowTab?: WorkflowTab }) {
   useProgramError(error);
   return <>{error && <p className="field-error" role="alert">
     {error}
     <a className="program-log-error-link" href={`${location.pathname}?log=settings#program-logs`} target="_blank" rel="noreferrer">프로그램 로그</a>
     <button type="button" className="button secondary small program-log-error-refresh" onClick={() => window.location.reload()}><RefreshCw size={13} aria-hidden="true" />새로고침</button>
+    {isMissingWorkflowFileError(error) && <WorkflowInstallShortcut tab={workflowTab} error={error} className="button primary small program-log-error-refresh" />}
   </p>}{message && <p className="illust-success" role="status">{message}</p>}</>;
 }
 
-export function IllustrationLoading({ error, retry }: { error: string; retry: () => void }) {
-  return <div className="illust-body">{error ? <><p className="field-error" role="alert">{error}</p><button className="button" onClick={retry}>다시 시도</button></> : <p role="status">불러오는 중입니다…</p>}</div>;
+export function IllustrationLoading({ error, retry, action, workflowTab }: { error: string; retry: () => void; action?: ReactNode; workflowTab?: WorkflowTab }) {
+  const extraAction = action ?? (isMissingWorkflowFileError(error) ? <WorkflowInstallShortcut tab={workflowTab} error={error} /> : null);
+  return <div className="illust-body">{error ? <>
+    <p className="field-error" role="alert">{error}</p>
+    <div className="illust-actions">
+      <button type="button" className="button" onClick={retry}>다시 시도</button>
+      {extraAction}
+    </div>
+  </> : <p role="status">불러오는 중입니다…</p>}</div>;
 }
 
 export function IllustBackups({ botSelected, initialFilter = "all", scope = "illust" }: { botSelected: string; initialFilter?: string; scope?: "illust" | "emotion" }) {

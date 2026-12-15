@@ -12,6 +12,10 @@ import threading
 from aiohttp import web
 
 from asset_preset_scope import AssetPresetLock, write_scope_documents
+from illustration_image_sizes import (
+    LLM_IMAGE_SIZE_MAX_MEGAPIXELS,
+    LLM_IMAGE_SIZE_MIN_MEGAPIXELS,
+)
 from json_store import write_json_atomic
 from manga_page_sizes import parse_manga_page_sizes
 from configuration import settings_lock
@@ -60,10 +64,13 @@ def normalize_settings(value, mode):
     }
     ranges = {
         "img_w": (256, 4096), "img_h": (256, 4096), "seed": (-1, 9007199254740991),
+        "llm_image_size_megapixels": (LLM_IMAGE_SIZE_MIN_MEGAPIXELS, LLM_IMAGE_SIZE_MAX_MEGAPIXELS),
         "manga_scale": (0.2, 2.0), "manga_seed": (-1, 9007199254740991),
         "hrf_size": (1, 3), "snapref_strength": (0, 2), "snapref_fidelity": (0, 1),
-        "snapref_megapixels": (.25, 2), "moss_ref_strength": (0, 2),
+        "snapref_megapixels": (.25, 2), "snapref_cache_max": (0, 128),
+        "moss_ref_strength": (0, 2),
         "moss_ref_fidelity": (0, 1), "moss_ref_megapixels": (.2, 1.0),
+        "moss_ref_cache_max": (0, 128),
         "face_id_str": (0, 1),
     }
     for settings in (solo, group):

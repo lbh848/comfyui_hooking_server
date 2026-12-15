@@ -30,6 +30,7 @@ WORKFLOW_FILENAMES = {
     "face_extract_workflow_source_path": "배포_공방_얼굴추출_V1_0.json",
     "debug_workflow_source_path": "배포_공방_디버깅_V1_0.json",
     "gemma4_workflow_source_path": "배포_공방_Gemma4_이미지분석_V1_0.json",
+    "qwen4_strata_workflow_source_path": "배포_공방_Qwen4_35B_A3B_Strata_V1_0.json",
     "lora_training_workflow_source_paths.anima": "배포_공방_LoRA학습_캐릭터_ANIMA_V2_0.json",
     "lora_training_workflow_source_paths.sdxl": "배포_공방_LoRA학습_캐릭터_ILXL_V1_1.json",
     "lora_training_workflow_source_paths.moss": "배포_공방_LoRA학습_캐릭터_MOSS_V2_0.json",

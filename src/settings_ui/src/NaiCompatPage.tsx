@@ -9,6 +9,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { Badge, Empty, Modal, Panel, Toggle } from "./components";
+import { llmSlotLabel as sharedLlmSlotLabel } from "./llm";
 import { SearchableSelect } from "./SearchableSelect";
 import {
   IllustrationMaskLegend,
@@ -34,10 +35,14 @@ import {
 } from "./workshopEvents";
 import { isFinishedQueueItem } from "./workQueue";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
+import { isMissingWorkflowFileError, WorkflowInstallShortcut } from "./WorkflowInstallShortcut";
 import {
   MOSS_REF_DEFAULT_MEGAPIXELS,
   MOSS_REF_MAX_MEGAPIXELS,
   MOSS_REF_MIN_MEGAPIXELS,
+  SNAPREF_DEFAULT_CACHE_MAX,
+  SNAPREF_MAX_CACHE_MAX,
+  SNAPREF_MIN_CACHE_MAX,
   referencePreprocessOptions,
 } from "./referenceSettings";
 import "./nai-compat.css";
@@ -94,11 +99,14 @@ type NaiCompatSettings = {
   moss_ref_strength: number;
   moss_ref_fidelity: number;
   moss_ref_megapixels: number;
+  moss_ref_cache_max: number;
   anima_ref_preprocess: string;
+  anima_ref_bbox_enabled: boolean;
   anima_ref_mode: "auto" | "char" | "cs";
   anima_ref_strength: number;
   anima_ref_fidelity: number;
   anima_ref_megapixels: number;
+  anima_ref_cache_max: number;
   anima_style_ref_strength: number;
   anima_style_ref_fidelity: number;
   anima_style_ref_megapixels: number;
@@ -223,11 +231,7 @@ function diffPatch(current: NaiCompatSettings, saved: NaiCompatSettings): Partia
 
 function llmSlotLabel(slot: string): string {
   if (!slot || slot === "none") return "미지정";
-  if (slot === "llm_sp1") return "공방-로컬 LLM (추론)";
-  if (slot === "llm_sp2") return "공방-로컬 LLM (비추론)";
-  if (slot === "llm_risu1") return "RisuAI 연동 LLM 1";
-  if (slot === "llm_risu2") return "RisuAI 연동 LLM 2";
-  return slot.toUpperCase();
+  return sharedLlmSlotLabel(slot);
 }
 
 function formatDateTime(iso: string): string {
@@ -376,6 +380,7 @@ export function NaiCompatPage({ notify }: { notify: (message: string) => void })
       background_preset: String(rawLoaded.background_preset || ""),
       background_extra: String(rawLoaded.background_extra || ""),
       sdxl_background_preset: String(rawLoaded.sdxl_background_preset || ""),
+      anima_ref_bbox_enabled: rawLoaded.anima_ref_bbox_enabled !== false,
     };
     setDraft(loaded);
     setSaved(loaded);
@@ -417,6 +422,7 @@ export function NaiCompatPage({ notify }: { notify: (message: string) => void })
         background_preset: String(rawNext.background_preset || ""),
         background_extra: String(rawNext.background_extra || ""),
         sdxl_background_preset: String(rawNext.sdxl_background_preset || ""),
+        anima_ref_bbox_enabled: rawNext.anima_ref_bbox_enabled !== false,
       };
       setSaved(next);
       setDraft(current => (current ? { ...next, ...diffPatch(current, draft) } : next));
@@ -932,6 +938,7 @@ export function NaiCompatPage({ notify }: { notify: (message: string) => void })
                         ) : (
                           <div className="notice error" role="alert">
                             {entry.error || "생성된 이미지가 없습니다."}
+                            {isMissingWorkflowFileError(entry.error) && <WorkflowInstallShortcut tab="삽화" />}
                           </div>
                         )}
                       </div>
@@ -1000,7 +1007,7 @@ export function NaiCompatPage({ notify }: { notify: (message: string) => void })
               invalid={!!autosave.inputError}
               onBusyChange={setPresetBusy}
               onApply={applied => {
-                setDraft(current => (current ? { ...current, ...applied } : current));
+                setDraft(current => (current ? { ...current, anima_ref_bbox_enabled: true, ...applied } : current));
               }}
             />
             <form ref={formRef} className="illust-form" onSubmit={event => event.preventDefault()}>
@@ -1055,6 +1062,25 @@ export function NaiCompatPage({ notify }: { notify: (message: string) => void })
                       MOSS_REF_DEFAULT_MEGAPIXELS,
                       "MOSS 레퍼런스 해상도",
                     )}
+                    <label className="field">
+                      레퍼런스 최대 캐시 개수
+                      <input
+                        aria-label="MOSS 레퍼런스 최대 캐시 개수"
+                        type="number"
+                        min={SNAPREF_MIN_CACHE_MAX}
+                        max={SNAPREF_MAX_CACHE_MAX}
+                        step={1}
+                        required
+                        value={draft.moss_ref_cache_max ?? SNAPREF_DEFAULT_CACHE_MAX}
+                        onChange={event => {
+                          if (event.target.value === "") return;
+                          const parsed = Math.trunc(Number(event.target.value));
+                          if (Number.isFinite(parsed)) {
+                            updateField("moss_ref_cache_max", Math.max(SNAPREF_MIN_CACHE_MAX, Math.min(SNAPREF_MAX_CACHE_MAX, parsed)));
+                          }
+                        }}
+                      />
+                    </label>
                   </div>
                 </fieldset>
                 <fieldset
@@ -1066,6 +1092,10 @@ export function NaiCompatPage({ notify }: { notify: (message: string) => void })
                     ANIMA{isMoss && <span>현재 그림 모델에서 미사용</span>}
                   </legend>
                   <div className="illust-form illust-bot-generation-dependent">
+                    {check("anima_ref_bbox_enabled", "BBOX 레퍼런스 사용")}
+                    <p className="field-help">
+                      켜면 캐릭터별 BBOX 영역 마스크로 레퍼런스를 분리합니다. 끄면 1~2인 장면에서 BBOX 마스크를 해제하고 2인은 SnapRef v3 2인 모드로 분리합니다(3인 이상은 BBOX 자동 유지).
+                    </p>
                     <div className="illust-bot-generation-columns">
                       <label className="field">
                         레퍼런스 전처리
@@ -1100,6 +1130,25 @@ export function NaiCompatPage({ notify }: { notify: (message: string) => void })
                     {range("anima_style_ref_strength", "스타일(Vibe) Strength", 0, 2, 0.05, "", 1, "ANIMA 스타일 Strength")}
                     {range("anima_style_ref_fidelity", "스타일(Vibe) Fidelity", 0, 1, 0.05, "", 1, "ANIMA 스타일 Fidelity")}
                     {range("anima_style_ref_megapixels", "스타일(Vibe) 해상도", 0.25, 2, 0.25, " MP", 1, "ANIMA 스타일 해상도")}
+                    <label className="field">
+                      레퍼런스 최대 캐시 개수
+                      <input
+                        aria-label="ANIMA 레퍼런스 최대 캐시 개수"
+                        type="number"
+                        min={SNAPREF_MIN_CACHE_MAX}
+                        max={SNAPREF_MAX_CACHE_MAX}
+                        step={1}
+                        required
+                        value={draft.anima_ref_cache_max ?? SNAPREF_DEFAULT_CACHE_MAX}
+                        onChange={event => {
+                          if (event.target.value === "") return;
+                          const parsed = Math.trunc(Number(event.target.value));
+                          if (Number.isFinite(parsed)) {
+                            updateField("anima_ref_cache_max", Math.max(SNAPREF_MIN_CACHE_MAX, Math.min(SNAPREF_MAX_CACHE_MAX, parsed)));
+                          }
+                        }}
+                      />
+                    </label>
                   </div>
                 </fieldset>
               </fieldset>
@@ -1437,6 +1486,7 @@ export function NaiCompatPage({ notify }: { notify: (message: string) => void })
             {testError && (
               <div className="notice error" role="alert">
                 {testError}
+                {isMissingWorkflowFileError(testError) && <WorkflowInstallShortcut tab="삽화" />}
               </div>
             )}
 

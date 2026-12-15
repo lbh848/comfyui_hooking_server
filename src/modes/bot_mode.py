@@ -10,6 +10,10 @@ from configuration import config_path as application_config_path, read_config
 from app_paths import comfy_input_root
 from json_store import JsonFileCache, write_json_atomic
 from lora_paths import validate_lora_storage_name
+from illustration_image_sizes import (
+    LLM_IMAGE_SIZE_DEFAULT_MEGAPIXELS,
+    normalize_llm_image_size_megapixels,
+)
 from manga_page_sizes import DEFAULT_MANGA_PAGE_SIZES
 from preset_locations import PRESET_LOCATIONS
 
@@ -8644,6 +8648,9 @@ DEFAULT_ILLUST_SETTINGS = {
     "moss_hrf_activate": False,
     "img_w": 756,
     "img_h": 756,
+    # General illustration optional LLM size selection constrained by target MP.
+    "llm_image_size_enabled": False,
+    "llm_image_size_megapixels": LLM_IMAGE_SIZE_DEFAULT_MEGAPIXELS,
     # Manga has its own size/seed block: the page size the model picks from its
     # resolution list is multiplied by this scale when the page is drawn.
     "manga_scale": 1.0,
@@ -8660,6 +8667,7 @@ DEFAULT_ILLUST_SETTINGS = {
     "face_id_activate": False,
     "face_id_str": 0.55,
     "snapref_enabled": True,
+    "snapref_bbox_enabled": True,
     "snapref_preprocess": "none",
     "snapref_strength": 1.0,
     "snapref_strength_scale": "linear",
@@ -8669,11 +8677,13 @@ DEFAULT_ILLUST_SETTINGS = {
     "snapref_detailer_reference": "",
     "snapref_mode": "char",
     "snapref_megapixels": 1.0,
+    "snapref_cache_max": 40,
     "moss_ref_enabled": False,
     "moss_ref_strength": 1.0,
     "moss_ref_fidelity": 1.0,
     "moss_ref_primary_reference": "none",
     "moss_ref_megapixels": 0.5,
+    "moss_ref_cache_max": 40,
     "seed": -1,
     "face_lora_upscale_size": "",
 }
@@ -8703,6 +8713,14 @@ def resolve_illust_settings(bot: dict, profile: str = "solo", generation_mode: s
     if saved.get("snapref_strength_scale") != "linear" and "snapref_strength" in saved:
         settings["snapref_strength"] = min(2.0, math.exp(float(saved["snapref_strength"])))
     settings["snapref_strength_scale"] = "linear"
+    from illustration_reference_assets import normalize_snapref_cache_max
+    settings["snapref_bbox_enabled"] = bool(settings.get("snapref_bbox_enabled", True))
+    settings["snapref_cache_max"] = normalize_snapref_cache_max(settings.get("snapref_cache_max"))
+    settings["moss_ref_cache_max"] = normalize_snapref_cache_max(settings.get("moss_ref_cache_max"))
+    settings["llm_image_size_enabled"] = bool(settings.get("llm_image_size_enabled", False))
+    settings["llm_image_size_megapixels"] = normalize_llm_image_size_megapixels(
+        settings.get("llm_image_size_megapixels")
+    )
     if profile == "group" and generation_mode != "character_auto":
         group = bot.get(group_key, {})
         settings.update({key: group[key] for key in ILLUST_PROFILE_FIELDS if key in group})

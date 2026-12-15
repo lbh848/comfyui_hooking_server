@@ -5,6 +5,7 @@ import { BackgroundModals, ModalPage, useModalWorkspace } from "./ModalWorkspace
 import { ProgramShutdown, WorkshopAccessPill, WorkshopSwitcher } from "./WorkshopControls";
 import { useWorkshopScreen } from "./WorkshopNavigation";
 import { PresetManagementLink } from "./PresetManagementLink";
+import { isMissingWorkflowFileError, WorkflowInstallShortcut } from "./WorkflowInstallShortcut";
 import { WorkQueuePage } from "./WorkQueuePage";
 import { LlmLogsPage } from "./LlmLogsPage";
 import { ProgramLogsPage } from "./ProgramLogsPage";
@@ -503,7 +504,16 @@ function BgAssetAppContent() {
         </div>
         <div className="asset-actions"><button type="button" className="button" disabled={modelSelection.pending || modelSelection.action.busy || stylePresets.busy} onClick={() => { tags.reload(); stylePresets.reload(); modelSelection.resource.reload(); postprocess.reload(); }}><RefreshCw size={14} />새로고침</button></div>
       </div>
-      {(error || tags.error || modelSelection.resource.error || stylePresets.resource.error || storageError) && <div className="settings-feedback error" role="alert">{error || tags.error || modelSelection.resource.error || stylePresets.resource.error || storageError}<button type="button" className="button" onClick={() => { setError(""); tags.reload(); stylePresets.reload(); modelSelection.resource.reload(); }}>다시 확인</button></div>}
+      {(() => {
+        const feedbackError = error || tags.error || modelSelection.resource.error || stylePresets.resource.error || storageError;
+        return feedbackError && <div className="settings-feedback error" role="alert">
+          <p>{feedbackError}</p>
+          <div className="settings-feedback-actions">
+            <button type="button" className="button" onClick={() => { setError(""); tags.reload(); stylePresets.reload(); modelSelection.resource.reload(); }}>다시 확인</button>
+            {isMissingWorkflowFileError(feedbackError) && <WorkflowInstallShortcut tab="배경" />}
+          </div>
+        </div>;
+      })()}
       {["generate", "batch", "lore-theme", "style", "theme"].includes(info.id) && !tags.data && !tags.error && <p role="status">배경 에셋과 프리셋을 불러오는 중…</p>}
       {tags.data && <>
         <ModalPage page="generate" pageTitle="배경 생성" active={info.id === "generate"} onNavigate={changePage} keepMounted>

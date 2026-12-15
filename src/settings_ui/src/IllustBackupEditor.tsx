@@ -67,8 +67,8 @@ export function IllustBackupEditor({ item, onClose }: { item: IllustrationData; 
   // MOSS backups are edited as their layout/controller document. Tag blocks
   // are shown read-only from the backup's assembled V3 prompt for reference.
   const mossDocument = !!document && typeof document.moss === "object" && typeof document.workflow === "object";
-  const isMossAttentionMask = !!info.mask_url && (mossDocument || !!prompt.data?.moss_layout || (Array.isArray(info.moss_mask_chars) && info.moss_mask_chars.length > 0));
-  const mossMaskLegend = isMossAttentionMask ? buildMossMaskLegend(info.moss_mask_chars, document) : null;
+  const isMossAttentionMask = !!info.mask_url && (mossDocument || !!prompt.data?.moss_layout || (Array.isArray(info.moss_mask_entries) && info.moss_mask_entries.length > 0) || (Array.isArray(info.moss_mask_chars) && info.moss_mask_chars.length > 0));
+  const mossMaskLegend = isMossAttentionMask ? buildMossMaskLegend(info.moss_mask_chars, document, info.moss_mask_entries) : null;
   const separateRegionsToggle = hasRegions && isMossAttentionMask;
   const documentSeed = mossDocument ? document?.workflow?.seed
     : document?.schema === "soya.illustration.v2" ? document?.fields?.SEED
@@ -126,7 +126,7 @@ export function IllustBackupEditor({ item, onClose }: { item: IllustrationData; 
             {separateRegionsToggle && <label><input type="checkbox" checked={showRegions} onChange={event => setShowRegions(event.target.checked)} />영역</label>}
             {hasRegions && !info.mask_url && <label><input type="checkbox" checked={showMask} onChange={event => setShowMask(event.target.checked)} />영역</label>}
           </div>
-          <IllustrationPreviewImage path={imagePath} alt={`${item.name} 삽화`} layout={layout} maskPath={info.mask_url} faces={faces} showMask={showMask} showFaces={showFaces} showRegions={separateRegionsToggle ? showRegions : undefined} maskOpacity={.65} maskOutline />
+          <IllustrationPreviewImage path={imagePath} alt={`${item.name} 삽화`} layout={layout} maskPath={info.mask_url} faces={faces} showMask={showMask} showFaces={showFaces} showRegions={separateRegionsToggle ? showRegions : undefined} maskOpacity={.65} maskOutline={!isMossAttentionMask} />
           {mossMaskLegend && showMask && <IllustrationMaskLegend layout={mossMaskLegend} />}
           {separateRegionsToggle ? (showRegions && <IllustrationMaskLegend layout={layout} />) : (!mossMaskLegend && (info.mask_url || hasRegions) && <IllustrationMaskLegend layout={layout} />)}
           {isMossAttentionMask && <MossAttentionPaperLinks />}

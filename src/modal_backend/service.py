@@ -4677,6 +4677,8 @@ class ModalService:
                 "face_positions": list(result.get("face_positions") or []),
                 "text_positions": list(result.get("text_positions") or []),
                 "mask_url": result.get("mask_url") or "",
+                "moss_mask_chars": list(result.get("moss_mask_chars") or []),
+                "moss_mask_entries": list(result.get("moss_mask_entries") or []),
                 "artifacts": stored_artifacts,
                 "deferred_artifacts": raw_artifacts if deferred_artifacts else [],
                 "video_artifacts": video_artifacts,
@@ -5161,6 +5163,8 @@ class ModalService:
             "face_positions": list(result.get("face_positions") or []),
             "text_positions": list(result.get("text_positions") or []),
             "mask_url": result.get("mask_url") or "",
+            "moss_mask_chars": list(result.get("moss_mask_chars") or []),
+            "moss_mask_entries": list(result.get("moss_mask_entries") or []),
         }
 
     def _load_video_delete_outbox(self) -> list[dict[str, Any]]:

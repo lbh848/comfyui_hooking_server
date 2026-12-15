@@ -129,5 +129,8 @@ class WorkflowModelCleanup:
                 continue
             except (OSError, WorkflowLibraryError):
                 failed.append(f'{item["path"]}: 파일 사용 여부와 폴더 접근 권한을 확인하세요.')
+        if deleted:
+            from .strata_runtime import cleanup_strata_prepared
+            cleanup_strata_prepared(self.comfy_root, deleted)
         return {"deletedCount": len(deleted), "deletedBytes": sum(item["size"] for item in deleted),
                 "retainedCount": len(plan["retained"]), "failed": failed}

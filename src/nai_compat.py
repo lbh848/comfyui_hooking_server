@@ -305,11 +305,14 @@ def default_nai_compat_settings() -> dict[str, Any]:
         "moss_ref_strength": 1.0,
         "moss_ref_fidelity": 1.0,
         "moss_ref_megapixels": MOSS_SNAPREF_DEFAULT_MEGAPIXELS,
+        "moss_ref_cache_max": 40,
         "anima_ref_preprocess": "none",
+        "anima_ref_bbox_enabled": True,
         "anima_ref_mode": "auto",
         "anima_ref_strength": 1.0,
         "anima_ref_fidelity": 1.0,
         "anima_ref_megapixels": 1.0,
+        "anima_ref_cache_max": 40,
         "anima_style_ref_strength": 1.0,
         "anima_style_ref_fidelity": 1.0,
         "anima_style_ref_megapixels": 1.0,
@@ -431,11 +434,17 @@ def normalize_nai_compat_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
             merged[key] = _clamp_float(merged.get(key, default), default, low, high, key)
         except ValueError:
             merged[key] = default
+    for key, default in (("moss_ref_cache_max", 40), ("anima_ref_cache_max", 40)):
+        try:
+            merged[key] = _clean_int(merged.get(key, default), 0, 128, key)
+        except ValueError:
+            merged[key] = default
     if merged["anima_ref_preprocess"] not in REFERENCE_PREPROCESS_LABELS:
         merged["anima_ref_preprocess"] = "none"
     if merged["anima_ref_mode"] not in {"auto", "char", "cs"}:
         merged["anima_ref_mode"] = "auto"
     for key in (
+        "anima_ref_bbox_enabled",
         "moss_hrf_activate", "anima_hrf_activate", "hrf_activate",
         "hrf_restore_size", "anima_fd_activate", "anima_hd_activate", "anima_ed_activate",
         "fd_activate", "hd_activate", "ed_activate", "single_char_mask_enabled",
@@ -467,6 +476,7 @@ def validate_nai_compat_patch(body: Any, current: dict[str, Any]) -> dict[str, A
     next_settings = copy.deepcopy(current)
     bool_keys = {
         "enabled", "llm_convert_enabled", "match_exact_request_size",
+        "anima_ref_bbox_enabled",
         "moss_hrf_activate", "anima_hrf_activate",
         "hrf_activate", "hrf_restore_size", "anima_fd_activate", "anima_hd_activate",
         "anima_ed_activate", "fd_activate", "hd_activate", "ed_activate",
@@ -526,6 +536,10 @@ def validate_nai_compat_patch(body: Any, current: dict[str, Any]) -> dict[str, A
             next_settings[key] = _snap_16(_clean_int(value, 256, 4096, "고정 높이"))
         elif key == "fixed_seed":
             next_settings[key] = _clean_int(value, -1, 4294967295, "고정 시드")
+        elif key == "moss_ref_cache_max":
+            next_settings[key] = _clean_int(value, 0, 128, "MOSS 레퍼런스 최대 캐시 개수")
+        elif key == "anima_ref_cache_max":
+            next_settings[key] = _clean_int(value, 0, 128, "ANIMA 레퍼런스 최대 캐시 개수")
     return normalize_nai_compat_settings(next_settings)
 
 
@@ -552,11 +566,14 @@ NAI_COMPAT_GENERATION_PRESET_KEYS: tuple[str, ...] = (
     "moss_ref_strength",
     "moss_ref_fidelity",
     "moss_ref_megapixels",
+    "moss_ref_cache_max",
     "anima_ref_preprocess",
+    "anima_ref_bbox_enabled",
     "anima_ref_mode",
     "anima_ref_strength",
     "anima_ref_fidelity",
     "anima_ref_megapixels",
+    "anima_ref_cache_max",
     "anima_style_ref_strength",
     "anima_style_ref_fidelity",
     "anima_style_ref_megapixels",
@@ -1160,7 +1177,12 @@ def _validate_moss_conversion(raw_text: str, width: int, height: int) -> tuple[b
     if not isinstance(raw_items, list):
         return False, "items 필드가 배열이 아닙니다.", None
     items: list[dict[str, Any]] = []
+    dialogue_meta_entries: list[dict[str, Any]] = []
     char_counter = 0
+    char_index_by_key: dict[str, int] = {}
+    visible_char_names: list[str] = []
+    text_counter = 0
+    full_panel_bbox = [-height // 2, -width // 2, height // 2, width // 2]
     for entry in raw_items:
         if not isinstance(entry, dict):
             continue
@@ -1168,7 +1190,7 @@ def _validate_moss_conversion(raw_text: str, width: int, height: int) -> tuple[b
         if label not in {"character", "object", "text"}:
             continue
         raw_bbox = entry.get("bbox")
-        if label == "character" and raw_bbox is None:
+        if raw_bbox is None:
             bbox = None
         else:
             bbox = clamp_centered_bbox(raw_bbox, width, height)
@@ -1179,20 +1201,56 @@ def _validate_moss_conversion(raw_text: str, width: int, height: int) -> tuple[b
             if not spoken:
                 continue
             item_caption = str(entry.get("caption") or "").strip() or "white speech balloon with thin black border"
-            bw = bbox[3] - bbox[1]
-            bh = bbox[2] - bbox[0]
-            max_balloon_h = max(180, int(round(bw * 0.72)))
-            if "narration" not in item_caption.lower() and len(spoken) <= 45 and bh > max_balloon_h:
-                clamped_h = max(110, min(bh, max(160, int(round(bw * 0.55)))))
-                new_y1 = min(height // 2, bbox[0] + clamped_h)
-                if new_y1 > bbox[0]:
-                    bbox = [bbox[0], bbox[1], new_y1, bbox[3]]
-            items.append({
+            if bbox is not None:
+                bw = bbox[3] - bbox[1]
+                bh = bbox[2] - bbox[0]
+                max_balloon_h = max(180, int(round(bw * 0.72)))
+                if "narration" not in item_caption.lower() and len(spoken) <= 45 and bh > max_balloon_h:
+                    clamped_h = max(110, min(bh, max(160, int(round(bw * 0.55)))))
+                    new_y1 = min(height // 2, bbox[0] + clamped_h)
+                    if new_y1 > bbox[0]:
+                        bbox = [bbox[0], bbox[1], new_y1, bbox[3]]
+            cap_low = item_caption.lower()
+            balloon_kind = (
+                "narration" if "narration" in cap_low else
+                "thought" if "thought" in cap_low or "cloud" in cap_low else
+                "shout" if "shout" in cap_low or "spiky" in cap_low or "burst" in cap_low else
+                "oval"
+            )
+            speaker_raw = str(entry.get("speaker") or "").strip()
+            speaker_idx = char_index_by_key.get(speaker_raw.casefold()) if speaker_raw else None
+            if speaker_idx is None and not speaker_raw and balloon_kind != "narration" and len(visible_char_names) == 1:
+                speaker_raw = visible_char_names[0]
+                speaker_idx = char_index_by_key.get(speaker_raw.casefold())
+            tail_kind = "none" if (balloon_kind == "narration" or "no tail" in cap_low or speaker_idx is None) else "down"
+            item_idx = len(items)
+            text_entry: dict[str, Any] = {
                 "label": "text",
                 "caption": item_caption,
                 "text": spoken,
-                "bbox": bbox,
-            })
+            }
+            if bbox is not None:
+                text_entry["bbox"] = bbox
+            items.append(text_entry)
+            dmeta: dict[str, Any] = {
+                "item_index": item_idx,
+                "text_index": text_counter,
+                "speaker": speaker_raw if speaker_idx is not None else "",
+                "speaker_raw": speaker_raw,
+                "speaker_visible": speaker_idx is not None,
+                "balloon": balloon_kind,
+                "tail": tail_kind,
+                "panel_bbox": full_panel_bbox,
+                "panel_shape": "regular",
+                "excluded_boxes": [],
+                "visible_names": list(visible_char_names),
+                "text": spoken,
+                "balloon_bbox": list(bbox) if bbox is not None else None,
+            }
+            if speaker_idx is not None:
+                dmeta["speaker_item_index"] = speaker_idx
+            dialogue_meta_entries.append(dmeta)
+            text_counter += 1
             continue
         item_caption = str(entry.get("caption") or "").strip()
         if not item_caption:
@@ -1202,6 +1260,9 @@ def _validate_moss_conversion(raw_text: str, width: int, height: int) -> tuple[b
             char_counter += 1
             if not name:
                 name = f"character_{char_counter}"
+            char_index_by_key.setdefault(name.casefold(), len(items))
+            if name not in visible_char_names:
+                visible_char_names.append(name)
         item: dict[str, Any] = {"label": label, "caption": item_caption}
         if bbox is not None:
             item["bbox"] = bbox
@@ -1210,13 +1271,28 @@ def _validate_moss_conversion(raw_text: str, width: int, height: int) -> tuple[b
         items.append(item)
     if not caption and not items:
         return False, "summary.caption과 items가 모두 비어 있습니다.", None
+    if dialogue_meta_entries:
+        for dmeta in dialogue_meta_entries:
+            dmeta["visible_names"] = list(visible_char_names)
+            if not dmeta["speaker_visible"] and dmeta["speaker_raw"]:
+                idx = char_index_by_key.get(dmeta["speaker_raw"].casefold())
+                if idx is not None:
+                    dmeta["speaker"] = dmeta["speaker_raw"]
+                    dmeta["speaker_visible"] = True
+                    dmeta["speaker_item_index"] = idx
+                    if dmeta["balloon"] != "narration" and dmeta["tail"] == "none":
+                        dmeta["tail"] = "down"
+    has_any_bbox = any(it.get("bbox") is not None for it in items)
     layout: dict[str, Any] = {
         "summary": {"caption": caption},
         "items": items,
-        "bbox_coord_space": MOSS_BBOX_COORD_SPACE,
-        "bbox_format": MOSS_BBOX_FORMAT,
         "image_size": {"width": width, "height": height},
     }
+    if has_any_bbox:
+        layout["bbox_coord_space"] = MOSS_BBOX_COORD_SPACE
+        layout["bbox_format"] = MOSS_BBOX_FORMAT
+    if dialogue_meta_entries:
+        layout["_dialogue_meta"] = dialogue_meta_entries
     return True, "", layout
 
 
@@ -1244,7 +1320,7 @@ def _flatten_moss_manga_plan(
                     "item_index": item_idx,
                     "text_index": text_idx,
                     "text": str(entry.get("text") or "").strip(),
-                    "balloon_bbox": list(entry.get("bbox") or []),
+                    "balloon_bbox": list(entry["bbox"]) if entry.get("bbox") is not None else None,
                 })
             text_idx += 1
     layout = _absolute_moss_layout(
@@ -3745,6 +3821,7 @@ def _assemble_moss_document(
                     "strength": strength,
                     "fidelity": fidelity,
                     "megapixels": megapixels,
+                    "cache_max": int(settings.get("moss_ref_cache_max", 40)),
                     "background": "keep" if only_style else "auto",
                 }
 
@@ -3808,10 +3885,29 @@ def _assemble_anima_document(
     char_refs, style_refs = _classify_references(incoming_refs)
 
     # Enable ANIMA regional mask for 2+ characters, or 1 character when enabled (or when multiple refs require mask).
-    use_multi_char = bool(regions) and (
-        len(regions) >= 2
-        or bool(settings.get("single_char_mask_enabled", True))
-        or len(char_refs) >= 2
+    # When anima_ref_bbox_enabled is False and SnapRef v3 is active for 1-2 characters/references,
+    # release BBOX regional masks so SnapRef v3 handles character consistency freely.
+    from illustration_reference_assets import SNAPREF_DUO_MAX_CHARACTERS, should_bypass_anima_bbox
+    anima_ref_bbox_enabled = bool(settings.get("anima_ref_bbox_enabled", True))
+    ref_strength = float(settings.get("anima_ref_strength", 1.0))
+    effective_char_count = max(len(regions), len(char_refs))
+    bypass_bbox, _bypass_reason = should_bypass_anima_bbox(
+        {
+            "enabled": bool(char_refs),
+            "bbox_enabled": anima_ref_bbox_enabled,
+            "strength": ref_strength,
+            "strength_scale": "linear",
+        },
+        char_count=effective_char_count,
+    )
+    use_multi_char = (
+        not bypass_bbox
+        and bool(regions)
+        and (
+            len(regions) >= 2
+            or bool(settings.get("single_char_mask_enabled", True))
+            or len(char_refs) >= 2
+        )
     )
 
     assets: dict[str, dict[str, Any]] = {}
@@ -3881,16 +3977,19 @@ def _assemble_anima_document(
     # Build SNAPREF (ANIMA character reference).
     snapref_payload: dict[str, Any] = {
         "enabled": False,
+        "bbox_enabled": anima_ref_bbox_enabled,
         "preprocess": settings.get("anima_ref_preprocess", "none"),
-        "strength": float(settings.get("anima_ref_strength", 1.0)),
+        "strength": ref_strength,
         "strength_scale": "linear",
         "fidelity": float(settings.get("anima_ref_fidelity", 1.0)),
         "secondary_reference": "none",
         "primary_reference": "none",
         "detailer_reference": "none",
-        "model": "snapref_v2a_pre2.safetensors",
+        "model": "snapref_v3.safetensors",
         "mode": "char",
         "megapixels": float(settings.get("anima_ref_megapixels", 1.0)),
+        "cache_max": int(settings.get("anima_ref_cache_max", 40)),
+        "two_characters": False,
         "references": [],
     }
     if char_refs:
@@ -3901,7 +4000,6 @@ def _assemble_anima_document(
             target_pool = [name for name in input_char_order if name in char_names] or char_names
         else:
             target_pool = []
-        ref_strength = float(settings.get("anima_ref_strength", 1.0))
         ref_fidelity = float(settings.get("anima_ref_fidelity", 1.0))
         ref_mode = settings.get("anima_ref_mode", "auto")
         if ref_mode == "auto":
@@ -3910,9 +4008,27 @@ def _assemble_anima_document(
             resolved_mode = ref_mode
         snap_refs: list[dict[str, Any]] = []
         if not target_pool:
-            # Global single reference when no character region was emitted.
-            digest = _embed_png_asset(assets, char_refs[0]["png_bytes"], "nai_snapref_1.png")
-            snap_refs.append({"CHAR": "", "asset": digest})
+            if not anima_ref_bbox_enabled and len(char_refs) == SNAPREF_DUO_MAX_CHARACTERS and len(regions) != 1:
+                # Unmasked SnapRef v3 two-character (duo) mode: 1 reference per character.
+                duo_names = input_char_order[:2] if len(input_char_order) >= 2 else ["character_1", "character_2"]
+                for idx, ref in enumerate(char_refs[:SNAPREF_DUO_MAX_CHARACTERS]):
+                    digest = _embed_png_asset(assets, ref["png_bytes"], f"nai_snapref_{idx + 1}.png")
+                    snap_refs.append({"CHAR": duo_names[idx], "asset": digest})
+                snapref_payload["two_characters"] = True
+            elif len(regions) == 1 and len(char_refs) >= 2:
+                solo_name = char_names[0] if char_names else (input_char_order[0] if input_char_order else "")
+                for idx, ref in enumerate(char_refs[:2]):
+                    digest = _embed_png_asset(assets, ref["png_bytes"], f"nai_snapref_{idx + 1}.png")
+                    entry = {"CHAR": solo_name, "asset": digest}
+                    if idx == 1:
+                        entry["role"] = "representative"
+                    snap_refs.append(entry)
+                snapref_payload["primary_reference"] = "representative"
+                snapref_payload["secondary_reference"] = "representative"
+            else:
+                # Global single reference when no character region was emitted.
+                digest = _embed_png_asset(assets, char_refs[0]["png_bytes"], "nai_snapref_1.png")
+                snap_refs.append({"CHAR": "", "asset": digest})
         elif len(target_pool) == 1:
             for idx, ref in enumerate(char_refs[:2]):
                 digest = _embed_png_asset(assets, ref["png_bytes"], f"nai_snapref_{idx + 1}.png")

@@ -2,7 +2,12 @@ import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } 
 import { ChevronRight, FlaskConical, KeyRound, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Badge, CredentialField, Empty, Modal, Panel, Toggle } from "./components";
 import { type Draft } from "./data";
-import { imagePdfDefaults, isRisuSlot, llmSp, llmSpProfile, llmSlotLabel, risuModelModeLabel, services, serviceName, type LlmSlot } from "./llm";
+import {
+  imagePdfDefaults, isDecisionService, isDecisionSlot, isRisuSlot,
+  LLM_DECISION_DEFAULT_MODEL, LLM_DECISION_DEFAULT_URL,
+  llmSp, llmSpProfile, llmSpReasoningSummary, llmSpWorkflow,
+  llmSlotLabel, risuModelModeLabel, services, serviceName, type LlmSlot, type LocalReasoningEffort,
+} from "./llm";
 import { httpUrl } from "./urls";
 import { LlmTestModal } from "./LlmTestModal";
 import { LlmRoutingPanel } from "./LlmRoutingPanel";
@@ -85,8 +90,12 @@ function hasFixedBaseUrl(service: string) {
 
 function BaseUrlField({ service, value, onChange }: { service: string; value: string; onChange: (url: string) => void }) {
   const fixed = hasFixedBaseUrl(service);
+  const decision = isDecisionService(service);
   return <label className="field">베이스 URL (옵션)
-    <input aria-label="베이스 URL (옵션)" disabled={fixed} value={fixed ? "" : value} onChange={(e) => onChange(e.target.value)} placeholder={fixed ? "서비스 기본 URL 사용" : "비워두면 서비스 기본 URL 사용"} aria-invalid={!fixed && !validBaseUrl(value)} />
+    <input aria-label="베이스 URL (옵션)" disabled={fixed} value={fixed ? "" : value} onChange={(e) => onChange(e.target.value)}
+      placeholder={fixed ? "서비스 기본 URL 사용" : decision ? `예: ${LLM_DECISION_DEFAULT_URL} 또는 https://openrouter.ai/api/v1 (비워두면 ${LLM_DECISION_DEFAULT_URL}/v1/systemone)` : "비워두면 서비스 기본 URL 사용"}
+      aria-invalid={!fixed && !validBaseUrl(value)} />
+    {decision && <span className="field-help">호스트 또는 /v1 경로를 입력하면 자동으로 /v1/systemone으로 연결합니다. 로컬 주소(localhost·127.0.0.1)는 API 키 없이 호출할 수 있습니다.</span>}
     {!fixed && !validBaseUrl(value) && <span className="llm-field-error">사용자명·비밀번호가 없는 HTTP(S) 주소를 입력하세요.</span>}
   </label>;
 }
@@ -111,9 +120,20 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
   const [imagePdfReset, setImagePdfReset] = useState(0);
   const [risuStatus, setRisuStatus] = useState<RisuBridgeStatus | null>(null);
   const [risuStatusLoading, setRisuStatusLoading] = useState(false);
-  const slot = draft.llms.find((entry) => entry.id === selected)!;
+  const [localWorkflowInstallState, setLocalWorkflowInstallState] = useState<Record<string, { installed: boolean }>>({});
+  const slot = draft.llms.find((entry) => entry.id === selected) ?? draft.llms[0];
   const spProfile = llmSpProfile(slot.id);
+  const spWorkflow = spProfile ? llmSpWorkflow(slot.local_workflow) : null;
+  const spUsesEffort = spWorkflow?.reasoning_control === "effort";
+  const spThinkingMode: "off" | "on" = slot.local_thinking_mode === "on" ? "on" : "off";
+  const spReasoningEffort: LocalReasoningEffort =
+    slot.local_reasoning_effort === "low" || slot.local_reasoning_effort === "high" || slot.local_reasoning_effort === "xhigh"
+      ? slot.local_reasoning_effort
+      : "off";
   const risuSlot = isRisuSlot(slot.id);
+  const decisionSlot = isDecisionSlot(slot.id);
+  const decisionProviders = draft.llmProviders.filter((entry) => isDecisionService(entry.service));
+  const chatProviders = draft.llmProviders.filter((entry) => !isDecisionService(entry.service));
   const provider = draft.llmProviders.find((entry) => entry.id === slot.providerId);
   const selectedProvider = draft.llmProviders.find((entry) => entry.id === selectedProviderId) ?? draft.llmProviders[0];
   const gemini = provider?.service === "gemini" || provider?.service === "vertex";
@@ -136,6 +156,29 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
       setRisuStatusLoading(false);
     }
   }, []);
+  useEffect(() => {
+    if (tab !== "settings" || !spProfile) return;
+    let disposed = false;
+    fetch("/api/setting/workflows", {
+      cache: "no-store",
+      headers: { "X-Comfy-Settings": "1", "X-Comfy-Settings-Schema": "2" },
+    })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (disposed || !data || !Array.isArray(data.items)) return;
+        const map: Record<string, { installed: boolean }> = {};
+        for (const item of data.items) {
+          if (item && typeof item.id === "string") {
+            map[item.id] = { installed: Boolean(item.workflowInstalled && item.modelsInstalled) };
+          }
+        }
+        setLocalWorkflowInstallState(map);
+      })
+      .catch(() => {
+        // Keep last known workflow installation status on transient fetch errors.
+      });
+    return () => { disposed = true; };
+  }, [tab, spProfile]);
   useEffect(() => {
     if (tab !== "settings" || !risuSlot) return;
     void loadRisuStatus();
@@ -185,12 +228,26 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
         </Panel>
         {selectedProvider && <Panel title={selectedProvider.name} aside={<button type="button" className="button danger" aria-label={`${selectedProvider.name} 삭제`} onClick={() => setDeletingId(selectedProvider.id)}><Trash2 size={14} />삭제</button>}>
           <div className="panel-body form-stack" key={selectedProvider.id}>
-            <ServiceField value={selectedProvider.service} onChange={(service) => setDraft((current) => ({
-              ...current, llmProviders: current.llmProviders.map((entry) => entry.id === selectedProvider.id ? {
-                ...entry, service, url: hasFixedBaseUrl(service) ? "" : entry.url,
-                name: entry.name === serviceName(entry.service) ? serviceName(service) : entry.name,
-              } : entry),
-            }))} />
+            <ServiceField value={selectedProvider.service} onChange={(service) => setDraft((current) => {
+              const nextIsDecision = isDecisionService(service);
+              const prevIsDecision = isDecisionService(selectedProvider.service);
+              return {
+                ...current,
+                llmProviders: current.llmProviders.map((entry) => entry.id === selectedProvider.id ? {
+                  ...entry,
+                  service,
+                  url: hasFixedBaseUrl(service) ? "" : entry.url,
+                  name: entry.name === serviceName(entry.service) ? serviceName(service) : entry.name,
+                } : entry),
+                llms: nextIsDecision === prevIsDecision
+                  ? current.llms
+                  : current.llms.map((entry) =>
+                    entry.providerId === selectedProvider.id && isDecisionSlot(entry.id) !== nextIsDecision
+                      ? { ...entry, providerId: "" }
+                      : entry,
+                  ),
+              };
+            })} />
             <label className="field">프로바이더 이름<input value={selectedProvider.name} maxLength={128} onChange={(e) => {
               const value = e.target.value;
               if (value.trim()) setDraft((current) => ({ ...current, llmProviders: current.llmProviders.map((entry) => entry.id === selectedProvider.id ? { ...entry, name: value } : entry) }));
@@ -207,47 +264,98 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
     <Panel title={`${llmSlotLabel(slot.id)} 설정`} aside={<button type="button" className="button secondary" onClick={() => setTesting(true)}><FlaskConical size={15} />테스트</button>}>
       <div className="llm-slot-list" aria-label="LLM 선택">
         {draft.llms.map((entry) => {
+          const entryIsSp = Boolean(llmSpProfile(entry.id));
           const entryIsRisu = isRisuSlot(entry.id);
-          const providerName = llmSpProfile(entry.id)
+          const entryIsDecision = isDecisionSlot(entry.id);
+          const entrySpWorkflow = entryIsSp ? llmSpWorkflow(entry.local_workflow) : null;
+          const providerName = entryIsSp
             ? "ComfyUI 워크플로우"
             : entryIsRisu
               ? "RisuAI 플러그인 브리지"
               : draft.llmProviders.find((provider) => provider.id === entry.providerId)?.name || "프로바이더 미선택";
-          const subtitle = entry.alias || entry.model || (entryIsRisu ? risuModelModeLabel(entry.risu_model_mode) : "모델 미설정");
-          return <button key={entry.id} type="button" className={`llm-slot ${entry.id === slot.id ? "selected" : ""}`}
+          const subtitle = entrySpWorkflow
+            ? `${entrySpWorkflow.workflow_name} · ${llmSpReasoningSummary(entry)}`
+            : entry.alias || entry.model || (entryIsRisu ? risuModelModeLabel(entry.risu_model_mode) : "모델 미설정");
+          return <button key={entry.id} type="button" className={`llm-slot ${entryIsDecision ? "llm-slot-decision " : ""}${entry.id === slot.id ? "selected" : ""}`}
             aria-pressed={entry.id === slot.id} onClick={() => setSelected(entry.id)}>
-            <strong>{llmSlotLabel(entry.id)}<span className={`llm-dot ${llmSpProfile(entry.id) || entryIsRisu || entry.model && entry.providerId ? "configured" : ""}`} /></strong>
+            <strong>{llmSlotLabel(entry.id)}<span className={`llm-dot ${entryIsSp || entryIsRisu || entry.model && entry.providerId ? "configured" : ""}`} /></strong>
             <span title={subtitle}>{subtitle}</span>
             <span className="llm-slot-provider" title={providerName}><KeyRound size={12} aria-hidden="true" /><span>{providerName}</span></span>
           </button>;
         })}
       </div>
-          {spProfile ? <div className="panel-body form-stack">
-            <label className="field">워크플로우<input readOnly value={llmSp.workflow_name} /></label>
+          {spProfile && spWorkflow ? <div className="panel-body form-stack">
+            <label className="field">워크플로우
+              <select value={spWorkflow.id} onChange={(event) => {
+                const nextWf = llmSpWorkflow(event.target.value);
+                const patch: Partial<LlmSlot> = {
+                  local_workflow: nextWf.id,
+                  model: nextWf.workflow_name,
+                };
+                if ((slot.context_size ?? llmSp.context_size) === spWorkflow.default_context_size) {
+                  patch.context_size = nextWf.default_context_size;
+                }
+                edit(patch);
+              }}>
+                {llmSp.workflows.map((wf) => {
+                  const status = localWorkflowInstallState[wf.id];
+                  const suffix = status && !status.installed ? " (미설치)" : "";
+                  return <option key={wf.id} value={wf.id}>{wf.workflow_name}{suffix}</option>;
+                })}
+              </select>
+              {localWorkflowInstallState[spWorkflow.id] && !localWorkflowInstallState[spWorkflow.id].installed
+                ? <span className="field-help">선택한 워크플로우 또는 필수 모델이 아직 설치되지 않았습니다. 워크플로우 관리에서 설치한 뒤 사용하세요.</span>
+                : <span className="field-help">워크플로우 관리에서 필요한 모델만 설치하거나 정리해 디스크 용량을 관리할 수 있습니다.</span>}
+            </label>
             <div className="llm-fields">
               <label className="field">별칭<input readOnly value={spProfile.alias} /></label>
-              {spProfile.thinking_mode === "on" ? <label className="field">추론 토큰 한도
-                <select value={slot.reasoning_budget_tokens} onChange={(event) => edit({ reasoning_budget_tokens: Number(event.target.value) })}>
-                  {llmSp.reasoning_budgets.map((budget) => <option key={budget} value={budget}>{budget.toLocaleString("ko-KR")}토큰</option>)}
-                </select>
-              </label> : <label className="field">추론<input readOnly value="사용 안 함" /></label>}
-              <label className="field">모델<input readOnly value={llmSp.model_name} /></label>
-              <label className="field">양자화<input readOnly value={llmSp.quantization} /></label>
+              {spUsesEffort ? (
+                <label className="field">추론 강도
+                  <select value={spReasoningEffort} onChange={(event) => edit({ local_reasoning_effort: event.target.value as LocalReasoningEffort })}>
+                    {llmSp.reasoning_efforts.map((effort) => (
+                      <option key={effort.id} value={effort.id}>{effort.label}</option>
+                    ))}
+                  </select>
+                  <span className="field-help">Qwen4 공식 추론 강도(off·low·high·xhigh)로 사고 깊이를 조절합니다.</span>
+                </label>
+              ) : <>
+                <label className="field">추론 모드
+                  <select value={spThinkingMode} onChange={(event) => edit({ local_thinking_mode: event.target.value as "off" | "on" })}>
+                    {llmSp.thinking_modes.map((mode) => (
+                      <option key={mode.id} value={mode.id}>{mode.label}</option>
+                    ))}
+                  </select>
+                </label>
+                {spThinkingMode === "on" ? <label className="field">추론 토큰 한도
+                  <select value={slot.reasoning_budget_tokens || spProfile.reasoning_budget_tokens} onChange={(event) => edit({ reasoning_budget_tokens: Number(event.target.value) })}>
+                    {llmSp.reasoning_budgets.map((budget) => <option key={budget} value={budget}>{budget.toLocaleString("ko-KR")}토큰</option>)}
+                  </select>
+                </label> : <label className="field">추론 토큰 한도<input readOnly value="사용 안 함" /></label>}
+              </>}
+              <label className="field">모델<input readOnly value={spWorkflow.model_name} /></label>
+              <label className="field">양자화<input readOnly value={spWorkflow.quantization} /></label>
               <label className="field">컨텍스트
-                <select value={slot.context_size ?? llmSp.context_size} onChange={(event) => edit({ context_size: Number(event.target.value) })}>
+                <select value={slot.context_size ?? spWorkflow.default_context_size} onChange={(event) => edit({ context_size: Number(event.target.value) })}>
                   {llmSp.context_size_options.map((contextSize) => (
-                    <option key={contextSize} value={contextSize}>{contextSize / 1024}K{contextSize === llmSp.context_size ? " (기본값)" : ""}</option>
+                    <option key={contextSize} value={contextSize}>{contextSize / 1024}K{contextSize === spWorkflow.default_context_size ? " (기본값)" : ""}</option>
                   ))}
                 </select>
                 <span className="field-help">입력·추론·응답을 포함한 한도입니다. 크게 설정할수록 메모리를 더 사용합니다.</span>
               </label>
-              <NumberField key={`${slot.id}-${slot.vram_headroom_mib ?? llmSp.vram_headroom_mib}`} label="VRAM 여유 목표 (MiB)"
-                value={slot.vram_headroom_mib ?? llmSp.vram_headroom_mib} max={llmSp.vram_headroom_max_mib}
-                onChange={(vram_headroom_mib) => edit({ vram_headroom_mib })}
-                help="모델을 불러올 때 GPU에 남겨 둘 메모리의 목표값입니다. 다음 요청부터 적용됩니다." />
+              {spWorkflow.supports_vram_headroom ? (
+                <NumberField key={`${slot.id}-${slot.vram_headroom_mib ?? llmSp.vram_headroom_mib}`} label="VRAM 여유 목표 (MiB)"
+                  value={slot.vram_headroom_mib ?? llmSp.vram_headroom_mib} max={llmSp.vram_headroom_max_mib}
+                  onChange={(vram_headroom_mib) => edit({ vram_headroom_mib })}
+                  help="모델을 불러올 때 GPU에 남겨 둘 메모리의 목표값입니다. 다음 요청부터 적용됩니다." />
+              ) : (
+                <label className="field">메모리 관리
+                  <input readOnly value="자동 (VRAM · RAM · SSD)" />
+                  <span className="field-help">Strata가 GPU VRAM·시스템 RAM·SSD 배치를 자동 관리하며, 그림 작업이나 모델 전환 시 즉시 해제합니다.</span>
+                </label>
+              )}
               <label className="field">응답 방식<input readOnly value="스트리밍" /></label>
             </div>
-            <p className="field-help">Comfy #1에서 프롬프트에 응답합니다. 이미지는 선택 사항이며 최대 {llmSp.max_images}장까지 전달할 수 있습니다. 응답 후 모델을 유지하고, 같은 Comfy에서 그림 작업을 시작할 때 해제합니다.</p>
+            <p className="field-help">Comfy #1에서 선택한 로컬 LLM 워크플로우로 응답합니다. 이미지는 선택 사항이며 최대 {llmSp.max_images}장까지 전달할 수 있습니다. 응답 후 모델을 유지하고, 같은 Comfy #1에서 그림 작업을 시작하거나 다른 로컬 LLM으로 전환할 때 VRAM과 RAM을 자동으로 해제합니다.</p>
           </div> : risuSlot ? <div className="panel-body form-stack" key={slot.id}>
             <div className="setting-row no-top">
               <div>
@@ -296,12 +404,40 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
               <NumberField label="스트림 무응답 제한(초)" value={slot.stream_idle_timeout_seconds} onChange={(stream_idle_timeout_seconds) => edit({ stream_idle_timeout_seconds })} max={3600} timeout help="0은 비활성화, 그 외에는 10~3600초입니다." />
             </div>
             <p className="field-help">RisuAI Plugin API v3의 통합 모델 라우터(runLLMModel)를 통해 실행되므로 별도 API 키나 IPC 허용 설정 없이 Yumi Provider Manager, Copilot Manager, 기본 프로바이더를 모두 사용할 수 있습니다. Temperature·토큰 한도·추론 강도 등은 RisuAI 쪽 모델 설정을 따릅니다.</p>
+          </div> : decisionSlot ? <div className="panel-body form-stack" key={slot.id}>
+            <div className="llm-fields">
+              <label className="field">프로바이더
+                <select value={slot.providerId} onChange={(e) => edit({ providerId: e.target.value })}>
+                  <option value="">프로바이더를 선택하세요</option>
+                  {decisionProviders.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+                </select>
+                {!decisionProviders.length && <span className="field-help">프로바이더 공통 설정에서 커스텀 판단모델 URL 프로바이더를 추가하세요.</span>}
+              </label>
+              <label className="field">모델명
+                <input value={slot.model} onChange={(e) => edit({ model: e.target.value })} placeholder={LLM_DECISION_DEFAULT_MODEL} />
+                <span className="field-help">예: clef:cloud 등 연결한 프로바이더의 판단 모델 ID를 입력하세요.</span>
+              </label>
+              <label className="field">별칭 (선택)
+                <input value={slot.alias} onChange={(e) => edit({ alias: e.target.value })} placeholder="비워두면 모델명 사용" />
+              </label>
+              <label className="field">응답 방식
+                <input readOnly value="단일 패스 · System One (/v1/systemone)" />
+              </label>
+            </div>
+            <div>
+              {toggle("vision_compress", "비전 이미지 압축", "이미지를 WebP로 압축해 전송합니다.")}
+            </div>
+            <div className="llm-fields">
+              <NumberField label="요청 제한 시간(초)" value={slot.stream_idle_timeout_seconds} onChange={(stream_idle_timeout_seconds) => edit({ stream_idle_timeout_seconds })} max={3600} timeout help="0은 기본 제한 시간(300초), 그 외에는 10~3600초입니다." />
+            </div>
+            <JsonField label="Custom Headers (JSON)" value={slot.custom_headers} onChange={(custom_headers) => edit({ custom_headers })} headers />
+            <p className="field-help">System One API (/v1/systemone) 호환 프로바이더를 호출하는 판단 전용 모델 카드입니다. 텍스트·JSON·이미지(최대 4장) 상태를 기준으로 예/아니오(noul)·선택(choice)·점수(score) 질문의 확률과 선택 결과를 단일 패스로 반환합니다. 스트리밍·Temperature·출력 토큰 설정은 사용하지 않습니다.</p>
           </div> : <div className="panel-body form-stack" key={slot.id}>
             <div className="llm-fields">
               <label className="field">프로바이더
                 <select value={slot.providerId} onChange={(e) => edit({ providerId: e.target.value })}>
                   <option value="">프로바이더를 선택하세요</option>
-                  {draft.llmProviders.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+                  {chatProviders.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
                 </select>
               </label>
               <label className="field">모델명<input value={slot.model} onChange={(e) => edit({ model: e.target.value })} placeholder="사용할 모델의 정확한 ID" /></label>
@@ -379,7 +515,7 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
     {deletingProvider && <Modal title="프로바이더 삭제" onClose={() => setDeletingId(null)}>
       <div className="form-stack">
         <p><strong>{deletingProvider.name}</strong> 설정과 API 키를 삭제합니다.</p>
-        {affectedSlots.length > 0 && <p>{affectedSlots.map((entry) => entry.id.toUpperCase()).join(", ")}의 프로바이더 선택이 해제됩니다. 모델명과 생성 옵션은 유지되며, 사용하려면 다른 프로바이더를 선택해야 합니다.</p>}
+        {affectedSlots.length > 0 && <p>{affectedSlots.map((entry) => llmSlotLabel(entry.id)).join(", ")}의 프로바이더 선택이 해제됩니다. 모델명과 생성 옵션은 유지되며, 사용하려면 다른 프로바이더를 선택해야 합니다.</p>}
         <div className="form-actions">
           <button type="button" className="button" onClick={() => setDeletingId(null)}>취소</button>
           <button type="button" className="button danger" onClick={() => {

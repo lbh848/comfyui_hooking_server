@@ -557,9 +557,12 @@
             ['DETAIL', 'call2_detail', 4, 0],
             ['KEYVIS', 'call2_keyvis', 4, 1],
             ['POST PROCESS', 'call3', 4, 3],
+            ['DECISION-CHARACTER', 'character_resolve', 1, 0],
             ['CHARACTER-RESOLVE', 'character_resolve', 1, 0],
             ['PROFILE-CONTEXT-CACHE', 'profile_context_translation', 1, 1],
             ['PROFILE-CONTEXT-TRANSLATE', 'profile_context_translation', 1, 1],
+            ['DECISION-PROFILE-TIMELINE', 'profile_resolve', 1, 2],
+            ['DECISION-PROFILE', 'profile_resolve', 1, 2],
             ['PROFILE-RESOLVE', 'profile_resolve', 1, 2],
             ['OUTFIT-RESOLVE', 'emotion_resolve', 2, 4],
             ['SIMPLE-OUTFIT', 'call1', 2, 1],
@@ -1290,7 +1293,7 @@
                 preview.remove(); card.style.height = ''; delete card.dataset.previewKind;
             }
             let title = card.querySelector('.if-node-title');
-            const hasStateTable = ['OUTFIT', 'SIMPLE-OUTFIT', 'CALL1', 'TIME & PLACE', 'PROFILE-RESOLVE', 'PROFILE-RESOLVE-REPAIR', 'OUTFIT-RESOLVE', 'EMOTION-RESOLVE'].includes(n.label);
+            const hasStateTable = ['OUTFIT', 'SIMPLE-OUTFIT', 'CALL1', 'TIME & PLACE', 'PROFILE-RESOLVE', 'PROFILE-RESOLVE-REPAIR', 'OUTFIT-RESOLVE', 'EMOTION-RESOLVE'].includes(n.label) || Boolean(n.profile_state_table);
             if (title.tagName !== (hasStateTable ? 'BUTTON' : 'DIV')) {
                 const nextTitle = hasStateTable ? button(n.label, () => openDetail(n.id)) : element('div');
                 title.replaceWith(nextTitle); title = nextTitle;

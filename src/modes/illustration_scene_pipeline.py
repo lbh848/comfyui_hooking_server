@@ -23,7 +23,12 @@ from modes import postprocess
 from modes.illustration_prompt_assembly import prompt_join, variable
 from modes import illustration_prompt_builders as prompt_builders
 from modes import illustration_composite
-from illustration_reference_assets import REFERENCE_REFS
+from illustration_image_sizes import (
+    is_llm_image_size_enabled,
+    parse_image_size_value,
+    resolve_llm_chosen_image_size,
+)
+from illustration_reference_assets import AGGREGATED_REFERENCE_REFS, REFERENCE_REFS
 from llm_failure_details import is_undecoded_base64_value
 from modes.moss_prompt_builder import MANGA_META, clamp_centered_bbox
 from modes.moss_prompt_contract import is_moss_natural_detail, select_detail_prompt_key
@@ -1053,6 +1058,8 @@ def _relieve_balloon_actor_head_overlap(
     for dlg in dialogue_items:
         if "no tail" in str(dlg.get("caption") or "").lower():
             continue
+        if dlg.get("bbox") is None:
+            continue
         by0, bx0, by1, bx1 = dlg["bbox"]
         bh = max(1, by1 - by0)
         spoken_len = len(str(dlg.get("text") or "").strip())
@@ -1136,17 +1143,27 @@ def _manga_actor_item(number: int, actor: dict, field: str, width: int, height: 
 def _manga_object_item(number: int, obj: dict, field: str, width: int, height: int,
                        *, panel_bbox: list[int] | None = None) -> dict | None:
     instruction = pipeline.multi_char_mask._prompt_text(
-        obj.get("instruction"), f"{field}.instruction", required=False)
+        obj.get("instruction") or obj.get("caption"), f"{field}.instruction", required=False)
     if not instruction:
         raise ValueError(f"DETAIL-MANGA {field}.instruction이 비어 있습니다")
-    bbox = _panel_contained_moss_bbox(
-        obj.get("bbox"), f"{field}.bbox", width, height, panel_bbox, is_actor=False)
-    if bbox is None:
-        return None
+    name = str(obj.get("name") or "").strip().strip('\"“”').strip()
+    raw_bbox = obj.get("bbox")
+    if raw_bbox is None:
+        bbox = None
+    else:
+        bbox = _panel_contained_moss_bbox(
+            raw_bbox, f"{field}.bbox", width, height, panel_bbox, is_actor=False)
+        if bbox is None:
+            return None
+    if bbox is None and not re.match(r"^\s*PANEL\s+\d+\.", instruction, re.IGNORECASE):
+        caption = f"PANEL {number}. {instruction}"
+    else:
+        caption = instruction
     return {
         "label": "object",
-        "caption": instruction,
-        "bbox": bbox,
+        **({"name": name} if name else {}),
+        "caption": caption,
+        **({"bbox": bbox} if bbox is not None else {}),
     }
 
 
@@ -1168,38 +1185,6 @@ def _manga_dialogue_item(
     if not spoken:
         raise ValueError(f"DETAIL-MANGA {field}.text가 비어 있습니다")
     balloon = normalize_choice(dialogue.get("balloon"), BALLOON, "oval", "balloon")
-    raw_tail = normalize_choice(dialogue.get("tail"), BALLOON_TAIL, "none", "tail")
-    bbox = _moss_bbox(dialogue.get("bbox"), f"{field}.bbox", width, height)
-    if bbox is None:
-        return None
-    # A balloon may intentionally straddle a shared panel border, but a balloon
-    # whose bbox has <25% overlap with its owning panel is a misplaced coordinate
-    # (e.g. landing inside a neighboring panel). Pull it back into its panel.
-    if panel_bbox is not None:
-        by0, bx0, by1, bx1 = bbox
-        py0, px0, py1, px1 = panel_bbox
-        b_area = max(1, (by1 - by0) * (bx1 - bx0))
-        oy = max(0, min(by1, py1) - max(by0, py0))
-        ox = max(0, min(bx1, px1) - max(bx0, px0))
-        if (oy * ox) / b_area < 0.25:
-            contained = _panel_contained_moss_bbox(
-                bbox, field, width, height, panel_bbox, is_actor=False)
-            if contained is not None:
-                bbox = contained
-    # Prevent abnormally tall vertical dialogue towers (e.g. 340x840) that cause
-    # MOSS to duplicate the spoken line at top and bottom of the balloon box.
-    bw = bbox[3] - bbox[1]
-    bh = bbox[2] - bbox[0]
-    max_balloon_h = max(180, int(round(bw * 0.72)))
-    if balloon != "narration" and len(spoken) <= 45 and bh > max_balloon_h:
-        clamped_h = max(110, min(bh, max(160, int(round(bw * 0.55)))))
-        new_y1 = min(height // 2, bbox[0] + clamped_h)
-        if new_y1 > bbox[0]:
-            print(
-                f"[ILLUST_CONTEXT:DETAIL-MANGA] 세로로 긴 말풍선 bbox 보정: "
-                f"field={field}, raw={bbox}, fitted={[bbox[0], bbox[1], new_y1, bbox[3]]}"
-            )
-            bbox = [bbox[0], bbox[1], new_y1, bbox[3]]
     speaker = _manga_actor_name(dialogue.get("speaker"))
     actors = panel_actors or []
     speaker_actor = next(
@@ -1207,12 +1192,49 @@ def _manga_dialogue_item(
          if speaker and str(actor.get("name") or "").casefold() == speaker.casefold()),
         None,
     )
+    default_tail = "down" if (speaker_actor is not None and balloon != "narration") else "none"
+    raw_tail = normalize_choice(dialogue.get("tail"), BALLOON_TAIL, default_tail, "tail")
+    raw_bbox = dialogue.get("bbox")
+    if raw_bbox is None:
+        bbox = None
+    else:
+        bbox = _moss_bbox(raw_bbox, f"{field}.bbox", width, height)
+        if bbox is None:
+            return None
+        # A balloon may intentionally straddle a shared panel border, but a balloon
+        # whose bbox has <25% overlap with its owning panel is a misplaced coordinate
+        # (e.g. landing inside a neighboring panel). Pull it back into its panel.
+        if panel_bbox is not None:
+            by0, bx0, by1, bx1 = bbox
+            py0, px0, py1, px1 = panel_bbox
+            b_area = max(1, (by1 - by0) * (bx1 - bx0))
+            oy = max(0, min(by1, py1) - max(by0, py0))
+            ox = max(0, min(bx1, px1) - max(bx0, px0))
+            if (oy * ox) / b_area < 0.25:
+                contained = _panel_contained_moss_bbox(
+                    bbox, field, width, height, panel_bbox, is_actor=False)
+                if contained is not None:
+                    bbox = contained
+        # Prevent abnormally tall vertical dialogue towers (e.g. 340x840) that cause
+        # MOSS to duplicate the spoken line at top and bottom of the balloon box.
+        bw = bbox[3] - bbox[1]
+        bh = bbox[2] - bbox[0]
+        max_balloon_h = max(180, int(round(bw * 0.72)))
+        if balloon != "narration" and len(spoken) <= 45 and bh > max_balloon_h:
+            clamped_h = max(110, min(bh, max(160, int(round(bw * 0.55)))))
+            new_y1 = min(height // 2, bbox[0] + clamped_h)
+            if new_y1 > bbox[0]:
+                print(
+                    f"[ILLUST_CONTEXT:DETAIL-MANGA] 세로로 긴 말풍선 bbox 보정: "
+                    f"field={field}, raw={bbox}, fitted={[bbox[0], bbox[1], new_y1, bbox[3]]}"
+                )
+                bbox = [bbox[0], bbox[1], new_y1, bbox[3]]
     distance = camera_distance or "medium"
     if balloon == "narration" or (balloon != "thought" and raw_tail == "none"):
         tail = "none"
         target = ""
     elif speaker_actor is not None:
-        if speaker_actor.get("bbox") is not None:
+        if bbox is not None and speaker_actor.get("bbox") is not None:
             tail = resolve_balloon_tail(
                 bbox,
                 speaker_actor["bbox"],
@@ -1246,7 +1268,7 @@ def _manga_dialogue_item(
         "label": "text",
         "caption": f"PANEL {number}. {balloon_caption(balloon, tail, target=target)}",
         "text": spoken,
-        "bbox": bbox,
+        **({"bbox": bbox} if bbox is not None else {}),
         "_dialogue_meta": {
             "speaker": str(speaker_actor.get("name") or "").strip() if speaker_visible else "",
             "speaker_raw": speaker,
@@ -1544,7 +1566,7 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
                     camera_distance=panel.get("camera_distance"),
                 )
                 if dialogue_item is not None:
-                    if panel_shape == "borderless" and inset_boxes:
+                    if panel_shape == "borderless" and inset_boxes and dialogue_item.get("bbox") is not None:
                         dy0, dx0, dy1, dx1 = dialogue_item["bbox"]
                         d_area = max(1, (dy1 - dy0) * (dx1 - dx0))
                         for ibox in inset_boxes:
@@ -1664,20 +1686,24 @@ def _parse_flat_moss_items(raw_items, width: int, height: int,
                 raw_item.get("text"), f"items[{index}].text", required=False)
             if not spoken:
                 raise ValueError(f"DETAIL-MOSS items[{index}] text가 비어 있습니다")
-            bbox = _moss_bbox(raw_item.get("bbox"), f"items[{index}].bbox", width, height)
-            if bbox is None:
-                continue
+            raw_bbox = raw_item.get("bbox")
+            if raw_bbox is None:
+                bbox = None
+            else:
+                bbox = _moss_bbox(raw_bbox, f"items[{index}].bbox", width, height)
+                if bbox is None:
+                    continue
             parsed_items.append({
                 "label": "text",
                 "caption": text or "speech balloon",
                 "text": spoken,
-                "bbox": bbox,
+                **({"bbox": bbox} if bbox is not None else {}),
             })
             continue
         if not text:
             raise ValueError(f"DETAIL-MOSS items[{index}] caption이 비어 있습니다")
         raw_bbox = raw_item.get("bbox")
-        if label == "character" and raw_bbox is None:
+        if raw_bbox is None:
             bbox = None
         else:
             bbox = _moss_bbox(raw_bbox, f"items[{index}].bbox", width, height)
@@ -1770,8 +1796,48 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
     # must not move absolute bboxes onto a different coordinate space. Key Visual
     # has no prepared scene: pick the canvas from its own cast size.
     image_size = {}
+    llm_size_active = (not multi_panel) and is_llm_image_size_enabled(canvas_sizes)
     if multi_panel:
         image_size = _coerce_moss_image_size(item.get("image_size"))
+    elif llm_size_active:
+        character_count = sum(
+            1 for raw in raw_items if isinstance(raw, dict)
+            and str(raw.get("label") or "").strip().lower() == "character"
+        )
+        raw_size_value = item.get("image_size")
+        if raw_size_value is None:
+            raw_size_value = layout.get("image_size")
+        if raw_size_value is None:
+            raw_size_value = item.get("canvas")
+        raw_parsed = parse_image_size_value(raw_size_value)
+        chosen_w, chosen_h = resolve_llm_chosen_image_size(
+            raw_size_value, canvas_sizes, character_count=character_count,
+        )
+        image_size = {"width": chosen_w, "height": chosen_h}
+        if raw_parsed is not None and raw_parsed != (chosen_w, chosen_h):
+            scale_x = chosen_w / float(raw_parsed[0])
+            scale_y = chosen_h / float(raw_parsed[1])
+            rescaled_items = []
+            for raw_entry in raw_items:
+                if (
+                    isinstance(raw_entry, dict)
+                    and isinstance(raw_entry.get("bbox"), (list, tuple))
+                    and len(raw_entry["bbox"]) == 4
+                    and all(not isinstance(v, bool) and isinstance(v, (int, float)) for v in raw_entry["bbox"])
+                ):
+                    y0, x0, y1, x1 = raw_entry["bbox"]
+                    rescaled_items.append({
+                        **raw_entry,
+                        "bbox": [
+                            int(round(y0 * scale_y)),
+                            int(round(x0 * scale_x)),
+                            int(round(y1 * scale_y)),
+                            int(round(x1 * scale_x)),
+                        ],
+                    })
+                else:
+                    rescaled_items.append(raw_entry)
+            raw_items = rescaled_items
     if not image_size:
         image_size = _coerce_moss_image_size(scene.get("image_size"))
     if not image_size and isinstance(canvas_sizes, dict):
@@ -1838,29 +1904,36 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
                     "item_index": item_idx,
                     "text_index": text_idx,
                     "text": str(entry.get("text") or "").strip(),
-                    "balloon_bbox": list(entry.get("bbox") or []),
+                    "balloon_bbox": list(entry["bbox"]) if entry.get("bbox") is not None else None,
                 })
             text_idx += 1
+    has_any_bbox = any(
+        isinstance(entry, dict) and entry.get("bbox") is not None
+        for entry in parsed_items
+    )
     moss_layout = {
         "summary": summary_layout,
         "items": parsed_items,
-        "bbox_coord_space": "abs_centralized",
-        "bbox_format": "yxyx",
+        **({"bbox_coord_space": "abs_centralized", "bbox_format": "yxyx"} if has_any_bbox else {}),
         "image_size": {"width": width, "height": height},
         **({"_dialogue_meta": dialogue_meta_list} if dialogue_meta_list else {}),
     }
     character_items = [entry for entry in parsed_items if entry["label"] == "character"]
     # Aggregate per-character LLM ref choice ("body" vs "face") across occurrences.
-    # On multi-panel manga pages, if ANY panel changes/removes the outfit ("face"),
-    # prefer "face" so the default full-body reference does not override that panel.
+    # On multi-panel manga pages, if both "body" and "face" appear for the same
+    # character, mark it "both" so MOSS receives both representative and face
+    # references instead of dropping the full-body reference.
     ref_by_character: dict[str, str] = {}
     for entry in character_items:
         entry_ref = entry.pop("_ref", None)
         if entry_ref not in REFERENCE_REFS:
             continue
         key = entry["name"].casefold()
-        if entry_ref == "face" or key not in ref_by_character:
+        existing = ref_by_character.get(key)
+        if existing is None:
             ref_by_character[key] = entry_ref
+        elif existing != entry_ref:
+            ref_by_character[key] = "both"
     # The descriptor's flat character list is an identity/reference catalog. In
     # a manga page the same person legitimately repeats once per panel, so keep
     # one entry per canonical name while the layout items retain every bbox.
@@ -1875,7 +1948,7 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
         descriptor_characters.append({
             "name": entry["name"], "positive": entry["caption"],
             "negative": "", "position": "",
-            **({"ref": agg_ref} if agg_ref in REFERENCE_REFS else {}),
+            **({"ref": agg_ref} if agg_ref in AGGREGATED_REFERENCE_REFS else {}),
         })
     descriptor = {
         "kind": kind, "slot": item["slot"],
@@ -1906,9 +1979,10 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
 def _parse_detail_scene(item: dict, scene: dict, *, mask_inline: bool = False,
                         single_char_mask_enabled: bool = True, moss: bool = False,
                         natural: bool = False,
+                        canvas_sizes: dict | None = None,
                         diagnostics: list[str] | None = None) -> dict:
     if moss:
-        return _parse_detail_moss_scene(item, scene, natural=natural)
+        return _parse_detail_moss_scene(item, scene, canvas_sizes=canvas_sizes, natural=natural)
     # Registered character names cannot contain double quotes. Normalize only
     # identity fields, including shared manga cast and nested panel regions;
     # quoted dialogue and image-prompt text must retain their original content.
@@ -2073,6 +2147,17 @@ def _parse_detail_scene(item: dict, scene: dict, *, mask_inline: bool = False,
         if layout is not None:
             descriptor["multi_char_layout"] = layout
             descriptor["multi_char_layout_raw_response"] = raw_response
+        if is_llm_image_size_enabled(canvas_sizes):
+            raw_size_value = item.get("image_size")
+            if raw_size_value is None:
+                raw_size_value = item.get("canvas")
+            chosen_w, chosen_h = resolve_llm_chosen_image_size(
+                raw_size_value, canvas_sizes, character_count=len(regions),
+            )
+            descriptor["canvas"] = [chosen_w, chosen_h]
+            if layout is not None:
+                layout["mask_width"] = chosen_w
+                layout["mask_height"] = chosen_h
         if not any((descriptor["camera"], descriptor["scene"],
                     *(character["positive"] for character in descriptor["characters"]))):
             _fail("CALL2-DETAIL", "생성에 사용할 프롬프트 없음", item)
@@ -2080,7 +2165,9 @@ def _parse_detail_scene(item: dict, scene: dict, *, mask_inline: bool = False,
     required = {"slot"}
     if not isinstance(item, dict) or not required <= set(item):
         _fail("CALL2-DETAIL", "필수 장면 데이터 누락", item)
-    extras = set(item) - required - {"camera", "characters", "scene", "supplement"}
+    llm_size_active = is_llm_image_size_enabled(canvas_sizes)
+    allowed_fields = {"camera", "characters", "scene", "supplement"} | ({"image_size", "canvas"} if llm_size_active else set())
+    extras = set(item) - required - allowed_fields
     if extras:
         print(f"[ILLUST_CONTEXT:CALL2-DETAIL] 소비하지 않는 장면 필드 제외: slot={item['slot']}, fields={extras}")
     for field in ("camera", "scene", "supplement"):
@@ -2160,9 +2247,18 @@ def _parse_detail_scene(item: dict, scene: dict, *, mask_inline: bool = False,
             item["camera"], item["scene"], item["supplement"],
             *(character["positive"] for character in characters))):
         _fail("CALL2-DETAIL", "생성에 사용할 프롬프트 없음", item)
-    return {"kind": "scene", "slot": item["slot"], "camera": item["camera"],
+    descriptor = {"kind": "scene", "slot": item["slot"], "camera": item["camera"],
             "scene": item["scene"], "supplement": item["supplement"],
             "characters": deepcopy(characters), "speak": ""}
+    if llm_size_active:
+        raw_size_value = item.get("image_size")
+        if raw_size_value is None:
+            raw_size_value = item.get("canvas")
+        chosen_w, chosen_h = resolve_llm_chosen_image_size(
+            raw_size_value, canvas_sizes, character_count=len(characters),
+        )
+        descriptor["canvas"] = [chosen_w, chosen_h]
+    return descriptor
 
 
 def parse_detail_batch(text: str, scenes: list[dict], *, allow_partial: bool = False,
@@ -2170,6 +2266,7 @@ def parse_detail_batch(text: str, scenes: list[dict], *, allow_partial: bool = F
                        streaming: bool = False, mask_inline: bool = False,
                        single_char_mask_enabled: bool = True, composite: bool = False,
                        moss: bool = False, natural: bool = False,
+                       canvas_sizes: dict | None = None,
                        diagnostics: list[str] | None = None) -> list[dict]:
     blocks = list(re.finditer(r"<lb[-_]xnai[^>]*>([\s\S]*?)</lb[-_]xnai>", text or "", re.I))
     if not streaming and len(blocks) != 1:
@@ -2251,7 +2348,7 @@ def parse_detail_batch(text: str, scenes: list[dict], *, allow_partial: bool = F
                           f"id={background_id!r}")
                     continue
                 backgrounds[background_id] = positive
-        unused = set(raw) - {"scenes", "backgrounds"}
+        unused = set(raw) - {"scenes", "backgrounds", "audit"}
         if unused:
             print(f"[ILLUST_CONTEXT:CALL2-DETAIL] 소비하지 않는 루트 필드 제외: fields={unused}")
         parsed_documents.append(raw)
@@ -2287,7 +2384,7 @@ def parse_detail_batch(text: str, scenes: list[dict], *, allow_partial: bool = F
                 item, expected_by_slot[slot], backgrounds=backgrounds) if composite else
                 _parse_detail_scene(item, expected_by_slot[slot],
                     mask_inline=mask_inline, single_char_mask_enabled=single_char_mask_enabled,
-                    moss=moss, natural=natural, diagnostics=diagnostics))
+                    moss=moss, natural=natural, canvas_sizes=canvas_sizes, diagnostics=diagnostics))
             if slot in by_slot and descriptor != by_slot[slot]:
                 _fail("CALL2-DETAIL", "서로 다른 내용의 중복 slot", slot)
         except ValueError as exc:
@@ -3078,7 +3175,7 @@ async def build_from_context(
                     # DETAIL-MOSS writes its own combined keyvis contract.
                     keyvis_messages.append(prompt_builders.keyvis_task_message(
                         toggles["character_limit"], json.dumps(names, ensure_ascii=False), names,
-                        mask_inline=mask_inline))
+                        mask_inline=mask_inline, canvas_sizes=payload.get("canvas_sizes")))
                 print("[ILLUST_CONTEXT:CALL2_DETAIL] DETAIL 첫 배치에서 KEYVIS까지 함께 작성; "
                       f"별도 KEYVIS LLM 호출 생략 (MOSS={moss})")
             async def expand_keyvis(descriptor=None, output=""):
@@ -3087,6 +3184,7 @@ async def build_from_context(
                         descriptor, output = await p._run_call2_keyvis(
                             call2_context_messages=keyvis_messages, allowed_character_names=names,
                             toggles=toggles, stream_notify=stream_notify,
+                            canvas_sizes=payload.get("canvas_sizes"),
                             **({"mask_inline": True} if mask_inline else {}))
                     except Exception as exc:
                         traceback.print_exc()
@@ -3194,6 +3292,7 @@ async def build_from_context(
                         mask_inline=mask_inline, composite=composite, moss=moss,
                         natural=bool(moss and is_moss_natural_detail(toggles)),
                         single_char_mask_enabled=bool(toggles.get("single_char_mask_enabled", True)),
+                        canvas_sizes=payload.get("canvas_sizes"),
                         diagnostics=diagnostics)
                 except ValueError as exc:
                     print(f"[ILLUST_CONTEXT:CALL2-DETAIL] 응답 파싱 실패, 보존 장면 유지: completed={list(completed)}, error={exc}")
@@ -3327,7 +3426,8 @@ async def build_from_context(
                 results = parse_detail_batch(stream_state["text"], batch, allow_partial=True, streaming=True, slot_map=segment_slots,
                     mask_inline=mask_inline, composite=composite, moss=moss,
                     natural=bool(moss and is_moss_natural_detail(toggles)),
-                    single_char_mask_enabled=bool(toggles.get("single_char_mask_enabled", True)))
+                    single_char_mask_enabled=bool(toggles.get("single_char_mask_enabled", True)),
+                    canvas_sizes=payload.get("canvas_sizes"))
             else:
                 results = value["descriptors"]
             registered_before = len(state["scene_workers"])

@@ -1521,6 +1521,14 @@ class ComfyWorker:
              and output["soya_moss_mask_chars"]),
             [],
         )
+        moss_mask_entries = next(
+            (list(output["soya_moss_mask_entries"])
+             for output in (history.get("outputs") or {}).values()
+             if isinstance(output, dict)
+             and isinstance(output.get("soya_moss_mask_entries"), list)
+             and output["soya_moss_mask_entries"]),
+            [],
+        )
         return {
             "prompt_id": prompt_id,
             "images": images,
@@ -1532,6 +1540,7 @@ class ComfyWorker:
                                for position in output.get("soya_text_positions", [])],
             "mask_url": mask_url,
             "moss_mask_chars": moss_mask_chars,
+            "moss_mask_entries": moss_mask_entries,
             "artifacts": artifacts,
             "video_artifacts": video_artifacts,
             "text_outputs": list(self.text_outputs),

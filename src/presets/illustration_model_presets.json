@@ -1889,6 +1889,181 @@
           }
         }
       }
+    },
+    {
+      "config": {
+        "illustration_workflow_type": "v3_anima",
+        "illustration_workflow_source_paths": {
+          "v3": "data/comfy/user/default/workflows/배포_공방_삽화_ANIMA+ILXL_V4.json",
+          "v3_anima": "data/comfy/user/default/workflows/배포_공방_삽화_ANIMA_V4.json"
+        },
+        "chansub_workflow_type": "anima",
+        "illustration_model_family": "anima"
+      },
+      "workflows": {
+        "v3": {
+          "fields": {
+            "ILXL_HAND_DETAILER": {
+              "steps": 20,
+              "cfg": 5.0,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "denoise": 0.3
+            },
+            "ANIMA_HAND_DETAILER": {
+              "steps": 20,
+              "cfg": 5.0,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "denoise": 0.3
+            },
+            "ILXL_FACE_DETAILER": {
+              "steps": 20,
+              "cfg": 5.0,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "denoise": 0.2
+            },
+            "ILXL_EYE_DETAILER": {
+              "steps": 20,
+              "cfg": 5.0,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "denoise": 0.2
+            },
+            "ANIMA_HIRESFIX": {
+              "steps": 20,
+              "cfg": 5.0,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "denoise": 0.25
+            },
+            "ANIMA_FIRST_SAMPLER": {
+              "steps": 20,
+              "cfg": 5.0,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "sampler_mode": "KSampler",
+              "sage_attention": true,
+              "spd_scale": 0.5,
+              "spd_sigma": 0.7
+            },
+            "ANIMA_DIFFUSION_MODEL": "anima_baseV10.safetensors",
+            "workflow.clip": "qwen_3_06b_base_int8.safetensors",
+            "workflow.clip_device": "gpu",
+            "workflow.sequential_offload": true,
+            "ANIMA_EYE_DETAILER": {
+              "steps": 20,
+              "cfg": 5.0,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "denoise": 0.25
+            },
+            "ANIMA_FACE_DETAILER": {
+              "steps": 20,
+              "cfg": 5.0,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "denoise": 0.25
+            },
+            "ILXL_HIRESFIX": {
+              "steps": 20,
+              "cfg": 5.0,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "denoise": 0.2
+            },
+            "ILXL_CHECKPOINT": "rinFlanimeIllustrious_v30.safetensors",
+            "STYLE_LORA_DATA": {
+              "list": []
+            }
+          }
+        },
+        "v3_anima": {
+          "fields": {
+            "workflow.sequential_offload": true,
+            "workflow.nag": {
+              "enabled": false,
+              "scale": 3.0,
+              "alpha": 0.3,
+              "tau": 2.5
+            },
+            "STYLE_REF": {
+              "enabled": false,
+              "strength": 1,
+              "fidelity": 1,
+              "megapixels": 1,
+              "apply_to_refiners": true,
+              "images": []
+            },
+            "ANIMA_HAND_DETAILER": {
+              "steps": 8,
+              "cfg": 1,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 0.3
+            },
+            "ANIMA_HIRESFIX": {
+              "steps": 8,
+              "cfg": 1,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 0.15
+            },
+            "ANIMA_FACE_DETAILER": {
+              "steps": 8,
+              "cfg": 1,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 0.22
+            },
+            "ANIMA_DIFFUSION_MODEL": "waiANIMAInt8Mxfp8_waiANIMAV10Mxfp8.safetensors",
+            "workflow.clip": "qwen_3_06b_base_int8.safetensors",
+            "workflow.clip_device": "gpu",
+            "ANIMA_FIRST_SAMPLER": {
+              "steps": 4,
+              "cfg": 1,
+              "sampler_name": "er_sde",
+              "scheduler": "simple",
+              "sampler_mode": "KSampler",
+              "sage_attention": true,
+              "spd_scale": 0.5,
+              "spd_sigma": 0.7
+            },
+            "ANIMA_EYE_DETAILER": {
+              "steps": 8,
+              "cfg": 1,
+              "sampler_name": "euler",
+              "scheduler": "simple",
+              "denoise": 0.25
+            },
+            "STYLE_LORA_DATA": {
+              "list": [
+                {
+                  "lora_path": "@ix7.safetensors",
+                  "str": 0.8,
+                  "BASE": "anima",
+                  "trigger": "@ixy, @ix7"
+                },
+                {
+                  "lora_path": "flat0521_anima_lora_comfy.safetensors",
+                  "str": 0.7,
+                  "BASE": "anima",
+                  "trigger": ""
+                },
+                {
+                  "lora_path": "anima_turbo_4step_v5.safetensors",
+                  "str": 1,
+                  "BASE": "anima",
+                  "trigger": ""
+                }
+              ]
+            }
+          }
+        }
+      },
+      "id": "572f4285b61747dc8f5d46be2b81b598",
+      "name": "공방-초고속플랫스타일 (8GB)"
     }
   ]
 }

@@ -3,6 +3,7 @@ import { BookmarkPlus, Check, ImagePlus, MessageSquare, RotateCcw, Send, Trash2,
 import { Badge, Empty, Modal, Panel } from "./components";
 import { normalizeBgThemeData, type BgThemeData } from "./bgAsset";
 import type { BgThemeVersion, useBgAssetThemeMaker } from "./useBgAssetThemeMaker";
+import { isMissingWorkflowFileError, WorkflowInstallShortcut } from "./WorkflowInstallShortcut";
 
 const MAX_UPLOAD_IMAGES = 6;
 const MAX_UPLOAD_IMAGE_BYTES = 12 * 1024 * 1024;
@@ -242,8 +243,11 @@ export function BgAssetThemeMaker({
         {!activePlaceName && <p className="field-help" role="status">먼저 장소를 추가하고 선택한 뒤 메이커를 사용하세요.</p>}
         {(maker.error || data?.error) && (
           <div className="settings-feedback error" role="alert">
-            {maker.error || data?.error}
-            <button type="button" className="button secondary small" disabled={maker.busy} onClick={() => void maker.reload()}>다시 불러오기</button>
+            <p>{maker.error || data?.error}</p>
+            <div className="settings-feedback-actions">
+              <button type="button" className="button secondary small" disabled={maker.busy} onClick={() => void maker.reload()}>다시 불러오기</button>
+              {isMissingWorkflowFileError(maker.error || data?.error) && <WorkflowInstallShortcut tab="배경" className="button primary small" />}
+            </div>
           </div>
         )}
         {maker.notice && <p className="field-help" role="status">{maker.notice}</p>}
@@ -289,7 +293,7 @@ export function BgAssetThemeMaker({
                 </button>
               )}
               {data?.pending?.phase === "generate" && data.pending.version_id === version.id && <p role="status">이미지 생성 중…</p>}
-              {version.image_error && <p className="settings-feedback error">{version.image_error}</p>}
+              {version.image_error && <div className="settings-feedback error"><p>{version.image_error}</p>{isMissingWorkflowFileError(version.image_error) && <WorkflowInstallShortcut tab="배경" />}</div>}
               <button type="button" className="button" aria-pressed={selected?.id === version.id} onClick={() => select(version)}>
                 v{version.number} 결과 비교
               </button>
@@ -337,7 +341,7 @@ export function BgAssetThemeMaker({
                   </button>
                 )}
                 {data?.pending?.phase === "generate" && data.pending.version_id === version.id && <p role="status">이미지 생성 중…</p>}
-                {version.image_error && <p className="settings-feedback error">{version.image_error}</p>}
+                {version.image_error && <div className="settings-feedback error"><p>{version.image_error}</p>{isMissingWorkflowFileError(version.image_error) && <WorkflowInstallShortcut tab="배경" />}</div>}
                 <div className="asset-actions">
                   <button type="button" className="button" aria-pressed={selected?.id === version.id} onClick={() => select(version)}>
                     v{version.number} 결과 비교

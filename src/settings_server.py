@@ -29,7 +29,7 @@ from external_connection import WORKSHOP_ACCESS_KEY, WORKSHOP_PORT, WorkshopAcce
 from settings_store import SettingsStore, SettingsConflict, SettingsDocument, ValidationError
 from settings_resources import ResourceDeleteBlockedError, ResourceMoveBlockedError, ResourceLibrary
 from settings_workflows import WorkflowGroups, WorkflowGroupMoveBlocked, delete_local_workflow, effective_workflow_groups, validate_workflow_group_move, workflow_catalog, workflow_selection
-from llm_settings import LLM_RISU_SLOTS, LLM_SP, LLM_SP_SLOTS, import_llm_settings, migrate_document
+from llm_settings import LLM_DECISION_SLOTS, LLM_RISU_SLOTS, LLM_SP, LLM_SP_SLOTS, import_llm_settings, migrate_document
 from emotion_preset_groups import EmotionPresetGroups
 
 SETTINGS_HOST = "127.0.0.1"
@@ -301,9 +301,11 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
         try:
             test = LlmTestRequest.model_validate(await request.json())
         except (ValueError, TypeError):
-            return web.json_response({"error": "테스트 메시지와 이미지 파일을 확인하세요. 이미지는 PNG, JPEG, WebP 형식으로 최대 6장까지 보낼 수 있습니다."}, status=400, headers=headers)
-        if not test.prompt.strip():
+            return web.json_response({"error": "테스트 입력과 이미지 파일을 확인하세요. 이미지는 PNG, JPEG, WebP 형식으로 최대 6장까지 보낼 수 있습니다."}, status=400, headers=headers)
+        if test.target not in LLM_DECISION_SLOTS and not test.prompt.strip():
             return web.json_response({"error": "테스트 메시지를 입력하세요."}, status=400, headers=headers)
+        if test.target in LLM_DECISION_SLOTS and len(test.images) > 4:
+            return web.json_response({"error": "판단 모델 테스트에는 이미지를 최대 4장까지 추가할 수 있습니다."}, status=400, headers=headers)
         try:
             async with store_lock:
                 document, revision = await asyncio.to_thread(store.read)

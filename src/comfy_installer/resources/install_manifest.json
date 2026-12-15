@@ -188,6 +188,14 @@
       "url": "https://civitai.com/api/download/models/3410939?fileId=3303059"
     },
     {
+      "id": "anima-turbo-4step-v5",
+      "license": "CircleStone Labs Non-Commercial License",
+      "relative_path": "models/loras/anima_turbo_4step_v5.safetensors",
+      "sha256": "5b9964b41d313ff9c627d7a20df5342bb60b6f049cbcd0267de699884367119c",
+      "size": 1287698730,
+      "url": "https://huggingface.co/sorryhyun/anima-turbo-4step/resolve/98596547a42978a7a4572d1bdecc2e57c26e05bb/anima_turbo_4step_v5.safetensors"
+    },
+    {
       "auth": "civitai",
       "id": "moss-ixy-v1",
       "relative_path": "models/loras/IXY-MOSS-V1 (1).safetensors",
@@ -306,12 +314,12 @@
       "url": "https://huggingface.co/circlestone-labs/Anima/resolve/f7382c4bf9d7ffe4ceea593a0adbb470c56dd79b/split_files/text_encoders/qwen_3_06b_base.safetensors"
     },
     {
-      "auth": "civitai",
       "id": "anima-text-encoder-int8",
+      "license": "Apache-2.0",
       "relative_path": "models/text_encoders/qwen_3_06b_base_int8.safetensors",
       "sha256": "29625182a9012c752313f6928ebfb64e841fc16be2fa2e5a098221d685d1bfdb",
       "size": 753166240,
-      "url": "https://civitai.com/api/download/models/3178594?fileId=3059144"
+      "url": "https://huggingface.co/byung-hyun/qwen_3_06b_base_int8/resolve/84db04f9832c0250337457c7ff0d4f0ea6cb793e/qwen_3_06b_base_int8.safetensors"
     },
     {
       "id": "anima-vae",
@@ -560,28 +568,12 @@
       "url": "https://civitai.com/api/download/models/3201770?fileId=3083049"
     },
     {
-      "id": "snapref-v2a-pre2",
+      "id": "snapref-v3",
       "license": "CircleStone Labs Non-Commercial License",
-      "relative_path": "models/loras/snapref_v2a_pre2.safetensors",
-      "sha256": "1c9794ac626551654aa0bf08028e70a451eda4229878a7ea00490b4cc72edaa8",
-      "size": 381821960,
-      "url": "https://huggingface.co/0ppxnhximxr/snapref-v2a-pre2/resolve/1367c06e53526561624c928f244e9a480f05d67d/snapref_v2a_pre2.safetensors"
-    },
-    {
-      "id": "snapref-v2s-pre1",
-      "license": "CircleStone Labs Non-Commercial License",
-      "relative_path": "models/loras/snapref_v2s_pre1.safetensors",
-      "sha256": "95f91797827cbf5efd86e29fac5b2646df1505d46acb20f913877b3c9a429609",
-      "size": 543395968,
-      "url": "https://huggingface.co/0ppxnhximxr/snapref-v2s/resolve/c6545c1c278fe15018c5a8bf3a23c6e99810a6cb/snapref_v2s_pre1.safetensors"
-    },
-    {
-      "id": "snapref-v1b",
-      "license": "CircleStone Labs Non-Commercial License",
-      "relative_path": "models/loras/snapref_v1b.safetensors",
-      "sha256": "a64f273a51c2f1db3e484507d8d4e74e1c98f74e2f4810cd1a86293a89599fc3",
-      "size": 910324208,
-      "url": "https://huggingface.co/0ppxnhximxr/snapref-v1b/resolve/41514c96d9e4f4f79cbf505a97009f7b66a28efa/snapref_v1b.safetensors"
+      "relative_path": "models/loras/snapref_v3.safetensors",
+      "sha256": "bb386052eb97e8339c26711c05d297fbd5e7e555dedf29ab2f01542b62bbc655",
+      "size": 763737160,
+      "url": "https://huggingface.co/0ppxnhximxr/snapref-v3/resolve/b956e7786a0fe55ce3f02178dcb75015c2369932/snapref_v3.safetensors"
     },
     {
       "id": "gemma4-12b-uncensored-q4-k-m",
@@ -603,6 +595,30 @@
       "sha256": "145db9094bc0f85f1701e255a2ed216dcc9800fc8bc8631ad00905b456bd451b",
       "size": 465109248,
       "url": "https://huggingface.co/zaakirio/gemma-4-12b-it-uncensored-GGUF/resolve/32880562ac43cb589a85afb864309fdcaf486fae/mtp-gemma-4-12b-it-uncensored.gguf"
+    },
+    {
+      "id": "qwen4-35b-a3b-abliterated-ud-iq4-xs-shard1",
+      "license": "Apache-2.0",
+      "relative_path": "models/LLM/gguf/qwen4-35b-a3b-uncensored/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf",
+      "sha256": "7cfc30e5159a67346061c2084cf4e65f068b2b0ad17c12f255903767acdf317f",
+      "size": 20516282464,
+      "url": "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/4506910f25535c114bb2139213518677e6c1335e/UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf"
+    },
+    {
+      "id": "qwen4-35b-a3b-abliterated-ud-iq4-xs-shard2",
+      "license": "Apache-2.0",
+      "relative_path": "models/LLM/gguf/qwen4-35b-a3b-uncensored/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf",
+      "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+      "size": 11520258240,
+      "url": "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/4506910f25535c114bb2139213518677e6c1335e/UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf"
+    },
+    {
+      "id": "qwen4-35b-a3b-abliterated-mmproj-bf16",
+      "license": "Apache-2.0",
+      "relative_path": "models/LLM/gguf/qwen4-35b-a3b-uncensored/mmproj-Qwen4-35B-A3B-abliterated-BF16.gguf",
+      "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+      "size": 902822144,
+      "url": "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/4506910f25535c114bb2139213518677e6c1335e/mmproj-BF16.gguf"
     },
     {
       "id": "anima-rgba-lora",
@@ -1424,8 +1440,7 @@
           "noob-ipa-mark1",
           "noobai-canny-controlnet",
           "rin-anim8draw-v3.1",
-          "snapref-v1b",
-          "snapref-v2s-pre1",
+          "snapref-v3",
           "suujiniku-style"
         ]
       },
@@ -1462,8 +1477,7 @@
           "hand-yolov8s",
           "ix7-style",
           "small-head-anima",
-          "snapref-v1b",
-          "snapref-v2s-pre1"
+          "snapref-v3"
         ]
       },
       {
@@ -1480,7 +1494,7 @@
           "eyebrow-segmentation",
           "face-yolov8m",
           "hand-yolov8s",
-          "snapref-v2s-pre1"
+          "snapref-v3"
         ]
       },
       {
@@ -1513,7 +1527,7 @@
           "eyebrow-segmentation",
           "face-yolov8m",
           "hand-yolov8s",
-          "snapref-v2s-pre1"
+          "snapref-v3"
         ]
       },
       {
@@ -1582,6 +1596,17 @@
         ]
       },
       {
+        "bindings": [
+          "qwen4_strata_workflow_source_path"
+        ],
+        "id": "qwen4_strata_workflow_source_path",
+        "model_ids": [
+          "qwen4-35b-a3b-abliterated-ud-iq4-xs-shard1",
+          "qwen4-35b-a3b-abliterated-ud-iq4-xs-shard2",
+          "qwen4-35b-a3b-abliterated-mmproj-bf16"
+        ]
+      },
+      {
         "id": "workflow_pack_extra_paths.anima_rgba_asset",
         "name": "배포_공방_ANIMA_V4_투명배경.json",
         "archive_name": "workflows/배포_공방_ANIMA_V4_투명배경.json",
@@ -1596,7 +1621,7 @@
           "eyebrow-segmentation",
           "face-yolov8m",
           "hand-yolov8s",
-          "snapref-v2s-pre1"
+          "snapref-v3"
         ]
       },
       {
@@ -1614,7 +1639,7 @@
           "eyebrow-segmentation",
           "face-yolov8m",
           "hand-yolov8s",
-          "snapref-v2a-pre2"
+          "snapref-v3"
         ]
       },
       {
@@ -1632,7 +1657,7 @@
           "eyebrow-segmentation",
           "face-yolov8m",
           "hand-yolov8s",
-          "snapref-v2s-pre1"
+          "snapref-v3"
         ]
       },
       {
@@ -1823,7 +1848,8 @@
         "model_ids": [
           "anima-lllite-any-test-like-v2",
           "anima-text-encoder",
-          "anima-vae"
+          "anima-vae",
+          "snapref-v3"
         ]
       },
       {
@@ -2057,7 +2083,8 @@
       "lora_training_workflow_source_paths.moss",
       "style_lora_training_workflow_source_paths.moss",
       "workflow_pack_extra_paths.experimental_seethrough_bf16",
-      "workflow_pack_extra_paths.experimental_seethrough_nf4"
+      "workflow_pack_extra_paths.experimental_seethrough_nf4",
+      "qwen4_strata_workflow_source_path"
     ],
     "release_version": "v6",
     "required_bindings": [

@@ -7,6 +7,8 @@ import "./illustration-mask-preview.css";
 const regionColors = ["#ef4444", "#22c55e", "#3b82f6", "#f59e0b", "#a855f7", "#14b8a6", "#ec4899", "#84cc16"];
 const maskChannels = ["R", "G", "B"];
 export const maskRegionColor = (region: IllustrationData, index: number) => {
+  const explicit = String(region.color || "").trim();
+  if (explicit) return explicit;
   const channel = String(region.channel || "");
   const rgbIndex = channel.length === 1 ? "RGB".indexOf(channel) : -1;
   return regionColors[(rgbIndex >= 0 ? rgbIndex : index) % regionColors.length];
@@ -107,7 +109,23 @@ export function IllustrationPreviewImage({ path, alt, layout, maskPath = "", fac
     {showMask && maskPath && !mask.url && <span className="field-help" role="status">{mask.error || "마스크를 불러오는 중…"}</span>}</>;
 }
 
-export function buildMossMaskLegend(names?: unknown, document?: IllustrationData | null): IllustrationData | null {
+export function buildMossMaskLegend(names?: unknown, document?: IllustrationData | null, entries?: unknown): IllustrationData | null {
+  if (Array.isArray(entries) && entries.length > 0) {
+    const regions = entries
+      .filter((entry): entry is IllustrationData => !!entry && typeof entry === "object")
+      .map((entry, index) => {
+        const kind = String(entry.kind || "character").trim().toLowerCase();
+        const name = String(entry.name || "").trim() || (kind === "object" ? `사물 ${index + 1}` : kind === "text" ? `말풍선 ${index + 1}` : `캐릭터 ${index + 1}`);
+        const channel = kind === "object"
+          ? "사물"
+          : kind === "text"
+            ? "말풍선"
+            : String(entry.channel || (index < 3 ? maskChannels[index] : "캐릭터"));
+        const color = String(entry.color || "").trim();
+        return { name, channel, ...(color ? { color } : {}) };
+      });
+    if (regions.length) return { regions };
+  }
   const ordered: string[] = [];
   const seen = new Set<string>();
   const pushName = (raw: unknown) => {

@@ -7,6 +7,13 @@ from pathlib import Path
 
 LLM_SP = json.loads(Path(__file__).with_name("llm_sp.json").read_text(encoding="utf-8"))
 LLM_SP_SLOTS = {slot["id"]: slot for slot in LLM_SP["slots"]}
+LLM_SP_WORKFLOWS = {item["id"]: item for item in LLM_SP["workflows"]}
+LLM_SP_DEFAULT_WORKFLOW = LLM_SP["default_workflow"]
+LLM_SP_THINKING_MODES = tuple(item["id"] for item in LLM_SP["thinking_modes"])
+LLM_SP_DEFAULT_THINKING_MODE = LLM_SP["default_thinking_mode"]
+LLM_SP_REASONING_EFFORTS = tuple(item["id"] for item in LLM_SP["reasoning_efforts"])
+LLM_SP_DEFAULT_REASONING_EFFORT = LLM_SP["default_reasoning_effort"]
+RETIRED_LLM_SP_SLOTS = frozenset({"llm_sp2"})
 LLM_RISU_SLOT = "llm_risu"
 LLM_RISU_SERVICE = "risu_bridge"
 LLM_RISU_DEFAULT_MODE = "model"
@@ -16,13 +23,32 @@ LLM_RISU_SLOTS = {
     "llm_risu": {"id": "llm_risu", "label": "RisuAI 연동 LLM 1", "risu_model_mode": "model"},
     "llm_risu2": {"id": "llm_risu2", "label": "RisuAI 연동 LLM 2", "risu_model_mode": "submodel"},
 }
+LLM_DECISION_SLOT = "llm_decision"
+LLM_DECISION_SERVICE = "systemone"
+LLM_DECISION_DEFAULT_URL = "https://ollama.com"
+LLM_DECISION_DEFAULT_MODEL = "clef:cloud"
+LLM_DECISION_SLOTS = {
+    LLM_DECISION_SLOT: {
+        "id": LLM_DECISION_SLOT,
+        "label": "판단 모델",
+        "default_model": LLM_DECISION_DEFAULT_MODEL,
+    },
+}
 SLOT_COUNT = 10  # Numbered slots; named slots are included in SLOT_IDS.
-SLOT_IDS = (*(f"llm{i}" for i in range(1, SLOT_COUNT + 1)), *LLM_SP_SLOTS, *LLM_RISU_SLOTS)
+SLOT_IDS = (
+    *(f"llm{i}" for i in range(1, SLOT_COUNT + 1)),
+    *LLM_SP_SLOTS,
+    *LLM_RISU_SLOTS,
+    *LLM_DECISION_SLOTS,
+)
 SLOT_SUFFIXES = tuple("" if slot == "llm1" else slot[3:] for slot in SLOT_IDS)
-SLOT_PATTERN = r"llm(?:[1-9]|10|_sp2?|_risu2?)"
+SLOT_PATTERN = r"llm(?:[1-9]|10|_sp|_risu2?|_decision)"
 UNCONFIGURED_SERVICE = "unconfigured"
 SLOT_DEFAULTS = {
     "model": "", "alias": "", "risu_model_mode": LLM_RISU_DEFAULT_MODE,
+    "local_workflow": LLM_SP_DEFAULT_WORKFLOW,
+    "local_thinking_mode": LLM_SP_DEFAULT_THINKING_MODE,
+    "local_reasoning_effort": LLM_SP_DEFAULT_REASONING_EFFORT,
     "stream": True, "vision_compress": False, "gemini_base64": False,
     "pdf_prompt": False, "pdf_prompt_format": "pdf", "max_tokens": 0,
     "pdf_image_media_resolution": "medium",
@@ -42,7 +68,8 @@ SLOT_DEFAULTS = {
     "temperature": 1.0, "custom_body": "", "custom_headers": "",
 }
 PROVIDERS = [("openai", "OpenAI 호환 URL"), ("gemini", "Gemini AI Studio"),
-             ("claude", "Claude"), ("vertex", "Vertex Gemini")]
+             ("claude", "Claude"), ("vertex", "Vertex Gemini"),
+             (LLM_DECISION_SERVICE, "커스텀 판단모델 URL")]
 SERVICE_NAMES = dict(PROVIDERS)
 LLM_ROUTING_CATALOG = json.loads(Path(__file__).with_name("llm_routing_catalog.json").read_text(encoding="utf-8"))
 RETIRED_LLM_ROUTING_TASKS = {
@@ -70,11 +97,16 @@ def migrate_reasoning_preset(preset: str, model: str = "", service: str = "") ->
 def without_migrated_llm_settings(config: dict) -> dict:
     """Drop only settings now owned by settings.json; retain queue/app options."""
     fields = (*SLOT_DEFAULTS, "service", "url", "api_key", "provider_id", "max_concurrency")
-    migrated = {f"llm_{field}{suffix}" for field in fields for suffix in SLOT_SUFFIXES}
-    migrated.update(f"custom_api_url{suffix}" for suffix in SLOT_SUFFIXES)
-    migrated.update(f"llm_vram_headroom_mib{slot_id[3:]}" for slot_id in LLM_SP_SLOTS)
+    all_suffixes = (*SLOT_SUFFIXES, *(slot_id[3:] for slot_id in RETIRED_LLM_SP_SLOTS))
+    migrated = {f"llm_{field}{suffix}" for field in fields for suffix in all_suffixes}
+    migrated.update(f"custom_api_url{suffix}" for suffix in all_suffixes)
+    migrated.update(f"llm_vram_headroom_mib{slot_id[3:]}" for slot_id in (*LLM_SP_SLOTS, *RETIRED_LLM_SP_SLOTS))
     migrated.add("llm_routing")
     return {key: value for key, value in config.items() if key not in migrated}
+
+
+def normalize_sp_slot_id(slot_id: str) -> str:
+    return LLM_SP["id"] if slot_id in RETIRED_LLM_SP_SLOTS else slot_id
 
 
 def validate_context_size(context_size: int) -> int:
@@ -83,18 +115,52 @@ def validate_context_size(context_size: int) -> int:
     return context_size
 
 
+def validate_local_workflow(local_workflow: str) -> str:
+    if not isinstance(local_workflow, str) or local_workflow not in LLM_SP_WORKFLOWS:
+        raise ValueError("공방-로컬 LLM의 워크플로우 목록에서 값을 선택하세요.")
+    return local_workflow
+
+
+def validate_local_thinking_mode(local_thinking_mode: str) -> str:
+    if not isinstance(local_thinking_mode, str) or local_thinking_mode not in LLM_SP_THINKING_MODES:
+        raise ValueError("공방-로컬 LLM의 추론 모드를 선택하세요.")
+    return local_thinking_mode
+
+
+def validate_local_reasoning_effort(local_reasoning_effort: str) -> str:
+    if not isinstance(local_reasoning_effort, str) or local_reasoning_effort not in LLM_SP_REASONING_EFFORTS:
+        raise ValueError("공방-로컬 LLM의 추론 강도를 선택하세요.")
+    return local_reasoning_effort
+
+
+def local_workflow_spec(local_workflow: str | None = None) -> dict:
+    key = local_workflow if isinstance(local_workflow, str) and local_workflow in LLM_SP_WORKFLOWS else LLM_SP_DEFAULT_WORKFLOW
+    return LLM_SP_WORKFLOWS[key]
+
+
 def fixed_sp_slot(slot_id: str = LLM_SP["id"], *, reasoning_budget_tokens: int | None = None,
                   context_size: int = LLM_SP["context_size"],
-                  vram_headroom_mib: int = LLM_SP["vram_headroom_mib"]) -> dict:
+                  vram_headroom_mib: int = LLM_SP["vram_headroom_mib"],
+                  local_workflow: str = LLM_SP_DEFAULT_WORKFLOW,
+                  local_thinking_mode: str = LLM_SP_DEFAULT_THINKING_MODE,
+                  local_reasoning_effort: str = LLM_SP_DEFAULT_REASONING_EFFORT) -> dict:
+    slot_id = normalize_sp_slot_id(slot_id)
     profile = LLM_SP_SLOTS[slot_id]
+    workflow_id = validate_local_workflow(local_workflow)
+    workflow = LLM_SP_WORKFLOWS[workflow_id]
+    thinking_mode = validate_local_thinking_mode(local_thinking_mode)
+    reasoning_effort = validate_local_reasoning_effort(local_reasoning_effort)
     budget = profile["reasoning_budget_tokens"]
-    if profile["thinking_mode"] == "on" and reasoning_budget_tokens not in (None, 0):
+    if reasoning_budget_tokens not in (None, 0):
         if type(reasoning_budget_tokens) is not int or reasoning_budget_tokens not in LLM_SP["reasoning_budgets"]:
-            raise ValueError("Gemma reasoning budget must be 1024, 2048, or 4096 tokens")
+            raise ValueError("Local LLM reasoning budget must be 1024, 2048, or 4096 tokens")
         budget = reasoning_budget_tokens
     return {**SLOT_DEFAULTS, "id": slot_id, "providerId": "",
-            "model": LLM_SP["workflow_name"], "max_tokens": 8196, "temperature": 1.0,
+            "model": workflow["workflow_name"], "max_tokens": 8196, "temperature": 1.0,
             "alias": profile["alias"],
+            "local_workflow": workflow_id,
+            "local_thinking_mode": thinking_mode,
+            "local_reasoning_effort": reasoning_effort,
             "context_size": validate_context_size(context_size),
             "vram_headroom_mib": vram_headroom_mib,
             "reasoning_budget_tokens": budget,
@@ -134,12 +200,51 @@ def fixed_risu_slot(
     }
 
 
+def default_decision_provider(provider_id: str = LLM_DECISION_SERVICE) -> dict:
+    return {
+        "id": provider_id,
+        "name": SERVICE_NAMES[LLM_DECISION_SERVICE],
+        "service": LLM_DECISION_SERVICE,
+        "url": LLM_DECISION_DEFAULT_URL,
+        "maxConcurrency": 1,
+    }
+
+
+def fixed_decision_slot(
+    slot_id: str = LLM_DECISION_SLOT,
+    *,
+    provider_id: str = "",
+    model: str | None = None,
+    alias: str = "",
+    vision_compress: bool = False,
+    stream_idle_timeout_seconds: float = 90.0,
+    custom_headers: str = "",
+) -> dict:
+    profile = LLM_DECISION_SLOTS[slot_id]
+    resolved_model = profile["default_model"] if model is None else str(model)
+    return {
+        **SLOT_DEFAULTS,
+        "id": slot_id,
+        "providerId": str(provider_id or ""),
+        "model": resolved_model,
+        "alias": str(alias or ""),
+        "stream": False,
+        "vision_compress": bool(vision_compress),
+        "stream_idle_timeout_seconds": float(stream_idle_timeout_seconds),
+        "custom_headers": str(custom_headers or ""),
+    }
+
+
 def normalize_llm_slot(slot: dict) -> dict:
     if slot.get("id") in LLM_SP_SLOTS:
         return fixed_sp_slot(
-            slot["id"], reasoning_budget_tokens=slot.get("reasoning_budget_tokens"),
+            slot["id"],
+            reasoning_budget_tokens=slot.get("reasoning_budget_tokens"),
             context_size=slot.get("context_size", LLM_SP["context_size"]),
             vram_headroom_mib=slot.get("vram_headroom_mib", LLM_SP["vram_headroom_mib"]),
+            local_workflow=slot.get("local_workflow", LLM_SP_DEFAULT_WORKFLOW),
+            local_thinking_mode=slot.get("local_thinking_mode", LLM_SP_DEFAULT_THINKING_MODE),
+            local_reasoning_effort=slot.get("local_reasoning_effort", LLM_SP_DEFAULT_REASONING_EFFORT),
         )
     if slot.get("id") in LLM_RISU_SLOTS:
         return fixed_risu_slot(
@@ -150,6 +255,16 @@ def normalize_llm_slot(slot: dict) -> dict:
             stream=slot.get("stream", True),
             vision_compress=slot.get("vision_compress", True),
             stream_idle_timeout_seconds=slot.get("stream_idle_timeout_seconds", 120.0),
+        )
+    if slot.get("id") in LLM_DECISION_SLOTS:
+        return fixed_decision_slot(
+            slot["id"],
+            provider_id=slot.get("providerId", ""),
+            model=slot.get("model", LLM_DECISION_SLOTS[slot["id"]]["default_model"]),
+            alias=slot.get("alias", ""),
+            vision_compress=slot.get("vision_compress", False),
+            stream_idle_timeout_seconds=slot.get("stream_idle_timeout_seconds", 90.0),
+            custom_headers=slot.get("custom_headers", ""),
         )
     return slot
 
@@ -166,6 +281,21 @@ def _migrate_lore_npc_route(routing: dict) -> dict:
     return routing
 
 
+def _migrate_routing_targets(routing: dict) -> dict:
+    migrated = {}
+    for key, entry in _migrate_lore_npc_route(routing).items():
+        if isinstance(entry, dict):
+            updated = dict(entry)
+            if updated.get("primary") in RETIRED_LLM_SP_SLOTS:
+                updated["primary"] = LLM_SP["id"]
+            if updated.get("fallback_target") in RETIRED_LLM_SP_SLOTS:
+                updated["fallback_target"] = LLM_SP["id"]
+            migrated[key] = updated
+        else:
+            migrated[key] = entry
+    return migrated
+
+
 def import_llm_routing(config: dict) -> dict:
     """Import route settings without connecting them to the request engine."""
     routing = default_llm_routing()
@@ -174,7 +304,7 @@ def import_llm_routing(config: dict) -> dict:
     source = config.get("llm_routing", {})
     if not isinstance(source, dict):
         raise ValueError("LLM routing must be an object")
-    for key, entry in _migrate_lore_npc_route(source).items():
+    for key, entry in _migrate_routing_targets(source).items():
         if key in RETIRED_LLM_ROUTING_TASKS:
             continue
         if not isinstance(entry, dict):
@@ -291,8 +421,12 @@ def import_llm_settings(root: Path, old_settings: dict | None = None) -> dict:
     old_settings = old_settings or {}
     old_providers = old_settings.get("draft", {}).get("providers", [])
     old_keys = old_settings.get("apiKeys", {})
-    providers = [{"id": identity, "name": name, "service": identity, "url": "", "maxConcurrency": 1}
-                 for identity, name in PROVIDERS]
+    providers = [
+        default_decision_provider(identity)
+        if identity == LLM_DECISION_SERVICE
+        else {"id": identity, "name": name, "service": identity, "url": "", "maxConcurrency": 1}
+        for identity, name in PROVIDERS
+    ]
     slots, credentials, groups, limits = [], {}, {}, {}
     for number, (slot_id, suffix) in enumerate(zip(SLOT_IDS, SLOT_SUFFIXES), start=1):
         if slot_id in LLM_SP_SLOTS:
@@ -300,6 +434,13 @@ def import_llm_settings(root: Path, old_settings: dict | None = None) -> dict:
             continue
         if slot_id in LLM_RISU_SLOTS:
             slots.append(fixed_risu_slot(slot_id))
+            continue
+        if slot_id in LLM_DECISION_SLOTS:
+            slots.append(fixed_decision_slot(
+                slot_id,
+                provider_id=LLM_DECISION_SERVICE,
+                model=LLM_DECISION_SLOTS[slot_id]["default_model"],
+            ))
             continue
         slot = {key: config.get(f"llm_{key}{suffix}", default)
                 for key, default in SLOT_DEFAULTS.items()}
@@ -370,7 +511,7 @@ def migrate_document(value: dict, root: Path) -> dict:
     if "llmRouting" not in value["draft"]:
         value["draft"]["llmRouting"] = import_llm_routing(read_object(root / "config.json"))
     elif isinstance(value["draft"]["llmRouting"], dict):
-        value["draft"]["llmRouting"] = {**default_llm_routing(), **_migrate_lore_npc_route(value["draft"]["llmRouting"])}
+        value["draft"]["llmRouting"] = {**default_llm_routing(), **_migrate_routing_targets(value["draft"]["llmRouting"])}
     if isinstance(value["draft"].get("llmRouting"), dict):
         for task in RETIRED_LLM_ROUTING_TASKS:
             value["draft"]["llmRouting"].pop(task, None)
@@ -379,11 +520,43 @@ def migrate_document(value: dict, root: Path) -> dict:
                 value["draft"]["llmRouting"]["illustration_call2"]
             )
     if "llms" in value["draft"]:
-        value["draft"]["llms"] = [normalize_llm_slot(slot) for slot in value["draft"]["llms"]]
+        raw_llms = list(value["draft"]["llms"])
+        retired_sp = next((slot for slot in raw_llms if isinstance(slot, dict) and slot.get("id") in RETIRED_LLM_SP_SLOTS), None)
+        kept_llms = []
+        has_primary_sp = False
+        for slot in raw_llms:
+            if not isinstance(slot, dict):
+                kept_llms.append(slot)
+                continue
+            if slot.get("id") in RETIRED_LLM_SP_SLOTS:
+                continue
+            if slot.get("id") in LLM_SP_SLOTS:
+                has_primary_sp = True
+                # Existing installations upgrading from dual slots (llm_sp + llm_sp2)
+                # fall back to non-reasoning ("off") unless an explicit mode is saved.
+                if "local_thinking_mode" not in slot:
+                    slot = {**slot, "local_thinking_mode": LLM_SP_DEFAULT_THINKING_MODE}
+                if slot.get("local_reasoning_effort") not in LLM_SP_REASONING_EFFORTS:
+                    slot = {**slot, "local_reasoning_effort": LLM_SP_DEFAULT_REASONING_EFFORT}
+                if slot.get("local_workflow") not in LLM_SP_WORKFLOWS:
+                    slot = {**slot, "local_workflow": LLM_SP_DEFAULT_WORKFLOW}
+            kept_llms.append(normalize_llm_slot(slot))
+        if not has_primary_sp and retired_sp is not None:
+            kept_llms.append(fixed_sp_slot(
+                LLM_SP["id"],
+                context_size=retired_sp.get("context_size", LLM_SP["context_size"]),
+                vram_headroom_mib=retired_sp.get("vram_headroom_mib", LLM_SP["vram_headroom_mib"]),
+                local_workflow=retired_sp.get("local_workflow", LLM_SP_DEFAULT_WORKFLOW),
+                local_thinking_mode=LLM_SP_DEFAULT_THINKING_MODE,
+            ))
+        value["draft"]["llms"] = kept_llms
         value = migrate_provider_urls(migrate_provider_services(value))
         providers = {provider["id"]: provider for provider in value["draft"]["llmProviders"]}
         for slot in value["draft"]["llms"]:
             slot.setdefault("risu_model_mode", LLM_RISU_DEFAULT_MODE)
+            slot.setdefault("local_workflow", LLM_SP_DEFAULT_WORKFLOW)
+            slot.setdefault("local_thinking_mode", LLM_SP_DEFAULT_THINKING_MODE)
+            slot.setdefault("local_reasoning_effort", LLM_SP_DEFAULT_REASONING_EFFORT)
             slot["reasoning_preset"] = migrate_reasoning_preset(
                 slot.get("reasoning_preset", "auto"), slot.get("model", ""),
                 providers.get(slot["providerId"], {}).get("service", ""))
@@ -393,6 +566,30 @@ def migrate_document(value: dict, root: Path) -> dict:
         for slot_id in LLM_RISU_SLOTS:
             if not any(slot.get("id") == slot_id for slot in value["draft"]["llms"]):
                 value["draft"]["llms"].append(fixed_risu_slot(slot_id))
+        missing_decision_slots = [
+            slot_id for slot_id in LLM_DECISION_SLOTS
+            if not any(slot.get("id") == slot_id for slot in value["draft"]["llms"])
+        ]
+        if missing_decision_slots:
+            decision_provider = next(
+                (provider for provider in value["draft"]["llmProviders"] if provider.get("service") == LLM_DECISION_SERVICE),
+                None,
+            )
+            if decision_provider is None:
+                existing_ids = {provider["id"] for provider in value["draft"]["llmProviders"]}
+                provider_id = LLM_DECISION_SERVICE
+                suffix_num = 2
+                while provider_id in existing_ids:
+                    provider_id = f"{LLM_DECISION_SERVICE}-{suffix_num}"
+                    suffix_num += 1
+                decision_provider = default_decision_provider(provider_id)
+                value["draft"]["llmProviders"].append(decision_provider)
+            for slot_id in missing_decision_slots:
+                value["draft"]["llms"].append(fixed_decision_slot(
+                    slot_id,
+                    provider_id=decision_provider["id"],
+                    model=LLM_DECISION_SLOTS[slot_id]["default_model"],
+                ))
         return value
     value = copy.deepcopy(value)
     imported = import_llm_settings(root, value)
@@ -429,6 +626,9 @@ def runtime_config(document: dict) -> dict:
         result[f"llm_max_concurrency{suffix}"] = provider["maxConcurrency"] if provider else 1
         if slot["id"] in LLM_SP_SLOTS:
             result[f"llm_vram_headroom_mib{suffix}"] = slot["vram_headroom_mib"]
+            result[f"llm_local_workflow{suffix}"] = slot["local_workflow"]
+            result[f"llm_local_thinking_mode{suffix}"] = slot["local_thinking_mode"]
+            result[f"llm_local_reasoning_effort{suffix}"] = slot["local_reasoning_effort"]
             result[f"llm_service{suffix}"] = LLM_SP["service"]
             result[f"llm_provider_id{suffix}"] = LLM_SP["service"]
         elif slot["id"] in LLM_RISU_SLOTS:

@@ -1392,11 +1392,11 @@ class IllustPromptBuilder:
             settings,
             characters,
         )
-        from illustration_reference_assets import REFERENCE_REFS
+        from illustration_reference_assets import AGGREGATED_REFERENCE_REFS
         reference_by_name = {
             str(region.get("name") or "").strip().casefold(): region["ref"]
             for region in (reference_regions or [])
-            if isinstance(region, dict) and region.get("ref") in REFERENCE_REFS
+            if isinstance(region, dict) and region.get("ref") in AGGREGATED_REFERENCE_REFS
         }
         for entry in face_id_data["list"]:
             ref = reference_by_name.get(entry["CHAR"].casefold())

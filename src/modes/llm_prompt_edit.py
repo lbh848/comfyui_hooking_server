@@ -1180,6 +1180,9 @@ def _repair_json_closing_brackets(text: str) -> str:
 _MISSING_KEY_QUOTE_RE = re.compile(
     r'"([A-Za-z_][A-Za-z0-9_-]*):(?=\s*(?:\[|\{|"|-?\d|true\b|false\b|null\b))'
 )
+_MISSING_KEY_OPEN_QUOTE_RE = re.compile(
+    r'([A-Za-z_][A-Za-z0-9_-]*)"?\s*:(?=\s*(?:\[|\{|"|-?\d|true\b|false\b|null\b))'
+)
 _NEXT_ARRAY_OBJECT_RE = re.compile(r"\}\s*,\s*\{")
 
 
@@ -1212,6 +1215,7 @@ def _repair_json_syntax(text: str) -> str:
 
     Handles:
     - Missing closing quote on an object key before ':' (e.g. "face_tags:["a"]).
+    - Missing opening quote (or both quotes) on an object key before ':' (e.g. limit":300 or limit:300).
     - Stray opening quote right before '[' or '{' in value position
       (e.g. "face_tags":"["a","b"] or "face_tags":"["a","b"]").
     - Trailing commas immediately before '}' or ']'.
@@ -1227,6 +1231,13 @@ def _repair_json_syntax(text: str) -> str:
             i += 1
             continue
         top = stack[-1] if stack else None
+        if ch != '"' and top and top["type"] == "object" and top["expect"] == "key":
+            match = _MISSING_KEY_OPEN_QUOTE_RE.match(text, i)
+            if match:
+                out.append(f'"{match.group(1)}":')
+                top["expect"] = "value"
+                i = match.end()
+                continue
         if ch == '"':
             if top and top["type"] == "object" and top["expect"] == "key":
                 match = _MISSING_KEY_QUOTE_RE.match(text, i)

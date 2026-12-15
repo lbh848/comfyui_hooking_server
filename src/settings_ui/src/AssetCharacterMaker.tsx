@@ -3,6 +3,7 @@ import { Check, ImagePlus, MessageSquare, RotateCcw, Send, Trash2, Upload, X } f
 import { Badge, Empty, Modal, Panel } from "./components";
 import { assetPresetFields, type AssetRecord } from "./asset";
 import type { CharacterMakerModelFamily, CharacterMakerReasoningDepth, CharacterVersion, useAssetCharacterMaker } from "./useAssetCharacterMaker";
+import { isMissingWorkflowFileError, WorkflowInstallShortcut } from "./WorkflowInstallShortcut";
 
 const MAX_UPLOAD_IMAGES = 6;
 const MAX_UPLOAD_IMAGE_BYTES = 12 * 1024 * 1024;
@@ -230,7 +231,7 @@ export function AssetCharacterMaker({ maker, disabled, locked }: {
           {modeDiffersFromActiveModel && <> 현재 활성 그림 모델은 <strong>{maker.activeModelFamily === "moss" ? "MOSS" : "ANIMA"}</strong>입니다. 응답 후 이미지 생성은 활성 그림 모델 설정을 따릅니다.</>}
         </p>
         <p className="field-help">대화와 보관·적용·롤백 기록이 시간순으로 쌓입니다. 기록의 ‘결과 비교’를 누르면 변경 내용을 확인할 수 있습니다.</p>
-        {(maker.error || data?.error) && <div className="settings-feedback error" role="alert">{maker.error || data?.error}<button className="button" disabled={maker.busy} onClick={() => void maker.reload()}>다시 불러오기</button></div>}
+        {(maker.error || data?.error) && <div className="settings-feedback error" role="alert"><p>{maker.error || data?.error}</p><div className="settings-feedback-actions"><button type="button" className="button" disabled={maker.busy} onClick={() => void maker.reload()}>다시 불러오기</button>{isMissingWorkflowFileError(maker.error || data?.error) && <WorkflowInstallShortcut tab="에셋" />}</div></div>}
         {maker.notice && <p className="field-help" role="status">{maker.notice}</p>}
         {!data && !maker.error && <p role="status">캐릭터를 선택하면 대화와 버전 이력을 불러옵니다.</p>}
           <div className="asset-maker-conversation" role="log" aria-label="캐릭터 대화 및 변경 기록" aria-live="polite" ref={conversation}
@@ -241,7 +242,7 @@ export function AssetCharacterMaker({ maker, disabled, locked }: {
               <p>{version.message}</p>
               {version.image_url && <button type="button" className="asset-maker-image-button" aria-label={`v${version.number} 이미지 확대`} onClick={() => setPreview({ src: version.image_url!, title: `v${version.number} 캐릭터 이미지 확대`, alt: `v${version.number} 캐릭터 생성 결과` })}><img className="asset-maker-image" src={version.image_url} alt={`v${version.number} 캐릭터 생성 결과`} onLoad={scrollToLatest} /></button>}
               {data?.pending?.phase === "generate" && data.pending.version_id === version.id && <p role="status">이미지 생성 중…</p>}
-              {version.image_error && <p className="settings-feedback error">{version.image_error}</p>}
+              {version.image_error && <div className="settings-feedback error"><p>{version.image_error}</p>{isMissingWorkflowFileError(version.image_error) && <WorkflowInstallShortcut tab="에셋" />}</div>}
               <button type="button" className="button" aria-pressed={selected?.id === version.id} onClick={() => select(version)}>v{version.number} 결과 비교</button>
             </article> : <Fragment key={version.id}>
               {!version.auto_refined && <article className="asset-maker-message asset-maker-user"><div className="asset-maker-message-heading"><div className="asset-actions"><strong>나</strong>{version.reasoning_depth === "deep" && <Badge tone="rose">깊게</Badge>}</div><time dateTime={version.created_at}>{timestamp(version.created_at)}</time></div>
@@ -264,7 +265,7 @@ export function AssetCharacterMaker({ maker, disabled, locked }: {
               <p>{version.assistant_message || "변경된 값을 비교해 주세요."}</p>
               {version.image_url && <button type="button" className="asset-maker-image-button" aria-label={`v${version.number} 이미지 확대`} onClick={() => setPreview({ src: version.image_url!, title: `v${version.number} 캐릭터 이미지 확대`, alt: `v${version.number} 캐릭터 생성 결과` })}><img className="asset-maker-image" src={version.image_url} alt={`v${version.number} 캐릭터 생성 결과`} onLoad={scrollToLatest} /></button>}
               {data?.pending?.phase === "generate" && data.pending.version_id === version.id && <p role="status">{data.pending.stage_label || "이미지 생성 중…"}</p>}
-              {version.image_error && <p className="settings-feedback error">{version.image_error}</p>}
+              {version.image_error && <div className="settings-feedback error"><p>{version.image_error}</p>{isMissingWorkflowFileError(version.image_error) && <WorkflowInstallShortcut tab="에셋" />}</div>}
               <div className="asset-actions">
               <button className="button" aria-pressed={selected?.id === version.id} onClick={() => select(version)}>v{version.number} 결과 비교</button>
               <button className="button" disabled={blocked} onClick={() => { select(version); setBase("selected"); setUseImage(true); input.current?.focus(); }}>이 결과에 피드백</button>

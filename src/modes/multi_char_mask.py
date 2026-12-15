@@ -362,6 +362,24 @@ def should_skip_solo_region_mask(layout: object, settings: dict | None = None) -
     return skip
 
 
+def disable_multi_char_prompt_block(positive: str, *, reason: str = "마스크 생략") -> str:
+    """Set ``enable: false`` on the structured ``[MULTI_CHAR]`` control block."""
+    payload = extract_multi_char_prompt_payload(positive)
+    if payload is None:
+        raise ValueError(f"{reason}을 적용할 [MULTI_CHAR] 제어 블록이 없습니다")
+    payload["enable"] = False
+    lines = positive.splitlines(keepends=True)
+    start = next(index + 1 for index, line in enumerate(lines)
+                 if line.strip() == "[MULTI_CHAR]")
+    end = next((index for index in range(start, len(lines))
+                if lines[index].strip().startswith("[")
+                and lines[index].strip().endswith("]")), len(lines))
+    last = lines[end - 1]
+    ending = "\r\n" if last.endswith("\r\n") else "\n" if last.endswith("\n") else ""
+    lines[start:end] = [json.dumps(payload, ensure_ascii=False) + ending]
+    return "".join(lines)
+
+
 def apply_solo_region_mask_policy(
     positive: str, context: dict, settings: dict | None = None,
 ) -> tuple[str, dict | None]:
@@ -369,24 +387,108 @@ def apply_solo_region_mask_policy(
     if not should_skip_solo_region_mask(context.get("layout"), settings):
         return positive, context
     try:
-        payload = extract_multi_char_prompt_payload(positive)
-        if payload is None:
-            raise ValueError("solo 마스크를 생략할 [MULTI_CHAR] 제어 블록이 없습니다")
-        payload["enable"] = False
-        lines = positive.splitlines(keepends=True)
-        start = next(index + 1 for index, line in enumerate(lines)
-                     if line.strip() == "[MULTI_CHAR]")
-        end = next((index for index in range(start, len(lines))
-                    if lines[index].strip().startswith("[")
-                    and lines[index].strip().endswith("]")), len(lines))
-        last = lines[end - 1]
-        ending = "\r\n" if last.endswith("\r\n") else "\n" if last.endswith("\n") else ""
-        lines[start:end] = [json.dumps(payload, ensure_ascii=False) + ending]
-        return "".join(lines), None
+        return disable_multi_char_prompt_block(positive, reason="solo 마스크 생략"), None
     except Exception as exc:
         print(
             f"[MULTI_CHAR:MASK] solo 마스크 비활성화 실패: "
             f"context={context!r}, positive={positive!r}, error={exc}"
+        )
+        traceback.print_exc()
+        raise
+
+
+def has_active_anima_char_lora(positive: object) -> bool:
+    """Return True when the built prompt enables any non-zero Anima character LoRA."""
+    if not isinstance(positive, str) or "[LORA_DATA]" not in positive:
+        return False
+    lines = positive.splitlines()
+    try:
+        act_idx = next(i for i, line in enumerate(lines) if line.strip() == "[LORA_ACTIVATE]")
+        if act_idx + 1 < len(lines) and lines[act_idx + 1].strip().casefold() != "true":
+            return False
+    except StopIteration:
+        pass
+    try:
+        start = next(i + 1 for i, line in enumerate(lines) if line.strip() == "[LORA_DATA]")
+    except StopIteration:
+        return False
+    payload_lines = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            break
+        payload_lines.append(line)
+    raw = "\n".join(payload_lines).strip()
+    if not raw:
+        return False
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    entries = data.get("list") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("BASE") or "").strip().casefold() != "anima":
+            continue
+        try:
+            if float(entry.get("str", 1.0)) != 0.0:
+                return True
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
+def apply_snapref_bbox_policy(
+    positive: str,
+    context: dict | None,
+    snapref_settings: dict | None,
+    *,
+    has_anima_char_loras: bool = False,
+    composite: bool = False,
+) -> tuple[str, dict | None]:
+    """Bypass ANIMA regional BBOX masks for 1-2 characters when SnapRef BBOX is disabled."""
+    from illustration_reference_assets import should_bypass_anima_bbox, snapref_character_active
+
+    if not isinstance(context, dict):
+        return positive, context
+    layout = context.get("layout") if isinstance(context.get("layout"), dict) else {}
+    regions = layout.get("regions") if isinstance(layout.get("regions"), list) else []
+    char_count = len(regions) or int(context.get("char_num") or 0)
+    bypass, reason = should_bypass_anima_bbox(
+        snapref_settings,
+        char_count=char_count,
+        has_panels=bool(layout.get("panels")),
+        has_dialogue_mask=bool(layout.get("dialogue_mask")),
+        has_anima_char_loras=has_anima_char_loras,
+        composite=composite,
+    )
+    if not bypass:
+        if (
+            isinstance(snapref_settings, dict)
+            and not snapref_settings.get("bbox_enabled", True)
+            and snapref_character_active(snapref_settings)
+            and reason in {"exceeds_duo_limit", "multi_char_anima_lora", "composite", "panels"}
+        ):
+            print(
+                f"[MULTI_CHAR:MASK] ANIMA BBOX 레퍼런스 OFF 요청이지만 BBOX 유지: "
+                f"reason={reason}, characters={char_count}"
+            )
+        return positive, context
+    try:
+        updated = disable_multi_char_prompt_block(positive, reason="ANIMA BBOX 레퍼런스 OFF")
+        mode_label = "SnapRef v3 2인(duo)" if char_count == 2 else "SnapRef 1인 전역"
+        print(
+            f"[MULTI_CHAR:MASK] ANIMA BBOX 레퍼런스 OFF 적용: "
+            f"characters={char_count}, mode={mode_label}"
+        )
+        return updated, None
+    except Exception as exc:
+        print(
+            f"[MULTI_CHAR:MASK] ANIMA BBOX 레퍼런스 비활성화 실패: "
+            f"context={context!r}, error={exc}"
         )
         traceback.print_exc()
         raise

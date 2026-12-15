@@ -12,10 +12,10 @@ import re
 from app_paths import data_root
 
 STYLE_REF_KEY = "STYLE_REF"
-DEFAULT_STYLE_REF_MODEL = "snapref_v2s_pre1.safetensors"
+DEFAULT_STYLE_REF_MODEL = "snapref_v3.safetensors"
 MAX_STYLE_REF_IMAGES = 8
 STYLE_REF_IMAGE_ID_RE = re.compile(r"^[a-f0-9]{24}\.png$")
-_ALLOWED_IMAGE_FORMATS = {"PNG", "JPEG", "WEBP"}
+_ALLOWED_IMAGE_FORMATS = {"PNG", "JPEG", "MPO", "WEBP", "AVIF", "GIF", "BMP"}
 _STYLE_REF_FIELDS = {"enabled", "strength", "fidelity", "megapixels", "apply_to_refiners", "images"}
 _STYLE_REF_IMAGE_FIELDS = {"id", "name", "weight", "enabled"}
 
@@ -111,13 +111,17 @@ def style_ref_image_path(image_id: str, root: str | Path | None = None) -> Path:
 def save_style_ref_image(image_bytes: bytes, filename: str = "style_ref.png",
                          root: str | Path | None = None) -> dict:
     from PIL import Image, ImageOps
+    try:
+        import pillow_avif  # noqa: F401
+    except Exception:
+        pass
 
     if not image_bytes:
         raise ValueError("비어 있는 이미지 파일입니다.")
     try:
         with Image.open(io.BytesIO(image_bytes)) as opened:
-            if opened.format not in _ALLOWED_IMAGE_FORMATS:
-                raise ValueError("PNG, JPEG, WebP 이미지 파일을 업로드하세요.")
+            if (opened.format or "").upper() not in _ALLOWED_IMAGE_FORMATS:
+                raise ValueError("PNG, JPEG, WebP, AVIF 이미지 파일을 업로드하세요.")
             rgba = ImageOps.exif_transpose(opened).convert("RGBA")
             canvas = Image.new("RGBA", rgba.size, "white")
             canvas.alpha_composite(rgba)

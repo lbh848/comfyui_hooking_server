@@ -129,17 +129,17 @@ const FlowNodePreview = memo(function FlowNodePreview({ node, flow, maskNode, ma
   // An explicitly empty mask_url records an intentional mask bypass.
   const recordedMask = Object.hasOwn(node, "mask_url");
   const layout = mossLayout || (node.mask_url || !recordedMask ? maskResult?.layout : null);
-  const isMossAttentionMask = !!(node.mask_url && (mossLayout || (Array.isArray(node.moss_mask_chars) && node.moss_mask_chars.length > 0)));
+  const isMossAttentionMask = !!(node.mask_url && (mossLayout || (Array.isArray(node.moss_mask_entries) && node.moss_mask_entries.length > 0) || (Array.isArray(node.moss_mask_chars) && node.moss_mask_chars.length > 0)));
   const separateMossToggles = !!(node.mask_url && mossLayout);
   const available = !!(node.mask_url || layout?.regions?.length || node.face_positions?.length);
   const toggle = !!(node.mask_url || (!recordedMask && maskNode) || mossLayout || node.face_positions?.length);
   return <div className="illust-flow-preview"><strong>{node.task_key === "illustration_visual_selection" ? "선택된 이미지" : "생성 이미지"}</strong>
     {node.image_url ? <>{toggle && <div className="illust-mask-controls">
       {separateMossToggles ? <>
-        <label title="MOSS 캐릭터 실루엣 어텐션 마스크를 겹쳐 표시합니다."><input type="checkbox" checked={showOverlay} disabled={!imageSize} onChange={event => setShowOverlay(event.target.checked)} aria-label={`${node.label} 실루엣 어텐션 보이기`} />실루엣 어텐션</label>
+        <label title="MOSS 캐릭터·사물·말풍선 실루엣 어텐션 마스크를 겹쳐 표시합니다."><input type="checkbox" checked={showOverlay} disabled={!imageSize} onChange={event => setShowOverlay(event.target.checked)} aria-label={`${node.label} 실루엣 어텐션 보이기`} />실루엣 어텐션</label>
         <label title="MOSS 컷·말풍선·오브젝트 BBox 영역을 겹쳐 표시합니다."><input type="checkbox" checked={showRegions} disabled={!imageSize} onChange={event => setShowRegions(event.target.checked)} aria-label={`${node.label} 영역 보이기`} />영역</label>
       </> : isMossAttentionMask ? (
-        <label title="MOSS 캐릭터 실루엣 어텐션 마스크를 겹쳐 표시합니다."><input type="checkbox" checked={showOverlay} disabled={!imageSize} onChange={event => setShowOverlay(event.target.checked)} aria-label={`${node.label} 실루엣 어텐션 보이기`} />실루엣 어텐션</label>
+        <label title="MOSS 캐릭터·사물·말풍선 실루엣 어텐션 마스크를 겹쳐 표시합니다."><input type="checkbox" checked={showOverlay} disabled={!imageSize} onChange={event => setShowOverlay(event.target.checked)} aria-label={`${node.label} 실루엣 어텐션 보이기`} />실루엣 어텐션</label>
       ) : <label title={maskResult?.error || "인물 영역 마스크와 얼굴 위치·캐릭터 이름을 겹쳐 표시합니다."}><input type="checkbox" checked={showOverlay} disabled={!available || !imageSize} onChange={event => setShowOverlay(event.target.checked)} aria-label={`${node.label} MASK & 얼굴 보이기`} />MASK & 얼굴 보이기</label>}
     </div>}
       <IllustrationPreviewImage thumbnail path={node.image_url} alt={`${node.label} 생성 결과`} maskPath={node.mask_url} layout={layout} faces={node.face_positions} showMask={showOverlay} showFaces={showOverlay} showRegions={separateMossToggles ? showRegions : undefined} onOpen={() => onOpen(node.id)} onSize={(width, height) => onSize(node.image_url, width, height)} />
@@ -217,8 +217,8 @@ const FlowNodeDetails = memo(function FlowNodeDetails({ runId, nodeId, initialNo
       {(node.image_url || node.mask_url) && <div className="illust-flow-detail-images">
         {node.source_image_url && <div><h3>원본 레퍼런스</h3><IllustrationPreviewImage path={node.source_image_url} alt="원본 레퍼런스" /></div>}
         {node.image_url && <div>{node.kind === "reference" && <h3>{node.source_image_url ? "전처리 결과" : "레퍼런스 이미지"}</h3>}<IllustrationPreviewImage path={node.image_url} alt={node.kind === "reference" ? (node.source_image_url ? "전처리 결과" : "레퍼런스 이미지") : "생성 이미지"} layout={node.moss_layout} showMask={!!node.moss_layout?.regions?.length} /></div>}
-        {node.mask_url && (Array.isArray(node.moss_mask_chars) && node.moss_mask_chars.length > 0
-          ? <div><IllustrationPreviewImage path={node.mask_url} alt="실루엣 어텐션" /><IllustrationMaskLegend layout={buildMossMaskLegend(node.moss_mask_chars)} /><MossAttentionPaperLinks /></div>
+        {node.mask_url && ((Array.isArray(node.moss_mask_entries) && node.moss_mask_entries.length > 0) || (Array.isArray(node.moss_mask_chars) && node.moss_mask_chars.length > 0)
+          ? <div><IllustrationPreviewImage path={node.mask_url} alt="실루엣 어텐션" /><IllustrationMaskLegend layout={buildMossMaskLegend(node.moss_mask_chars, null, node.moss_mask_entries)} /><MossAttentionPaperLinks /></div>
           : <IllustrationPreviewImage path={node.mask_url} alt="생성 마스크" />)}
       </div>}
       {node.submitted_prompt && <IllustrationPrompt value={node.submitted_prompt} />}

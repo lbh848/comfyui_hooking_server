@@ -54,8 +54,13 @@ def install_models(
 ) -> list[dict]:
     try:
         from .gemma4_vision import gemma4_models, install_gemma4_runtime
-        if {model["id"] for model in models} & {model["id"] for model in gemma4_models()}:
+        from .strata_runtime import install_strata_runtime, strata_models
+        requested_model_ids = {model["id"] for model in models}
+        if requested_model_ids & {model["id"] for model in gemma4_models()}:
             install_gemma4_runtime(comfy_root=comfy_root, downloader=downloader,
+                                   cancel_event=cancel_event, log=log, progress=progress)
+        if requested_model_ids & {model["id"] for model in strata_models()}:
+            install_strata_runtime(comfy_root=comfy_root, downloader=downloader,
                                    cancel_event=cancel_event, log=log, progress=progress)
         if any(model.get("auth") == "civitai" for model in models):
             if not isinstance(civitai_key, str) or not civitai_key.strip():

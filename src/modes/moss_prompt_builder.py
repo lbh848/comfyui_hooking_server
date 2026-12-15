@@ -169,11 +169,47 @@ def clamp_centered_bbox(value, image_width: int, image_height: int) -> list[int]
     return [y0, x0, y1, x1]
 
 
+_STRUCTURAL_PANEL_PREFIX_RE = re.compile(r"^\s*panel\s+\d+\b", re.IGNORECASE)
+_STRUCTURAL_PANEL_HEADER_RE = re.compile(r"^\s*panel\s+\d+\.?\s*(?:frame|region)\s*:", re.IGNORECASE)
+_FRAMED_INSET_KEYWORDS = ("x-ray", "cross-section", "cutaway")
+_FRAMED_INSET_CONTAINERS = ("inset", "border", "frame")
+
+
+def is_structural_moss_object(item) -> bool:
+    """Return True when a ``label == 'object'`` item is a structural cutscene/frame bbox.
+
+    Structural objects keep explicit pixel ``bbox`` coordinates under attention
+    routing: manga panel regions, shared ink dividers, and framed inset
+    cutaways (e.g. framed x-ray cross-section insets). Standalone scene props
+    return False and are placed natively by MOSS without a bbox.
+    """
+    if not isinstance(item, dict) or _text(item.get("label")).lower() != "object":
+        return False
+    cap = _text(item.get("caption")).lower()
+    if not cap:
+        return False
+    if "is a distinct scene region" in cap or "ink rule separating" in cap:
+        return True
+    if _STRUCTURAL_PANEL_HEADER_RE.match(cap):
+        return True
+    if _STRUCTURAL_PANEL_PREFIX_RE.match(cap):
+        bbox = item.get("bbox")
+        has_bbox = (
+            isinstance(bbox, (list, tuple))
+            and len(bbox) == 4
+            and all(not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) for v in bbox)
+        )
+        return has_bbox and not _text(item.get("name"))
+    if any(k in cap for k in _FRAMED_INSET_KEYWORDS) and any(c in cap for c in _FRAMED_INSET_CONTAINERS):
+        return True
+    return False
+
+
 def drop_empty_moss_boxes(moss: dict, image_width: int, image_height: int) -> dict:
     """Drop items whose clamped centered bbox collapses to zero width or height.
 
-    Character items intentionally omitting ``bbox`` (attention-routed layouts)
-    are preserved intact.
+    Items intentionally omitting ``bbox`` (attention-routed characters,
+    standalone objects, and scout-placed text balloons) are preserved intact.
     """
     if not isinstance(moss, dict) or not isinstance(moss.get("items"), list):
         return moss
@@ -190,7 +226,7 @@ def drop_empty_moss_boxes(moss: dict, image_width: int, image_height: int) -> di
             continue
         label = _text(entry.get("label")).lower()
         raw_bbox = entry.get("bbox")
-        if label in {"character", "text"} and raw_bbox is None:
+        if label in {"character", "object", "text"} and raw_bbox is None:
             if label == "text" and not _text(entry.get("text")):
                 continue
             kept.append({k: v for k, v in entry.items() if k != "bbox"})
@@ -269,7 +305,7 @@ def _absolute_moss_layout(layout: dict, image_width: int, image_height: int) -> 
             continue
         raw_bbox = entry.get("bbox")
         bbox = None if raw_bbox is None else clamp_centered_bbox(raw_bbox, image_width, image_height)
-        if bbox is None and not (label in {"character", "text"} and raw_bbox is None):
+        if bbox is None and raw_bbox is not None:
             continue
         if label == "text" and not _text(entry.get("text")):
             continue
@@ -335,7 +371,7 @@ def build_moss_layout(layout, positive: str = "", *, fields: dict | None = None,
     if (isinstance(layout, dict)
             and isinstance(layout.get("items"), list)
             and (layout.get("bbox_coord_space") == MOSS_BBOX_COORD_SPACE
-                 or any(isinstance(entry, dict) and _text(entry.get("label")).lower() == "character"
+                 or any(isinstance(entry, dict) and _text(entry.get("label")).lower() in {"character", "object", "text"}
                         for entry in layout["items"]))):
         size = layout.get("image_size") if isinstance(layout.get("image_size"), dict) else {}
         try:
@@ -793,8 +829,6 @@ def extract_dialogue_meta(source_layout, moss: dict, image_width: int, image_hei
         balloon_box = _centered_yxyx_to_norm_xyxy(item.get("bbox"), image_width, image_height)
         if balloon_box is None:
             balloon_box = _centered_yxyx_to_norm_xyxy(meta.get("balloon_bbox"), image_width, image_height)
-        if balloon_box is None:
-            continue
         panel_box = _centered_yxyx_to_norm_xyxy(meta.get("panel_bbox"), image_width, image_height) or [0.0, 0.0, 1.0, 1.0]
         excluded = [
             box for raw_ex in (meta.get("excluded_boxes") or [])
@@ -858,14 +892,19 @@ def _moss_render_panel_captions(moss: dict) -> dict:
     """Translate internal panel references into spatial prose at the image-model boundary."""
     prefix = re.compile(r"^\s*PANEL\s+(\d+)\.\s*", re.IGNORECASE)
     frames = {}
-    for item in moss.get("items") or []:
+    frame_indices: set[int] = set()
+    for item_index, item in enumerate(moss.get("items") or []):
         if not isinstance(item, dict) or item.get("label") != "object":
+            continue
+        if _text(item.get("name")):
             continue
         match = prefix.match(_text(item.get("caption")))
         bbox = item.get("bbox")
-        if (match and isinstance(bbox, (list, tuple)) and len(bbox) == 4
-                and all(isinstance(v, (int, float)) and math.isfinite(v) for v in bbox)):
+        if (match and match.group(1) not in frames
+                and isinstance(bbox, (list, tuple)) and len(bbox) == 4
+                and all(not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) for v in bbox)):
             frames[match.group(1)] = (bbox, _text(item.get("caption")))
+            frame_indices.add(item_index)
     if not frames:
         return moss
 
@@ -925,8 +964,10 @@ def _moss_render_panel_captions(moss: dict) -> dict:
 
     rendered = copy.deepcopy(moss)
     reference = re.compile(r"\bPANEL\s+(\d+)\b", re.IGNORECASE)
-    entries = [rendered.get("summary"), *(rendered.get("items") or [])]
-    for entry in entries:
+    indexed_entries: list[tuple[bool, object]] = [(False, rendered.get("summary"))]
+    for item_index, entry in enumerate(rendered.get("items") or []):
+        indexed_entries.append((item_index in frame_indices, entry))
+    for is_panel_frame, entry in indexed_entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("caption"), str):
             continue
         caption = entry["caption"]
@@ -935,7 +976,7 @@ def _moss_render_panel_captions(moss: dict) -> dict:
             caption = prefix.sub("", caption, count=1)
             caption = re.sub(r"^(?:FRAME|REGION):\s*", "", caption, count=1)
             scene = names.get(heading.group(1), "the corresponding scene")
-            if entry.get("label") == "object" and heading.group(1) in frames:
+            if is_panel_frame:
                 caption = f"{scene.capitalize()} is a distinct scene region. {caption}"
             else:
                 caption = f"Within {scene}, {caption}"
@@ -945,11 +986,12 @@ def _moss_render_panel_captions(moss: dict) -> dict:
 
 
 def strip_character_bboxes(moss: dict) -> dict:
-    """Remove ``bbox`` from ``label == 'character'`` items for attention routing.
+    """Remove ``bbox`` from attention-routed ``character`` and standalone ``object`` items.
 
-    Manga panel (``object``) and speech-balloon (``text``) bboxes are kept intact.
-    When no remaining item carries a bbox, ``bbox_coord_space`` and ``bbox_format``
-    are removed as well.
+    Structural cutscene/frame ``object`` items (manga panels, shared ink
+    dividers, and framed inset cutaways) and speech-balloon ``text`` bboxes are
+    kept intact. When no remaining item carries a bbox, ``bbox_coord_space``
+    and ``bbox_format`` are removed as well.
     """
     if not isinstance(moss, dict) or not isinstance(moss.get("items"), list):
         return moss
@@ -958,7 +1000,8 @@ def strip_character_bboxes(moss: dict) -> dict:
     for item in out["items"]:
         if not isinstance(item, dict):
             continue
-        if _text(item.get("label")).lower() == "character":
+        label = _text(item.get("label")).lower()
+        if label == "character" or (label == "object" and not is_structural_moss_object(item)):
             item.pop("bbox", None)
         elif isinstance(item.get("bbox"), (list, tuple)) and len(item["bbox"]) == 4:
             has_any_bbox = True

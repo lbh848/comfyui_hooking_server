@@ -23,6 +23,9 @@ export const assetMossReferenceDeliveryOptions = referenceDeliveryOptions.filter
 export const MOSS_REF_DEFAULT_MEGAPIXELS = 0.5;
 export const MOSS_REF_MIN_MEGAPIXELS = 0.2;
 export const MOSS_REF_MAX_MEGAPIXELS = 1.0;
+export const SNAPREF_DEFAULT_CACHE_MAX = 40;
+export const SNAPREF_MIN_CACHE_MAX = 0;
+export const SNAPREF_MAX_CACHE_MAX = 128;
 
 export function referenceStageDelivery(settings: AssetRecord, stage: "primary" | "detailer"): string {
   const legacy = settings.snapref_secondary_reference || "none";

@@ -16,8 +16,10 @@ from llm_token_usage import approx_tokens as _approx_tokens, output_token_stats
 from llm_failure_details import format_llm_failure, is_undecoded_base64_value
 from llm_settings import (
     DERIVED_LLM_ROUTING_TASKS,
-    LLM_RISU_DEFAULT_MODE, LLM_RISU_SERVICE, LLM_RISU_SLOT, LLM_SP, LLM_SP_SLOTS,
-    SLOT_DEFAULTS, fixed_sp_slot, risu_slot_display_model,
+    LLM_DECISION_DEFAULT_MODEL, LLM_DECISION_DEFAULT_URL, LLM_DECISION_SERVICE, LLM_DECISION_SLOT, LLM_DECISION_SLOTS,
+    LLM_RISU_DEFAULT_MODE, LLM_RISU_SERVICE, LLM_RISU_SLOT, LLM_SP,
+    LLM_SP_DEFAULT_REASONING_EFFORT, LLM_SP_DEFAULT_THINKING_MODE, LLM_SP_DEFAULT_WORKFLOW, LLM_SP_SLOTS,
+    SLOT_DEFAULTS, fixed_sp_slot, normalize_sp_slot_id, risu_slot_display_model,
     RuntimeSettingsReader, SLOT_COUNT, SLOT_IDS, SLOT_SUFFIXES, UNCONFIGURED_SERVICE, runtime_config,
 )
 
@@ -60,10 +62,15 @@ LOG_DIR = os.path.join(data_root(BASE_DIR), "logs")
 DEFAULT_LLM_MAX_OUTPUT_TOKENS = 0
 _settings_reader = RuntimeSettingsReader(config_root(BASE_DIR))
 _fixed_sp_config = runtime_config({"draft": {"llmProviders": [], "llms": [fixed_sp_slot(slot_id) for slot_id in LLM_SP_SLOTS]}, "apiKeys": {}})
-_fixed_sp_config.pop("llm_reasoning_budget_tokens_sp")  # This setting belongs to the saved reasoning slot.
+_fixed_sp_config.pop("llm_reasoning_budget_tokens_sp", None)  # Saved on the local LLM slot.
 for _sp_slot_id in LLM_SP_SLOTS:
-    _fixed_sp_config.pop(f"llm_context_size{_sp_slot_id[3:]}")
-    _fixed_sp_config.pop(f"llm_vram_headroom_mib{_sp_slot_id[3:]}")
+    _sp_suffix = _sp_slot_id[3:]
+    _fixed_sp_config.pop(f"llm_model{_sp_suffix}", None)
+    _fixed_sp_config.pop(f"llm_local_workflow{_sp_suffix}", None)
+    _fixed_sp_config.pop(f"llm_local_thinking_mode{_sp_suffix}", None)
+    _fixed_sp_config.pop(f"llm_local_reasoning_effort{_sp_suffix}", None)
+    _fixed_sp_config.pop(f"llm_context_size{_sp_suffix}", None)
+    _fixed_sp_config.pop(f"llm_vram_headroom_mib{_sp_suffix}", None)
 _settings_config_ctx: ContextVar[dict | None] = ContextVar("llm_settings_config", default=None)
 
 
@@ -131,6 +138,7 @@ def get_service_catalog() -> list:
         {"id": "gemini", "name": "Gemini AI Studio", "group": "기본", "api_key": "required", "url_override": True, "format": "google"},
         {"id": "openai", "name": "OpenAI 호환 URL", "group": "기본", "api_key": "required", "url_override": True, "format": "openai"},
         {"id": "claude", "name": "Claude", "group": "기본", "api_key": "required", "url_override": True, "format": "anthropic"},
+        {"id": LLM_DECISION_SERVICE, "name": "커스텀 판단모델 URL", "group": "기본", "api_key": "required", "url_override": True, "format": "systemone"},
     ]
 
 
@@ -583,6 +591,28 @@ for _suffix in LLM_SLOT_SUFFIXES[1:]:
         f"llm_pdf_prompt_format{_suffix}": "pdf",
     })
 
+for _sp_slot_id in LLM_SP_SLOTS:
+    _sp_default = fixed_sp_slot(_sp_slot_id)
+    _sp_suffix = _sp_slot_id[3:]
+    _current_config.update({
+        f"llm_model{_sp_suffix}": _sp_default["model"],
+        f"llm_local_workflow{_sp_suffix}": _sp_default["local_workflow"],
+        f"llm_local_thinking_mode{_sp_suffix}": _sp_default["local_thinking_mode"],
+        f"llm_local_reasoning_effort{_sp_suffix}": _sp_default["local_reasoning_effort"],
+        f"llm_context_size{_sp_suffix}": _sp_default["context_size"],
+        f"llm_vram_headroom_mib{_sp_suffix}": _sp_default["vram_headroom_mib"],
+        f"llm_reasoning_budget_tokens{_sp_suffix}": _sp_default["reasoning_budget_tokens"],
+    })
+
+for _decision_slot_id, _decision_profile in LLM_DECISION_SLOTS.items():
+    _decision_suffix = _decision_slot_id[3:]
+    _current_config.update({
+        f"llm_service{_decision_suffix}": LLM_DECISION_SERVICE,
+        f"llm_model{_decision_suffix}": _decision_profile["default_model"],
+        f"llm_url{_decision_suffix}": LLM_DECISION_DEFAULT_URL,
+        f"llm_stream{_decision_suffix}": False,
+    })
+
 
 def migrate_config(config: dict) -> dict:
     """레거시 서비스 스키마를 현재 스키마로 변환 (in-place + 반환).
@@ -631,7 +661,7 @@ def get_config() -> dict:
 
 
 def _normalize_llm_slot(slot: str | None) -> str:
-    normalized = str(_llm_slot_ctx.get() if slot is None else slot).strip().lower()
+    normalized = normalize_sp_slot_id(str(_llm_slot_ctx.get() if slot is None else slot).strip().lower())
     if normalized not in LLM_SLOT_IDS:
         print(f"[LLM_LIMIT] 알 수 없는 슬롯: slot={slot!r}, allowed={LLM_SLOT_IDS}")
         raise ValueError(f"Unknown LLM slot: {slot!r}")
@@ -662,10 +692,14 @@ def _base_config_get(key: str, default=None):
 
 
 def local_llm_workflow_options(slot_id: str) -> dict:
-    suffix = _slot_suffix(slot_id)
+    normalized = _normalize_llm_slot(slot_id)
+    suffix = _slot_suffix(normalized)
     return {
-        "slot_id": slot_id,
-        "reasoning_budget": _base_config_get("llm_reasoning_budget_tokens_sp") or 2048,
+        "slot_id": normalized,
+        "local_workflow": _base_config_get(f"llm_local_workflow{suffix}", LLM_SP_DEFAULT_WORKFLOW) or LLM_SP_DEFAULT_WORKFLOW,
+        "local_thinking_mode": _base_config_get(f"llm_local_thinking_mode{suffix}", LLM_SP_DEFAULT_THINKING_MODE) or LLM_SP_DEFAULT_THINKING_MODE,
+        "local_reasoning_effort": _base_config_get(f"llm_local_reasoning_effort{suffix}", LLM_SP_DEFAULT_REASONING_EFFORT) or LLM_SP_DEFAULT_REASONING_EFFORT,
+        "reasoning_budget": _base_config_get(f"llm_reasoning_budget_tokens{suffix}") or 2048,
         "context_size": _base_config_get(f"llm_context_size{suffix}", LLM_SP["context_size"]),
         "vram_headroom_mib": _base_config_get(f"llm_vram_headroom_mib{suffix}", LLM_SP["vram_headroom_mib"]),
     }
@@ -3067,6 +3101,7 @@ def _llm_provider_identity(slot: str, *, config: dict | None = None) -> str:
         "lmstudio": "http://localhost:1234",
         "ollama": "http://localhost:11434",
         "ollama-cloud": "https://ollama.com",
+        LLM_DECISION_SERVICE: LLM_DECISION_DEFAULT_URL,
     }
     if service in PROVIDER_MANAGER_SERVICES:
         default_url = PROVIDER_MANAGER_SERVICES[service]["endpoint"]
@@ -3076,9 +3111,16 @@ def _llm_provider_identity(slot: str, *, config: dict | None = None) -> str:
         # Other native transports do not use the OpenAI endpoint contract.
         return f"slot:{_normalize_llm_slot(slot)}"
     credential = connection_value("llm_api_key")
-    if not credential and service not in {"ollama", "lmstudio"}:
+    raw_url = connection_value("llm_url", default_url)
+    endpoint = (
+        _normalize_systemone_url(raw_url)
+        if service == LLM_DECISION_SERVICE
+        else _normalize_openai_compat_url(raw_url)
+    )
+    if not credential and service not in {"ollama", "lmstudio"} and not (
+        service == LLM_DECISION_SERVICE and _is_local_decision_url(endpoint)
+    ):
         return f"slot:{_normalize_llm_slot(slot)}"
-    endpoint = _normalize_openai_compat_url(connection_value("llm_url", default_url))
     parts = urlsplit(endpoint)
     endpoint = urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query, ""))
     return "provider:" + hashlib.sha256(
@@ -3295,6 +3337,23 @@ def _normalize_openai_compat_url(base_url: str, suffix: str = "/chat/completions
     if u.endswith("/v1"):
         return u + suffix
     return u + "/v1" + suffix
+
+
+def _normalize_systemone_url(base_url: str, model: str = "") -> str:
+    """System One(/v1/systemone) 호환 엔드포인트 URL 정규화."""
+    raw = (base_url or LLM_DECISION_DEFAULT_URL).strip() or LLM_DECISION_DEFAULT_URL
+    if "{model}" in raw and model:
+        raw = raw.replace("{model}", model)
+    return _normalize_openai_compat_url(raw, suffix="/systemone")
+
+
+def _is_local_decision_url(url: str) -> bool:
+    """로컬 호스트 여부. 로컬 호출은 API 키 없이 허용한다."""
+    try:
+        host = (urlsplit(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in {"localhost", "127.0.0.1", "::1"}
 
 
 def _detect_reasoning_family(model: str, preset: str) -> str:
@@ -3758,6 +3817,7 @@ VISION_SUPPORTED_SERVICES = {
     # 자체 포맷으로 변환하는 서비스들
     "gemini", "claude", "vertex",  # native REST inline_data media parts
     LLM_RISU_SERVICE,  # RisuAI plugin bridge multimodals
+    LLM_DECISION_SERVICE,  # System One compatible multimodal decision models (e.g. clef:cloud)
 }
 
 VISION_UNSUPPORTED_SERVICES = {
@@ -4844,6 +4904,237 @@ async def _call_risu_bridge(messages: list, model: str) -> str:
     return final_text
 
 
+# ─── 커스텀 판단모델 URL (System One) 호출 ───────────────────
+
+class SystemOneError(RuntimeError):
+    """System One (/v1/systemone) 판단 모델 호출 오류."""
+
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _strip_data_uri_prefix(raw_b64: str) -> tuple[str, str]:
+    text = str(raw_b64 or "").strip()
+    if text.startswith("data:") and "," in text:
+        header, payload = text.split(",", 1)
+        mime = header[5:].split(";", 1)[0].strip() or "image/png"
+        return payload.strip(), mime
+    return text, ""
+
+
+def _prepare_systemone_images(images: list | None) -> list[str]:
+    """System One API가 요구하는 raw base64 문자열 목록으로 이미지를 정규화한다."""
+    if not images:
+        return []
+    prepared: list[str] = []
+    for index, item in enumerate(images, start=1):
+        if isinstance(item, str):
+            raw_b64, parsed_mime = _strip_data_uri_prefix(item)
+            mime = parsed_mime or "image/png"
+        elif isinstance(item, (tuple, list)) and len(item) in (2, 3):
+            raw_b64, parsed_mime = _strip_data_uri_prefix(str(item[0] or ""))
+            mime = str(item[1] or parsed_mime or "image/png")
+        else:
+            raise ValueError(f"System One 이미지 형식이 올바르지 않습니다: index={index}")
+        if not raw_b64:
+            continue
+        normalized_b64, _ = _normalize_vision_image(raw_b64, mime)
+        prepared.append(normalized_b64)
+    return prepared
+
+
+def format_systemone_result(result: dict) -> str:
+    """System One JSON 응답을 읽기 쉬운 요약과 원본 JSON으로 포맷한다."""
+    answers = result.get("answers") if isinstance(result, dict) else None
+    lines: list[str] = []
+    if isinstance(answers, dict) and answers:
+        lines.append("[판단 결과 요약]")
+        for key, answer in answers.items():
+            if not isinstance(answer, dict):
+                lines.append(f"- {key}: {answer}")
+                continue
+            qtype = str(answer.get("type") or "")
+            if qtype == "noul":
+                prob = answer.get("noul")
+                if isinstance(prob, (int, float)):
+                    verdict = "예 (true)" if prob >= 0.5 else "아니오 (false)"
+                    lines.append(f"- {key} [noul]: {verdict} ({prob * 100:.1f}%)")
+                elif "answer" in answer:
+                    lines.append(f"- {key} [noul]: {answer.get('answer')}")
+                else:
+                    lines.append(f"- {key} [noul]: {json.dumps(answer, ensure_ascii=False)}")
+            elif qtype == "choice":
+                choice = answer.get("choice", "")
+                probs = answer.get("probabilities") if isinstance(answer.get("probabilities"), dict) else {}
+                conf = answer.get("confidence")
+                prob_text = f" ({probs[choice] * 100:.1f}%)" if choice in probs and isinstance(probs[choice], (int, float)) else ""
+                conf_text = f", 신뢰도 {conf * 100:.1f}%" if isinstance(conf, (int, float)) else ""
+                lines.append(f"- {key} [choice]: {choice}{prob_text}{conf_text}")
+            elif qtype == "score":
+                score = answer.get("score")
+                conf = answer.get("confidence")
+                score_text = f"{score:.3f}" if isinstance(score, (int, float)) else str(score)
+                conf_text = f" (신뢰도 {conf * 100:.1f}%)" if isinstance(conf, (int, float)) else ""
+                lines.append(f"- {key} [score]: {score_text}{conf_text}")
+            else:
+                lines.append(f"- {key}: {json.dumps(answer, ensure_ascii=False)}")
+        lines.append("")
+    lines.append(json.dumps(result, ensure_ascii=False, indent=2))
+    return "\n".join(lines)
+
+
+async def callSystemOne(
+    state: Any,
+    questions: dict[str, dict],
+    *,
+    slot: str = LLM_DECISION_SLOT,
+    model: str | None = None,
+    images: list | None = None,
+    log_history: bool = True,
+    task_key: str = "",
+    call_name: str = "",
+) -> dict:
+    """System One (/v1/systemone) 호환 판단 모델을 호출해 구조화된 확률 응답을 반환한다."""
+    normalized_slot = _normalize_llm_slot(slot)
+    if not isinstance(questions, dict) or not questions:
+        raise ValueError("질문(questions)은 1개 이상의 항목을 포함한 객체여야 합니다.")
+    if len(questions) > 64:
+        raise ValueError("System One 질문은 한 번에 최대 64개까지 보낼 수 있습니다.")
+
+    config_token = _request_config_override_ctx.set(_slot_config_overrides(normalized_slot))
+    slot_token = _llm_slot_ctx.set(normalized_slot)
+    started = time.monotonic()
+    try:
+        service = str(_current_config.get("llm_service") or UNCONFIGURED_SERVICE).strip()
+        if service == UNCONFIGURED_SERVICE:
+            raise SystemOneError("판단 모델 설정에서 프로바이더를 선택하세요.")
+        if service != LLM_DECISION_SERVICE:
+            raise SystemOneError(f"선택한 슬롯({normalized_slot})의 프로바이더가 System One 판단 모델이 아닙니다: {service}")
+
+        use_model = str(model if model is not None else (_current_config.get("llm_model") or "")).strip()
+        if not use_model:
+            raise SystemOneError("판단 모델의 모델명을 입력하세요.")
+
+        endpoint = _normalize_systemone_url(str(_current_config.get("llm_url") or LLM_DECISION_DEFAULT_URL), model=use_model)
+        api_key = str(_current_config.get("llm_api_key") or "").strip()
+        if not api_key and not _is_local_decision_url(endpoint):
+            raise SystemOneError("커스텀 판단모델 URL: API 키가 없습니다. 프로바이더 공통 설정에서 API 키를 입력하세요.")
+
+        try:
+            headers = _build_openai_compat_headers(api_key=api_key)
+        except (TypeError, ValueError) as exc:
+            raise SystemOneError(f"System One Custom Headers 오류: {exc}") from None
+
+        prepared_images = (
+            await asyncio.to_thread(_prepare_systemone_images, images)
+            if images
+            else []
+        )
+        body: dict[str, Any] = {
+            "model": use_model,
+            "state": state,
+            "questions": questions,
+        }
+        if prepared_images:
+            body["images"] = prepared_images
+
+        raw_timeout = _current_config.get("llm_stream_idle_timeout_seconds", 90.0)
+        try:
+            timeout_sec = float(raw_timeout)
+        except (TypeError, ValueError):
+            timeout_sec = 90.0
+        if timeout_sec <= 0:
+            timeout_sec = 300.0
+
+        _llm_log(
+            f"systemone 요청: slot={normalized_slot} url={endpoint} model={use_model} "
+            f"questions={len(questions)} images={len(prepared_images)}"
+        )
+
+        async with _limit_llm_request(normalized_slot):
+            try:
+                async with httpx.AsyncClient(timeout=timeout_sec) as client:
+                    response = await client.post(endpoint, json=body, headers=headers)
+            except httpx.TimeoutException:
+                _llm_log(f"systemone 타임아웃: slot={normalized_slot} model={use_model}")
+                raise SystemOneError("System One 요청 시간이 초과되었습니다.") from None
+            except Exception as exc:
+                redacted = _redact_in_text(str(exc))
+                _llm_log(f"systemone 예외: {redacted}")
+                raise SystemOneError(f"System One 요청 오류: {redacted}") from None
+
+        elapsed = time.monotonic() - started
+        if response.status_code != 200:
+            error_detail = ""
+            try:
+                parsed_error = response.json()
+                if isinstance(parsed_error, dict) and parsed_error.get("error"):
+                    error_detail = str(parsed_error["error"])
+            except Exception:
+                pass
+            if not error_detail:
+                error_detail = response.text[:500]
+            error_detail = _redact_in_text(error_detail)
+            _llm_log(f"systemone 실패: {response.status_code} - {error_detail}")
+            raise SystemOneError(
+                f"System One {response.status_code}: {error_detail}",
+                status_code=response.status_code,
+            )
+
+        try:
+            result = response.json()
+        except Exception as exc:
+            raise SystemOneError(f"System One JSON 응답 파싱 실패: {exc}") from None
+        if not isinstance(result, dict):
+            raise SystemOneError("System One 응답 형식이 JSON 객체가 아닙니다.")
+
+        usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+        prompt_tokens = _normalize_actual_usage_count(
+            usage.get("input_tokens", usage.get("prompt_tokens")),
+            provider="systemone",
+            field="input_tokens",
+        )
+        completion_tokens = _normalize_actual_usage_count(
+            usage.get("output_tokens", usage.get("completion_tokens")),
+            provider="systemone",
+            field="output_tokens",
+        )
+        if completion_tokens is None:
+            completion_tokens = 0
+        _store_actual_usage_in_sink(
+            prompt_tokens,
+            completion_tokens,
+            provider="systemone",
+        )
+        sink = _usage_sink_ctx.get()
+        if isinstance(sink, dict):
+            sink["elapsed"] = elapsed
+            sink["ttft"] = elapsed
+
+        if log_history:
+            _log_history(
+                LLM_DECISION_SERVICE,
+                use_model,
+                [{"role": "user", "content": json.dumps({"state": state, "questions": questions, "image_count": len(prepared_images)}, ensure_ascii=False)}],
+                format_systemone_result(result),
+                completion_tokens,
+                elapsed,
+                completion_tokens / elapsed if elapsed > 0 else 0.0,
+                ttft=elapsed,
+                prompt_tokens=prompt_tokens or 0,
+            )
+
+        _llm_log(
+            f"systemone 성공: model={use_model} answers={len(result.get('answers') or {})} "
+            f"input_tokens={prompt_tokens} elapsed={elapsed:.2f}s"
+        )
+        return result
+    finally:
+        _llm_slot_ctx.reset(slot_token)
+        _request_config_override_ctx.reset(config_token)
+
+
 # ─── 공개 함수 ──────────────────────────────────────────────
 
 async def _dispatch_unlimited(messages: list, service: str, model: str) -> str:
@@ -4859,6 +5150,8 @@ async def _dispatch_unlimited(messages: list, service: str, model: str) -> str:
             return f"[LLM 실패] {exc}"
     if service == LLM_RISU_SERVICE:
         return await _call_risu_bridge(messages, model)
+    if service == LLM_DECISION_SERVICE:
+        return "[LLM 실패] systemone(판단 모델)은 일반 채팅 생성용이 아니라 System One(/v1/systemone) 판단 API 전용입니다."
     if service == UNCONFIGURED_SERVICE:
         return "[LLM 실패] LLM 설정에서 프로바이더를 선택하세요."
     if service == "copilot":
@@ -5021,11 +5314,13 @@ def _routing_entry(task_key: str, *, config: dict | None = None):
 def _routing_for(task_key: str, *, config: dict | None = None):
     """Use only the task's explicit primary and fallback slots."""
     entry = _routing_entry(task_key, config=config)
-    primary = entry.get("primary") if isinstance(entry, dict) else None
+    raw_primary = entry.get("primary") if isinstance(entry, dict) else None
+    primary = normalize_sp_slot_id(raw_primary) if isinstance(raw_primary, str) else raw_primary
     if primary not in LLM_SLOT_IDS:
         print(f"[LLM_ROUTE] 메인 슬롯이 설정되지 않았습니다: task={task_key!r}, entry={entry!r}")
         raise ValueError(f"LLM routing primary is not configured: {task_key!r}")
-    fallback = entry.get("fallback_target")
+    raw_fallback = entry.get("fallback_target")
+    fallback = normalize_sp_slot_id(raw_fallback) if isinstance(raw_fallback, str) else raw_fallback
     if fallback not in LLM_SLOT_IDS:
         if fallback is not None or entry.get("fallback", False):
             print(f"[LLM_ROUTE] 폴백 대상 미지정, 자동 선택하지 않음: task={task_key!r}, primary={primary}, fallback={fallback!r}")
@@ -5747,6 +6042,7 @@ async def callLLMVisionTaskResult(
         "llm_sp2": callLLMVision_sp2,
         "llm_risu": callLLMVision_risu,
         "llm_risu2": callLLMVision_risu2,
+        LLM_DECISION_SLOT: callLLMVision_decision,
     }
 
     async def _invoke(slot: str) -> str:
@@ -5795,13 +6091,14 @@ async def callLLMVisionTaskResult(
     retry_policy = _routing_retry_policy(task_key)
     force_slot_resolved = None
     if force_slot:
-        if force_slot not in _vision_funcs:
+        normalized_force = normalize_sp_slot_id(force_slot) if isinstance(force_slot, str) else force_slot
+        if normalized_force not in _vision_funcs:
             print(
                 f"[LLM_ROUTE] vision force_slot 무효, 일반 라우팅 사용: "
                 f"task={task_key}, force_slot={force_slot!r}"
             )
         else:
-            force_slot_resolved = force_slot
+            force_slot_resolved = normalized_force
     if force_slot_resolved is not None:
         _llm_log(
             f"callLLMVisionTask[{task_key}]: force_slot={force_slot_resolved} "
@@ -8283,6 +8580,9 @@ async def _dispatch_stream_unlimited(messages: list, service: str, model: str):
         finally:
             await _close_stream_iterator(stream)
         return
+    if service == LLM_DECISION_SERVICE:
+        yield {"type": "error", "error": "systemone(판단 모델)은 일반 채팅 생성용이 아니라 System One(/v1/systemone) 판단 API 전용입니다."}
+        return
     if service == UNCONFIGURED_SERVICE:
         yield {"type": "error", "error": "LLM 설정에서 프로바이더를 선택하세요."}
         return
@@ -8785,26 +9085,26 @@ async def callLLMVision_spStream(messages: list, image_b64: str = None, image_mi
 
 
 async def callLLM_sp2(messages: list, model: str = None, json_mode: bool = False) -> str:
-    return await _call_llm_slot_text("llm_sp2", messages, model=model, json_mode=json_mode)
+    return await _call_llm_slot_text("llm_sp", messages, model=model, json_mode=json_mode)
 
 
 async def callLLM_sp2Stream(messages: list, model: str = None, log_history: bool = True,
                            json_mode: bool = False):
-    async for event in _call_llm_slot_text_stream("llm_sp2", messages, model=model,
+    async for event in _call_llm_slot_text_stream("llm_sp", messages, model=model,
                                                  log_history=log_history, json_mode=json_mode):
         yield event
 
 
 async def callLLMVision_sp2(messages: list, image_b64: str = None, image_mime: str = "image/webp",
                            model: str = None, json_mode: bool = False, images: list = None) -> str:
-    return await _call_llm_slot_vision("llm_sp2", messages, image_b64, image_mime,
+    return await _call_llm_slot_vision("llm_sp", messages, image_b64, image_mime,
                                       model=model, json_mode=json_mode, images=images)
 
 
 async def callLLMVision_sp2Stream(messages: list, image_b64: str = None, image_mime: str = "image/webp",
                                  model: str = None, log_history: bool = True,
                                  json_mode: bool = False, images: list = None):
-    async for event in _call_llm_slot_vision_stream("llm_sp2", messages, image_b64, image_mime,
+    async for event in _call_llm_slot_vision_stream("llm_sp", messages, image_b64, image_mime,
                                                    model=model, log_history=log_history,
                                                    json_mode=json_mode, images=images):
         yield event
@@ -8857,6 +9157,32 @@ async def callLLMVision_risu2Stream(messages: list, image_b64: str = None, image
                                     model: str = None, log_history: bool = True,
                                     json_mode: bool = False, images: list = None):
     async for event in _call_llm_slot_vision_stream("llm_risu2", messages, image_b64, image_mime,
+                                                    model=model, log_history=log_history,
+                                                    json_mode=json_mode, images=images):
+        yield event
+
+
+async def callLLM_decision(messages: list, model: str = None, json_mode: bool = False) -> str:
+    return await _call_llm_slot_text(LLM_DECISION_SLOT, messages, model=model, json_mode=json_mode)
+
+
+async def callLLM_decisionStream(messages: list, model: str = None, log_history: bool = True,
+                                 json_mode: bool = False):
+    async for event in _call_llm_slot_text_stream(LLM_DECISION_SLOT, messages, model=model,
+                                                  log_history=log_history, json_mode=json_mode):
+        yield event
+
+
+async def callLLMVision_decision(messages: list, image_b64: str = None, image_mime: str = "image/webp",
+                                 model: str = None, json_mode: bool = False, images: list = None) -> str:
+    return await _call_llm_slot_vision(LLM_DECISION_SLOT, messages, image_b64, image_mime,
+                                       model=model, json_mode=json_mode, images=images)
+
+
+async def callLLMVision_decisionStream(messages: list, image_b64: str = None, image_mime: str = "image/webp",
+                                       model: str = None, log_history: bool = True,
+                                       json_mode: bool = False, images: list = None):
+    async for event in _call_llm_slot_vision_stream(LLM_DECISION_SLOT, messages, image_b64, image_mime,
                                                     model=model, log_history=log_history,
                                                     json_mode=json_mode, images=images):
         yield event

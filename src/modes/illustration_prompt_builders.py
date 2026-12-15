@@ -3,6 +3,12 @@ import json
 import re
 from copy import deepcopy
 
+from illustration_image_sizes import (
+    default_llm_image_size,
+    is_llm_image_size_enabled,
+    llm_image_size_megapixels,
+    llm_image_size_options,
+)
 from manga_page_sizes import MANGA_PAGE_SIZES, parse_manga_page_sizes
 from manga_page_vocabulary import vocabulary as manga_page_vocabulary
 from modes.illustration_prompt_assembly import PromptText, prompt_join, prompt_sub, variable
@@ -11,6 +17,12 @@ from modes.moss_prompt_contract import (
     moss_instruction_fields,
     moss_manga_explicit_fields,
 )
+
+
+def _reference_delivery_uses_llm(toggles, key: str) -> bool:
+    """Return True when the configured SnapRef delivery mode relies on LLM body-vs-face selection."""
+    raw = str((toggles or {}).get(key) or "").strip().lower()
+    return raw in ("", "llm")
 
 # DETAIL-MANGA draws a whole manga page as one MOSS multi_panel image. The
 # model first writes a layered page plan (page enums, a panel inventory, and
@@ -468,6 +480,70 @@ def _combined_keyvis_user_messages(keyvis_messages, *, has_prior_status=False,
     return result
 
 
+def _llm_image_size_options_block(canvas_sizes):
+    """Build the shared candidate image-size block when LLM sizing is enabled."""
+    if not is_llm_image_size_enabled(canvas_sizes):
+        return ""
+    options = llm_image_size_options(llm_image_size_megapixels(canvas_sizes))
+    payload = {
+        "image_size_options": [
+            {
+                "aspect": item["aspect"],
+                "orientation": item["orientation"],
+                "width": item["width"],
+                "height": item["height"],
+            }
+            for item in options
+        ]
+    }
+    return (
+        "# IMAGE SIZE OPTIONS (CHOOSE ONE PER SCENE)\n"
+        + variable(json.dumps(payload, ensure_ascii=False), "LLM 선택용 이미지 크기 후보 (MP 기준)")
+    )
+
+
+def _llm_image_size_instruction(*, moss: bool = False, mask_inline: bool = False, keyvis: bool = False) -> str:
+    """English instruction guiding the LLM to pick an image_size from image_size_options."""
+    target = "the `keyvis` object" if keyvis else "each scene (and `keyvis` when requested)"
+    extra = (
+        " Use each scene's chosen `image_size` for any framed inset `bbox` in that scene."
+        if moss else
+        " Normalize every region's horizontal `x`/`width` against that scene's chosen `image_size.width` "
+        "and vertical `y`/`height` against its chosen `image_size.height`."
+        if mask_inline else ""
+    )
+    return (
+        "IMAGE SIZE SELECTION\n"
+        f"Choose `image_size` (`{{\"width\": W, \"height\": H}}`) for {target} directly from `image_size_options` "
+        "to best fit that scene's composition, framing, camera angle, and visible cast rather than repeating one fixed aspect ratio:\n"
+        "- Vertical framing (standing full body, tall architecture, vertical height or falling, dramatic solo silhouette): "
+        "choose a portrait option (`width < height`, such as 9:16, 2:3, or 3:4).\n"
+        "- Centered close-up, reaction portrait, or balanced compact framing: "
+        "choose a square or near-square option (1:1, 3:4, or 4:3).\n"
+        "- Multi-character interaction, side-by-side cast, horizontal reclining/lying axis, wide action, or establishing scenery: "
+        "choose a landscape or wide option (`width > height`, such as 4:3, 3:2, or 16:9).\n"
+        "Select `image_size` from `image_size_options` BEFORE writing coordinates or framing details, and emit it as "
+        "`{\"width\": W, \"height\": H}`." + extra
+    )
+
+
+def _adapt_moss_system_for_llm_image_size(detail_system, *, keyvis: bool = False):
+    """Replace fixed-canvas wording in DETAIL-MOSS prompts when LLM sizing is enabled."""
+    updated = detail_system.replace(
+        "- `image_size`: `{\"width\": W, \"height\": H}` copied from the supplied scene. Use this size for every bbox in the scene.",
+        "- `image_size`: `{\"width\": W, \"height\": H}` chosen from `image_size_options` to fit this scene's framing and composition. Use this chosen size for every framed inset bbox in the scene.",
+    )
+    updated = updated.replace(
+        "Keep framed inset bboxes compact and placed in an open corner using the supplied `image_size`.",
+        "Keep framed inset bboxes compact and placed in an open corner using the scene's chosen `image_size`.",
+    )
+    updated = updated.replace(
+        "uses the keyvis image_size it was given.",
+        "chooses its image_size from image_size_options.",
+    )
+    return prompt_join("\n\n", (updated, _llm_image_size_instruction(moss=True, keyvis=keyvis)))
+
+
 def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", toggles=None,
                     prior_status=None, prior_time_place=None, mask_inline=False,
                     mask_prompt="", canvas_sizes=None, keyvis_messages=None, registered_names=None,
@@ -547,6 +623,7 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
         # The ordinary assembly above already appended any emotion-label note.
         return messages
     manga = (toggles or {}).get("illustration_output_mode") in ("manga", "manga_both", "manga_simple")
+    llm_size = not manga and is_llm_image_size_enabled(canvas_sizes)
     mask_inline = mask_inline or manga
     batch_names = {character["name"] if isinstance(character, dict) else character
                    for scene in batch for character in scene.get("characters", [])}
@@ -576,15 +653,20 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
             "ORDINARY SCENE INSTRUCTIONS (apply only to scenes)", detail_system,
             "KEY VISUAL INSTRUCTIONS (apply only to keyvis)", keyvis_system,
         ))
+    anima_ref_choice = _reference_delivery_uses_llm(toggles, "anima_reference_delivery")
     if mask_inline or (toggles or {}).get("multi_char_mask_enabled", False):
         detail_system = mask_messages(mask_prompt, {"scenes": prepared} if manga else {}, mask_inline=mask_inline,
             generation_system=detail_system, canvas_sizes=canvas_sizes, manga=manga,
-            positive_note=str((toggles or {}).get("positive_note") or ""))[0]["content"]
+            positive_note=str((toggles or {}).get("positive_note") or ""),
+            include_ref_choice=anima_ref_choice)[0]["content"]
+    if llm_size and not mask_inline:
+        detail_system = prompt_join("\n\n", (detail_system, _llm_image_size_instruction()))
     if keyvis_messages:
         if mask_inline:
             # Replace the generated scenes-only example with the combined root,
             # rather than showing two competing output contracts.
             detail_system = prompt_sub(r"(?s)\n\nOUTPUT\n[^\n]*\n[^\n]*\Z", "", detail_system)
+        ref_key = "ref, " if anima_ref_choice else ""
         detail_system += (
             "\n\nCOMBINED DETAIL AND KEY VISUAL OUTPUT\n"
             "This call performs both tasks. The ordinary-scene instructions apply only to scenes; "
@@ -592,12 +674,19 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
             "scenes array in the same response. Key Visual is an additional promotional composition, "
             "independent of the assigned scene anchors and cast; choose its own supported story instant "
             "and canonical participants using the full Key Visual context. Never copy its state into an ordinary scene. "
-            + ("Use one JSON object. Both keyvis and each scene use background_prompt, composition_prompt, "
-               "regions (name, character_prompt, ref, x, y, width, height). Only scenes have slot. "
+            + ((f"Use one JSON object. Both keyvis and each scene use image_size ({{\"width\": W, \"height\": H}} chosen from image_size_options), background_prompt, composition_prompt, "
+                f"regions (name, character_prompt, {ref_key}x, y, width, height). Only scenes have slot. "
+                if llm_size else
+                f"Use one JSON object. Both keyvis and each scene use background_prompt, composition_prompt, "
+                f"regions (name, character_prompt, {ref_key}x, y, width, height). Only scenes have slot. ")
                if mask_inline else
-               "Use TOON inside <lb-xnai>. The keyvis object uses camera, characters "
-               "(name, positive, position, outfit_state), scene, supplement. "
-               "Each ordinary scene uses its existing fields and exact C anchor slot. ")
+               ("Use TOON inside <lb-xnai>. The keyvis object uses image_size ({width: W, height: H} chosen from image_size_options), camera, characters "
+                "(name, positive, position, outfit_state), scene, supplement. "
+                "Each ordinary scene uses its existing fields, image_size ({width: W, height: H} chosen from image_size_options), and exact C anchor slot. "
+                if llm_size else
+                "Use TOON inside <lb-xnai>. The keyvis object uses camera, characters "
+                "(name, positive, position, outfit_state), scene, supplement. "
+                "Each ordinary scene uses its existing fields and exact C anchor slot. "))
             + ("The root fields are scenes and keyvis: {\"scenes\":[...],\"keyvis\":{...}}. " if mask_inline else
                "The top-level TOON fields are scenes and keyvis. ")
             + "Write scenes first, then keyvis. If no scene anchors remain, return scenes: [] and keyvis only."
@@ -648,6 +737,7 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
         + variable(json.dumps(registered_names, ensure_ascii=False), "현재 등록 인물 구분")
         if registered_names is not None else ""
     )
+    image_size_block = _llm_image_size_options_block(canvas_sizes) if llm_size else ""
     limit_block = (
         "Maximum separately depicted people per image, including NPCs: "
         + variable((toggles or {}).get("character_limit", 3), "인물 수 제한") + "."
@@ -666,11 +756,16 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
            + ("anchor_segment (its source instant), x/y/width/height (page-local placement), "
               "dialogue [{speaker,text,x,y,width}] (panel-local placement), " if manga_script else "")
            + "and regions aligned with the slot's characters array (character_prompt: pose/expression/placement, "
-           "ref, x, y, width, height in panel-local coordinates). Do not repeat names or shared appearance in regions. "
+           + ("ref, " if anima_ref_choice else "") + "x, y, width, height in panel-local coordinates). Do not repeat names or shared appearance in regions. "
            "Use null for an absent character, keeping the other indices unchanged; [] means no depicted characters. " if manga else
-           ". Each scene has slot, background_prompt, composition_prompt, regions "
-           "(name, character_prompt, ref, x, y, width, height). " if mask_inline else
-           ". Each scene has slot, camera, characters (name, positive, position), scene, supplement. ")
+           (". Each scene has slot, image_size ({\"width\": W, \"height\": H} chosen from IMAGE SIZE OPTIONS above), background_prompt, composition_prompt, regions "
+            "(name, character_prompt, " + ("ref, " if anima_ref_choice else "") + "x, y, width, height). "
+            if llm_size else
+            ". Each scene has slot, background_prompt, composition_prompt, regions "
+            "(name, character_prompt, " + ("ref, " if anima_ref_choice else "") + "x, y, width, height). ") if mask_inline else
+           (". Each scene has slot, image_size ({width: W, height: H} chosen from IMAGE SIZE OPTIONS above), camera, characters (name, positive, position), scene, supplement. "
+            if llm_size else
+            ". Each scene has slot, camera, characters (name, positive, position), scene, supplement. "))
         + ("Each scene belongs to ONE 3- or 4-panel page. "
            + ("PLAN OFF: the prepared scenes have selection intent only. Create the page layout, "
               "source-faithful script and images together. Every panel includes dialogue: keep spoken lines "
@@ -699,13 +794,19 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
            "Facts that change within this page belong only in the relevant panel's character_prompt, "
            "not in shared positive text. "
            + ("Check that every panel includes its dialogue array before returning the JSON. " if manga_script else "")
+           + 'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK with zero conflicts. '
            + "No extra fields or prose." if manga else
            "Use the exact supplied C anchor as slot. "
-           "Write the final visible identities only in regions. No extra fields or prose."
-           if mask_inline else "No extra fields.</lb-xnai>")
+           "Write the final visible identities only in regions. "
+           'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK with zero conflicts. '
+           "No extra fields or prose."
+           if mask_inline else
+           "Before emitting the output, briefly walk through PRE-OUTPUT SELF-CHECK in your thinking and fix any visual or physical conflict. "
+           "No extra fields.</lb-xnai>")
     )
     if cache_friendly_order:
         user_blocks = (
+            image_size_block,
             limit_block,
             registered_block,
             past_block,
@@ -729,6 +830,7 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
             past_block,
             segmented_block,
             registered_block,
+            image_size_block,
             limit_block,
             return_block,
         )
@@ -785,48 +887,22 @@ def _reference_choice_instruction(target_subject: str) -> str:
     )
 
 
-def _moss_reference_instruction(manga: bool, natural: bool) -> str:
+def _moss_reference_instruction(manga: bool, natural: bool, *, include_ref_choice: bool = True) -> str:
     reference_caption = "actor instruction" if manga else "character item's caption"
     ref_target = (
         "Every actor object in `panels[].actors[]` and `cross_panel_actors[]`"
         if manga else "Every `character` item object in `items[]`"
     )
-    return prompt_join(
-        "\n\n",
-        (
-            "CHARACTER REFERENCE MODE\n"
-            "The image model receives character reference images for every character whose name is supplied in "
-            "the reference list, routed to each character's own region. For every referenced character, preserve "
-            "the complete visible identity and current wardrobe from its selected Profile and state in its "
-            + reference_caption + ", including appearance, face_tags, eye_tags, eye_prompt and absolute_tags"
-            "—EXCEPT Profile default clothing or hairstyle/length/drape traits superseded by tracked "
-            "`state.outfit`/`state.hair` or excluded by `character_negative` (keep inherent hair color from "
-            "Profile, NEVER import narrative skin-tone or complexion words such as tan, bronzed, olive, dark, "
-            "or pale when the Profile omits a skin-tone tag because the reference image supplies canonical skin "
-            "tone, NEVER carry `long hair` or `straight hair` from Profile or a reference picture into "
-            "a full bun/updo or short cut, and NEVER carry a Profile default bun/ponytail into `hair down`). "
-            "Reference images supplement those settings; they never authorize a shorter appearance summary, "
-            "omission of "
-            + ("non-superseded distinctive visible traits—including visible Profile body proportions and exact "
-               "breast-size tier (`flat chest`, `small/medium/large/huge/gigantic breasts`, stature, build, and hip "
-               "proportions) whenever the torso/chest is visible from front, three-quarter, or side views, without "
-               "softening or euphemizing the supplied tier (especially under `ref: \"face\"`, where the reference "
-               "image contains only the face and text is the sole body-proportion anchor)—a different outfit, or "
-               "reverting a changed hairstyle back to the reference picture's default hair. Express all retained "
-               "profile and wardrobe traits in fluent natural-language English sentences without Danbooru tags or "
-               "emphasis weights. "
-               if natural else "non-superseded distinctive tags—including visible Profile body-proportion and "
-               "exact breast-size tags (`flat chest`, `small/medium/large/huge/gigantic breasts`, stature, build, "
-               "and hip proportions) verbatim at their exact tier whenever the torso/chest is visible from front, "
-               "three-quarter, or side views (especially under `ref: \"face\"`, where the reference image contains "
-               "only the face and text is the sole body-proportion anchor)—a different outfit, or reverting a "
-               "changed hairstyle back to the reference picture's default hair. ")
-            + "Do not write the character's identity name in the " + reference_caption + ". "
-            "Do not add reference-picture numbering or markers to the text. "
-            "Characters without a reference keep the ordinary instruction rules.",
-            _reference_choice_instruction(ref_target),
-        ),
-    )
+    parts = [
+        "CHARACTER REFERENCE MODE\n"
+        "Characters listed in `# REFERENCE PICTURES` receive visual reference images routed automatically to their own regions. "
+        "Reference images reinforce likeness—they supplement, never replace, describing each character's visible identity, body proportions, and current wardrobe/hair in its "
+        + reference_caption + ". "
+        "Never write the character's proper name or reference-picture numbering inside image descriptions.",
+    ]
+    if include_ref_choice:
+        parts.append(_reference_choice_instruction(ref_target))
+    return prompt_join("\n\n", parts)
 
 
 def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=None,
@@ -851,10 +927,13 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
     a cross-panel actor instead of being clipped into a panel.
     """
     manga = (toggles or {}).get("illustration_output_mode") in ("manga", "manga_both", "manga_simple")
+    llm_size = not manga and is_llm_image_size_enabled(canvas_sizes)
     natural = is_moss_natural_detail(toggles)
     composition_hints = manga and bool((toggles or {}).get("manga_composition_hint_enabled"))
     if not manga:
         detail_system = moss_instruction_fields(detail_system, natural=natural)
+        if llm_size:
+            detail_system = _adapt_moss_system_for_llm_image_size(detail_system)
     if manga:
         from modes.illustration_context_pipeline import render_call2_prompt
         detail_system = prompt_sub(
@@ -864,6 +943,10 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                 include_server_limits=False), detail_system)
         detail_system = prompt_sub(
             r"\{\{#when::lb-xnai\.manga_composition_hint::tis::1\}\}[\s\S]*?\{\{/when\}\}",
+            lambda match: render_call2_prompt(match.group(0), toggles or {}, include_server_limits=False),
+            detail_system)
+        detail_system = prompt_sub(
+            r"\{\{#when::lb-xnai\.nsfw::tis::1\}\}[\s\S]*?\{\{/when\}\}",
             lambda match: render_call2_prompt(match.group(0), toggles or {}, include_server_limits=False),
             detail_system)
     keyvis_canvas = {
@@ -896,7 +979,17 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
         if not reference_names:
             reference_names = list(available.values())
         if reference_names or always_include_reference_instruction:
-            detail_system = prompt_join("\n\n", (detail_system, _moss_reference_instruction(manga, natural)))
+            detail_system = prompt_join(
+                "\n\n",
+                (
+                    detail_system,
+                    _moss_reference_instruction(
+                        manga,
+                        natural,
+                        include_ref_choice=_reference_delivery_uses_llm(toggles, "moss_reference_delivery"),
+                    ),
+                ),
+            )
     anchors = {f"SLOT{slot}": anchor for anchor, slot in (segment_slots or {}).items()}
     prepared = []
     for scene in batch:
@@ -930,6 +1023,10 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                 if composition_hints else
                 "2-5 primary panels; 1 only for an explicitly requested splash")
             entry["page_size_options"] = options
+        elif llm_size:
+            # Do not pre-pick a size for the model; it chooses image_size from
+            # IMAGE SIZE OPTIONS for each scene's framing and composition.
+            entry.pop("image_size", None)
         else:
             size = (canvas_sizes or {}).get(profile) or (1024, 1024)
             entry["image_size"] = {"width": int(size[0]), "height": int(size[1])}
@@ -992,6 +1089,7 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
         + variable(json.dumps(reference_names, ensure_ascii=False), "참조 이미지가 있는 캐릭터")
         if reference_names else ""
     )
+    image_size_block = _llm_image_size_options_block(canvas_sizes) if llm_size else ""
     limit_block = (
         "Maximum separately depicted people per image, including NPCs: "
         + variable((toggles or {}).get("character_limit", 3), "인물 수 제한") + "."
@@ -1010,13 +1108,22 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
                              "Choose image_size from these page_size_options (already scaled):\n"
                              + variable(json.dumps({"page_size_options": manga_page_size_options(canvas_sizes)},
                                                    ensure_ascii=False), "KEYVIS 만화 페이지 크기"))
+        elif llm_size:
+            keyvis_block += ("Add exactly one keyvis object to the same JSON root: "
+                             "{\"scenes\":[...],\"keyvis\":{...}}. keyvis has no slot. It uses the ordinary "
+                             "single-image MOSS layout fields: image_size, summary {caption}, items "
+                             "(character items and standalone independent object items use {label, name, caption} with NO bbox; "
+                             "omit character-bound weapons/tools/garments as separate objects; emit bbox, "
+                             "bbox_coord_space \"abs_centralized\", and bbox_format \"yxyx\" ONLY for a framed inset). "
+                             "Choose keyvis image_size as {\"width\": W, \"height\": H} from IMAGE SIZE OPTIONS above "
+                             "to best fit the Key Visual composition and cast.")
         else:
             keyvis_block += ("Add exactly one keyvis object to the same JSON root: "
                              "{\"scenes\":[...],\"keyvis\":{...}}. keyvis has no slot. It uses the ordinary "
                              "single-image MOSS layout fields: image_size, summary {caption}, items "
-                             "(character items use {label, name, caption} with NO bbox; optional object items use "
-                             "{label, name, caption, bbox}), and bbox_coord_space \"abs_centralized\", bbox_format \"yxyx\" "
-                             "when object bboxes are emitted. "
+                             "(character items and standalone independent object items use {label, name, caption} with NO bbox; "
+                             "omit character-bound weapons/tools/garments as separate objects; emit bbox, "
+                             "bbox_coord_space \"abs_centralized\", and bbox_format \"yxyx\" ONLY for a framed inset). "
                              "Choose keyvis image_size from the supplied key visual canvases: use the group canvas "
                              "when keyvis depicts two or three people, otherwise the solo canvas.\n"
                              + variable(json.dumps(keyvis_canvas or {"solo": [1024, 1024], "group": [1024, 1024]},
@@ -1028,103 +1135,26 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
         if manga else ""
     )
     if manga:
-        return_block = ("Return one JSON object inside <lb-xnai> with a scenes array for exactly these page anchors: "
-                 + variable(json.dumps([scene["slot"] for scene in prepared] + ([-1] if keyvis_messages else [])), "출력할 원문 앵커 목록")
-                 + ". Follow the layered schema in the DETAIL-MANGA system prompt: page, panels and "
-                 "cross_panel_actors, not flat items. "
-                 + ("For each ordinary scene, use 2-5 primary shots in divided or layered panels; choose any count to fit the source and readability. "
-                    "Panel counts may repeat freely, including two or three panels on ordinary pages, provided each page "
-                    "uses a different allowed composition. The catalog's five-to-two order is presentation "
-                    "only; do not require more panels or panel-count variety, and do not collapse multi-step events into two panels for convenience. "
-                    "Each 2-5-panel scene MUST include summary as "
-                    "its chosen composition ID integer; this is required metadata, not analysis. "
-                    "Use each allowed composition ID and its actual grouping at most once across all scenes "
-                    "in this request. "
-                    "IDs 4 and 18 are forbidden, including via transposition. "
-                    if composition_hints else
-                    "For each ordinary scene, use 2-5 primary shots in divided or layered panels; use 2 panels when a focused two-shot pairing fits the beat, without collapsing multi-step events for convenience. ")
-                 + ("The ordinary-scene count-selection guidance above does not override the KEY VISUAL-specific "
-                    "section-summary and preferred panel-count instructions. " if keyvis_messages else "")
-                 + "Preserve distinct action changes, causal details and responses without inventing filler. "
-                 "Apply PAGE COMPOSITION KNOWLEDGE before writing actors: compose the whole page through "
-                 "nested horizontal and vertical groups, relative panel areas and proportions, emphasis and "
-                 "a clear reading path. The sequence of moments does not dictate a single column. "
-                 "Never arrange the whole page as one horizontal row of three or four side-by-side panels. "
-                 "Express the chosen spatial relationships in the actual panel regions; shot angles and "
-                 "frame contours alone do not change the layout. "
-                 "For both ordinary panels and inset shots, choose readable rectangular, slanted or asymmetric "
-                 "manga contours; describe the sloping edges in the panel instruction. A bbox encloses a frame, "
-                 "not a requirement for a rectangular outline. These are varied comic frames, not regular polygon tiles. "
-                 "Also consider one full-canvas borderless main scene with readable framed inset shots over its continuous setting. "
-                 "For that choice, first compose one complete illustration filling the entire canvas, then superimpose "
-                 "the smaller framed scenes on top; state this order explicitly in page.instruction and retain the full-canvas "
-                 "main bbox. Do not reduce that underlying scene to a bottom strip or partition its background into rows. "
-                 "Count that main scene once and each inset once; use shape borderless for the main panel, shape inset for "
-                 "the smaller shots, boundaries overlapping and flow layered. Keep attachedTo empty between these layers. "
-                 "An inset shape does not require a rectangle; its instruction specifies the contour. "
-                 "Optionally place one main body in front of selected inset edges using cross_panel_actors with "
-                 "relation page_foreground_overlay: continuous background behind, inset scenes in the middle, "
-                 "main body in front. List its home panel first in spansPanels and preserve separate actors "
-                 "inside the crossed inset shots. Keep other actors and dialogue in their own panels; "
-                 "do not duplicate frames as objects or draw layout labels. "
-                 "Keep superimposed inset frames out of background actors' heads, torsos, and arms: place insets in open "
-                 "margins, corners, sky, or lower ground, and never pinch a background figure from both sides with overlapping insets. "
-                 "Keep speech balloons clear of character heads inside short panels and insets, leaving enough vertical "
-                 "height below the balloon for the framed head and shoulders without spilling past the panel bottom, "
-                 "and set dialogue[].tail accurately toward the speaker. "
-                 "A single full-page panel is allowed only for an explicitly requested splash. "
-                 "Choose image_size from page_size_options first, then author absolute centered yxyx integer bboxes "
-                 "ONLY for panels, dialogue, and optional objects (do NOT emit bbox on actors or cross_panel_actors). "
-                 "For ordinary divisions, default to touching shared dividers with reciprocal attachedTo panelId links. "
-                 "Keep the actors array in each panel's JSON shape (use [] when no ordinary character appears "
-                 "in that panel; whenever a character is visibly depicted in the panel and not owned by "
-                 "cross_panel_actors, emit a matching {name, instruction} object in actors with NO bbox rather than "
-                 "describing that character only in panel.instruction). "
-                 "Use name for each actor and cross_panel_actors entry, copying the character's supplied "
-                 "name verbatim; visibleNames lists those same character names. "
-                 + ("Unpack every visible, NON-SUPERSEDED profile and state appearance/wardrobe tag into fluent "
-                    "natural-language English sentences across page, panel, actor, cross_panel_actors "
-                    "and object descriptions—`state.outfit` supersedes `profile.default_outfit`, and `state.hair` "
-                    "supersedes conflicting hairstyle, length, and drape tags in `profile.appearance` and "
-                    "`profile.face_tags` (keep only inherent hair color from Profile; for a full bun/updo without "
-                    "`long hair`/`half updo` in `state.hair`, describe ONLY the bun, inherent hair color, and bangs—"
-                    "NEVER write \"long <color> hair gathered/tied/in a bun\", even when Profile or reference pictures "
-                    "show long hair; for a short cut/bob cut, omit any stale `long hair` in `face_tags`). Never copy "
-                    "raw Danbooru/booru tags, underscores, rating labels or emphasis weights; apply the system's "
-                    "dialogue length rule to speech. "
-                    if natural else
-                    "Keep non-superseded character tags in actors (`state.outfit` supersedes `profile.default_outfit`, "
-                    "and `state.hair` supersedes conflicting hairstyle, length, and drape tags in `profile.appearance`/"
-                    "`profile.face_tags` while keeping inherent hair color—never emit `long hair` alongside a full "
-                    "bun/updo or short cut); apply the system's dialogue length rule to speech. ")
-                 + "Write all captions and instructions in English, even when the source is Korean. "
-                 "Only dialogue[].text uses the dialogue output language: "
-                 + variable((toggles or {}).get("speak_language") or "한국어", "만화 대사 언어") + ". "
-                 + ("Slot -1 is the whole-section KEYVIS page in that same scenes array. " if keyvis_messages else "")
-                 + "No prose outside the JSON.")
+        return_block = (
+            "Return one JSON object inside <lb-xnai> with a scenes array for these exact page anchors: "
+            + variable(json.dumps([scene["slot"] for scene in prepared] + ([-1] if keyvis_messages else [])), "출력할 원문 앵커 목록")
+            + ". Follow the layered schema (`image_size`, `page`, `panels`, `cross_panel_actors`; integer `bbox` on `panels` ONLY, NO `bbox` on actors, cross_panel_actors, objects, or dialogue). "
+            + ("Include a unique unused integer `summary` composition ID on every page (IDs 4 and 18 forbidden). " if composition_hints else "")
+            + "Write all captions and instructions in English; write ONLY `dialogue[].text` in "
+            + variable((toggles or {}).get("speak_language") or "한국어", "만화 대사 언어") + ". "
+            + ("Slot -1 is the whole-section KEYVIS page in that same scenes array. " if keyvis_messages else "")
+            + 'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK with zero conflicts. '
+            + "No prose outside the JSON."
+        )
     else:
-        return_block = ("Return one JSON object inside <lb-xnai> with a scenes array for exactly these C anchors: "
-                 + variable(json.dumps([scene["slot"] for scene in prepared]), "출력할 원문 앵커 목록")
-                 + ". Each scene has slot, image_size, summary {caption}, items "
-                 "(character items use {label, name, caption} with NO bbox; optional object items use {label, name, caption, bbox}), "
-                 "and bbox_coord_space \"abs_centralized\", bbox_format \"yxyx\" when object bboxes are emitted. "
-                 "Do NOT compute or emit bbox coordinates for character items; express each character's screen position, "
-                 "framing, body axis and occlusion clearly in summary.caption and caption. "
-                 "Use the scene's image_size only for object item bboxes as absolute centered yxyx pixel offsets. "
-                 "Include every assigned registered character and each independently depicted source-supported NPC "
-                 "as a character item, and every distinct visible object "
-                 "whose position matters as an object item. "
-                 + ("Unpack every visible, NON-SUPERSEDED profile and state appearance/wardrobe tag into fluent "
-                    "natural-language English sentences across summary.caption and every character or object "
-                    "item's caption—`state.outfit` supersedes `profile.default_outfit`, and `state.hair` "
-                    "supersedes conflicting hairstyle, length, and drape tags in `profile.appearance` and "
-                    "`profile.face_tags` (keep only inherent hair color from Profile; for a full bun/updo without "
-                    "`long hair`/`half updo` in `state.hair`, describe ONLY the bun, inherent hair color, and bangs—"
-                    "NEVER write \"long <color> hair gathered/tied/in a bun\", even when Profile or reference pictures "
-                    "show long hair; for a short cut/bob cut, omit any stale `long hair` in `face_tags`). Never copy "
-                    "raw Danbooru/booru tags, underscores, rating labels or emphasis weights. " if natural else "")
-                 + ("Also include the single keyvis object described above. " if keyvis_messages else "")
-                 + "No prose outside the JSON.")
+        return_block = (
+            "Return one JSON object inside <lb-xnai> with a scenes array for these exact C anchors: "
+            + variable(json.dumps([scene["slot"] for scene in prepared]), "출력할 원문 앵커 목록")
+            + ". Follow the MOSS layout schema (`slot`, `image_size`, `summary: {\"caption\": \"...\"}`, `items`; NO `bbox` on character or standalone object items—emit `bbox` + `bbox_coord_space` + `bbox_format` ONLY for a framed inset). "
+            + ("Also include the single `keyvis` object in the same JSON root. " if keyvis_messages else "")
+            + 'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK with zero conflicts. '
+            + "No prose outside the JSON."
+        )
     nsfw_block = (
         "NSFW mode enabled; follow the source-based content policy above."
         if manga and (toggles or {}).get("nsfw") else ""
@@ -1132,6 +1162,7 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
     if cache_friendly_order:
         user_blocks = (
             vocab_block,
+            image_size_block,
             limit_block,
             registered_block,
             reference_block,
@@ -1159,6 +1190,7 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
             segmented_block,
             registered_block,
             reference_block,
+            image_size_block,
             limit_block,
             keyvis_block,
             vocab_block,
@@ -1230,9 +1262,9 @@ def detail_system_prompt(protected, lb_extra_system_prompt, detail_prompt, *,
                          genre_crossover_works="", genre_secondary_crossover_prompt=""):
     """Build the shared DETAIL system prompt for both runtime and preview.
 
-    DETAIL-MANGA excludes the active bot image policy because that policy targets
-    single-image V3/regional contracts that conflict with multi-panel MOSS pages,
-    while projecting explicit_policy onto the layered panel contract when NSFW is on.
+    Strips built-in SELECT/V3 preset boilerplate from active bot policies while
+    preserving any custom user instructions, and removes standalone OUTPUT/FINAL
+    CHECK wrappers from embedded explicit_policy across ANIMA, MOSS, and manga.
     """
     context = role_context(
         protected,
@@ -1297,11 +1329,16 @@ def _registered_alias_reference(selected_names, registered_aliases) -> str:
     return "\n".join(lines)
 
 
-def resolution_messages(profile_inference_enabled, selected_names, tracked_state, catalog, segmented_current, card_identity_context, persona_context, profile_system, *, selection=None, anchors=None, draw_point_anchors=None, emotion=False, background_context=None, registered_aliases=None):
+def resolution_messages(profile_inference_enabled, selected_names, tracked_state, catalog, segmented_current, card_identity_context, persona_context, profile_system, *, selection=None, anchors=None, draw_point_anchors=None, emotion=False, background_context=None, registered_aliases=None, pre_resolved_characters=None):
     # NPC candidates are part of the resolve contract regardless of whether the
     # NPC card-generation node is enabled. The toggle only controls card/image
     # creation, not whether unregistered participants are identified.
     npc_extension = bool(selection and not profile_inference_enabled)
+    decision_split = bool(
+        pre_resolved_characters is not None
+        and selection
+        and not profile_inference_enabled
+    )
     if profile_inference_enabled:
         profile_system = prompt_join("\n\n", [
             profile_system or "",
@@ -1396,9 +1433,15 @@ def resolution_messages(profile_inference_enabled, selected_names, tracked_state
              ", then characters (registered identity references only; zero, one or multiple names)")
         )
         output_contract = (
-            "Return only a JSON object with characters, npc_candidates and scene_plan arrays.\n"
-            "Each top-level characters item has name (an exact registered name from the list above).\n"
-            "Each scene_plan item has anchor_segment (an exact selectable C anchor), "
+            (
+                "Return only a JSON object with npc_candidates and scene_plan arrays.\n"
+                "Registered CURRENT participants and visual profiles were already resolved by the preceding "
+                "decision model stage, so do NOT include a top-level characters array.\n"
+                if decision_split else
+                "Return only a JSON object with characters, npc_candidates and scene_plan arrays.\n"
+                "Each top-level characters item has name (an exact registered name from the list above).\n"
+            )
+            + "Each scene_plan item has anchor_segment (an exact selectable C anchor), "
             + scene_fields + cast_tail + ". "
             + ("" if emotion else "Apply the active single/shared policy to the visible subjects, not this array's length.\n")
             + ("Each npc_candidates item has name (the character's personal name as a storage-safe identifier; "
@@ -1416,9 +1459,21 @@ def resolution_messages(profile_inference_enabled, selected_names, tracked_state
             + "No extra fields."
         )
         alias_reference = _registered_alias_reference(selected_names, registered_aliases)
+        confirmed_registered_block = (
+            "\n\n# CONFIRMED REGISTERED CURRENT PARTICIPANTS (ALREADY RESOLVED BY DECISION MODEL)\n"
+            + variable(
+                json.dumps(list(pre_resolved_characters or []), ensure_ascii=False),
+                "판단 모델 확정 등장인물",
+            )
+            + "\nThe preceding decision model stage already determined these participating registered characters "
+            "and their visual profiles. Do not re-predict or emit a top-level characters array. Focus only on "
+            "what selection mode cannot produce: unregistered npc_candidates and scene_plan."
+            if decision_split else ""
+        )
         user_content = (
             "# COMPLETE REGISTERED CHARACTER ROSTER\n"
             + variable(json.dumps(selected_names, ensure_ascii=False), "등록 캐릭터 목록")
+            + confirmed_registered_block
             + ("\n\n" + variable(card_identity_context, "캐릭터 카드 정체성 자료") if card_identity_context else "")
             + ("\n\n" + selection[1]["content"] if selection else "")
             + "\n\n# FULL CURRENT CONTEXT SEGMENTS\n"
@@ -1494,6 +1549,14 @@ def resolution_messages(profile_inference_enabled, selected_names, tracked_state
         "full name, localized spelling or alias matches the registered roster or a registered card alias; "
         "such a person is registered, not an NPC."
     ) if npc_extension else ""
+    decision_split_requirement = (
+        "DECISION-MODEL SPLIT MODE ACTIVE: Registered CURRENT character participation and visual profiles "
+        "have already been resolved by the preceding decision model stage. Do NOT output a top-level "
+        "characters array. Return ONLY npc_candidates and scene_plan as requested at the end of the user "
+        "message. Use CONFIRMED REGISTERED CURRENT PARTICIPANTS for registered scene subjects, while still "
+        "excluding every person in COMPLETE REGISTERED CHARACTER ROSTER (and all registered card aliases) "
+        "from npc_candidates."
+    ) if decision_split else ""
     background_requirement = ""
     if emotion and selection and background_context:
         from emotion_background_cards import selection_instruction
@@ -1504,7 +1567,7 @@ def resolution_messages(profile_inference_enabled, selected_names, tracked_state
         )
         user_content += selection_instruction(background_context)
     return [
-        {"role": "system", "content": prompt_join("\n\n", [selection[0]["content"], profile_system, npc_system_requirement, background_requirement]) if selection else str(profile_system or "").strip()},
+        {"role": "system", "content": prompt_join("\n\n", [selection[0]["content"], profile_system, npc_system_requirement, decision_split_requirement, background_requirement]) if selection else str(profile_system or "").strip()},
         {"role": "user", "content": user_content},
     ]
 
@@ -1614,20 +1677,21 @@ def npc_generation_instruction_block(instruction):
     )
 
 
-def npc_card_instructions(prompts, toggles):
+def npc_card_instructions(prompts, toggles, *, include_genre: bool = True):
     moss = (toggles or {}).get("illustration_model_family") == "moss"
     # MOSS uses its own card instruction so the existing ANIMA prompt is not
     # touched. Older installs without the file fall back to the shared prompt.
     instructions = (prompts.get("npc_generation_moss") if moss else "") or prompts.get("npc_generation", "")
     bot_npc_instruction = npc_generation_instruction_block((toggles or {}).get("npc_generation_instruction", ""))
+    genre_block = role_context("", "", **genre_role_kwargs(prompts, toggles)) if include_genre else ""
     return prompt_join("\n\n", filter(None, [
         instructions,
         bot_npc_instruction,
-        role_context("", "", **genre_role_kwargs(prompts, toggles)),
+        genre_block,
     ]))
 
 
-def npc_generation_messages(prompts, candidates, past_text, segmented, toggles, *, name_tag_candidates=None):
+def npc_generation_messages(prompts, candidates, past_text, segmented, toggles, *, name_tag_candidates=None, include_genre: bool = True):
     from modes.illustration_npc import NPC_GENDER_TAGS
     genre = str((toggles or {}).get("genre") or "").strip()
     secondary_bot = is_secondary_bot_genre(genre)
@@ -1638,7 +1702,7 @@ def npc_generation_messages(prompts, candidates, past_text, segmented, toggles, 
     )
     return [
         {"role": "system", "content": prompt_join("\n\n", filter(None, [
-            npc_card_instructions(prompts, toggles),
+            npc_card_instructions(prompts, toggles, include_genre=include_genre),
             secondary_npc_prompt,
         ]))},
         {"role": "user", "content": prompt_join("\n\n", filter(None, [
@@ -1651,7 +1715,10 @@ def npc_generation_messages(prompts, candidates, past_text, segmented, toggles, 
         ]))},
     ]
 
-def keyvis_task_message(max_chars, roster_text, allowed, *, mask_inline=False):
+def keyvis_task_message(max_chars, roster_text, allowed, *, mask_inline=False, canvas_sizes=None):
+    llm_size = is_llm_image_size_enabled(canvas_sizes)
+    size_options_block = ("\n\n" + _llm_image_size_options_block(canvas_sizes)) if llm_size else ""
+    ex_w, ex_h = default_llm_image_size(canvas_sizes, character_count=1) if llm_size else (1024, 1024)
     return {
         "role": "user",
         "content": (
@@ -1665,18 +1732,23 @@ def keyvis_task_message(max_chars, roster_text, allowed, *, mask_inline=False):
             + "\nChoose subjects for the narrative and active image policy, not registration status. "
             "Use exact canonical names only for selected registered identities and source-grounded role labels for NPCs. "
             "An NPC can be the sole subject under SINGLE; anonymous partner fragments have no separate entry."
+            + size_options_block
             + ("\n\n# OUTPUT SCHEMA\n"
-            '{"keyvis":{"background_prompt":"shared camera and setting",'
+            + (f'{{"keyvis":{{"image_size":{{"width":{ex_w},"height":{ex_h}}},'
+               if llm_size else '{"keyvis":{')
+            + '"background_prompt":"shared camera and setting",'
             '"composition_prompt":"neutral placement and physical relations",'
             '"regions":[{"name":"exact canonical name or NPC role label",'
             '"character_prompt":"final character image tags",'
             '"x":number,"y":number,"width":number,"height":number}]}}\n'
-            "Use finite JSON numbers derived from this image for the coordinate fields. "
+            + ("Choose image_size from IMAGE SIZE OPTIONS above before computing region coordinates. " if llm_size else "")
+            + "Use finite JSON numbers derived from this image for the coordinate fields. "
             "Return only this JSON object."
             if mask_inline else "\n\n# OUTPUT SCHEMA\n"
             "<lb-xnai>\n"
             "keyvis:\n"
-            "  camera: ...\n"
+            + (f"  image_size:\n    width: {ex_w}\n    height: {ex_h}\n" if llm_size else "")
+            + "  camera: ...\n"
             "  characters:\n"
             "    - positive: ...\n"
             "      name: exact canonical name or NPC role label\n"
@@ -1688,12 +1760,15 @@ def keyvis_task_message(max_chars, roster_text, allowed, *, mask_inline=False):
             "  scene: ...\n"
             "  supplement: ...\n"
             "scenes: []\n"
-            "</lb-xnai>\n\nReturn only this block.")
+            "</lb-xnai>\n\n"
+            + ("Choose image_size from IMAGE SIZE OPTIONS above. " if llm_size else "")
+            + "Return only this block.")
         ),
     }
 
 def mask_messages(system_prompt, scene_payload, *, mask_inline=False, generation_system="",
-                  keyvis=False, manga=False, canvas_sizes=None, positive_note=""):
+                  keyvis=False, manga=False, canvas_sizes=None, positive_note="",
+                  include_ref_choice=True):
     manga_script = manga and any(not scene.get("panels") for scene in scene_payload.get("scenes", []))
     if mask_inline or generation_system:
         generation = generation_system if isinstance(generation_system, PromptText) else PromptText(str(generation_system or ""))
@@ -1737,8 +1812,8 @@ def mask_messages(system_prompt, scene_payload, *, mask_inline=False, generation
             system_prompt = generation
     if mask_inline:
         # The generation stage owns both text and geometry. Remove obsolete
-        # output sections before composing its single active field contract.
-        nsfw_output = "Add `nsfw` exactly once in `scene`." in generation
+        # output/final-check sections before composing one clean field contract.
+        nsfw_output = ("EXPLICIT SCENE EXECUTION" in generation) or ("Add `nsfw` exactly once in `scene`." in generation)
         generation = prompt_sub(r"(?ms)^(?:#{1,6}[ \t]*)?(?i:OUTPUT(?: SCHEMA| FORMAT| FIELDS)?|RESPONSE (?:SCHEMA|FORMAT))[ \t]*\r?\n.*?(?=^(?:#{1,6}[ \t]+\S|[A-Z][A-Z &/\u2014_-]*[ \t]*$)|\Z)", "", generation)
         generation = prompt_sub(r"(?is)<lb[-_]xnai[^>]*>[\s\S]*?</lb[-_]xnai>", "", generation)
         generation = prompt_sub(r"(?ms)^3\. Field ownership\s*\n.*?(?=^4\. Physical coherence)", "", generation)
@@ -1777,6 +1852,10 @@ def mask_messages(system_prompt, scene_payload, *, mask_inline=False, generation
             generation = generation.replace(
                 "Keep required image identity/LoRA trigger tokens in that person's `character_prompt`.",
                 "Keep required image identity/LoRA trigger tokens in that person's slot-level `positive`.")
+        generation = generation.replace(
+            "Add `nsfw` exactly once in `scene`.",
+            "Add `nsfw` exactly once in `background_prompt`.",
+        )
         # Map field references, never narrative words or source/profile data.
         for old, new in (("characters[].positive", "regions[].character_prompt"),
                          ("characters[]", "regions[]"), ("characters[n]", "regions[n]"),
@@ -1826,15 +1905,20 @@ def mask_messages(system_prompt, scene_payload, *, mask_inline=False, generation
                             "Keep named character identity and wardrobe only in that region's `character_prompt`.")
         mask = mask.replace("validated positive tags", "final character image tags")
         if nsfw_output:
-            generation += "\n\nPreserve the requested nsfw classification once in `background_prompt`."
-            mask = mask.replace("empty-space information.", "empty-space information, plus the explicitly required scene classification.")
-        shape = ('{"keyvis":{"background_prompt":"...","composition_prompt":"...",'
-                 '"regions":[{"name":"canonical name or NPC role label","character_prompt":"final image tags",'
-                 '"ref":"body","x":number,"y":number,"width":number,"height":number}]}}'
-                 if keyvis else '{"scenes":[{"slot":"Cxxx","background_prompt":"...",'
-                 '"composition_prompt":"...","regions":[{"name":"canonical name or NPC role label",'
-                 '"character_prompt":"final image tags","ref":"body",'
-                 '"x":number,"y":number,"width":number,"height":number}]}]}')
+            if "Add `nsfw` exactly once in `background_prompt`." not in generation:
+                generation += "\n\nAdd `nsfw` exactly once in `background_prompt`."
+            mask = mask.replace("empty-space information.", "empty-space information, plus `nsfw` once.")
+        llm_size = not manga and is_llm_image_size_enabled(canvas_sizes)
+        ex_w, ex_h = default_llm_image_size(canvas_sizes, character_count=1) if llm_size else (1024, 1024)
+        size_prefix = f'"image_size":{{"width":{ex_w},"height":{ex_h}}},' if llm_size else ""
+        ref_field = '"ref":"body",' if include_ref_choice else ""
+        shape = (f'{{"keyvis":{{{size_prefix}"background_prompt":"...","composition_prompt":"...",'
+                 f'"regions":[{{"name":"canonical name or NPC role label","character_prompt":"final image tags",'
+                 f'{ref_field}"x":number,"y":number,"width":number,"height":number}}]}}}}'
+                 if keyvis else f'{{"scenes":[{{"slot":"Cxxx",{size_prefix}"background_prompt":"...",'
+                 f'"composition_prompt":"...","regions":[{{"name":"canonical name or NPC role label",'
+                 f'"character_prompt":"final image tags",{ref_field}'
+                 f'"x":number,"y":number,"width":number,"height":number}}]}}]}}')
         if manga:
             mask = (
                 "MANGA PANEL GEOMETRY\nEach panel is a separate image-generation request with its own RGB mask. "
@@ -1887,8 +1971,10 @@ def mask_messages(system_prompt, scene_payload, *, mask_inline=False, generation
              if manga else
              "FIELD OWNERSHIP\n`background_prompt` owns shared camera, framing, environment including static shared objects, time and lighting. `composition_prompt` owns placement, visible extent, body support, action, contact, occlusion and any permitted anonymous fragment. `regions[].character_prompt` owns only its subject's visible identity, current wardrobe or coverage and main pose/action, whether registered or NPC. Describe each fact once in its owning field. An anonymous fragment has no region or identity of its own.")
             + ("" if keyvis else " For a source-supported image with no independently depicted person, return an empty regions array and describe its composition without inventing a person."),
-            _reference_choice_instruction("Every region"),
-            ("CANVAS\n" + variable(json.dumps({key: value for key, value in canvas_sizes.items()
+            _reference_choice_instruction("Every region") if include_ref_choice else "",
+            (_llm_image_size_instruction(mask_inline=True, keyvis=keyvis)
+             if llm_size else
+             "CANVAS\n" + variable(json.dumps({key: value for key, value in canvas_sizes.items()
                                                if key in ("solo", "group")}, ensure_ascii=False),
                                    "인물 수별 실제 캔버스 크기")
              + "\nUse the solo canvas for one independently depicted person and the group canvas for two or three, including NPCs. Each pair is [width, height] in pixels; normalize horizontal bounds by width and vertical bounds by height." if canvas_sizes and not manga else ""),
@@ -1926,7 +2012,10 @@ def keyvis_context_messages(keyvis_system, lb_extra_system_prompt, keyvis_profil
             lb_extra_system_prompt_block(lb_extra_system_prompt) if lb_extra_system_prompt else "") if part))
         keyvis_system = mask_messages(mask_prompt, {}, mask_inline=mask_inline,
             generation_system=generation_system, keyvis=True, canvas_sizes=canvas_sizes,
-            positive_note=positive_note)[0]["content"]
+            positive_note=positive_note,
+            include_ref_choice=_reference_delivery_uses_llm(toggles, "anima_reference_delivery"))[0]["content"]
+    if not combined_in_detail and not moss and not mask_inline and not manga and is_llm_image_size_enabled(canvas_sizes):
+        keyvis_system = prompt_join("\n\n", (keyvis_system, _llm_image_size_instruction(keyvis=True)))
     keyvis_messages = [{"role": "system", "content": keyvis_system}]
     if (lb_extra_system_prompt and not combined_in_detail and not manga
             and not (mask_inline or (toggles or {}).get("multi_char_mask_enabled", False))):

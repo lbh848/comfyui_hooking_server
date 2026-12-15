@@ -412,6 +412,7 @@ async def bot_distribution_middleware(request: web.Request, handler):
         or request.path.startswith("/api/bot_mode/export/")
         or request.path.startswith("/api/bot_mode/import/")
         or request.path in {
+            "/api/bot_mode/helper/search_cards",
             "/api/bot_mode/helper/chat",
             "/api/bot_mode/helper/cancel",
             "/api/bot_mode/helper/settings",

@@ -37,6 +37,7 @@ async def build_execution_plan(*, config, snapshot, visual_profiles, translation
             keyvis_in_detail_enabled=False, multi_char_mask_enabled=True,
             multi_char_mask_inline_enabled=True, single_char_mask_enabled=True,
             single_char_mask_skip_enabled=False, speak_enabled=False,
+            original_asset_enabled=False,
         )
     illustration = toggles["illustration_enabled"]
     assets = toggles["original_asset_enabled"]
@@ -82,7 +83,10 @@ async def build_execution_plan(*, config, snapshot, visual_profiles, translation
         route = None
         provider_resource = None
         if task:
-            slot, _fallback = llm_service._routing_for(task, config=config)
+            if str(name or "").startswith("DECISION-"):
+                slot = llm_service.LLM_DECISION_SLOT
+            else:
+                slot, _fallback = llm_service._routing_for(task, config=config)
             limit = llm_service._llm_max_concurrency(slot, config=config)
             route = {"slot": slot, "limit": limit}
             capacities[slot] = limit
@@ -142,9 +146,29 @@ async def build_execution_plan(*, config, snapshot, visual_profiles, translation
             notes.append(reason)
     current_profiles = pipeline._selected_visual_profiles(profiles, current_names, multiple_only=False)
     multiple = pipeline._selected_visual_profiles(current_profiles, list(current_profiles), multiple_only=True)
-    character_card = card("MANGA-CHARACTER-RESOLVE" if manga else "CHARACTER-RESOLVE", 1,
-                          f"CURRENT 등장인물 {len(current_profiles)}명 판별" + (f" · 일반 장면 {scene_count}개 선택" if illustration else ""),
-                          enabled=bool(profiles or illustration) and not prompt_batch)
+    decision_mode = pipeline.is_decision_model_prediction_mode(toggles)
+    decision_char_card = (
+        card(
+            "DECISION-CHARACTER",
+            1,
+            f"판단 모델로 등록 등장인물 {len(current_profiles)}명 판별",
+            enabled=bool(profiles) and not prompt_batch,
+            group="character_resolve",
+        )
+        if decision_mode
+        else None
+    )
+    character_card = card(
+        "MANGA-CHARACTER-RESOLVE" if manga else "CHARACTER-RESOLVE",
+        1,
+        (
+            f"후단 LLM · 미등록 인물·일반 장면 {scene_count}개 선택 (등록 인물·프로필 확정 반영)"
+            if decision_mode and illustration
+            else f"CURRENT 등장인물 {len(current_profiles)}명 판별"
+            + (f" · 일반 장면 {scene_count}개 선택" if illustration else "")
+        ),
+        enabled=(bool(illustration) if decision_mode else bool(profiles or illustration)) and not prompt_batch,
+    )
     context = []
     _prepared, cache_summary, _misses, _targets = pipeline.plan_profile_context_translations(
         multiple, cache_namespace=snapshot["bot_name"], cache=translation_cache,
@@ -159,15 +183,32 @@ async def build_execution_plan(*, config, snapshot, visual_profiles, translation
     cache_card = card("PROFILE-CONTEXT-CACHE", 1,
                       f"등록 문맥 캐시: 적중 {hits} · 미스 {misses}" if translate_enabled else "프로필 영어 컨텍스트 번역 OFF",
                       enabled=translate_enabled and bool(multiple) and not prompt_batch, condition=profile_condition)
-    profile_groups = pipeline._profile_resolution_groups(multiple, toggles["profile_resolve_mode"]) if not prompt_batch else []
-    profile_cards = [card("PROFILE-RESOLVE", 1, f"{', '.join(group)} 프로필 판정", group="profile_resolve",
-                          index=index, count=len(profile_groups), condition=profile_condition)
-                     for index, group in enumerate(profile_groups, 1)]
-    if not profile_cards:
-        card("PROFILE-RESOLVE", 1,
-             "완성 프롬프트 입력에서는 프로필 판정 생략" if prompt_batch else
-             "모의 CURRENT에 다중 프로필 캐릭터가 없어 사용하지 않음",
-             enabled=False, condition=profile_condition)
+    decision_profile_card = None
+    if decision_mode:
+        decision_profile_card = card(
+            "DECISION-PROFILE",
+            1,
+            f"판단 모델로 {', '.join(multiple)} 프로필 연속 예측 (캐시 유지)"
+            if multiple and not prompt_batch
+            else "완성 프롬프트 입력에서는 프로필 판정 생략"
+            if prompt_batch
+            else "모의 CURRENT에 다중 프로필 캐릭터가 없어 호출하지 않음",
+            enabled=bool(multiple) and not prompt_batch,
+            group="profile_resolve",
+            condition=profile_condition,
+        )
+        profile_groups = []
+        profile_cards = []
+    else:
+        profile_groups = pipeline._profile_resolution_groups(multiple, toggles["profile_resolve_mode"]) if not prompt_batch else []
+        profile_cards = [card("PROFILE-RESOLVE", 1, f"{', '.join(group)} 프로필 판정", group="profile_resolve",
+                              index=index, count=len(profile_groups), condition=profile_condition)
+                         for index, group in enumerate(profile_groups, 1)]
+        if not profile_cards:
+            card("PROFILE-RESOLVE", 1,
+                 "완성 프롬프트 입력에서는 프로필 판정 생략" if prompt_batch else
+                 "모의 CURRENT에 다중 프로필 캐릭터가 없어 사용하지 않음",
+                 enabled=False, condition=profile_condition)
     emotion_card = None
     emotion_asset_card = None
     emotion_asset_job = None
@@ -203,8 +244,43 @@ async def build_execution_plan(*, config, snapshot, visual_profiles, translation
 
     async def preview_profile_stage(operation, *args, **kwargs):
         nonlocal context, emotion_asset_job, emotion_npc_job, emotion_state_context, background_job
+        if operation is pipeline._run_decision_character_resolution:
+            if decision_char_card is not None:
+                context = [job(decision_char_card, output=f"등록 등장인물 {len(current_profiles)}명")]
+            result = pipeline._materialize_profile_character_records(
+                [{"name": name, "in_history": False, "profile_timeline": []} for name in current_profiles],
+                profiles,
+            )
+            return {
+                "base_state": "",
+                "selected_names": list(current_profiles),
+                "probabilities": {name: 1.0 for name in current_profiles},
+                "raw_output": "",
+                "parsed": result,
+            }
+        if operation is pipeline._run_decision_profile_resolution:
+            if decision_profile_card is not None:
+                context = [job(
+                    decision_profile_card,
+                    context,
+                    input=f"{', '.join(kwargs.get('candidate_names') or [])} 프로필 후보",
+                    output=f"{', '.join(kwargs.get('candidate_names') or [])} 확정 프로필",
+                )]
+            result = pipeline._materialize_profile_character_records(
+                [{"name": name, "in_history": False, "profile_timeline": []} for name in kwargs["candidate_names"]],
+                kwargs["visual_profiles"],
+            )
+            return "", result
         if operation is pipeline._run_character_resolution:
-            context = [job(character_card, output=f"CURRENT 등장인물 {len(current_profiles)}명" + (f" · 선택 장면 {scene_count}개" if illustration else ""))]
+            context = [job(
+                character_card,
+                context if decision_mode else (),
+                output=(
+                    f"미등록 인물·선택 장면 {scene_count}개"
+                    if decision_mode and illustration
+                    else f"CURRENT 등장인물 {len(current_profiles)}명" + (f" · 선택 장면 {scene_count}개" if illustration else "")
+                ),
+            )]
             result = pipeline._materialize_profile_character_records(
                 [{"name": name, "in_history": False, "profile_timeline": []} for name in current_profiles], profiles,
             )

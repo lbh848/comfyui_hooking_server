@@ -78,10 +78,6 @@ def _apply_natural_detail_projection(text, *, container_field: str = "`summary.c
             "the image model cannot infer the act from them.",
         ),
         (
-            f"Add `nsfw` exactly once in {container_field}.",
-            f"Do not add a raw `nsfw` rating tag to {container_field}; convey the explicit content directly through literal natural-language visual descriptions.",
-        ),
-        (
             "Do not move exclusion lists or negated instructions into positive tags or composition prose.",
             "Do not move exclusion lists or negated instructions into character captions or composition prose.",
         ),
@@ -118,17 +114,12 @@ def moss_manga_explicit_fields(text, *, natural: bool = False):
         "Explicit content never expands an anonymous fragment beyond that policy's visibility, identity, face, count, continuity, or field-ownership limits.",
         "Explicit content never expands a contact fragment beyond DETAIL-MANGA's visibility, identity, face, continuity, or field-ownership limits.",
     )
+    text = text.replace(
+        "Add `nsfw` exactly once in `panel.instruction`.",
+        "Add `nsfw` once in `page.caption`; never repeat it per panel or actor.",
+    )
     if natural:
         text = _apply_natural_detail_projection(text, container_field="`panel.instruction`")
-        text = text.replace(
-            "Do not add a raw `nsfw` rating tag to `panel.instruction`; convey the explicit content directly through literal natural-language visual descriptions.",
-            "Do not add a raw `nsfw` rating tag to `page.caption` or `panel.instruction`; convey the explicit content directly through literal natural-language visual descriptions.",
-        )
-    else:
-        text = text.replace(
-            "Add `nsfw` exactly once in `panel.instruction`.",
-            "Add `nsfw` only once in `page.caption` when source-established sexual activity or genital exposure is depicted; never repeat it per panel or actor.",
-        )
     return text
 
 

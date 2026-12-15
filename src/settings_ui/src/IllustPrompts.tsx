@@ -17,7 +17,7 @@ import { useIllustrationModelSelection } from "./IllustrationModelSelection";
 const labels: Record<string, string> = {
   local_llm_load_after_generation: "생성이 끝나면, 공방-LLM 로드", image_model_load_at_detail: "DETAIL이 시작할 때 그림 모델 로드",
   illustration_model_family: "그림 모델",
-  illustration_output_mode: "출력 모드", simple_llm_call_mode: "심플 LLM 호출 모드", simple_cuts_per_llm: "심플 LLM당 출력 수", original_asset_count: "원본 에셋 출력 장수",
+  illustration_output_mode: "출력 모드", original_asset_enabled: "원본 에셋 출력", character_profile_prediction_mode: "캐릭터 및 각 캐릭터의 프로필 예측 모드", simple_llm_call_mode: "심플 LLM 호출 모드", simple_cuts_per_llm: "심플 LLM당 출력 수", original_asset_count: "원본 에셋 출력 장수",
   moss_detail_prompt_mode: "MOSS DETAIL 작성 방식",
   moss_dialogue_repair_enabled: "말풍선 한국어 교정",
   manga_disable_bubbles: "말풍선 끄기",
@@ -38,15 +38,13 @@ for (const [suffix, text] of Object.entries({ enabled: "병렬 처리", max_conc
   labels[`call2_parallel_${suffix}`] = `PLAN ${text}`;
 }
 const choices: Record<string, [string, string][]> = {
+  character_profile_prediction_mode: [["llm", "LLM으로만(Legacy)"], ["decision_model", "판단 모델 활용"]],
   profile_resolve_mode: [["per_character", "캐릭터별 예측"], ["combined", "한번에 예측"]],
   illustration_output_mode: [
     ["illustration", "일반 삽화"],
     ["illustration_simple", "일반 삽화(심플)"],
-    ["original_asset", "원본 에셋"],
-    ["both", "일반 삽화 + 원본 에셋"],
     ["manga", "만화 삽화"],
     ["manga_simple", "일반 만화(심플)"],
-    ["manga_both", "만화 삽화 + 원본 에셋"],
   ],
   simple_llm_call_mode: [
     ["single", "LLM 1회 호출"],
@@ -88,7 +86,7 @@ const generationGroups: { id: string; title: string; description: string; sectio
   {
     id: "pipeline", title: "파이프라인", description: "출력 방식과 생성 단계의 사용 여부를 설정합니다.",
     sections: [
-      { title: "", keys: ["illustration_model_family", "illustration_output_mode"] },
+      { title: "", keys: ["illustration_model_family", "illustration_output_mode", "original_asset_enabled", "character_profile_prediction_mode"] },
       { title: "심플 LLM 호출", keys: ["simple_llm_call_mode"], dependent: ["simple_cuts_per_llm"] },
       { title: "", keys: ["moss_detail_prompt_mode", "moss_dialogue_repair_enabled", "nsfw", "overthinking_prevention_enabled", "manga_composition_hint_enabled", "manga_disable_bubbles", "profile_context_translate", "profile_resolve_mode", "outfit_enabled", "time_place_enabled", "call2_plan_enabled"] },
       { title: "NPC 생성", keys: ["npc_generation_enabled"], dependent: ["npc_lifetime"] },
@@ -96,7 +94,7 @@ const generationGroups: { id: string; title: string; description: string; sectio
     ],
   },
   {
-    id: "original_asset", title: "에셋 선택", description: "원본 에셋을 포함하는 출력 모드에서 사용할 장수를 설정합니다. 선택 지침은 현재 봇의 에셋·프로필 출력 지침을 사용합니다.",
+    id: "original_asset", title: "에셋 선택", description: "파이프라인의 원본 에셋 출력이 켜져 있을 때 사용할 장수를 설정합니다. 선택 지침은 현재 봇의 에셋·프로필 출력 지침을 사용합니다.",
     sections: [{ title: "", keys: ["original_asset_count"] }],
   },
   {
@@ -129,6 +127,7 @@ const generationTabs = Object.fromEntries(generationGroups.map(group => [group.i
 // 해당 생성 설정을 노출하지 않는다. DETAIL 설정은 그대로 유지한다.
 const emotionHiddenKeys = new Set([
   "illustration_model_family",
+  "original_asset_enabled",
   "simple_llm_call_mode",
   "simple_cuts_per_llm",
   "moss_detail_prompt_mode",
@@ -169,6 +168,7 @@ const emotionGenerationGroups = [
 ];
 const emotionGenerationTabs = Object.fromEntries(emotionGenerationGroups.map(group => [group.id, group.title]));
 const dependencies: Record<string, string[]> = {
+  original_asset_count: ["original_asset_enabled"],
   single_char_mask_skip_enabled: ["single_char_mask_enabled"],
   single_char_mask_skip_area_percent: ["single_char_mask_enabled", "single_char_mask_skip_enabled"],
   speak_emotions: ["speak_emotion_enabled"],
@@ -186,7 +186,9 @@ for (const suffix of ["enabled", "remaining", "progress_enabled", "progress_thre
 const fieldHelp: Record<string, string> = {
   local_llm_load_after_generation: "삽화 작업이 끝나면, LLM 모델을 GPU에 올립니다.",
   image_model_load_at_detail: "detail이 시작하는 시점에서 그림 모델을 미리 GPU에 올립니다.\n초기 웜업 시간을 LLM 생성 시간에 가릴 수 있습니다.",
-  illustration_output_mode: "원본 에셋 장수는 에셋 선택 탭에서 설정합니다. 심플 모드는 컷 마커를 기준으로 실시간 또는 1회 호출로 생성합니다. 만화 삽화·일반 만화(심플) 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.",
+  illustration_output_mode: "심플 모드는 컷 마커를 기준으로 실시간 또는 1회 호출로 생성합니다. 만화 삽화·일반 만화(심플) 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.",
+  original_asset_enabled: "업로드된 원본 에셋을 함께 선택해 출력합니다. 출력 장수는 에셋 선택 탭에서 설정합니다.",
+  character_profile_prediction_mode: "LLM으로만(Legacy)은 기존 LLM 방식으로 등장인물과 프로필을 예측합니다. 판단 모델 활용을 선택하면 일반 모드에서는 판단 모델이 등장인물과 다중 프로필을 연속 예측(캐시 유지)하고 후단 LLM이 미등록 인물·장면 선택만 담당하며, 심플 모드에서는 등장 캐릭터가 다중 프로필을 가질 때만 DETAIL 전에 프로필을 예측합니다.",
   simple_llm_call_mode: "심플 모드에서 컷을 LLM에 전달하는 방식입니다. LLM 1회 호출은 응답이 끝날 때까지 모든 컷을 모아 LLM을 한 번만 호출합니다. LLM당 출력 수 배당은 아래에서 지정한 컷 수만큼 모일 때마다 나눠 호출합니다.",
   simple_cuts_per_llm: "LLM당 출력 수 배당 모드에서 LLM 1회 호출당 처리할 컷(삽화·만화 페이지) 수입니다. 1이면 컷이 닫힐 때마다 즉시 1장씩 호출하고, 2 이상이면 지정한 수만큼 모일 때마다(응답 완료 시 남은 컷 포함) 한 번에 묶어 호출해 입력 토큰을 줄입니다.",
   moss_detail_prompt_mode: "MOSS 일반 삽화(DETAIL-MOSS)와 MOSS 만화(DETAIL-MANGA)의 묘사 방식을 선택합니다. 자연어 방식은 태그 대신 자연어 영어 문장으로 작성합니다.",
@@ -208,7 +210,7 @@ const fieldHelp: Record<string, string> = {
   single_char_mask_skip_enabled: "예측한 1인 영역의 화면 점유율이 아래 기준을 초과하면 마스크를 생략합니다.",
   single_char_mask_skip_area_percent: "예측한 인물 영역이 이 비율을 초과하면 1인 마스크를 생략합니다.",
   postprocess_enabled: "대사를 생성하고 이미지에 자막·텍스트 교체를 합성합니다. 세부 옵션은 POST PROCESS에서 설정합니다.",
-  original_asset_count: "원본 에셋 또는 원본 에셋을 포함한 출력 모드에 적용됩니다.",
+  original_asset_count: "파이프라인의 원본 에셋 출력이 켜져 있을 때 선택할 정확한 장수입니다.",
   manga_output_count_min: "한 페이지는 1~5컷입니다.",
   output_count_min: "선택할 일반 장면 수의 하한입니다.", output_count_max: "선택할 일반 장면 수의 상한입니다. PLAN과 DETAIL은 배정된 장면 수를 유지합니다.",
   manga_output_count_max: "선택할 만화 페이지 수의 상한입니다.",
@@ -413,6 +415,7 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
     const maskLocked = mossModel && maskKeys.includes(name);
     const mangaMode = ["manga", "manga_both", "manga_simple"].includes(effectiveToggles.illustration_output_mode);
     const simpleMode = ["illustration_simple", "manga_simple"].includes(effectiveToggles.illustration_output_mode);
+    const decisionMode = effectiveToggles.character_profile_prediction_mode === "decision_model";
     const simpleLlmCallMode = effectiveToggles.simple_llm_call_mode === "single" ? "single" : "per_llm";
     if ((name === "simple_llm_call_mode" || name === "simple_cuts_per_llm") && !simpleMode) return null;
     if (["manga_composition_hint_enabled", "manga_disable_bubbles"].includes(name) && !mangaMode) return null;
@@ -420,15 +423,16 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
     const planLocked = (mangaMode || simpleMode) && (name === "call2_plan_enabled" || (dependencies[name] || []).includes("call2_plan_enabled"));
     const simpleCutsLocked = simpleMode && simpleLlmCallMode !== "per_llm" && name === "simple_cuts_per_llm";
     const simpleTimePlaceLocked = simpleMode && name === "time_place_enabled";
-    const simpleProfileLocked = simpleMode && ["profile_context_translate", "profile_resolve_mode"].includes(name);
-    const disabled = postprocessLocked || planLocked || maskLocked || simpleCutsLocked || simpleTimePlaceLocked || simpleProfileLocked || name === "prompt_format" || (dependencies[name] || []).some(key => !effectiveToggles[key]) || !!retryPrefix && Number(effectiveToggles[`${retryPrefix}_max_concurrency`]) < 2
-      || name === "original_asset_count" && !["original_asset", "both", "manga_both", "composite_both"].includes(effectiveToggles.illustration_output_mode)
+    const decisionProfileModeLocked = decisionMode && name === "profile_resolve_mode";
+    const simpleProfileLocked = simpleMode && !decisionMode && ["profile_context_translate", "profile_resolve_mode"].includes(name);
+    const disabled = postprocessLocked || planLocked || maskLocked || simpleCutsLocked || simpleTimePlaceLocked || decisionProfileModeLocked || simpleProfileLocked || name === "prompt_format" || (dependencies[name] || []).some(key => !effectiveToggles[key]) || !!retryPrefix && Number(effectiveToggles[`${retryPrefix}_max_concurrency`]) < 2
       || name === "moss_dialogue_repair_enabled";
     const rawValue = name === "postprocess_enabled" ? config!.postprocess_enabled
+      : name === "character_profile_prediction_mode" ? (effectiveToggles[name] || "llm")
       : name === "moss_detail_prompt_mode" ? (effectiveToggles[name] || "tags")
       : name === "simple_llm_call_mode" ? simpleLlmCallMode
       : name === "simple_cuts_per_llm" ? (effectiveToggles[name] ?? 1)
-      : ["local_llm_load_after_generation", "image_model_load_at_detail", "nsfw_asset_generation_enabled", "overthinking_prevention_enabled", "npc_generation_deferred", "manga_disable_bubbles"].includes(name) ? effectiveToggles[name] ?? false : effectiveToggles[name];
+      : ["local_llm_load_after_generation", "image_model_load_at_detail", "original_asset_enabled", "nsfw_asset_generation_enabled", "overthinking_prevention_enabled", "npc_generation_deferred", "manga_disable_bubbles"].includes(name) ? effectiveToggles[name] ?? false : effectiveToggles[name];
     const animaCappedCharLimit = name === "character_limit" && !mossModel && Number(rawValue) > 3;
     // Preserve the saved master switch so leaving manga/simple releases this override.
     const value = postprocessLocked || planLocked && name === "call2_plan_enabled" || simpleTimePlaceLocked || simpleProfileLocked && name === "profile_context_translate" || name === "moss_dialogue_repair_enabled" || maskLocked && ["single_char_mask_enabled", "single_char_mask_skip_enabled"].includes(name) ? false
@@ -440,6 +444,7 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
       help={postprocessLocked ? "말풍선 끄기가 켜진 만화 삽화에서는 POST PROCESS를 사용하지 않습니다. 일반 삽화로 전환하면 잠금이 해제됩니다."
         : planLocked && name === "call2_plan_enabled" ? (simpleMode ? "심플 모드에서는 컷 마커를 기준으로 바로 추론하므로 PLAN을 사용하지 않습니다." : "만화 삽화에서는 DETAIL-MANGA가 컷 구성과 대사를 직접 작성하므로 PLAN을 사용하지 않습니다.")
         : simpleTimePlaceLocked ? "심플 모드에서는 별도 TIME & PLACE 노드를 사용하지 않고 각 컷 원문에서 시간·장소·조명을 직접 판단합니다. 일반 모드로 전환하면 잠금이 해제됩니다."
+        : decisionProfileModeLocked ? "판단 모델 활용 모드에서는 LLM PROFILE-RESOLVE 대신 판단 모델(DECISION-PROFILE)로 다중 프로필을 예측하므로 이 설정을 사용하지 않습니다. LLM으로만(Legacy)으로 전환하면 잠금이 해제됩니다."
         : simpleProfileLocked ? "심플 모드에서는 별도 PROFILE-RESOLVE 노드를 실행하지 않고 등록된 기본 프로필을 직접 사용합니다. 일반 모드로 전환하면 잠금이 해제됩니다."
         : simpleMode && name === "outfit_enabled" ? (simpleLlmCallMode === "single"
           ? "심플 LLM 1회 호출 모드에서는 별도 SIMPLE-OUTFIT 노드로 전체 컷의 복장·헤어를 먼저 정리한 뒤 SIMPLE-CUT을 1회 호출합니다. 끄면 별도 OUTFIT 노드 없이 SIMPLE-CUT 1회 호출 안에서 복장·헤어와 전체 컷을 함께 처리합니다."

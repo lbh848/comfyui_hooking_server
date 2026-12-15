@@ -1,5 +1,6 @@
 import {
   MOSS_REF_DEFAULT_MEGAPIXELS, MOSS_REF_MAX_MEGAPIXELS, MOSS_REF_MIN_MEGAPIXELS,
+  SNAPREF_DEFAULT_CACHE_MAX, SNAPREF_MAX_CACHE_MAX, SNAPREF_MIN_CACHE_MAX,
   mossReferenceDelivery, mossReferenceDeliveryOptions,
   referenceStageDelivery, referenceStageDeliveryOptions, referencePreprocessOptions,
 } from "./referenceSettings";
@@ -36,6 +37,59 @@ const scaleValue = (value: unknown) => {
   return Number.isFinite(number) ? Math.min(2, Math.max(0.2, number)) : 1;
 };
 const scaleLabel = (value: number) => `x${Number.isInteger(value) ? value : value.toFixed(1)}`;
+
+type LlmImageAspectRatio = { aspect: string; ratio_w: number; ratio_h: number; orientation?: string };
+type LlmImageSizeConfig = {
+  min_megapixels: number;
+  max_megapixels: number;
+  default_megapixels: number;
+  step_megapixels: number;
+  min_side: number;
+  max_side: number;
+  multiple: number;
+  pixels_per_megapixel: number;
+  aspect_ratios: LlmImageAspectRatio[];
+};
+const defaultLlmImageSizeConfig: LlmImageSizeConfig = {
+  min_megapixels: 0.25,
+  max_megapixels: 4.0,
+  default_megapixels: 1.0,
+  step_megapixels: 0.05,
+  min_side: 256,
+  max_side: 4096,
+  multiple: 16,
+  pixels_per_megapixel: 1024 * 1024,
+  aspect_ratios: [
+    { aspect: "9:16", ratio_w: 9, ratio_h: 16, orientation: "tall portrait" },
+    { aspect: "2:3", ratio_w: 2, ratio_h: 3, orientation: "portrait" },
+    { aspect: "3:4", ratio_w: 3, ratio_h: 4, orientation: "soft portrait" },
+    { aspect: "1:1", ratio_w: 1, ratio_h: 1, orientation: "square" },
+    { aspect: "4:3", ratio_w: 4, ratio_h: 3, orientation: "soft landscape" },
+    { aspect: "3:2", ratio_w: 3, ratio_h: 2, orientation: "landscape" },
+    { aspect: "16:9", ratio_w: 16, ratio_h: 9, orientation: "wide landscape" },
+  ],
+};
+const llmMegapixelsValue = (value: unknown, cfg: LlmImageSizeConfig) => {
+  const number = Number(value ?? cfg.default_megapixels);
+  return Number.isFinite(number) ? Math.min(cfg.max_megapixels, Math.max(cfg.min_megapixels, number)) : cfg.default_megapixels;
+};
+const llmMegapixelsLabel = (value: number) => `${Number(value.toFixed(2))} MP`;
+const llmCandidateSizes = (megapixels: number, cfg: LlmImageSizeConfig) => {
+  const area = megapixels * cfg.pixels_per_megapixel;
+  const snap = (raw: number) => Math.min(cfg.max_side, Math.max(cfg.min_side, Math.round(raw / cfg.multiple) * cfg.multiple));
+  const seen = new Set<string>();
+  const items: { aspect: string; width: number; height: number }[] = [];
+  for (const entry of cfg.aspect_ratios) {
+    const ratio = entry.ratio_w / entry.ratio_h;
+    const width = snap(Math.sqrt(area * ratio));
+    const height = snap(Math.sqrt(area / ratio));
+    const key = `${width}x${height}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ aspect: entry.aspect, width, height });
+  }
+  return items;
+};
 
 export function IllustBotGenerationSettings({ botName, readOnly, onDirtyChange, onBusyChange, initialMode = "illustration" }: {
   botName: string; readOnly: boolean; onDirtyChange: (dirty: boolean) => void; onBusyChange: (busy: boolean) => void;
@@ -99,6 +153,9 @@ export function IllustBotGenerationSettings({ botName, readOnly, onDirtyChange, 
   if (!draft || !config.data || !toggles.data || !tags.data || unsupported) return <IllustrationLoading error={unsupported ? "모드별 그리기 설정을 사용하려면 프로그램을 다시 시작하세요." : resources.find(item => item.error)?.error || ""} retry={() => resources.forEach(item => item.reload())} />;
   const capabilities = config.data.capabilities || {};
   const mangaPageSizes = config.data.manga_page_sizes;
+  const llmImageSizeConfig: LlmImageSizeConfig = config.data.llm_image_size_config?.aspect_ratios?.length
+    ? config.data.llm_image_size_config
+    : defaultLlmImageSizeConfig;
   const presetTags = tags.data;
   const manga = ["manga", "manga_both", "manga_simple"].includes(toggles.data.toggles.illustration_output_mode);
   const target = profile === "solo" ? "group" : "solo";
@@ -119,13 +176,18 @@ export function IllustBotGenerationSettings({ botName, readOnly, onDirtyChange, 
         setDraft(current => current && ({ ...current, [mode]: {
           solo: {
             ...current[mode].solo,
+            snapref_bbox_enabled: true,
             snapref_primary_reference: "",
             snapref_detailer_reference: "",
+            snapref_cache_max: SNAPREF_DEFAULT_CACHE_MAX,
             moss_ref_enabled: false,
             moss_ref_strength: 1,
             moss_ref_fidelity: 1,
             moss_ref_primary_reference: "none",
             moss_ref_megapixels: MOSS_REF_DEFAULT_MEGAPIXELS,
+            moss_ref_cache_max: SNAPREF_DEFAULT_CACHE_MAX,
+            llm_image_size_enabled: false,
+            llm_image_size_megapixels: llmImageSizeConfig.default_megapixels,
             ...settings.solo,
           },
           group: mode === "character_auto" || groupLocked(mode) ? current[mode].group : { ...current[mode].group, ...settings.group },
@@ -134,16 +196,25 @@ export function IllustBotGenerationSettings({ botName, readOnly, onDirtyChange, 
     <form ref={form} className="illust-form" onSubmit={event => event.preventDefault()}>
       {modeKeys.map(generationMode => {
         const mangaMode = generationMode === "illustration" && manga;
+        const canUseLlmImageSize = generationMode === "illustration" && api.scope !== "emotion";
+        const llmImageSizeEnabled = canUseLlmImageSize && !!draft[generationMode].solo.llm_image_size_enabled;
         return <div key={generationMode} id={`${id}-panel-${generationMode}`} role="tabpanel" aria-labelledby={`${id}-tab-${generationMode}`} hidden={mode !== generationMode} className="illust-form">
         <CommonGenerationFields value={draft[generationMode].solo} tags={presetTags} capabilities={capabilities} readOnly={readOnly}
           update={(field, value) => update(generationMode, "solo", field, value)} onEdit={field => setEditor({ mode: generationMode, field })} />
         <section className="illust-bot-generation-section illust-form" data-group="image-size-seed"><h3>이미지 크기·시드</h3>
-          {generationMode !== "character_auto" && !mangaMode && <div className="illust-bot-generation-toolbar">
+          {canUseLlmImageSize && <fieldset className={`illust-form${mangaMode ? " illust-locked" : ""}`} disabled={readOnly || mangaMode} aria-disabled={readOnly || mangaMode || undefined}>
+            <label className="illust-check">
+              <input type="checkbox" checked={llmImageSizeEnabled} onChange={event => update(generationMode, "solo", "llm_image_size_enabled", event.target.checked)} />
+              LLM이 장면에 맞게 이미지 크기 결정
+            </label>
+          </fieldset>}
+          {generationMode !== "character_auto" && !mangaMode && !llmImageSizeEnabled && <div className="illust-bot-generation-toolbar">
             <SettingsTabs id={`${id}-${generationMode}-size`} label="이미지 크기·시드 인원 선택" values={profiles} value={profile} onChange={value => setProfile(value as Profile)} disabled={groupLocked(generationMode) ? ["group"] : []} />
             {!groupLocked(generationMode) && <button type="button" className="button" disabled={readOnly || autosave.busy || !!autosave.inputError} onClick={() => setCopy(true)}><Copy size={14} />{profiles[target]}으로 복사</button>}
           </div>}
           {generationMode === "character_auto" ? <ImageSizeSeedFields value={draft[generationMode].solo} capabilities={capabilities} manga={false} readOnly={readOnly} update={(field, value) => update(generationMode, "solo", field, value)} />
-            : mangaMode ? <ImageSizeSeedFields value={draft[generationMode].solo} capabilities={capabilities} manga readOnly={readOnly} update={(field, value) => update(generationMode, "solo", field, value)} />
+            : mangaMode ? <ImageSizeSeedFields value={draft[generationMode].solo} capabilities={capabilities} manga llmImageSize={llmImageSizeEnabled} llmSizeConfig={llmImageSizeConfig} readOnly={readOnly} update={(field, value) => update(generationMode, "solo", field, value)} />
+            : llmImageSizeEnabled ? <ImageSizeSeedFields value={draft[generationMode].solo} capabilities={capabilities} manga={false} llmImageSize llmSizeConfig={llmImageSizeConfig} readOnly={readOnly} update={(field, value) => update(generationMode, "solo", field, value)} />
             : (Object.keys(profiles) as Profile[]).map(key => <div key={key} id={`${id}-${generationMode}-size-panel-${key}`} role="tabpanel" aria-labelledby={`${id}-${generationMode}-size-tab-${key}`} hidden={profile !== key}>
               <ImageSizeSeedFields value={draft[generationMode][key]} capabilities={capabilities} manga={false} readOnly={readOnly} update={(field, value) => update(generationMode, key, field, value)} />
             </div>)}
@@ -210,13 +281,23 @@ function CommonGenerationFields({ value, tags, capabilities, readOnly, update, o
             </select></label>
             {range("moss_ref_megapixels", "레퍼런스 해상도", MOSS_REF_MIN_MEGAPIXELS, MOSS_REF_MAX_MEGAPIXELS, .05, " MP", MOSS_REF_DEFAULT_MEGAPIXELS, "MOSS 레퍼런스 해상도")}
           </div>
-          <p className="field-help">강도 0은 참조를 적용하지 않습니다. 디테일 유지 1은 참조 이미지의 디테일을 유지하고, 낮출수록 프롬프트를 더 자유롭게 따릅니다. 기본 권장값은 강도 1.0·디테일 유지 1.0·레퍼런스 해상도 0.5 MP입니다.</p>
+          <GenerationNumberField
+            label="레퍼런스 최대 캐시 개수"
+            ariaLabel="MOSS 레퍼런스 최대 캐시 개수"
+            value={value.moss_ref_cache_max ?? SNAPREF_DEFAULT_CACHE_MAX}
+            min={SNAPREF_MIN_CACHE_MAX}
+            max={SNAPREF_MAX_CACHE_MAX}
+            onChange={next => update("moss_ref_cache_max", next)}
+          />
+          <p className="field-help">강도 0은 참조를 적용하지 않습니다. 디테일 유지 1은 참조 이미지의 디테일을 유지하고, 낮출수록 프롬프트를 더 자유롭게 따릅니다. 기본 권장값은 강도 1.0·디테일 유지 1.0·레퍼런스 해상도 0.5 MP이며, 레퍼런스 최대 캐시 개수는 최근 사용한 참조 이미지의 VAE 인코딩 결과를 RAM에 보관하는 한도입니다(기본 40, 0은 끄기, 오래 미사용 순으로 제거).</p>
         </div>}
       </fieldset>
       <fieldset className="illust-form illust-bot-generation-family" data-family="anima" disabled={!animaRefEditable}>
         <legend>ANIMA{(capabilities.moss || !capabilities.anima_presets) && <span>현재 그림 모델에서 미사용</span>}</legend>
         {check("snapref_enabled", "ANIMA 이미지 레퍼런스 사용", animaRefChecked)}
         {animaRefChecked && <div className="illust-form illust-bot-generation-dependent">
+          {check("snapref_bbox_enabled", "BBOX 레퍼런스 사용", value.snapref_bbox_enabled !== false)}
+          <p className="field-help">켜면 인물별 BBOX 영역 마스크로 프롬프트와 레퍼런스를 분리합니다. 끄면 1~2인 장면에서 BBOX 마스크를 해제하고 2인은 SnapRef v3 2인 모드로 분리해 자세·신체 자유도를 높입니다(3인 이상 또는 2인 이상 ANIMA 캐릭터 LoRA 사용 시 BBOX 자동 유지, 2인 비마스크에서는 얼굴·눈 보정 생략).</p>
           <label className="field">레퍼런스 전처리<select value={value.snapref_preprocess || "none"} onChange={event => update("snapref_preprocess", event.target.value)}>{referencePreprocessOptions.map(([optionValue, label]) => <option key={optionValue} value={optionValue}>{label}</option>)}</select></label>
           {range("snapref_strength", "Strength · 레퍼런스 강도", 0, 2, .05, "", 1, "ANIMA Strength · 레퍼런스 강도")}
           {range("snapref_fidelity", "Fidelity · 디테일 유지", 0, 1, .05, "", 1)}
@@ -228,6 +309,15 @@ function CommonGenerationFields({ value, tags, capabilities, readOnly, update, o
           </div>
           <div className="illust-bot-generation-columns"><label className="field">참조 방식<select value={value.snapref_mode} onChange={event => update("snapref_mode", event.target.value)}><option value="char">캐릭터 외형</option><option value="cs">외형 + 화풍</option></select></label>
             {range("snapref_megapixels", "레퍼런스 해상도", .25, 2, .25, " MP", 1, "ANIMA 레퍼런스 해상도")}</div>
+          <GenerationNumberField
+            label="레퍼런스 최대 캐시 개수"
+            ariaLabel="ANIMA 레퍼런스 최대 캐시 개수"
+            value={value.snapref_cache_max ?? SNAPREF_DEFAULT_CACHE_MAX}
+            min={SNAPREF_MIN_CACHE_MAX}
+            max={SNAPREF_MAX_CACHE_MAX}
+            onChange={next => update("snapref_cache_max", next)}
+          />
+          <p className="field-help">최근 사용한 참조 이미지의 VAE 인코딩 결과를 RAM에 보관해 재사용합니다. 기본값은 40이며, 0을 입력하면 캐시를 끕니다(오래 미사용 순으로 제거).</p>
         </div>}
       </fieldset>
     </fieldset>
@@ -251,14 +341,14 @@ function CommonGenerationFields({ value, tags, capabilities, readOnly, update, o
   </fieldset>;
 }
 
-function GenerationNumberField({ label, value, min, max, optional = false, snapToStep, onChange }: {
-  label: string; value: number | string; min: number; max?: number; optional?: boolean; snapToStep?: number; onChange: (value: number | string) => void;
+function GenerationNumberField({ label, ariaLabel, value, min, max, optional = false, snapToStep, onChange }: {
+  label: string; ariaLabel?: string; value: number | string; min: number; max?: number; optional?: boolean; snapToStep?: number; onChange: (value: number | string) => void;
 }) {
   const [focused, setFocused] = useState(false);
   const step = snapToStep ?? 1;
   // Untouched saved sizes may predate the step rule; keep them valid until edited.
   const inputStep = snapToStep && !focused && Number(value) % step !== 0 ? "any" : step;
-  return <label className="field">{label}<input type="number" min={min} max={max} step={inputStep} required={!optional} value={value ?? ""} placeholder={optional ? "미사용" : undefined}
+  return <label className="field">{label}<input type="number" aria-label={ariaLabel || label} min={min} max={max} step={inputStep} required={!optional} value={value ?? ""} placeholder={optional ? "미사용" : undefined}
     onFocus={() => setFocused(true)}
     onChange={event => onChange(event.target.value === "" ? "" : Number(event.target.value))}
     onBlur={event => {
@@ -270,15 +360,31 @@ function GenerationNumberField({ label, value, min, max, optional = false, snapT
   /></label>;
 }
 
-function ImageSizeSeedFields({ value, capabilities, manga, readOnly, update }: {
-  value: IllustrationData; capabilities: IllustrationData; manga: boolean; readOnly: boolean; update: (field: string, value: unknown) => void;
+function ImageSizeSeedFields({ value, capabilities, manga, llmImageSize = false, llmSizeConfig = defaultLlmImageSizeConfig, readOnly, update }: {
+  value: IllustrationData; capabilities: IllustrationData; manga: boolean; llmImageSize?: boolean; llmSizeConfig?: LlmImageSizeConfig; readOnly: boolean; update: (field: string, value: unknown) => void;
 }) {
+  const shownMp = llmMegapixelsValue(value.llm_image_size_megapixels, llmSizeConfig);
+  const candidates = llmImageSize ? llmCandidateSizes(shownMp, llmSizeConfig) : [];
   return <fieldset className={`illust-form${manga ? " illust-locked" : ""}`} disabled={readOnly || manga} aria-disabled={readOnly || manga || undefined}>
-    <fieldset className="illust-bot-generation-columns">
-      <GenerationNumberField label="너비 (px)" value={value.img_w} min={256} max={4096} snapToStep={16} onChange={next => update("img_w", next)} />
-      <GenerationNumberField label="높이 (px)" value={value.img_h} min={256} max={4096} snapToStep={16} onChange={next => update("img_h", next)} />
-    </fieldset>
-    {!manga && <p className="field-help">너비·높이는 256~4096px이며, 입력을 마치면 가장 가까운 16의 배수로 맞춰집니다.</p>}
+    {llmImageSize ? <div className="illust-form illust-bot-generation-dependent">
+      <label className="field illust-bot-generation-range">
+        <span>목표 해상도<output>{llmMegapixelsLabel(shownMp)}</output></span>
+        <input type="range" aria-label="LLM 이미지 크기 목표 해상도" min={llmSizeConfig.min_megapixels} max={llmSizeConfig.max_megapixels} step={llmSizeConfig.step_megapixels} value={shownMp} onChange={event => update("llm_image_size_megapixels", Number(event.target.value))} />
+      </label>
+      <div className="illust-bot-generation-llm-sizes">
+        <span>선택 후보 해상도 ({llmMegapixelsLabel(shownMp)} 기준 · 16배수)</span>
+        <div className="illust-bot-generation-llm-size-list" role="list" aria-label="LLM 선택 후보 해상도 목록">
+          {candidates.map(item => <span key={`${item.aspect}-${item.width}x${item.height}`} className="illust-bot-generation-llm-size-chip" role="listitem"><strong>{item.aspect}</strong>{item.width}×{item.height}</span>)}
+        </div>
+      </div>
+      {!manga && <p className="field-help">LLM이 장면 구도와 인물 배치에 맞춰 위 후보 중 가장 어울리는 비율·해상도를 자동 선택합니다. 참고 기준: 0.5 MP ≈ 720×720 · 0.75 MP ≈ 880×880 · 1.0 MP = 1024×1024 · 1.5 MP ≈ 1248×1248 · 2.0 MP ≈ 1456×1456 (사용 환경의 VRAM과 생성 속도에 맞게 조절하세요).</p>}
+    </div> : <>
+      <fieldset className="illust-bot-generation-columns">
+        <GenerationNumberField label="너비 (px)" value={value.img_w} min={256} max={4096} snapToStep={16} onChange={next => update("img_w", next)} />
+        <GenerationNumberField label="높이 (px)" value={value.img_h} min={256} max={4096} snapToStep={16} onChange={next => update("img_h", next)} />
+      </fieldset>
+      {!manga && <p className="field-help">너비·높이는 256~4096px이며, 입력을 마치면 가장 가까운 16의 배수로 맞춰집니다.</p>}
+    </>}
     {manga && <p className="field-help">만화 출력에서는 아래 만화 이미지 크기·시드 설정을 사용합니다. 모델이 해상도 목록에서 고른 페이지 크기에 확대 배율을 곱해 그립니다.</p>}
     <fieldset className="illust-bot-generation-seed" disabled={!capabilities.local_advanced}>
       <GenerationNumberField label="시드" value={value.seed} min={-1} onChange={next => update("seed", next)} />

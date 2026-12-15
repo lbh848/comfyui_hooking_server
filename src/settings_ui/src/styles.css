@@ -66,6 +66,7 @@
 .button.danger { color: var(--danger); border-color: var(--danger); }
 .llm-slot-list { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; padding: 14px 18px; }
 .llm-slot { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 12px; text-align: left; background: var(--panel); }
+.llm-slot.llm-slot-decision { border-color: color-mix(in srgb, var(--lavender-ink) 35%, var(--line)); background: color-mix(in srgb, var(--lavender) 55%, var(--panel)); }
 .llm-slot.selected { border-color: var(--rose); background: var(--rose-soft); }
 .llm-slot strong { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
 .llm-slot > span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11px; margin-top: 4px; }
@@ -2278,6 +2279,13 @@ td .badge {
 .settings-feedback p {
   flex: 1 1 260px;
   line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.settings-feedback-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .app-error-boundary {
   max-width: 640px;

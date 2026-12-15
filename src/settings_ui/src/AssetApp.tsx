@@ -5,6 +5,7 @@ import { BackgroundModals, ModalPage, useModalWorkspace } from "./ModalWorkspace
 import { ProgramShutdown, WorkshopAccessPill, WorkshopSwitcher } from "./WorkshopControls";
 import { useWorkshopScreen } from "./WorkshopNavigation";
 import { PresetManagementLink } from "./PresetManagementLink";
+import { isMissingWorkflowFileError, WorkflowInstallShortcut } from "./WorkflowInstallShortcut";
 import { WorkQueuePage } from "./WorkQueuePage";
 import { LlmLogsPage } from "./LlmLogsPage";
 import { ProgramLogsPage } from "./ProgramLogsPage";
@@ -592,6 +593,7 @@ function AssetAppContent() {
     : missingBatchCharacters.length > 0 ? `순차 실행 목록에서 삭제된 캐릭터(${missingBatchCharacters.join(", ")})를 제외하거나 변경하세요.`
     : missingChainStyle >= 0 ? `슬롯 ${missingChainStyle + 1}: 그림체 불러오기를 선택하세요. 일괄 설정으로 전체 슬롯에 적용할 수도 있습니다.` : "";
   const presetActive = info.id === "style" || info.id === "character" || info.id === "postprocess";
+  const feedbackError = error || tags.error || modelSelection.resource.error || stylePresets.resource.error || storageError;
   return <div className={`app-shell asset-shell ${visible ? "sidebar-expanded" : "sidebar-collapsed"}${info.id === "generate" ? " asset-generation-active" : ""}${presetActive ? " asset-preset-active" : ""}${info.id === "export" ? " asset-export-active" : ""}${modals.some(item => item.backgrounded) ? " has-background-modals" : ""}`}>
     <a className="skip-link" href="#asset-main" onClick={event => { event.preventDefault(); document.getElementById("asset-main")?.focus(); }}>본문으로 이동</a>
     <header className="topbar"><div className="app-heading"><button className="icon-button sidebar-toggle" aria-label={visible ? "사이드바 접기" : "사이드바 펼치기"} aria-controls="asset-sidebar" aria-expanded={visible} onClick={() => mobile ? setMenu(value => !value) : setCollapsed(value => !value)}><Menu size={20} /></button><WorkshopSwitcher current="asset" onOpen={() => setMenu(false)} /><div className="breadcrumb"><span>에셋</span><ChevronRight size={13} /><strong>{info.label}</strong></div></div><div className="topbar-actions"><WorkshopAccessPill /><ProgramShutdown onOpen={() => setMenu(false)} /></div></header>
@@ -623,7 +625,13 @@ function AssetAppContent() {
         </div>
         <div className="asset-actions"><button className="button" disabled={modelSelection.pending || modelSelection.action.busy || stylePresets.busy} onClick={() => { tags.reload(); presets.reload(); stylePresets.reload(); modelSelection.resource.reload(); postprocess.reload(); }}><RefreshCw size={14} />새로고침</button></div>
       </div>
-      {(error || tags.error || modelSelection.resource.error || stylePresets.resource.error || storageError) && <div className="settings-feedback error" role="alert">{error || tags.error || modelSelection.resource.error || stylePresets.resource.error || storageError}<button className="button" onClick={() => { setError(""); tags.reload(); stylePresets.reload(); modelSelection.resource.reload(); }}>다시 확인</button></div>}
+      {feedbackError && <div className="settings-feedback error" role="alert">
+        <p>{feedbackError}</p>
+        <div className="settings-feedback-actions">
+          <button type="button" className="button" onClick={() => { setError(""); tags.reload(); stylePresets.reload(); modelSelection.resource.reload(); }}>다시 확인</button>
+          {isMissingWorkflowFileError(feedbackError) && <WorkflowInstallShortcut tab="에셋" />}
+        </div>
+      </div>}
       {["generate", "batch", "style", "character"].includes(info.id) && !tags.data && !tags.error && <p role="status">에셋과 프리셋을 불러오는 중…</p>}
       {tags.data && <>
         {/* Keep the gallery mounted so folder navigation and loaded assets survive tab switches. */}

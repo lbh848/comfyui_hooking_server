@@ -41,7 +41,7 @@ from PIL import Image
 
 from app_paths import SOURCE_DIR, data_root
 from json_store import write_json_atomic
-from llm_settings import SLOT_IDS
+from llm_settings import LLM_DECISION_SLOTS, SLOT_IDS
 
 BOT_HELPER_TASK_KEY = "bot_helper"
 MAX_AGENT_STEPS = 10
@@ -70,6 +70,7 @@ VALID_WORD_RULE_TYPES = frozenset(WORD_RULE_TYPE_LABELS)
 
 SKILL_LABELS = {
     "list_characters": "캐릭터 목록·상태 조회",
+    "search_character_cards": "카드 일괄 탐색",
     "get_character_cards": "캐릭터 카드·태그 조회",
     "inspect_character_images": "대표·얼굴 이미지 열람",
     "list_lore_status": "로어북·아카이브 현황 조회",
@@ -82,6 +83,42 @@ SKILL_LABELS = {
     "inspect_backup": "삽화 백업 이미지·프롬프트 열람",
     "get_bot_instructions": "봇 지침 참고 조회",
     "get_tracked_states": "최근 추적 상태 조회",
+}
+
+CARD_POSITIVE_TAG_FIELDS = (
+    "appearance",
+    "default_outfit",
+    "face_tags",
+    "eye_tags",
+    "absolute_tags",
+)
+CARD_NEGATIVE_TAG_FIELDS = (
+    "character_negative",
+    "shared_character_negative",
+)
+CARD_TAG_FIELDS = CARD_POSITIVE_TAG_FIELDS + CARD_NEGATIVE_TAG_FIELDS
+CARD_PROFILE_TAG_FIELDS = CARD_POSITIVE_TAG_FIELDS + ("character_negative",)
+CARD_META_FIELDS = (
+    "label",
+    "gender_tag",
+    "aliases",
+    "selection_guide",
+    "visual_context",
+)
+ALL_CARD_SEARCH_FIELDS = CARD_TAG_FIELDS + CARD_META_FIELDS
+CARD_FIELD_ALIASES = {
+    "outfit": "default_outfit",
+    "face": "face_tags",
+    "eye": "eye_tags",
+    "eyes": "eye_tags",
+    "absolute": "absolute_tags",
+    "negative": "character_negative",
+    "card_negative": "character_negative",
+    "shared_negative": "shared_character_negative",
+    "guide": "selection_guide",
+    "gender": "gender_tag",
+    "name": "label",
+    "alias": "aliases",
 }
 
 TRACKED_SIDE_LABELS = {
@@ -212,6 +249,10 @@ def _tag_dict_info(tag: str) -> tuple[str, str]:
     try:
         from modes.tag_classifier import _classify_tag
         _group, subcat, desc = _classify_tag(tag)
+        if not subcat and not desc:
+            key = _tag_identity_key(tag)
+            if key and key != str(tag or "").strip().lower():
+                _group, subcat, desc = _classify_tag(key)
         return str(subcat or ""), str(desc or "")
     except Exception:
         return "", ""
@@ -459,27 +500,640 @@ def _find_character(bot: dict, char_name: str) -> dict | None:
     return None
 
 
-def _get_character_card_view(bot_name: str, char_name: str, *, include_lore: bool = False) -> dict:
+def _load_bot_cards_snapshot(bot_name: str) -> dict[str, Any]:
     bm = _bot_mode_module()
     data = bm._load_bot_data_readonly()
     bot = next((item for item in data.get("bots", []) if item.get("name") == bot_name), None)
     if bot is None:
         raise ValueError(f"봇을 찾을 수 없습니다: {bot_name}")
-    root_char = _find_character(bot, char_name)
-    if root_char is None:
-        raise ValueError(f"캐릭터를 찾을 수 없습니다: {char_name}")
     lb_extra = bm._load_lb_extra(bot_name) or []
     if isinstance(lb_extra, dict) and "edited" in lb_extra:
         lb_extra = lb_extra.get("edited") or []
-    extra_char = next(
-        (
-            item for item in lb_extra
-            if isinstance(item, dict)
-            and str(item.get("name") or "").casefold() == str(root_char.get("name") or "").casefold()
+    extra_by_cf = {
+        str(item.get("name") or "").casefold(): item
+        for item in lb_extra
+        if isinstance(item, dict) and str(item.get("name") or "").strip()
+    }
+    return {
+        "data": data,
+        "bot": bot,
+        "extra_by_cf": extra_by_cf,
+        "card_views": {},
+    }
+
+
+def _get_character_card_view(
+    bot_name: str,
+    char_name: str,
+    *,
+    include_lore: bool = False,
+    snapshot: dict[str, Any] | None = None,
+) -> dict:
+    bm = _bot_mode_module()
+    if snapshot is not None:
+        bot = snapshot["bot"]
+        extra_by_cf = snapshot["extra_by_cf"]
+    else:
+        data = bm._load_bot_data_readonly()
+        bot = next((item for item in data.get("bots", []) if item.get("name") == bot_name), None)
+        if bot is None:
+            raise ValueError(f"봇을 찾을 수 없습니다: {bot_name}")
+        lb_extra = bm._load_lb_extra(bot_name) or []
+        if isinstance(lb_extra, dict) and "edited" in lb_extra:
+            lb_extra = lb_extra.get("edited") or []
+        extra_by_cf = {
+            str(item.get("name") or "").casefold(): item
+            for item in lb_extra
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        }
+    root_char = _find_character(bot, char_name)
+    if root_char is None:
+        raise ValueError(f"캐릭터를 찾을 수 없습니다: {char_name}")
+    canonical_cf = str(root_char.get("name") or "").casefold()
+    if snapshot is not None and not include_lore and canonical_cf in snapshot["card_views"]:
+        return snapshot["card_views"][canonical_cf]
+    extra_char = extra_by_cf.get(canonical_cf)
+    view = bm._character_card_data(root_char, extra_char, include_lore=include_lore, bot_name=bot_name)
+    if snapshot is not None and not include_lore:
+        snapshot["card_views"][canonical_cf] = view
+    return view
+
+
+# ─── Bulk Character Card Search Engine ───────────────────────────────────
+
+def _has_non_ascii(text: str) -> bool:
+    return any(ord(ch) > 127 for ch in text)
+
+
+def _coerce_string_list(value: Any, *, split_commas: bool = False) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = _split_top_level_tags(value) if split_commas else [value]
+    elif isinstance(value, (list, tuple, set)):
+        raw = []
+        for item in value:
+            if isinstance(item, str):
+                raw.extend(_split_top_level_tags(item) if split_commas else [item])
+            elif item is not None:
+                raw.append(str(item))
+    else:
+        raw = [str(value)]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        cleaned = str(item or "").strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return out
+
+
+def _resolve_card_fields(raw_fields: Any, *, default_fields: tuple[str, ...], allow_meta: bool = True) -> list[str]:
+    allowed = ALL_CARD_SEARCH_FIELDS if allow_meta else CARD_TAG_FIELDS
+    allowed_set = set(allowed)
+    if raw_fields is None or raw_fields == "":
+        return list(default_fields)
+    tokens = _coerce_string_list(raw_fields, split_commas=True)
+    if not tokens:
+        return list(default_fields)
+    resolved: list[str] = []
+    seen: set[str] = set()
+
+    def _push(field_name: str) -> None:
+        if field_name in allowed_set and field_name not in seen:
+            seen.add(field_name)
+            resolved.append(field_name)
+
+    for tok in tokens:
+        low = tok.strip().lower()
+        if low == "all":
+            for f in allowed:
+                _push(f)
+        elif low in {"tags", "all_tags"}:
+            for f in CARD_TAG_FIELDS:
+                _push(f)
+        elif low in {"positive", "positive_tags"}:
+            for f in CARD_POSITIVE_TAG_FIELDS:
+                _push(f)
+        elif low in {"negative", "negative_tags"}:
+            for f in CARD_NEGATIVE_TAG_FIELDS:
+                _push(f)
+        elif low == "profile_tags":
+            for f in CARD_PROFILE_TAG_FIELDS:
+                _push(f)
+        elif low == "meta":
+            for f in CARD_META_FIELDS:
+                _push(f)
+        else:
+            mapped = CARD_FIELD_ALIASES.get(low, low)
+            _push(mapped)
+    return resolved or list(default_fields)
+
+
+def _compile_wildcard_regex(pattern: str) -> re.Pattern[str]:
+    normalized = re.sub(r"\s+", " ", pattern.replace("_", " ")).strip()
+    parts = normalized.split("*")
+    return re.compile("^" + ".*".join(re.escape(part) for part in parts) + "$", re.IGNORECASE)
+
+
+def _compile_term_matcher(
+    term: str,
+    *,
+    match_mode: str,
+    is_tag_filter: bool,
+    search_descriptions: Any = "auto",
+) -> dict[str, Any]:
+    raw = str(term or "").strip()
+    raw_lower = raw.casefold()
+    tid = _tag_identity_key(raw)
+    non_ascii = _has_non_ascii(raw)
+    if isinstance(search_descriptions, bool):
+        use_desc = search_descriptions
+    else:
+        use_desc = non_ascii
+
+    mode = str(match_mode or "auto").strip().lower()
+    if mode not in {"auto", "tag", "contains", "wildcard", "regex"}:
+        mode = "auto"
+
+    effective_mode = mode
+    if mode == "auto":
+        if "*" in raw:
+            effective_mode = "wildcard"
+        elif is_tag_filter:
+            effective_mode = "tag"
+        else:
+            effective_mode = "contains"
+
+    compiled_rx: re.Pattern[str] | None = None
+    if effective_mode == "regex":
+        try:
+            compiled_rx = re.compile(raw, re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"정규식 패턴이 올바르지 않습니다 ({raw!r}): {exc}") from exc
+    elif effective_mode == "wildcard":
+        compiled_rx = _compile_wildcard_regex(raw)
+
+    return {
+        "raw": raw,
+        "raw_lower": raw_lower,
+        "tid": tid,
+        "mode": effective_mode,
+        "regex": compiled_rx,
+        "non_ascii": non_ascii,
+        "use_desc": use_desc,
+    }
+
+
+def _tag_entry_matches(
+    tag_entry: dict[str, str],
+    matcher: dict[str, Any],
+    dict_cache: dict[str, tuple[str, str]],
+) -> bool:
+    raw_tag = str(tag_entry.get("tag") or "").strip()
+    if not raw_tag:
+        return False
+    tid = _tag_identity_key(raw_tag)
+    raw_lower = raw_tag.casefold()
+    mode = matcher["mode"]
+
+    if mode == "tag":
+        if matcher["tid"] and tid == matcher["tid"]:
+            return True
+        if matcher["use_desc"]:
+            desc_hay = _cached_tag_desc_haystack(tag_entry, tid, dict_cache)
+            if matcher["raw_lower"] and matcher["raw_lower"] in desc_hay:
+                return True
+        return False
+
+    if mode == "wildcard":
+        rx = matcher["regex"]
+        assert rx is not None
+        if (tid and rx.fullmatch(tid)) or rx.fullmatch(raw_lower):
+            return True
+        if matcher["use_desc"]:
+            desc_hay = _cached_tag_desc_haystack(tag_entry, tid, dict_cache)
+            if desc_hay and rx.search(desc_hay):
+                return True
+        return False
+
+    if mode == "regex":
+        rx = matcher["regex"]
+        assert rx is not None
+        if rx.search(raw_tag) or (tid and rx.search(tid)):
+            return True
+        if matcher["use_desc"]:
+            desc_hay = _cached_tag_desc_haystack(tag_entry, tid, dict_cache)
+            if desc_hay and rx.search(desc_hay):
+                return True
+        return False
+
+    # contains
+    if matcher["tid"] and tid and matcher["tid"] in tid:
+        return True
+    if matcher["raw_lower"] and matcher["raw_lower"] in raw_lower:
+        return True
+    if matcher["use_desc"]:
+        desc_hay = _cached_tag_desc_haystack(tag_entry, tid, dict_cache)
+        if matcher["raw_lower"] and matcher["raw_lower"] in desc_hay:
+            return True
+    return False
+
+
+def _cached_tag_desc_haystack(
+    tag_entry: dict[str, str],
+    tid: str,
+    dict_cache: dict[str, tuple[str, str]],
+) -> str:
+    sub = str(tag_entry.get("sub") or "").strip()
+    desc = str(tag_entry.get("desc") or "").strip()
+    if not sub or not desc:
+        cache_key = tid or str(tag_entry.get("tag") or "").strip().lower()
+        if cache_key not in dict_cache:
+            dict_cache[cache_key] = _tag_dict_info(cache_key)
+        d_sub, d_desc = dict_cache[cache_key]
+        if not sub:
+            sub = d_sub
+        if not desc:
+            desc = d_desc
+    if not sub and not desc:
+        return ""
+    return f"{sub} {desc}".casefold()
+
+
+def _text_matches_matcher(text: str, matcher: dict[str, Any]) -> bool:
+    val = str(text or "").strip()
+    if not val:
+        return False
+    mode = matcher["mode"]
+    if mode == "regex":
+        rx = matcher["regex"]
+        assert rx is not None
+        return bool(rx.search(val))
+    if mode == "wildcard":
+        rx = matcher["regex"]
+        assert rx is not None
+        norm = re.sub(r"\s+", " ", val.replace("_", " ")).strip()
+        return bool(rx.fullmatch(norm) or rx.fullmatch(val))
+    if mode == "tag":
+        return val.casefold() == matcher["raw_lower"]
+    return matcher["raw_lower"] in val.casefold()
+
+
+def _extract_profile_tag_fields(char_obj: dict, profile: dict) -> tuple[dict[str, list[dict]], str]:
+    profiles = char_obj.get("profiles") or []
+    p0_ro = (profiles[0].get("render_overrides") or {}) if profiles else {}
+    ro = profile.get("render_overrides") or {}
+    gender_tag = str(ro.get("gender_tag") or p0_ro.get("gender_tag") or "1girl").strip() or "1girl"
+    known = [*(profile.get("appearance") or []), *(profile.get("default_outfit") or [])]
+    fields = {
+        "appearance": _normalize_tag_list(profile.get("appearance") or [], known),
+        "default_outfit": _normalize_tag_list(profile.get("default_outfit") or [], known),
+        "face_tags": _normalize_tag_list(ro.get("face_tags") or "", known),
+        "eye_tags": _normalize_tag_list(ro.get("eye_tags") or "", known),
+        "absolute_tags": _normalize_tag_list(ro.get("absolute_tags") or "", known),
+        "character_negative": _normalize_tag_list(ro.get("character_negative") or "", known),
+        "shared_character_negative": _normalize_tag_list(char_obj.get("shared_character_negative") or "", known),
+    }
+    return fields, gender_tag
+
+
+def _search_character_cards(
+    bot_name: str,
+    args: dict[str, Any],
+    *,
+    snapshot: dict[str, Any] | None = None,
+    unlimited: bool = False,
+) -> dict[str, Any]:
+    """Scan all character cards in a bot by tags, keywords, descriptions, fields, or missing attributes."""
+    bm = _bot_mode_module()
+    snap = snapshot if snapshot is not None else _load_bot_cards_snapshot(bot_name)
+    bot = snap["bot"]
+
+    query_str = str(args.get("query") or "").strip()
+    any_tags = _coerce_string_list(
+        args.get("tags") if "tags" in args else (
+            args.get("any_tags") if "any_tags" in args else (
+                args.get("include_tags") if "include_tags" in args else args.get("tag")
+            )
         ),
-        None,
+        split_commas=True,
     )
-    return bm._character_card_data(root_char, extra_char, include_lore=include_lore, bot_name=bot_name)
+    all_tags = _coerce_string_list(args.get("all_tags"), split_commas=True)
+    exclude_tags = _coerce_string_list(
+        args.get("exclude_tags") if "exclude_tags" in args else (
+            args.get("not_tags") if "not_tags" in args else args.get("without_tags")
+        ),
+        split_commas=True,
+    )
+    missing_fields_raw = _coerce_string_list(
+        args.get("missing_fields") if "missing_fields" in args else args.get("missing_field"),
+        split_commas=True,
+    )
+    missing_fields: list[str] = []
+    for mf in missing_fields_raw:
+        low = mf.lower()
+        mapped = CARD_FIELD_ALIASES.get(low, low)
+        if mapped in ALL_CARD_SEARCH_FIELDS or mapped in {"rep_images"}:
+            if mapped not in missing_fields:
+                missing_fields.append(mapped)
+
+    default_fields = ALL_CARD_SEARCH_FIELDS if query_str else CARD_TAG_FIELDS
+    selected_fields = _resolve_card_fields(args.get("fields"), default_fields=default_fields, allow_meta=True)
+    tag_fields_to_search = [f for f in selected_fields if f in CARD_TAG_FIELDS]
+    meta_fields_to_search = [f for f in selected_fields if f in CARD_META_FIELDS]
+
+    match_mode = str(args.get("match_mode") or "auto").strip().lower()
+    search_descriptions = args.get("search_descriptions", "auto")
+    include_char_name = bool(args.get("include_character_name", False))
+    include_card_tags = bool(args.get("include_card_tags", False))
+
+    filter_chars = {c.casefold() for c in _coerce_string_list(args.get("characters") if "characters" in args else args.get("character"))}
+    exclude_chars = {c.casefold() for c in _coerce_string_list(args.get("exclude_characters"))}
+
+    raw_gender = str(args.get("gender_tag") or "").strip()
+    filter_gender = ""
+    if raw_gender:
+        norm_g = bm.normalize_bot_gender_tag(raw_gender)
+        filter_gender = (norm_g or raw_gender).casefold()
+
+    include_npc = args.get("include_npc", True) is not False
+    npc_only = bool(args.get("npc_only", False))
+    only_unlocked = bool(args.get("only_unlocked", False))
+
+    query_matcher = (
+        _compile_term_matcher(query_str, match_mode=match_mode, is_tag_filter=False, search_descriptions=search_descriptions)
+        if query_str else None
+    )
+    any_matchers = [
+        _compile_term_matcher(t, match_mode=match_mode, is_tag_filter=True, search_descriptions=search_descriptions)
+        for t in any_tags
+    ]
+    all_matchers = [
+        _compile_term_matcher(t, match_mode=match_mode, is_tag_filter=True, search_descriptions=search_descriptions)
+        for t in all_tags
+    ]
+    exclude_matchers = [
+        _compile_term_matcher(t, match_mode=match_mode, is_tag_filter=True, search_descriptions=search_descriptions)
+        for t in exclude_tags
+    ]
+
+    has_positive_query = bool(query_matcher or any_matchers or all_matchers)
+    dict_cache: dict[str, tuple[str, str]] = {}
+
+    total_characters_scanned = 0
+    total_cards_scanned = 0
+    matched_cards: list[dict[str, Any]] = []
+    matched_char_names: set[str] = set()
+    field_match_counts: dict[str, int] = {}
+    tag_card_freq: dict[str, int] = {}
+    tag_display_name: dict[str, str] = {}
+
+    for root_char in bot.get("characters", []):
+        cname = str(root_char.get("name") or "").strip()
+        if not cname:
+            continue
+        cname_cf = cname.casefold()
+        if filter_chars and cname_cf not in filter_chars:
+            continue
+        if exclude_chars and cname_cf in exclude_chars:
+            continue
+        is_npc = root_char.get("npc_generated") is True
+        if npc_only and not is_npc:
+            continue
+        if not include_npc and is_npc:
+            continue
+        char_locked = bool(root_char.get("lb_extra_batch_locked", False))
+        if only_unlocked and char_locked:
+            continue
+
+        total_characters_scanned += 1
+        view = _get_character_card_view(bot_name, cname, include_lore=False, snapshot=snap)
+        char_obj = view.get("character") or {}
+        profiles = char_obj.get("profiles") or []
+
+        for p_idx, profile in enumerate(profiles):
+            profile_locked = char_locked or bool(profile.get("skip_lb_extra_batch_refine", False))
+            if only_unlocked and profile_locked:
+                continue
+            total_cards_scanned += 1
+
+            field_tags, gender_tag = _extract_profile_tag_fields(char_obj, profile)
+            if filter_gender and gender_tag.casefold() != filter_gender:
+                continue
+
+            ro = profile.get("render_overrides") or {}
+            # 1. Check missing_fields condition
+            if missing_fields:
+                missing_ok = True
+                for mf in missing_fields:
+                    if mf == "rep_images":
+                        if ro.get("rep_images"):
+                            missing_ok = False
+                            break
+                    elif mf == "appearance":
+                        if _without_gender(field_tags["appearance"], gender_tag):
+                            missing_ok = False
+                            break
+                    elif mf in CARD_TAG_FIELDS:
+                        if field_tags[mf]:
+                            missing_ok = False
+                            break
+                    elif mf == "aliases":
+                        if [a for a in (profile.get("aliases") or []) if str(a).strip()]:
+                            missing_ok = False
+                            break
+                    elif mf == "gender_tag":
+                        if gender_tag:
+                            missing_ok = False
+                            break
+                    elif mf in CARD_META_FIELDS:
+                        if str(profile.get(mf) or "").strip():
+                            missing_ok = False
+                            break
+                if not missing_ok:
+                    continue
+
+            # 2. Check exclude_tags across searched tag fields
+            if exclude_matchers:
+                excluded = False
+                for fname in tag_fields_to_search:
+                    for entry in field_tags[fname]:
+                        if any(_tag_entry_matches(entry, em, dict_cache) for em in exclude_matchers):
+                            excluded = True
+                            break
+                    if excluded:
+                        break
+                if excluded:
+                    continue
+
+            matched_fields: dict[str, list[str]] = {}
+            matched_tags_card: list[str] = []
+            matched_tags_seen: set[str] = set()
+
+            def _record_field_hit(fname: str, val: str, *, is_tag: bool = False) -> None:
+                bucket = matched_fields.setdefault(fname, [])
+                if val not in bucket:
+                    bucket.append(val)
+                if is_tag:
+                    low = val.casefold()
+                    if low not in matched_tags_seen:
+                        matched_tags_seen.add(low)
+                        matched_tags_card.append(val)
+
+            # 3. Check all_tags (every matcher must hit at least one tag in searched tag fields)
+            if all_matchers:
+                all_ok = True
+                for am in all_matchers:
+                    hit_this = False
+                    for fname in tag_fields_to_search:
+                        for entry in field_tags[fname]:
+                            if _tag_entry_matches(entry, am, dict_cache):
+                                hit_this = True
+                                _record_field_hit(fname, entry["tag"], is_tag=True)
+                    if not hit_this:
+                        all_ok = False
+                        break
+                if not all_ok:
+                    continue
+
+            # 4. Check any_tags (at least one matcher must hit)
+            if any_matchers:
+                any_ok = False
+                for fname in tag_fields_to_search:
+                    for entry in field_tags[fname]:
+                        if any(_tag_entry_matches(entry, m, dict_cache) for m in any_matchers):
+                            any_ok = True
+                            _record_field_hit(fname, entry["tag"], is_tag=True)
+                if not any_ok:
+                    continue
+
+            # 5. Check query across tag fields, meta fields, and optional character name
+            if query_matcher is not None:
+                query_ok = False
+                if include_char_name and _text_matches_matcher(cname, query_matcher):
+                    query_ok = True
+                    _record_field_hit("character", cname, is_tag=False)
+                for fname in tag_fields_to_search:
+                    for entry in field_tags[fname]:
+                        if _tag_entry_matches(entry, query_matcher, dict_cache):
+                            query_ok = True
+                            _record_field_hit(fname, entry["tag"], is_tag=True)
+                for mname in meta_fields_to_search:
+                    if mname == "aliases":
+                        for alias in (profile.get("aliases") or []):
+                            if _text_matches_matcher(str(alias), query_matcher):
+                                query_ok = True
+                                _record_field_hit("aliases", str(alias).strip(), is_tag=False)
+                    elif mname == "gender_tag":
+                        if _text_matches_matcher(gender_tag, query_matcher):
+                            query_ok = True
+                            _record_field_hit("gender_tag", gender_tag, is_tag=False)
+                    else:
+                        txt = str(profile.get(mname) or "").strip()
+                        if txt and _text_matches_matcher(txt, query_matcher):
+                            query_ok = True
+                            snippet = txt if len(txt) <= 80 else txt[:77] + "…"
+                            _record_field_hit(mname, snippet, is_tag=False)
+                if not query_ok:
+                    continue
+
+            # Matched! Record stats
+            matched_char_names.add(cname)
+            for fname in matched_fields:
+                field_match_counts[fname] = field_match_counts.get(fname, 0) + 1
+
+            # Aggregate tag frequency across matched cards
+            freq_source_tags: set[str] = set()
+            if has_positive_query:
+                for raw_t in matched_tags_card:
+                    tid = _tag_identity_key(raw_t)
+                    if tid:
+                        freq_source_tags.add(tid)
+                        tag_display_name.setdefault(tid, tid)
+            else:
+                for fname in tag_fields_to_search:
+                    for entry in field_tags[fname]:
+                        tid = _tag_identity_key(entry["tag"])
+                        if tid and not _is_gender_tag(entry["tag"], gender_tag):
+                            freq_source_tags.add(tid)
+                            tag_display_name.setdefault(tid, tid)
+            for tid in freq_source_tags:
+                tag_card_freq[tid] = tag_card_freq.get(tid, 0) + 1
+
+            card_entry: dict[str, Any] = {
+                "character": cname,
+                "profile_index": p_idx + 1,
+                "profile_id": str(profile.get("id") or ""),
+                "label": str(profile.get("label") or f"카드 {p_idx + 1}"),
+                "gender_tag": gender_tag,
+                "matched_fields": matched_fields,
+                "matched_tags": matched_tags_card,
+                "tag_counts": {
+                    "appearance": len(_without_gender(field_tags["appearance"], gender_tag)),
+                    "default_outfit": len(field_tags["default_outfit"]),
+                    "face_tags": len(field_tags["face_tags"]),
+                    "eye_tags": len(field_tags["eye_tags"]),
+                    "absolute_tags": len(field_tags["absolute_tags"]),
+                    "character_negative": len(field_tags["character_negative"]),
+                    "shared_character_negative": len(field_tags["shared_character_negative"]),
+                },
+                "npc_generated": is_npc,
+                "locked": profile_locked,
+            }
+            if include_card_tags:
+                card_entry["tags"] = {
+                    fname: [item["tag"] for item in field_tags[fname]]
+                    for fname in CARD_TAG_FIELDS
+                    if field_tags[fname]
+                }
+            matched_cards.append(card_entry)
+
+    total_matched_cards = len(matched_cards)
+    if unlimited:
+        offset = 0
+        limit = max(total_matched_cards, 1)
+        page = matched_cards
+    else:
+        offset = max(0, int(args.get("offset") or 0))
+        default_limit = 25 if include_card_tags else 100
+        max_limit = 50 if include_card_tags else 300
+        limit = max(1, min(max_limit, int(args.get("limit") or default_limit)))
+        page = matched_cards[offset:offset + limit]
+
+    sorted_freq = sorted(tag_card_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:50]
+    matched_tag_counts = []
+    for tid, count in sorted_freq:
+        if tid not in dict_cache:
+            dict_cache[tid] = _tag_dict_info(tid)
+        sub, desc = dict_cache[tid]
+        item: dict[str, Any] = {"tag": tag_display_name.get(tid, tid), "count": count}
+        if sub:
+            item["sub"] = sub
+        if desc:
+            item["desc"] = desc
+        matched_tag_counts.append(item)
+
+    return {
+        "bot_name": bot_name,
+        "searched_fields": selected_fields,
+        "total_characters_scanned": total_characters_scanned,
+        "total_cards_scanned": total_cards_scanned,
+        "total_matched_characters": len(matched_char_names),
+        "total_matched_cards": total_matched_cards,
+        "returned_cards": len(page),
+        "offset": offset,
+        "limit": limit,
+        "has_more": (offset + len(page)) < total_matched_cards,
+        "next_offset": offset + len(page),
+        "field_match_counts": field_match_counts,
+        "matched_tag_counts": matched_tag_counts,
+        "matches": page,
+    }
 
 
 def _resolve_profile(profiles: list[dict], profile_ref: Any) -> tuple[int, dict]:
@@ -1613,6 +2267,22 @@ def _execute_skill(
             items.append(entry)
         return {"bot_name": bot_name, "count": len(items), "characters": items}, f"캐릭터 {len(items)}명 현황 조회"
 
+    if tool_name == "search_character_cards":
+        res = _search_character_cards(bot_name, args)
+        total_scanned = res["total_cards_scanned"]
+        matched_cards = res["total_matched_cards"]
+        matched_chars = res["total_matched_characters"]
+        q_note = str(args.get("query") or "").strip()
+        if not q_note:
+            tag_terms = _coerce_string_list(
+                args.get("tags") if "tags" in args else (args.get("all_tags") or args.get("tag")),
+                split_commas=True,
+            )
+            q_note = ", ".join(tag_terms[:3]) + ("…" if len(tag_terms) > 3 else "")
+        prefix = f"({q_note}) " if q_note else ""
+        summary = f"{prefix}전체 {total_scanned}개 카드 중 {matched_cards}개 일치 (캐릭터 {matched_chars}명)"
+        return res, summary
+
     if tool_name == "get_character_cards":
         names = args.get("characters") or args.get("character") or []
         if isinstance(names, str):
@@ -2274,7 +2944,14 @@ def _summarize_word_rule(rule: dict) -> str:
     return f"{label}{off}"
 
 
-def _build_operation_preview(bot_mode_obj, bot_name: str, raw_op: dict, index: int) -> dict:
+def _build_operation_preview(
+    bot_mode_obj,
+    bot_name: str,
+    raw_op: dict,
+    index: int,
+    *,
+    snapshot: dict[str, Any] | None = None,
+) -> dict:
     """Validate one proposed operation against live bot data and compute rich UI diff."""
     bm = _bot_mode_module()
     from modes.bot_archives import BotArchiveStore
@@ -2290,11 +2967,15 @@ def _build_operation_preview(bot_mode_obj, bot_name: str, raw_op: dict, index: i
     warnings: list[str] = []
 
     try:
-        data, bot = _load_bot_context(bot_mode_obj, bot_name)
+        if snapshot is not None:
+            data = snapshot["data"]
+            bot = snapshot["bot"]
+        else:
+            data, bot = _load_bot_context(bot_mode_obj, bot_name)
 
         if kind == "update_character_card":
             char_name = str(op.get("character") or "").strip()
-            view = _get_character_card_view(bot_name, char_name, include_lore=False)
+            view = _get_character_card_view(bot_name, char_name, include_lore=False, snapshot=snapshot)
             char_obj = view["character"]
             canonical = char_obj["name"]
             p_idx, profile = _resolve_profile(char_obj.get("profiles") or [], op.get("profile_id") or op.get("profile_index"))
@@ -2398,7 +3079,7 @@ def _build_operation_preview(bot_mode_obj, bot_name: str, raw_op: dict, index: i
 
         if kind == "update_character_shared_negative":
             char_name = str(op.get("character") or "").strip()
-            view = _get_character_card_view(bot_name, char_name, include_lore=False)
+            view = _get_character_card_view(bot_name, char_name, include_lore=False, snapshot=snapshot)
             char_obj = view["character"]
             canonical = char_obj["name"]
             old_entries = _normalize_tag_list(char_obj.get("shared_character_negative") or "")
@@ -2723,6 +3404,361 @@ def _build_operation_preview(bot_mode_obj, bot_name: str, raw_op: dict, index: i
             "badge": "오류",
             "preview": {},
         }
+
+
+def _collect_matching_raw_tags(
+    entries: list[dict],
+    patterns: list[str],
+    dict_cache: dict[str, tuple[str, str]],
+) -> list[str]:
+    if not entries or not patterns:
+        return []
+    matchers = [
+        _compile_term_matcher(p, match_mode="auto", is_tag_filter=True, search_descriptions="auto")
+        for p in patterns
+    ]
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        raw = str(entry.get("tag") or "").strip()
+        if not raw:
+            continue
+        if any(_tag_entry_matches(entry, m, dict_cache) for m in matchers):
+            low = raw.casefold()
+            if low not in seen:
+                seen.add(low)
+                out.append(raw)
+    return out
+
+
+def _normalize_replace_pairs(raw: Any) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            src = str(k or "").strip()
+            dst = str(v or "").strip()
+            if src:
+                pairs.append((src, dst))
+    elif isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            src = str(item.get("from") if "from" in item else (item.get("old") if "old" in item else item.get("source") or "")).strip()
+            dst = str(item.get("to") if "to" in item else (item.get("new") if "new" in item else item.get("target") or "")).strip()
+            if src:
+                pairs.append((src, dst))
+    return pairs
+
+
+def _merge_tag_delta_spec(explicit_spec: Any, extra_add: list[str], extra_remove: list[str]) -> Any:
+    if explicit_spec is None:
+        if not extra_add and not extra_remove:
+            return None
+        spec: dict[str, list[str]] = {}
+        if extra_add:
+            spec["add"] = list(dict.fromkeys(extra_add))
+        if extra_remove:
+            spec["remove"] = list(dict.fromkeys(extra_remove))
+        return spec
+    if isinstance(explicit_spec, dict) and "set" not in explicit_spec:
+        merged_add = list(dict.fromkeys([*_coerce_string_list(explicit_spec.get("add"), split_commas=True), *extra_add]))
+        merged_rem = list(dict.fromkeys([*_coerce_string_list(explicit_spec.get("remove"), split_commas=True), *extra_remove]))
+        spec = {}
+        if merged_add:
+            spec["add"] = merged_add
+        if merged_rem:
+            spec["remove"] = merged_rem
+        return spec if spec else None
+    return explicit_spec
+
+
+def _expand_batch_update_operation(
+    bot_mode_obj,
+    bot_name: str,
+    raw_op: dict,
+    start_index: int,
+    *,
+    snapshot: dict[str, Any],
+) -> list[dict]:
+    """Expand batch_update_character_cards into standard validated per-card preview operations."""
+    reason = str(raw_op.get("reason") or "").strip()
+    try:
+        filter_arg = deepcopy(raw_op.get("filter")) if isinstance(raw_op.get("filter"), dict) else {}
+        for key in (
+            "query", "tags", "tag", "any_tags", "include_tags", "all_tags",
+            "exclude_tags", "not_tags", "without_tags", "match_mode", "search_descriptions",
+            "characters", "exclude_characters", "gender_tag", "missing_fields", "missing_field",
+            "include_npc", "npc_only", "only_unlocked",
+        ):
+            if key in raw_op and key not in filter_arg:
+                filter_arg[key] = raw_op[key]
+
+        exclude_chars = _coerce_string_list(filter_arg.get("exclude_characters"))
+        exclude_card_keys: set[tuple[str, str]] = set()
+        for raw_ex in (raw_op.get("exclude_cards") or []) + (filter_arg.get("exclude_cards") or []):
+            if isinstance(raw_ex, str):
+                if raw_ex.strip():
+                    exclude_chars.append(raw_ex.strip())
+            elif isinstance(raw_ex, dict):
+                ex_char = str(raw_ex.get("character") or "").strip()
+                ex_pid = str(raw_ex.get("profile_id") or "").strip()
+                if ex_char and ex_pid:
+                    exclude_card_keys.add((ex_char.casefold(), ex_pid))
+                elif ex_char:
+                    exclude_chars.append(ex_char)
+        if exclude_chars:
+            filter_arg["exclude_characters"] = list(dict.fromkeys(exclude_chars))
+
+        remove_tags = _coerce_string_list(
+            raw_op.get("remove_tags")
+            if "remove_tags" in raw_op
+            else (
+                raw_op.get("remove_tags_from_all_fields")
+                if "remove_tags_from_all_fields" in raw_op
+                else raw_op.get("remove")
+            ),
+            split_commas=True,
+        )
+        replace_pairs = _normalize_replace_pairs(
+            raw_op.get("replace_tags") if "replace_tags" in raw_op else raw_op.get("replace")
+        )
+
+        if "target_fields" in raw_op and raw_op.get("target_fields") is not None:
+            target_fields = _resolve_card_fields(
+                raw_op.get("target_fields"),
+                default_fields=CARD_POSITIVE_TAG_FIELDS,
+                allow_meta=False,
+            )
+        elif "fields" in filter_arg and filter_arg.get("fields") is not None:
+            target_fields = _resolve_card_fields(
+                filter_arg.get("fields"),
+                default_fields=CARD_POSITIVE_TAG_FIELDS,
+                allow_meta=False,
+            )
+        else:
+            target_fields = list(CARD_POSITIVE_TAG_FIELDS)
+
+        explicit_profile_fields = [f for f in CARD_PROFILE_TAG_FIELDS if f in raw_op]
+        has_explicit_shared = "shared_character_negative" in raw_op
+        has_meta_edit = any(k in raw_op for k in ("gender_tag", "aliases_add", "aliases_remove"))
+        if not (remove_tags or replace_pairs or explicit_profile_fields or has_explicit_shared or has_meta_edit):
+            raise ValueError("일괄 수정할 태그 변경 내용(remove_tags, replace_tags 또는 필드별 변경)이 필요합니다.")
+
+        has_filter_condition = any(
+            filter_arg.get(k)
+            for k in ("query", "tags", "tag", "any_tags", "include_tags", "all_tags", "exclude_tags", "not_tags", "without_tags", "characters", "gender_tag", "missing_fields", "missing_field", "npc_only")
+        )
+        has_destructive_add_or_set = any(
+            (isinstance(raw_op.get(f), (list, str)))
+            or (isinstance(raw_op.get(f), dict) and ("set" in raw_op[f] or bool(raw_op[f].get("add"))))
+            for f in (*CARD_PROFILE_TAG_FIELDS, "shared_character_negative")
+            if f in raw_op
+        ) or has_meta_edit
+
+        raw_targets = raw_op.get("targets")
+        candidates: list[tuple[str, str]] = []
+        seen_candidates: set[tuple[str, str]] = set()
+
+        def _add_candidate(cname: str, pid: str) -> None:
+            key = (cname.casefold(), pid)
+            if key in exclude_card_keys or key in seen_candidates:
+                return
+            seen_candidates.add(key)
+            candidates.append((cname, pid))
+
+        if isinstance(raw_targets, list) and raw_targets:
+            target_chars_for_filter: list[str] = []
+            resolved_explicit: list[tuple[str, str]] = []
+            for item in raw_targets:
+                if isinstance(item, str):
+                    cname = item.strip()
+                    if not cname:
+                        continue
+                    view = _get_character_card_view(bot_name, cname, include_lore=False, snapshot=snapshot)
+                    char_obj = view["character"]
+                    canonical = char_obj["name"]
+                    target_chars_for_filter.append(canonical)
+                    for p in (char_obj.get("profiles") or []):
+                        resolved_explicit.append((canonical, str(p.get("id") or "")))
+                elif isinstance(item, dict):
+                    cname = str(item.get("character") or item.get("name") or "").strip()
+                    if not cname:
+                        continue
+                    view = _get_character_card_view(bot_name, cname, include_lore=False, snapshot=snapshot)
+                    char_obj = view["character"]
+                    canonical = char_obj["name"]
+                    target_chars_for_filter.append(canonical)
+                    pref = item.get("profile_id") if item.get("profile_id") is not None else item.get("profile_index")
+                    if pref is not None and pref != "":
+                        _idx, prof = _resolve_profile(char_obj.get("profiles") or [], pref)
+                        resolved_explicit.append((canonical, str(prof.get("id") or "")))
+                    else:
+                        for p in (char_obj.get("profiles") or []):
+                            resolved_explicit.append((canonical, str(p.get("id") or "")))
+
+            if has_filter_condition or filter_arg.get("only_unlocked") or filter_arg.get("include_npc") is False:
+                search_res = _search_character_cards(
+                    bot_name,
+                    {**filter_arg, "characters": list(dict.fromkeys(target_chars_for_filter))},
+                    snapshot=snapshot,
+                    unlimited=True,
+                )
+                allowed_keys = {(m["character"].casefold(), m["profile_id"]) for m in search_res["matches"]}
+                for cname, pid in resolved_explicit:
+                    if (cname.casefold(), pid) in allowed_keys:
+                        _add_candidate(cname, pid)
+            else:
+                ex_char_cf = {c.casefold() for c in exclude_chars}
+                for cname, pid in resolved_explicit:
+                    if cname.casefold() not in ex_char_cf:
+                        _add_candidate(cname, pid)
+        else:
+            if not has_filter_condition and has_destructive_add_or_set and raw_op.get("all_cards") is not True:
+                raise ValueError("전체 카드에 태그를 일괄 추가·교체하려면 filter 또는 targets를 지정하거나 all_cards=true를 명시하세요.")
+            search_args = dict(filter_arg)
+            if "fields" not in search_args:
+                search_args["fields"] = list(dict.fromkeys([
+                    *target_fields,
+                    *explicit_profile_fields,
+                    *(["shared_character_negative"] if has_explicit_shared else []),
+                ]))
+            search_res = _search_character_cards(bot_name, search_args, snapshot=snapshot, unlimited=True)
+            for match in search_res["matches"]:
+                _add_candidate(match["character"], match["profile_id"])
+
+        dict_cache: dict[str, tuple[str, str]] = {}
+        expanded: list[dict] = []
+        next_idx = start_index
+        seen_shared_chars: set[str] = set()
+        shared_char_order: list[str] = []
+
+        for cname, pid in candidates:
+            if cname.casefold() not in seen_shared_chars:
+                seen_shared_chars.add(cname.casefold())
+                shared_char_order.append(cname)
+
+            view = _get_character_card_view(bot_name, cname, include_lore=False, snapshot=snapshot)
+            char_obj = view["character"]
+            _p_idx, profile = _resolve_profile(char_obj.get("profiles") or [], pid)
+            field_tags, _gender = _extract_profile_tag_fields(char_obj, profile)
+
+            card_op: dict[str, Any] = {
+                "kind": "update_character_card",
+                "character": cname,
+                "profile_id": pid,
+                "reason": reason,
+            }
+            has_card_change = False
+
+            for fname in CARD_PROFILE_TAG_FIELDS:
+                extra_add: list[str] = []
+                extra_rem: list[str] = []
+                if fname in target_fields:
+                    if remove_tags:
+                        extra_rem.extend(_collect_matching_raw_tags(field_tags[fname], remove_tags, dict_cache))
+                    for src_pat, dst_tag in replace_pairs:
+                        matched_raw = _collect_matching_raw_tags(field_tags[fname], [src_pat], dict_cache)
+                        if matched_raw:
+                            extra_rem.extend(matched_raw)
+                            if dst_tag:
+                                extra_add.append(dst_tag)
+                merged_spec = _merge_tag_delta_spec(raw_op.get(fname), extra_add, extra_rem)
+                if merged_spec is not None:
+                    card_op[fname] = merged_spec
+                    has_card_change = True
+
+            for meta_key in ("gender_tag", "aliases_add", "aliases_remove"):
+                if meta_key in raw_op and raw_op[meta_key] is not None:
+                    card_op[meta_key] = deepcopy(raw_op[meta_key])
+                    has_card_change = True
+
+            if has_card_change:
+                preview = _build_operation_preview(bot_mode_obj, bot_name, card_op, next_idx, snapshot=snapshot)
+                if preview.get("valid"):
+                    expanded.append(preview)
+                    next_idx += 1
+
+        if has_explicit_shared or ("shared_character_negative" in target_fields and (remove_tags or replace_pairs)):
+            for cname in shared_char_order:
+                view = _get_character_card_view(bot_name, cname, include_lore=False, snapshot=snapshot)
+                char_obj = view["character"]
+                shared_entries = _normalize_tag_list(char_obj.get("shared_character_negative") or "")
+                extra_add = []
+                extra_rem = []
+                if "shared_character_negative" in target_fields:
+                    if remove_tags:
+                        extra_rem.extend(_collect_matching_raw_tags(shared_entries, remove_tags, dict_cache))
+                    for src_pat, dst_tag in replace_pairs:
+                        matched_raw = _collect_matching_raw_tags(shared_entries, [src_pat], dict_cache)
+                        if matched_raw:
+                            extra_rem.extend(matched_raw)
+                            if dst_tag:
+                                extra_add.append(dst_tag)
+                merged_shared = _merge_tag_delta_spec(raw_op.get("shared_character_negative"), extra_add, extra_rem)
+                if merged_shared is not None:
+                    shared_op = {
+                        "kind": "update_character_shared_negative",
+                        "character": cname,
+                        "reason": reason,
+                        "shared_character_negative": merged_shared,
+                    }
+                    preview = _build_operation_preview(bot_mode_obj, bot_name, shared_op, next_idx, snapshot=snapshot)
+                    if preview.get("valid"):
+                        expanded.append(preview)
+                        next_idx += 1
+
+        if not expanded:
+            return [{
+                "id": f"op_{start_index}_{uuid.uuid4().hex[:6]}",
+                "kind": "batch_update_character_cards",
+                "reason": reason,
+                "valid": False,
+                "warnings": ["조건에 맞고 실제 변경되는 카드가 없습니다."],
+                "title": "카드 일괄 수정 (변경 대상 없음)",
+                "badge": "일괄 수정",
+                "preview": {},
+            }]
+        return expanded
+    except Exception as exc:
+        return [{
+            "id": f"op_{start_index}_{uuid.uuid4().hex[:6]}",
+            "kind": "batch_update_character_cards",
+            "reason": reason,
+            "valid": False,
+            "warnings": [str(exc)],
+            "title": "검증 실패 (카드 일괄 수정)",
+            "badge": "오류",
+            "preview": {},
+        }]
+
+
+def _expand_and_preview_operations(bot_mode_obj, bot_name: str, raw_operations: list[dict]) -> list[dict]:
+    """Expand batch operations and build validated previews using a single bot snapshot."""
+    snapshot = _load_bot_cards_snapshot(bot_name)
+    enriched: list[dict] = []
+    for raw_op in raw_operations:
+        kind = str(raw_op.get("kind") or raw_op.get("type") or "").strip()
+        if kind == "batch_update_character_cards":
+            enriched.extend(
+                _expand_batch_update_operation(
+                    bot_mode_obj,
+                    bot_name,
+                    raw_op,
+                    len(enriched) + 1,
+                    snapshot=snapshot,
+                )
+            )
+        else:
+            enriched.append(
+                _build_operation_preview(
+                    bot_mode_obj,
+                    bot_name,
+                    raw_op,
+                    len(enriched) + 1,
+                    snapshot=snapshot,
+                )
+            )
+    return enriched
 
 
 async def _apply_operations(
@@ -3287,30 +4323,42 @@ STRICT SCOPE BOUNDARY:
 AVAILABLE SKILLS (TOOLS):
 1. list_characters(filter?: "no_lore"|"no_appearance"|"no_face"|"no_guide")
    - Lists characters in this bot with profile counts, tag counts, lore counts, and missing-field indicators.
-2. get_character_cards(characters: string[])
-   - Reads full profile cards (label, aliases, selection_guide, visual_context, gender_tag, appearance, default_outfit, face_tags, eye_tags, absolute_tags, character_negative, shared_character_negative, rep_images, rep_image_prompts, face_image_prompt).
-3. inspect_character_images(character: string, profile_id?: string, which?: "rep"|"face"|"both", max_images?: 1..4)
+2. search_character_cards(query?: string, tags?: string[], all_tags?: string[], exclude_tags?: string[], fields?: string[], match_mode?: "auto"|"tag"|"contains"|"wildcard"|"regex", search_descriptions?: "auto"|boolean, characters?: string[], exclude_characters?: string[], gender_tag?: string, missing_fields?: string[], include_npc?: boolean, npc_only?: boolean, only_unlocked?: boolean, include_card_tags?: boolean, limit?: number, offset?: number)
+   - Bulk search and audit across ALL character profile cards in the entire bot in one call (no 8-character cap).
+   - Supports exact tag identity matching (automatically matching weighted variants such as "(petite:1.2)" or "[petite]" when searching tags=["petite"]), wildcard patterns (e.g. "*breasts*", "*hair*"), regex, localized Korean Danbooru keyword/description matching (so a Korean keyword query finds matching canonical English tags such as "petite"), metadata search (label, aliases, selection_guide, visual_context, gender_tag), missing-field audits (e.g. missing_fields=["face_tags", "rep_images"]), and bot-wide top tag frequency summaries when called with no query/tags.
+   - Returns total_cards_scanned, total_matched_characters, total_matched_cards, field_match_counts, matched_tag_counts, and per-card matches with exact matched_fields and matched_tags. Use pagination (offset, limit up to 300) only if has_more is true.
+3. get_character_cards(characters: string[])
+   - Reads full profile cards for up to 8 specific characters (label, aliases, selection_guide, visual_context, gender_tag, appearance, default_outfit, face_tags, eye_tags, absolute_tags, character_negative, shared_character_negative, rep_images, rep_image_prompts, face_image_prompt).
+4. inspect_character_images(character: string, profile_id?: string, which?: "rep"|"face"|"both", max_images?: 1..4)
    - On-demand visual skill. Call this whenever visually checking the character's actual representative or face image helps verify or correct appearance, hair, eye, outfit, or face tags. Do NOT call it if text/lorebook/rule data alone is sufficient.
-4. list_lore_status()
+5. list_lore_status()
    - Lists saved character-card/module archives and every character's linked lorebook entry summaries.
-5. search_lore(query?: string, unlinked_only?: boolean, limit?: number)
+6. search_lore(query?: string, unlinked_only?: boolean, limit?: number)
    - Searches archive and linked lorebook entries by keyword, title, keys, or content.
-6. get_lore_entries(character?: string, entries?: [{source, entry_id}], max_content_chars?: number)
+7. get_lore_entries(character?: string, entries?: [{source, entry_id}], max_content_chars?: number)
    - Reads full lorebook entry text for a character or specific archive/lore entries.
-7. search_danbooru_tags(query: string, limit?: number)
+8. search_danbooru_tags(query: string, limit?: number)
    - Searches the local Danbooru tag dictionary using English OR Korean queries to verify canonical tag names and meanings.
-8. get_matching_rules()
+9. get_matching_rules()
    - Reads this bot's per-bot word rules and the global POSITIVE whitelist/blacklist rules.
-9. diagnose_matching_rules(sample_prompt?: string, raw_prompt?: string, character_names?: string[], detected_character_count?: number, char_section?: string, focus_rule_id?: string)
+10. diagnose_matching_rules(sample_prompt?: string, raw_prompt?: string, character_names?: string[], detected_character_count?: number, char_section?: string, focus_rule_id?: string)
    - Simulates the real word_rules and POSITIVE rules engine step-by-step and explains exactly which rules matched or why each rule did NOT fire (disabled, single_character_only mismatch, exclude match, trigger missing, wildcard fullmatch near-miss, alias collision/missing target, whitelist/blacklist filtering).
-10. list_recent_generations(limit?: number, flow_run_id?: string)
+11. list_recent_generations(limit?: number, flow_run_id?: string)
    - Lists recent illustration sessions and recent backup generations for this bot (read-only) including detected characters, selected visual profile IDs, raw LLM outputs, and prompt snippets. Pass flow_run_id to inspect a specific recent illustration session.
-11. inspect_backup(backup_names: string[], include_image?: boolean)
+12. inspect_backup(backup_names: string[], include_image?: boolean)
    - On-demand visual & prompt diagnostic skill for specific illustration backups (up to 4). Loads each backup's generated image (when include_image is true, default), full assembled positive/negative prompts, raw LLM output, character list, and chosen profile card IDs so you can pinpoint why a generation had visual/tag/outfit/profile/rule issues and compare against character cards, lorebooks, and matching rules.
-12. get_bot_instructions()
+13. get_bot_instructions()
    - Reads the bot's asset output instruction and custom system prompt (read-only context).
-13. get_tracked_states(characters?: string[], history_id?: string, limit?: number)
+14. get_tracked_states(characters?: string[], history_id?: string, limit?: number)
    - Reads recent chat-history tracked character states for this bot: each history's ID, title, updated timestamp, and per-character continuation state ("current": saved state applied to the next turn) and turn-start state ("before": starting state applied when rerolling or regenerating the current scene), including active visual profile card ID/label, tracked outfit tags, tracked hair tags, and time/place.
+
+BULK CARD SEARCH & BATCH EDIT WORKFLOW (IMPORTANT):
+- Whenever the user asks to find, scan, audit, remove, replace, or add a tag, keyword, or field value across multiple or all character cards (for example: removing the "petite" tag across cards, replacing one tag with another across cards, or finding cards with/without specific tags), ALWAYS call search_character_cards first instead of paging through get_character_cards 8 characters at a time.
+- When the user gives a localized Korean tag term, call search_danbooru_tags and/or pass the user's term as query to search_character_cards to confirm the exact canonical English tag(s) actually stored on the bot's cards (e.g. "petite").
+- If the user selected focus characters in the sidebar, pass characters: [...] to search_character_cards / batch_update_character_cards unless the user explicitly asks to search across the entire bot.
+- When applying the same tag removal, replacement, or addition to multiple cards (especially 4+ cards), emit a single batch_update_character_cards operation instead of repeating dozens of identical update_character_card objects. The server deterministically expands it into individual per-card diff cards so the user can review, uncheck exceptions, apply, and roll back in one click.
+- By default, remove_tags and replace_tags in batch_update_character_cards target ONLY positive card tag fields (appearance, default_outfit, face_tags, eye_tags, absolute_tags) so intentional negative tags (character_negative, shared_character_negative) are preserved. Only include negative fields in target_fields when the user explicitly asks to edit negative tags.
+- Always pass exact canonical English tag names (or "*" wildcards) found by search_character_cards into remove_tags / replace_tags.
 
 TRACKED STATE VS DEFAULT OUTFIT (CRITICAL):
 - A character card's default_outfit is the character's permanent default clothing baseline, used mainly on first appearance or when no tracked outfit exists.
@@ -3444,8 +4492,48 @@ STAGED OPERATION SCHEMAS (all fields optional except required identifiers):
    }
    - Default target is "both" (updates both next-turn saved state and reroll start state). Use "current" or "before" only when the user specifically wants one side updated.
    - Prefer granular add/remove patches over full set replacement unless the user asks to replace the entire tracked outfit or hair.
+10. batch_update_character_cards (expands server-side into individual per-card update_character_card / update_character_shared_negative review diffs):
+   {
+     "kind": "batch_update_character_cards",
+     "reason": "Short Korean reason",
+     "filter": {
+       "tags": ["petite"],
+       "all_tags": ["..."],
+       "exclude_tags": ["..."],
+       "query": "...",
+       "fields": ["appearance", "default_outfit", "face_tags", "eye_tags", "absolute_tags"],
+       "characters": ["..."],
+       "exclude_characters": ["..."],
+       "exclude_cards": [{ "character": "...", "profile_id": "..." }],
+       "gender_tag": "1girl",
+       "include_npc": true,
+       "only_unlocked": false
+     },
+     "targets": [{ "character": "<exact name>", "profile_id": "<optional card id>" }],
+     "target_fields": ["appearance", "default_outfit", "face_tags", "eye_tags", "absolute_tags"],
+     "remove_tags": ["petite"],
+     "replace_tags": [{ "from": "old tag", "to": "new tag" }],
+     "appearance": { "add": ["..."], "remove": ["..."] },
+     "default_outfit": { "add": ["..."], "remove": ["..."] },
+     "face_tags": { "add": ["..."], "remove": ["..."] },
+     "eye_tags": { "add": ["..."], "remove": ["..."] },
+     "absolute_tags": { "add": ["..."], "remove": ["..."] },
+     "character_negative": { "add": ["..."], "remove": ["..."] },
+     "shared_character_negative": { "add": ["..."], "remove": ["..."] },
+     "all_cards": false
+   }
+   - Provide filter and/or targets. Use remove_tags to remove canonical English tags (including weighted variants or "*" wildcards) from all target_fields where present. Use replace_tags to swap a tag only in fields where the source tag exists. Set all_cards=true only when intentionally adding/setting tags across every card with no filter.
 
 Always inspect the real current data with skills before proposing edits. Never invent character names, card IDs, history IDs, lore entry IDs, or rule IDs. Write user-facing explanations in clear, concise Korean, using plain user-facing UI labels instead of internal tool/skill function names."""
+
+
+def _looks_like_helper_json(raw_text: str) -> bool:
+    text = str(raw_text or "").strip()
+    if not text:
+        return False
+    cleaned = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```\s*$", "", cleaned).strip()
+    return cleaned.startswith("{") and bool(re.search(r'"action"\s*:|"calls"\s*:|"operations"\s*:', cleaned))
 
 
 def _parse_helper_json(raw_text: str) -> dict | None:
@@ -3606,11 +4694,15 @@ class BotHelperManager:
         bm = _bot_mode_module()
         _data, bot = _load_bot_context(self.bot_mode, bot_name)
         char_names = [str(c.get("name") or "") for c in bot.get("characters", [])]
+        total_cards = sum(
+            max(1, len(c.get("visual_cards") or [])) if isinstance(c, dict) else 1
+            for c in bot.get("characters", [])
+        )
         rules_count = len(bm._load_word_replacements(bot_name).get("rules", []))
 
         context_lines = [
             f"Active bot: {bot_name}",
-            f"Total characters ({len(char_names)}): {', '.join(char_names[:80])}" + (" ..." if len(char_names) > 80 else ""),
+            f"Total characters ({len(char_names)}), total profile cards (~{total_cards}): {', '.join(char_names[:80])}" + (" ..." if len(char_names) > 80 else ""),
             f"Per-bot word rules count: {rules_count}",
         ]
         try:
@@ -3859,6 +4951,7 @@ class BotHelperManager:
             final_message = ""
             final_summary = ""
             raw_operations: list[dict] = []
+            json_repair_retries = 0
 
             for step_num in range(1, MAX_AGENT_STEPS + 1):
                 if step_num == MAX_AGENT_STEPS - 1:
@@ -3893,6 +4986,14 @@ class BotHelperManager:
 
                 parsed = _parse_helper_json(raw_text)
                 if not isinstance(parsed, dict):
+                    if _looks_like_helper_json(raw_text) and json_repair_retries < 1 and step_num < MAX_AGENT_STEPS:
+                        json_repair_retries += 1
+                        messages.append({"role": "assistant", "content": raw_text})
+                        messages.append({
+                            "role": "user",
+                            "content": "SYSTEM NOTICE: Your previous JSON response had a syntax error and could not be parsed. Re-emit the exact intended response as strictly valid JSON with properly quoted keys and strings.",
+                        })
+                        continue
                     # Graceful plain-text fallback
                     final_message = str(raw_text or "").strip()
                     break
@@ -3958,12 +5059,15 @@ class BotHelperManager:
                     final_message = str(raw_text or "").strip()
                 break
 
-            # Build rich previews for all proposed operations
+            # Build rich previews for all proposed operations (expanding batch card ops server-side)
             enriched_ops = []
             if raw_operations:
                 self._update_pending(bot_name, run_id, stage_label="변경안 비교 카드 생성 중…")
                 enriched_ops = await asyncio.to_thread(
-                    lambda: [_build_operation_preview(self.bot_mode, bot_name, op, i + 1) for i, op in enumerate(raw_operations)]
+                    _expand_and_preview_operations,
+                    self.bot_mode,
+                    bot_name,
+                    raw_operations,
                 )
 
             proposal = None
@@ -4123,7 +5227,7 @@ class BotHelperManager:
             validated_uploads = await asyncio.to_thread(_validate_uploaded_images, uploaded_raw)
 
             slot = str(body.get("slot") or "").strip()
-            if slot and slot not in SLOT_IDS:
+            if slot and (slot not in SLOT_IDS or slot in LLM_DECISION_SLOTS):
                 return web.json_response({"success": False, "error": f"올바르지 않은 LLM 슬롯입니다: {slot}"}, status=400)
 
             auto_apply = bool(body.get("auto_apply", False))
@@ -4220,7 +5324,7 @@ class BotHelperManager:
             slot = body.get("slot")
             if slot is not None:
                 slot = str(slot).strip()
-                if slot and slot not in SLOT_IDS:
+                if slot and (slot not in SLOT_IDS or slot in LLM_DECISION_SLOTS):
                     return web.json_response({"success": False, "error": f"올바르지 않은 LLM 슬롯입니다: {slot}"}, status=400)
             with _HELPER_LOCK:
                 state = self._read_session(bot_name)
@@ -4367,6 +5471,23 @@ class BotHelperManager:
             traceback.print_exc()
             return web.json_response({"success": False, "error": str(exc)}, status=500)
 
+    async def handle_search_cards(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                return web.json_response({"success": False, "error": "요청 본문이 올바르지 않습니다."}, status=400)
+            bot_name = str(body.get("bot_name") or "").strip()
+            if not bot_name:
+                return web.json_response({"success": False, "error": "봇 이름이 필요합니다."}, status=400)
+            result = await asyncio.to_thread(_search_character_cards, bot_name, body)
+            return web.json_response({"success": True, **result}, headers={"Cache-Control": "no-store"})
+        except ValueError as exc:
+            status = 404 if "봇을 찾을 수 없습니다" in str(exc) else 400
+            return web.json_response({"success": False, "error": str(exc)}, status=status)
+        except Exception as exc:
+            traceback.print_exc()
+            return web.json_response({"success": False, "error": str(exc)}, status=500)
+
     async def handle_reset(self, request: web.Request) -> web.Response:
         try:
             body = await request.json()
@@ -4399,6 +5520,7 @@ def register_bot_helper(app: web.Application, bot_mode_obj) -> BotHelperManager:
     manager = BotHelperManager(bot_mode_obj)
     app.router.add_get("/api/bot_mode/helper/session", manager.handle_get_session)
     app.router.add_get("/api/bot_mode/helper/image", manager.handle_get_image)
+    app.router.add_post("/api/bot_mode/helper/search_cards", manager.handle_search_cards)
     app.router.add_post("/api/bot_mode/helper/chat", manager.handle_chat)
     app.router.add_post("/api/bot_mode/helper/cancel", manager.handle_cancel)
     app.router.add_post("/api/bot_mode/helper/settings", manager.handle_settings)

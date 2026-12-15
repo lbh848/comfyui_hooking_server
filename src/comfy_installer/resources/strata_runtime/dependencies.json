@@ -1,0 +1,26 @@
+{
+  "release_version": "0.1.79",
+  "app_release": "v0.2.30",
+  "windows_control": {
+    "filename": "strata-control-0.1.79-windows-x86_64.zip",
+    "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-control-0.1.79-windows-x86_64.zip",
+    "size": 63715634,
+    "sha256": "4030f65db047f78a5eb07c308122b5744243692dd8a9a1df17ef3735d90ea4a5"
+  },
+  "windows_engine_cuda13": {
+    "variant": "cuda13",
+    "min_driver": "580.65",
+    "filename": "strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda13.tar.gz",
+    "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda13.tar.gz",
+    "size": 756392366,
+    "sha256": "b0c3e95ac45bc3dd25aa7139e426fb53cc9fbbe9b3ca7d05f73c95d927d90425"
+  },
+  "windows_engine_cuda12": {
+    "variant": "cuda12",
+    "min_driver": "576.02",
+    "filename": "strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda12.tar.gz",
+    "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda12.tar.gz",
+    "size": 1292520881,
+    "sha256": "54c7c99d548f90021e8a748838bc98f1cebdd483348ece4e32679f1a0b9915d5"
+  }
+}

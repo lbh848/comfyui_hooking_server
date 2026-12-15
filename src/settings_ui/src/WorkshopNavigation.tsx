@@ -84,6 +84,10 @@ export function WorkshopNavigation({ children }: { children: ReactNode }) {
   return <NavigationContext.Provider value={value}>{children}</NavigationContext.Provider>;
 }
 
+export function useOptionalWorkshopNavigation() {
+  return useContext(NavigationContext);
+}
+
 export function useWorkshopNavigation() {
   const navigation = useContext(NavigationContext);
   if (!navigation) throw new Error("WorkshopNavigation is required.");

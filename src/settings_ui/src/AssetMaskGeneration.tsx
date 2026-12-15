@@ -7,6 +7,7 @@ import { assetRequest, loadAssetCharacterSettings, type AssetRecord } from "./as
 import { assetMaskPlacements, buildAssetMaskRequest, type MaskRegion } from "./assetMaskRequest";
 import { AssetMaskCanvas, maskRegionColor } from "./AssetMaskCanvas";
 import type { Resources } from "./useResources";
+import { isMissingWorkflowFileError, WorkflowInstallShortcut } from "./WorkflowInstallShortcut";
 
 export function AssetMaskGeneration({ slot, tags, count, inventory, moss = false, reloadTags, onClose, onQueued }: {
   slot: AssetRecord; tags: AssetRecord; count: number; inventory: Resources; moss?: boolean; reloadTags: () => void;
@@ -102,7 +103,7 @@ export function AssetMaskGeneration({ slot, tags, count, inventory, moss = false
         <p className="field-help">{width} × {height} · 선택한 영역을 다시 드래그하면 위치와 크기가 바뀝니다.</p>
       </div>
     </div>
-    {error && <p className="settings-feedback error" role="alert">{error}</p>}
+    {error && <div className="settings-feedback error" role="alert"><p>{error}</p>{isMissingWorkflowFileError(error) && <WorkflowInstallShortcut tab="에셋" />}</div>}
     <div className="asset-region-footer"><p className="field-help">저장 위치 · 첫 번째 영역 캐릭터의 복장·표정 폴더</p><div className="asset-actions asset-region-submit"><label className="field">생성 횟수<input type="number" min="1" step="1" disabled={busy} value={repeat} onChange={event => setRepeat(Number(event.target.value))} /></label><button type="button" className="button" disabled={busy} onClick={() => void submit(true)}>프롬프트 미리보기</button><button type="button" className="button primary" disabled={busy} onClick={() => void submit(false)}><Play size={14} />{busy ? "처리 중…" : "생성 시작"}</button></div></div>
   </Modal>;
 }

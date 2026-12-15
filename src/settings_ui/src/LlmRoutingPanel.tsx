@@ -2,7 +2,7 @@ import { useState, type CSSProperties, type Dispatch, type SetStateAction } from
 import { ChevronDown } from "lucide-react";
 import { Badge, Panel } from "./components";
 import { type Draft } from "./data";
-import { isRisuSlot, llmSlotLabel, risuModelModeLabel, type LlmSlot } from "./llm";
+import { isDecisionSlot, isRisuSlot, llmSlotLabel, llmSpProfile, llmSpReasoningSummary, llmSpWorkflow, risuModelModeLabel, type LlmSlot } from "./llm";
 import { llmRoutingGroups, llmRoutingModalities, llmRoutingTasks, type LlmRoute } from "./llmRouting";
 
 type RouteValues = { [Field in keyof LlmRoute]: string };
@@ -34,8 +34,10 @@ function RouteFields({ label, values, llms, onChange, mixed = false }: {
             onChange={(event) => onChange(slotField, event.target.value)}>
             <option value="" disabled>{mixed ? "개별 설정 혼합됨" : "LLM 선택"}</option>
             {fallback && <option value="none">없음</option>}
-            {llms.map((slot) => <option key={slot.id} value={slot.id} disabled={!isRisuSlot(slot.id) && !slot.model.trim()}>
-              {llmSlotLabel(slot.id)} · {slot.alias.trim() || slot.model.trim() || (isRisuSlot(slot.id) ? risuModelModeLabel(slot.risu_model_mode) : "모델명 미설정")}
+            {llms.filter((slot) => !isDecisionSlot(slot.id)).map((slot) => <option key={slot.id} value={slot.id} disabled={!isRisuSlot(slot.id) && !slot.model.trim()}>
+              {llmSlotLabel(slot.id)} · {llmSpProfile(slot.id)
+                ? `${llmSpWorkflow(slot.local_workflow).workflow_name} (${llmSpReasoningSummary(slot)})`
+                : slot.alias.trim() || slot.model.trim() || (isRisuSlot(slot.id) ? risuModelModeLabel(slot.risu_model_mode) : "모델명 미설정")}
             </option>)}
           </select>
         </label>
@@ -88,7 +90,7 @@ function EasyRouting({ modality, draft, setDraft }: {
         onChange={(field, value) => { setEdits((current) => ({ ...current, [field]: value })); setApplied(false); }} />
       <div className="llm-route-actions">
         <span role="status">{applied ? `${tasks.length}개 작업에 적용했습니다.` : mixed ? "개별 설정이 혼합되어 있습니다." : `${tasks.length}개 작업의 설정이 동일합니다.`}</span>
-        <button type="submit" className="button secondary" disabled={!draft.llms.some((slot) => slot.model.trim())}>{modality.label} 일괄 적용</button>
+        <button type="submit" className="button secondary" disabled={!draft.llms.some((slot) => !isDecisionSlot(slot.id) && slot.model.trim())}>{modality.label} 일괄 적용</button>
       </div>
     </form>
   </Panel>;
@@ -133,7 +135,7 @@ export function LlmRoutingPanel({ draft, setDraft }: { draft: Draft; setDraft: D
       </div>
       <p className="llm-route-description">재시도는 최초 호출을 제외한 추가 횟수입니다. 메인 재시도를 마친 뒤 폴백으로 넘어갑니다.</p>
     </div>
-    {!draft.llms.some((slot) => slot.model.trim()) && <p className="llm-route-description">LLM 설정에서 모델명을 입력하면 메인·폴백 LLM을 선택할 수 있습니다.</p>}
+    {!draft.llms.some((slot) => !isDecisionSlot(slot.id) && slot.model.trim()) && <p className="llm-route-description">LLM 설정에서 모델명을 입력하면 메인·폴백 LLM을 선택할 수 있습니다.</p>}
     <div id="llm-route-panel-easy" role="tabpanel" aria-labelledby="llm-route-tab-easy" hidden={mode !== "easy"}>
       {mode === "easy" && <div className="llm-route-easy-grid">
         {llmRoutingModalities.map((modality) => <EasyRouting key={modality.key} modality={modality} draft={draft} setDraft={setDraft} />)}

@@ -1215,12 +1215,24 @@ async def record_comfy_dynamic_mask(outputs, fetch_image, *, port):
          and output["soya_moss_mask_chars"]),
         [],
     )
-    if moss_mask_chars:
+    moss_mask_entries = next(
+        (copy.deepcopy(output["soya_moss_mask_entries"]) for output in outputs.values()
+         if isinstance(output, dict)
+         and isinstance(output.get("soya_moss_mask_entries"), list)
+         and output["soya_moss_mask_entries"]),
+        [],
+    )
+    if moss_mask_chars or moss_mask_entries:
         run = _run.get()
         for image_node_id in _frontier.get():
             node = run["nodes"].get(image_node_id) if run is not None else None
             if node is not None and node.get("kind") == "image":
-                update(run, image_node_id, moss_mask_chars=moss_mask_chars)
+                update(
+                    run,
+                    image_node_id,
+                    **({"moss_mask_chars": moss_mask_chars} if moss_mask_chars else {}),
+                    **({"moss_mask_entries": moss_mask_entries} if moss_mask_entries else {}),
+                )
                 break
     image_bytes = await fetch_comfy_dynamic_mask(outputs, fetch_image, port=port)
     if image_bytes:

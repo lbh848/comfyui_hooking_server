@@ -4,6 +4,11 @@ from console_encoding import configure_utf8_stdio
 configure_utf8_stdio()
 
 from app_paths import config_root, data_root, initialize_layout, default_app_paths, portable_app_paths, resolve_app_paths
+from illustration_image_sizes import (
+    LLM_IMAGE_SIZE_DEFAULT_MEGAPIXELS,
+    default_llm_image_size,
+    normalize_llm_image_size_megapixels,
+)
 from llm_settings import SLOT_DEFAULTS
 from manga_page_sizes import parse_manga_page_sizes
 from lora_paths import (
@@ -192,6 +197,7 @@ from modes.word_rules import (
 from modes import chansub_service
 from modes import illustration_chat_history
 from modes import illustration_context_pipeline
+from modes import illustration_decision_model
 from modes import illustration_original_assets
 from modes import illustration_prompt_builders
 from modes import illustration_simple_pipeline
@@ -683,6 +689,8 @@ DEFAULT_CONFIG = {
         "local_llm_load_after_generation": False,
         "image_model_load_at_detail": False,
         "illustration_output_mode": "illustration",
+        "original_asset_enabled": False,
+        "character_profile_prediction_mode": illustration_context_pipeline.DEFAULT_TOGGLES["character_profile_prediction_mode"],
         "original_asset_count": 1,
         "outfit_enabled": False,
         "time_place_enabled": False,
@@ -2728,6 +2736,27 @@ def _illustration_postprocess_for_workshop(
     return bool(config_snapshot.get("postprocess_enabled", False))
 
 
+def _resolve_call3_prompt_mode(
+    config_snapshot: dict,
+    output_mode: str | None,
+    *,
+    bot_name: str = "",
+) -> str:
+    """Resolve the dialogue prompt mode matching the active postprocess composition mode."""
+    try:
+        from modes.postprocess import get_postprocess_mode
+        pp_mode = get_postprocess_mode(config_snapshot, output_mode=output_mode)
+    except Exception as exc:
+        print(f"[ILLUST_CONTEXT] postprocess_mode 조회 실패(bot={bot_name}): {exc}")
+        traceback.print_exc()
+        pp_mode = "subtitle"
+    return {
+        "bubble": "manga",
+        "manga_text": "manga",
+        "subtitle": "subtitle",
+    }.get(pp_mode, "speak")
+
+
 def _capture_illustration_runtime_snapshot(
     config: dict | None = None, *, asset_instruction: str | None = None,
     workshop: str | None = None,
@@ -2812,6 +2841,8 @@ def _capture_illustration_runtime_snapshot(
     _sync_workshop_toggles_to_model(toggles, workshop, config_snapshot)
     toggles["moss_reference"] = False
     toggles["moss_reference_names"] = []
+    toggles["moss_reference_delivery"] = "none"
+    toggles["anima_reference_delivery"] = "none"
     if (workflow_profiles.MOSS_REFERENCE_ENABLED
             and toggles["illustration_model_family"] == "moss" and bot):
         from illustration_reference_assets import build_snapref_payload, moss_reference_active
@@ -2825,6 +2856,7 @@ def _capture_illustration_runtime_snapshot(
         if active_pair is not None:
             active_draw, active_snapref = active_pair
             toggles["moss_reference"] = True
+            toggles["moss_reference_delivery"] = str(active_snapref.get("moss_primary_reference") or "none")
             try:
                 from illustration_json import moss_reference_roster
                 from modes.bot_mode import BOT_DIR as _reference_bot_dir
@@ -2843,6 +2875,20 @@ def _capture_illustration_runtime_snapshot(
             except Exception as exc:
                 toggles["moss_reference_names"] = []
                 print(f"[ILLUST:MOSS:REF] 레퍼런스 로스터 계산 실패: {exc}")
+    elif bot:
+        from illustration_reference_assets import build_snapref_payload
+        draws = [resolve_illust_settings(bot, profile, "illustration") for profile in ("solo", "group")]
+        for d in draws:
+            snapref = build_snapref_payload(d)
+            if not snapref.get("enabled"):
+                continue
+            if snapref.get("strength_scale") == "linear" and float(snapref.get("strength", 1.0)) <= 0:
+                continue
+            primary_mode = str(snapref.get("primary_reference") or snapref.get("secondary_reference") or "none").strip()
+            detailer_mode = str(snapref.get("detailer_reference") or snapref.get("secondary_reference") or "none").strip()
+            if primary_mode == "llm" or detailer_mode == "llm":
+                toggles["anima_reference_delivery"] = "llm"
+                break
     if workshop == "emotion":
         # 감정 삽화는 캐릭터 시작 이미지의 복장을 재사용하므로 OUTFIT·PLAN·
         # KEYVIS 노드를 실행하지 않는다. 마스크가 필요한 경로는 현재 모델
@@ -2856,12 +2902,18 @@ def _capture_illustration_runtime_snapshot(
             multi_char_mask_inline_enabled=True,
             single_char_mask_enabled=True,
             single_char_mask_skip_enabled=False,
+            original_asset_enabled=False,
         )
     # The pipeline master controls dialogue generation and image composition.
     # Retired dialogue switches must not veto the one visible control.
     toggles["speak_enabled"] = (
         _illustration_postprocess_for_workshop(config_snapshot, workshop)
         and toggles["illustration_output_mode"] not in ("manga", "manga_both", "manga_simple")
+    )
+    toggles["call3_prompt_mode"] = _resolve_call3_prompt_mode(
+        config_snapshot,
+        toggles["illustration_output_mode"],
+        bot_name=bot_name,
     )
     if workshop == "emotion":
         # 감정 삽화는 인스턴스 에셋 생성이 목적이므로 대사·후처리(CALL3)를
@@ -4656,6 +4708,9 @@ async def generate_image_with_prompt(
                 **({"moss_mask_chars": list(remote_result["moss_mask_chars"])}
                    if isinstance(remote_result.get("moss_mask_chars"), list) and remote_result["moss_mask_chars"]
                    else {}),
+                **({"moss_mask_entries": copy.deepcopy(remote_result["moss_mask_entries"])}
+                   if isinstance(remote_result.get("moss_mask_entries"), list) and remote_result["moss_mask_entries"]
+                   else {}),
             }
             if progress_callback:
                 await progress_callback(1, 1)
@@ -4748,6 +4803,14 @@ async def generate_image_with_prompt(
          and output["soya_moss_mask_chars"]),
         [],
     )
+    moss_mask_entries = next(
+        (copy.deepcopy(output["soya_moss_mask_entries"])
+         for output in real_outputs.values()
+         if isinstance(output, dict)
+         and isinstance(output.get("soya_moss_mask_entries"), list)
+         and output["soya_moss_mask_entries"]),
+        [],
+    )
     workflow_snapshot["conversion_info"] = {
         **(workflow_snapshot.get("conversion_info") or {}),
         "face_positions": [copy.deepcopy(position)
@@ -4757,6 +4820,7 @@ async def generate_image_with_prompt(
                            for output in real_outputs.values()
                            for position in output.get("soya_text_positions", [])],
         **({"moss_mask_chars": moss_mask_chars} if moss_mask_chars else {}),
+        **({"moss_mask_entries": moss_mask_entries} if moss_mask_entries else {}),
     }
     execution_times = {
         event[0]: event[1]["timestamp"] / 1000
@@ -6854,6 +6918,18 @@ async def process_prompt(prompt_id: str, incoming_prompt: dict, raw_body: dict, 
                         and runtime_snapshot.get("npc_render_bot") is None
                         and runtime_snapshot.get("generation_mode", "illustration") == "illustration"):
                     settings = {**settings, "seed": int(settings.get("manga_seed", -1))}
+                elif (not manga_output
+                        and settings.get("llm_image_size_enabled")
+                        and runtime_snapshot.get("npc_render_bot") is None
+                        and runtime_snapshot.get("generation_mode", "illustration") == "illustration"
+                        and str(runtime_snapshot.get("workshop") or "illustration") != "emotion"):
+                    solo_settings = resolve_illust_settings(bot, "solo", generation_mode="illustration")
+                    settings = {**settings, "seed": int(solo_settings.get("seed", -1))}
+                    if not raw_body.get("illustration_canvas"):
+                        fallback_w, fallback_h = default_llm_image_size(
+                            settings, character_count=2 if is_multi else 1,
+                        )
+                        settings = {**settings, "img_w": int(fallback_w), "img_h": int(fallback_h)}
                 if runtime_snapshot.get("npc_render_bot") is not None:
                     # The first representative has no existing identity image.
                     settings = {
@@ -6865,7 +6941,7 @@ async def process_prompt(prompt_id: str, incoming_prompt: dict, raw_body: dict, 
                 if raw_body.get("illustration_canvas"):
                     canvas_w, canvas_h = raw_body["illustration_canvas"]
                     settings = {**settings, "img_w": int(canvas_w), "img_h": int(canvas_h)}
-                    print(f"[MANGA:CANVAS] 컷 크기 적용: {canvas_w}x{canvas_h}")
+                    print(f"[ILLUST:CANVAS] 캔버스 크기 적용: {canvas_w}x{canvas_h}")
                 if raw_body.get("illustration_seed") is not None:
                     settings = {**settings, "seed": int(raw_body["illustration_seed"])}
                 print(f"[ILLUST] 프로필 선택: {'group' if is_multi else 'solo'} ({len(detected)}명)")
@@ -6999,6 +7075,19 @@ async def process_prompt(prompt_id: str, incoming_prompt: dict, raw_body: dict, 
         if multi_char_requested:
             positive, queued_multi_char = multi_char_mask.apply_solo_region_mask_policy(
                 positive, queued_multi_char, mask_policy_settings,
+            )
+            multi_char_requested = queued_multi_char is not None
+            if not multi_char_requested:
+                raw_body.pop("illustration_multi_char", None)
+
+        if multi_char_requested and bot_name and not prebuilt_v1 and illustration_provider == "comfy":
+            from illustration_reference_assets import build_snapref_payload
+            positive, queued_multi_char = multi_char_mask.apply_snapref_bbox_policy(
+                positive,
+                queued_multi_char,
+                build_snapref_payload(settings),
+                has_anima_char_loras=multi_char_mask.has_active_anima_char_lora(positive),
+                composite=(raw_body.get("illustration_render_target") == "character"),
             )
             multi_char_requested = queued_multi_char is not None
             if not multi_char_requested:
@@ -7717,6 +7806,8 @@ def _original_asset_context(payload: dict, context_turns: int) -> tuple[str, str
             continue
         role = str(message.get("role") or "unknown").upper()
         data = str(message.get("data") or "").strip()
+        if role == "CHAR" and data:
+            data = illustration_simple_pipeline.strip_simple_cut_blocks_preserving_slots(data).strip()
         if not data:
             print(
                 f"[ILLUST_ORIGINAL_ASSET] 빈 CHAT 항목 제외: "
@@ -7724,9 +7815,13 @@ def _original_asset_context(payload: dict, context_turns: int) -> tuple[str, str
             )
             continue
         context_parts.append(f"{role}:\n{data}")
-    target_slotted = str(payload.get("target_slotted") or "").strip()
+    target_slotted = illustration_simple_pipeline.strip_simple_cut_blocks_preserving_slots(
+        str(payload.get("target_slotted") or "")
+    ).strip()
     if not target_slotted:
-        narrative = str(chats[target_index].get("data") or "")
+        narrative = illustration_simple_pipeline.strip_simple_cut_blocks_preserving_slots(
+            str(chats[target_index].get("data") or "")
+        )
         target_slotted = illustration_context_pipeline.insert_slots(narrative)
     return "\n\n".join(context_parts), target_slotted
 
@@ -8436,6 +8531,9 @@ async def _enqueue_illustration_quality_inspection(
                         mask_url=info.get("mask_url") or "",
                         **({"moss_mask_chars": list(info["moss_mask_chars"])}
                            if isinstance(info.get("moss_mask_chars"), list) and info["moss_mask_chars"]
+                           else {}),
+                        **({"moss_mask_entries": copy.deepcopy(info["moss_mask_entries"])}
+                           if isinstance(info.get("moss_mask_entries"), list) and info["moss_mask_entries"]
                            else {}))
                     print(f"[VISUAL_SELECTION] 선택 이미지 정보 연결: prompt={selected.get('prompt_id')}, "
                           f"faces={len(info.get('face_positions') or [])}, mask={bool(info.get('mask_url'))}")
@@ -8500,7 +8598,7 @@ class _CompositeReuseHost:
         self.completion_future = future
 
 
-def _illustration_mask_canvas_sizes(bot_name: str, *, composite: bool = False) -> dict:
+def _illustration_mask_canvas_sizes(bot_name: str, *, composite: bool = False, workshop: str = "illustration") -> dict:
     bot = next((entry for entry in _load_bot_data_readonly()["bots"]
                 if entry.get("name") == bot_name), None)
     if bot is None:
@@ -8520,11 +8618,20 @@ def _illustration_mask_canvas_sizes(bot_name: str, *, composite: bool = False) -
     sizes["manga_scale"] = scale if math.isfinite(scale) and 0.2 <= scale <= 2.0 else 1.0
     # The DETAIL-MANGA prompt offers only the resolutions this bot selected.
     sizes["manga_page_sizes"] = parse_manga_page_sizes(solo.get("manga_page_sizes"))
+    # General illustration LLM image-size decision applies only to non-emotion,
+    # non-composite ordinary illustration runs.
+    llm_size_allowed = not composite and str(workshop or "illustration").strip().lower() != "emotion"
+    sizes["llm_image_size_enabled"] = bool(llm_size_allowed and solo.get("llm_image_size_enabled", False))
+    sizes["llm_image_size_megapixels"] = normalize_llm_image_size_megapixels(
+        solo.get("llm_image_size_megapixels", LLM_IMAGE_SIZE_DEFAULT_MEGAPIXELS)
+    )
     if composite:
         settings = resolve_illust_settings(bot, "solo", "background")
         return {"background": (settings.get("img_w", 756), settings.get("img_h", 756)),
                 "character": sizes["solo"], "manga_scale": sizes["manga_scale"],
-                "manga_page_sizes": sizes["manga_page_sizes"]}
+                "manga_page_sizes": sizes["manga_page_sizes"],
+                "llm_image_size_enabled": False,
+                "llm_image_size_megapixels": sizes["llm_image_size_megapixels"]}
     return sizes
 
 
@@ -9337,7 +9444,7 @@ async def process_illustration_context_queue_item(item) -> dict:
             "illustration_reference_regions": [
                 {"name": character["name"], "ref": character["ref"]}
                 for character in descriptor.get("characters") or []
-                if character.get("ref") in ("body", "face")
+                if character.get("ref") in ("body", "face", "both")
             ],
             "illustration_anonymous_partner_fragment": bool(
                 descriptor.get("anonymous_partner_fragment", False)
@@ -10540,9 +10647,17 @@ async def process_illustration_context_queue_item(item) -> dict:
         moss_detail = illustration_enabled and illust_toggles.get("illustration_model_family") == "moss"
         composite_canvas = (illust_toggles["illustration_output_mode"] in ("composite", "composite_both")
                             and not moss_detail)
-        if multi_char_mask_active or composite_canvas or moss_detail:
-            pipeline_payload = {**payload, "canvas_sizes": _illustration_mask_canvas_sizes(active_bot,
-                composite=composite_canvas)}
+        resolved_canvas_sizes = (
+            _illustration_mask_canvas_sizes(active_bot, composite=composite_canvas, workshop=workshop)
+            if (multi_char_mask_active or composite_canvas or moss_detail
+                or (illustration_enabled and workshop != "emotion"))
+            else None
+        )
+        if resolved_canvas_sizes is not None and (
+            multi_char_mask_active or composite_canvas or moss_detail
+            or resolved_canvas_sizes.get("llm_image_size_enabled")
+        ):
+            pipeline_payload = {**payload, "canvas_sizes": resolved_canvas_sizes}
 
         async def _run_original_asset_selection(used_slots: set[int] | None = None):
             illustration_flow.raise_if_cancel_requested()
@@ -10698,20 +10813,11 @@ async def process_illustration_context_queue_item(item) -> dict:
             raw_items = []
         else:
             # 대사 지침도 이번 생성의 출력 유형에 맞는 후처리 방식을 따른다.
-            try:
-                from modes.postprocess import get_postprocess_mode
-                _pp_mode = get_postprocess_mode(
-                    app_config, output_mode=illust_toggles["illustration_output_mode"]
-                )
-            except Exception as e:
-                print(f"[ILLUST_CONTEXT] postprocess_mode 조회 실패(bot={active_bot}): {e}")
-                traceback.print_exc()
-                _pp_mode = "subtitle"
-            illust_toggles["call3_prompt_mode"] = {
-                "bubble": "manga",
-                "manga_text": "manga",
-                "subtitle": "subtitle",
-            }.get(_pp_mode, "speak")
+            illust_toggles["call3_prompt_mode"] = _resolve_call3_prompt_mode(
+                app_config,
+                illust_toggles["illustration_output_mode"],
+                bot_name=active_bot,
+            )
 
             async def _on_keyvis_ready(keyvis_built: dict):
                 nonlocal early_dispatch, early_keyvis_pair
@@ -11429,10 +11535,14 @@ def _extract_simple_history_context_from_plan(
     visual_profiles: dict | None,
     *,
     workshop: str = "illustration",
+    state_before_out: dict | None = None,
 ) -> tuple[dict[str, dict[str, str]], str]:
     """Extract initial outfit state and bounded past text from a prepared history plan."""
     if not isinstance(history_plan, dict):
         return {}, ""
+    if isinstance(state_before_out, dict):
+        state_before_out.clear()
+        state_before_out.update(copy.deepcopy(history_plan.get("state_before") or {}))
     hist_settings = illustration_chat_history.load_settings(workshop)
     past_limit = min(
         int(hist_settings.get("call2_fallback_history_chars") or 0),
@@ -11463,6 +11573,7 @@ def _load_recent_bot_outfit_state_sync(
     workshop: str = "illustration",
     chats: list[dict] | None = None,
     session_id: str = "",
+    state_before_out: dict | None = None,
 ) -> tuple[dict[str, dict[str, str]], str]:
     """Load Cut 0 outfit & nearest-to-present past text via ``illustration_chat_history``."""
     if not bot_name:
@@ -11483,7 +11594,11 @@ def _load_recent_bot_outfit_state_sync(
                     chats, target_idx, bot_name, session_id, workshop,
                 )
                 return _extract_simple_history_context_from_plan(
-                    history_plan, names, visual_profiles, workshop=workshop,
+                    history_plan,
+                    names,
+                    visual_profiles,
+                    workshop=workshop,
+                    state_before_out=state_before_out,
                 )
 
         hist_settings = illustration_chat_history.load_settings(workshop)
@@ -11497,7 +11612,11 @@ def _load_recent_bot_outfit_state_sync(
             )
         if not isinstance(record, dict):
             return {}, ""
-        pseudo_plan = {"state_before": copy.deepcopy(record.get("characters") or {})}
+        state_before = copy.deepcopy(record.get("characters") or {})
+        if isinstance(state_before_out, dict):
+            state_before_out.clear()
+            state_before_out.update(copy.deepcopy(state_before))
+        pseudo_plan = {"state_before": state_before}
         initial_outfit = illustration_simple_pipeline.extract_initial_outfit_state(
             names, pseudo_plan, visual_profiles,
         )
@@ -11559,6 +11678,9 @@ class _SimpleLiveSession:
         flow_root_node_id: str = "",
         register_cut0: bool = True,
         initial_llm_trace: list[str] | None = None,
+        initial_state_before: dict | None = None,
+        preresolved_profile_ids_by_cut: dict[int, dict[str, str]] | None = None,
+        preresolved_profile_reasons: dict[str, str] | None = None,
     ):
         self.session_id = session_id
         self.attached_session_id = ""
@@ -11586,6 +11708,27 @@ class _SimpleLiveSession:
         self.canvas_sizes = copy.deepcopy(canvas_sizes or {})
         self.prompts_map = copy.deepcopy(prompts_map or {})
         self.initial_outfit_state = copy.deepcopy(initial_outfit_state or {})
+        self.initial_state_before: dict = copy.deepcopy(initial_state_before or {})
+        self.resolved_profile_ids_by_cut: dict[int, dict[str, str]] = copy.deepcopy(
+            preresolved_profile_ids_by_cut or {}
+        )
+        self.latest_profile_ids: dict[str, str] = {}
+        for cidx_key in sorted(self.resolved_profile_ids_by_cut):
+            for cname, pid in (self.resolved_profile_ids_by_cut.get(cidx_key) or {}).items():
+                if str(pid or "").strip():
+                    self.latest_profile_ids[cname] = str(pid).strip()
+        self.latest_profile_reasons: dict[str, str] = copy.deepcopy(
+            preresolved_profile_reasons or {}
+        )
+        self._profile_lock = asyncio.Lock()
+        self.profile_events: dict[int, asyncio.Event] = {}
+        self._simple_decision_journal_state: str = ""
+        self._simple_decision_journal_segmented_prefix: str = ""
+        self._simple_decision_catalog_profiles: dict[str, dict] = {}
+        self._simple_decision_initial_state_snapshot: dict | None = None
+        self._monotonic_segmented_by_cut: dict[int, str] = {}
+        self._monotonic_segmented_max_cut: int = -1
+        self._monotonic_segmented_prefix: str = ""
         self.past_text = str(past_text or "")
         self.created_at = time.time()
         self.updated_at = self.created_at
@@ -11709,6 +11852,289 @@ class _SimpleLiveSession:
             ev = asyncio.Event()
             self.outfit_events[index] = ev
         return ev
+
+    def _profile_event(self, index: int) -> asyncio.Event:
+        ev = self.profile_events.get(index)
+        if ev is None:
+            ev = asyncio.Event()
+            self.profile_events[index] = ev
+        return ev
+
+    async def _wait_prior_profile(self, cut_index: int) -> None:
+        if cut_index <= 0:
+            return
+        prev_idx = cut_index - 1
+        prev_reg = self._cut_registered_event(prev_idx)
+        if not prev_reg.is_set():
+            try:
+                await asyncio.wait_for(prev_reg.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                return
+        if prev_reg.is_set():
+            await self._profile_event(prev_idx).wait()
+        if self.cancelled or illustration_flow.cancel_requested(self.flow_run):
+            raise asyncio.CancelledError()
+
+    def _tracked_profile_state_for_decision(self) -> dict:
+        state = copy.deepcopy(self.initial_state_before or {})
+        for name, pid in (self.latest_profile_ids or {}).items():
+            cleaned_name = str(name or "").strip()
+            cleaned_pid = str(pid or "").strip()
+            if not cleaned_name or not cleaned_pid:
+                continue
+            key = next(
+                (
+                    k for k, v in state.items()
+                    if isinstance(v, dict)
+                    and str(v.get("canonical_name") or k).strip().casefold() == cleaned_name.casefold()
+                ),
+                cleaned_name.casefold(),
+            )
+            entry = state.setdefault(key, {})
+            entry["canonical_name"] = cleaned_name
+            entry["active_visual_profile_id"] = cleaned_pid
+            reason = str(self.latest_profile_reasons.get(cleaned_name) or "").strip()
+            if reason:
+                entry["active_visual_profile_state"] = reason
+        return state
+
+    def _build_monotonic_batch_segmented(
+        self,
+        ordered_cuts: list[dict],
+        last_cut_index: int,
+    ) -> str:
+        """Build a strictly append-only segmented narrative prefix across cuts in this reply.
+
+        Guarantees ``batch_segmented(cut_k+1).startswith(batch_segmented(cut_k))``
+        even when live-streaming cuts transition to full-message ``simple_attach``,
+        keeping KV prefix caches intact across DECISION-PROFILE, SIMPLE-OUTFIT,
+        SIMPLE-CUT, and CALL2-KEYVIS.
+        """
+        if last_cut_index in self._monotonic_segmented_by_cut:
+            return self._monotonic_segmented_by_cut[last_cut_index]
+
+        cut_acc = str(ordered_cuts[-1].get("accumulated_segmented") or "").strip() if ordered_cuts else ""
+        live_acc = illustration_simple_pipeline.build_live_accumulated_segmented(
+            self.cut_inputs, last_cut_index,
+        )
+        fallback = illustration_simple_pipeline._build_simple_batch_segmented(ordered_cuts)
+
+        if not self._monotonic_segmented_prefix:
+            chosen = cut_acc or live_acc or fallback
+            self._monotonic_segmented_prefix = chosen
+            self._monotonic_segmented_max_cut = last_cut_index
+            self._monotonic_segmented_by_cut[last_cut_index] = chosen
+            return chosen
+
+        if last_cut_index > self._monotonic_segmented_max_cut:
+            if cut_acc and cut_acc.startswith(self._monotonic_segmented_prefix):
+                chosen = cut_acc
+            elif live_acc and live_acc.startswith(self._monotonic_segmented_prefix):
+                chosen = live_acc
+            else:
+                cuts_by_idx = {int(c["cut_index"]): c for c in ordered_cuts if isinstance(c, dict)}
+                new_parts: list[str] = []
+                for idx in range(self._monotonic_segmented_max_cut + 1, last_cut_index + 1):
+                    cut_obj = self.cut_inputs.get(idx) or cuts_by_idx.get(idx)
+                    if not isinstance(cut_obj, dict):
+                        continue
+                    delta_seg = str(cut_obj.get("delta_segmented") or "").strip()
+                    if delta_seg:
+                        new_parts.append(delta_seg)
+                        continue
+                    anchor = str(cut_obj.get("anchor_segment") or f"C{int(cut_obj.get('slot', idx)) + 1:03d}")
+                    body = (
+                        str(cut_obj.get("delta_text") or "").strip()
+                        or str(cut_obj.get("moment") or "").strip()
+                    )
+                    if body:
+                        new_parts.append(f"[{anchor}]\n{body}")
+                if new_parts:
+                    chosen = self._monotonic_segmented_prefix + "\n\n" + "\n\n".join(new_parts)
+                else:
+                    chosen = self._monotonic_segmented_prefix
+            self._monotonic_segmented_prefix = chosen
+            self._monotonic_segmented_max_cut = last_cut_index
+            self._monotonic_segmented_by_cut[last_cut_index] = chosen
+            return chosen
+
+        return cut_acc or live_acc or fallback
+
+    async def _append_simple_decision_journal(
+        self,
+        multi_profile_chars: list[str],
+        batch_segmented: str,
+    ) -> tuple[str, dict[str, dict], dict]:
+        """Grow the Simple Mode decision state strictly append-only with newly appearing characters.
+
+        Only multi-profile characters that actually appear are appended (lazy catalog +
+        lazy translation), followed by only newly arrived ``[Cxxx]`` segments. This keeps
+        the System One KV prefix cache 100% byte-for-byte intact across cuts/batches while
+        avoiding preloading absent characters from large bot rosters.
+        """
+        if self._simple_decision_initial_state_snapshot is None:
+            self._simple_decision_initial_state_snapshot = copy.deepcopy(self.initial_state_before or {})
+
+        current_multi = illustration_context_pipeline._selected_visual_profiles(
+            self.visual_profiles,
+            multi_profile_chars,
+            multiple_only=True,
+        )
+        new_profiles = {
+            name: prof
+            for name, prof in current_multi.items()
+            if name not in self._simple_decision_catalog_profiles
+        }
+        if self.illust_toggles.get("profile_context_translate") and new_profiles:
+            new_profiles, _summary = (
+                await illustration_context_pipeline.prepare_profile_context_translations(
+                    new_profiles,
+                    cache_namespace=self.active_bot,
+                    stream_notify=self._stream_notify,
+                    history_ids_sink=self.llm_trace,
+                )
+            )
+        if new_profiles:
+            self._simple_decision_catalog_profiles.update(new_profiles)
+
+        persona_context = ""
+        if not self._simple_decision_journal_state:
+            persona_context = illustration_context_pipeline._persona_identity_context(
+                self.visual_profiles,
+                self.registered_names,
+            )
+
+        prev_seg = self._simple_decision_journal_segmented_prefix
+        cleaned_batch_seg = str(batch_segmented or "").strip()
+        has_prior_segments = bool(prev_seg)
+        if not prev_seg:
+            new_segments_text = cleaned_batch_seg
+            if cleaned_batch_seg:
+                self._simple_decision_journal_segmented_prefix = cleaned_batch_seg
+        elif cleaned_batch_seg.startswith(prev_seg):
+            new_segments_text = cleaned_batch_seg[len(prev_seg):].lstrip("\n")
+            if cleaned_batch_seg:
+                self._simple_decision_journal_segmented_prefix = cleaned_batch_seg
+        else:
+            new_segments_text = cleaned_batch_seg
+
+        self._simple_decision_journal_state = (
+            illustration_decision_model.append_simple_decision_profile_journal(
+                self._simple_decision_journal_state,
+                new_multi_profiles=new_profiles,
+                initial_state=self._simple_decision_initial_state_snapshot,
+                new_segments_text=new_segments_text,
+                persona_context=persona_context,
+                has_prior_segments=has_prior_segments,
+            )
+        )
+        active_profile_inputs = {
+            name: self._simple_decision_catalog_profiles[name]
+            for name in current_multi
+            if name in self._simple_decision_catalog_profiles
+        }
+        return (
+            self._simple_decision_journal_state,
+            active_profile_inputs,
+            self._simple_decision_initial_state_snapshot,
+        )
+
+    async def _resolve_multi_profiles_for_batch(
+        self,
+        ordered_cuts: list[dict],
+        all_batch_chars: list[str],
+        batch_segmented: str,
+        cut_range_label: str,
+    ) -> tuple[dict[int, dict[str, str]], str]:
+        """In decision-model mode, predict profiles ONLY for appearing multi-profile characters."""
+        cut_indices = [int(c["cut_index"]) for c in ordered_cuts]
+        batch_map: dict[int, dict[str, str]] = {
+            cidx: dict(self.resolved_profile_ids_by_cut.get(cidx) or {})
+            for cidx in cut_indices
+        }
+        if not illustration_context_pipeline.is_decision_model_prediction_mode(self.illust_toggles):
+            return batch_map, ""
+
+        multi_profile_chars: list[str] = []
+        for name in all_batch_chars:
+            char_profiles = illustration_context_pipeline._authority_values_for_name(
+                self.visual_profiles, name,
+            )
+            if not isinstance(char_profiles, dict):
+                continue
+            if len(char_profiles.get("profiles") or []) <= 1:
+                continue
+            # Skip only when every cut in this batch already has a pre-resolved profile ID.
+            already_resolved_all = all(
+                bool(illustration_simple_pipeline._lookup_profile_id(batch_map.get(cidx), name))
+                for cidx in cut_indices
+            )
+            if not already_resolved_all:
+                multi_profile_chars.append(name)
+
+        if not multi_profile_chars:
+            print(
+                f"[ILLUST_SIMPLE:DECISION_PROFILE] 다중 프로필 등장인물 없음 -> 판단 모델 호출 생략: "
+                f"session={self.session_id}, cuts={cut_indices}, chars={all_batch_chars}"
+            )
+            return batch_map, ""
+
+        first_cut_index = cut_indices[0]
+        await self._wait_prior_profile(first_cut_index)
+        async with self._profile_lock:
+            if self.cancelled or illustration_flow.cancel_requested(self.flow_run):
+                raise asyncio.CancelledError()
+            journal_state, profile_inputs, initial_state_snapshot = (
+                await self._append_simple_decision_journal(multi_profile_chars, batch_segmented)
+            )
+            if not profile_inputs:
+                return batch_map, ""
+            anchors = [
+                str(c.get("anchor_segment") or f"C{int(c.get('slot', c['cut_index'])) + 1:03d}")
+                for c in ordered_cuts
+            ]
+            self._update_progress("profile_resolve", f"판단 모델 프로필 예측 중 · {cut_range_label}")
+            illustration_flow._frontier.set((self.flow_root_node_id,))
+            _raw_out, profile_result = await illustration_decision_model.predict_profiles_with_decision_model(
+                segmented_current=batch_segmented,
+                candidate_names=multi_profile_chars,
+                previous_state=initial_state_snapshot,
+                visual_profiles=profile_inputs,
+                anchors=anchors,
+                prebuilt_state=journal_state,
+                prior_resolved_in_reply=dict(self.latest_profile_ids),
+                single_snapshot=(len(ordered_cuts) == 1),
+                stream_notify=self._stream_notify,
+                history_ids_sink=self.llm_trace,
+                call_name=f"DECISION-PROFILE {cut_range_label}",
+                timeline_call_name=f"DECISION-PROFILE-TIMELINE {cut_range_label}",
+            )
+            decision_node_id = (illustration_flow._frontier.get() or ("",))[0]
+            by_anchor, latest_ids, latest_reasons = illustration_decision_model.profile_ids_for_anchors(
+                profile_result,
+                anchors,
+            )
+            for cut, anchor in zip(ordered_cuts, anchors):
+                cidx = int(cut["cut_index"])
+                anchor_profiles = by_anchor.get(anchor.upper()) or {}
+                merged_for_cut = dict(self.resolved_profile_ids_by_cut.get(cidx) or {})
+                for cname in multi_profile_chars:
+                    pid = anchor_profiles.get(cname) or latest_ids.get(cname) or ""
+                    if pid:
+                        merged_for_cut[cname] = pid
+                self.resolved_profile_ids_by_cut[cidx] = merged_for_cut
+                batch_map[cidx] = dict(merged_for_cut)
+            for cname, pid in latest_ids.items():
+                if pid:
+                    self.latest_profile_ids[cname] = pid
+            for cname, reason in latest_reasons.items():
+                if reason:
+                    self.latest_profile_reasons[cname] = reason
+            print(
+                f"[ILLUST_SIMPLE:DECISION_PROFILE] 심플 모드 프로필 예측 완료: "
+                f"session={self.session_id}, cuts={cut_indices}, resolved={latest_ids}"
+            )
+            return batch_map, decision_node_id
 
     def _cut_registered_event(self, index: int) -> asyncio.Event:
         ev = self.cut_registered_events.get(index)
@@ -12130,7 +12556,7 @@ class _SimpleLiveSession:
             "illustration_reference_regions": [
                 {"name": ch["name"], "ref": ch["ref"]}
                 for ch in descriptor.get("characters") or []
-                if isinstance(ch, dict) and ch.get("ref") in ("body", "face")
+                if isinstance(ch, dict) and ch.get("ref") in ("body", "face", "both")
             ],
             "illustration_anonymous_partner_fragment": bool(
                 descriptor.get("anonymous_partner_fragment", False)
@@ -12396,7 +12822,15 @@ class _SimpleLiveSession:
                     self.visual_profiles, cname,
                 )
                 if isinstance(char_profiles, dict):
-                    base = illustration_simple_pipeline.resolve_visual_base(char_profiles, "")
+                    resolved_pid = (
+                        illustration_simple_pipeline._lookup_profile_id(
+                            self.resolved_profile_ids_by_cut.get(cut_index), cname,
+                        )
+                        or illustration_simple_pipeline._lookup_profile_id(
+                            self.latest_profile_ids, cname,
+                        )
+                    )
+                    base = illustration_simple_pipeline.resolve_visual_base(char_profiles, resolved_pid)
                     if base:
                         snapshot[cname] = base
             descriptor["visual_base_snapshot"] = snapshot
@@ -12484,6 +12918,7 @@ class _SimpleLiveSession:
         )
         reserved_batch_node_id = self._reserve_batch_llm_node(batch_index, ordered_cuts)
         outfit_unlocked = False
+        profile_unlocked = False
         batch_cancelled = False
         batch_error = ""
         truly_new_npcs: list[dict] = []
@@ -12563,8 +12998,36 @@ class _SimpleLiveSession:
                 if self.cancelled or illustration_flow.cancel_requested(self.flow_run):
                     raise asyncio.CancelledError()
 
+            batch_segmented = self._build_monotonic_batch_segmented(ordered_cuts, last_cut_index)
+
+            # Step A.5: In decision-model mode, predict profiles ONLY for appearing
+            # multi-profile characters before SIMPLE-OUTFIT / SIMPLE-CUT (DETAIL).
+            batch_profile_ids_by_cut, decision_profile_node_id = await self._resolve_multi_profiles_for_batch(
+                ordered_cuts,
+                all_batch_chars,
+                batch_segmented,
+                cut_range_label,
+            )
+            profile_unlocked = True
+            for cidx in cut_indices:
+                self._profile_event(cidx).set()
+
             # Step B: Obtain outfit state before DETAIL.
-            detail_parent_node_id = self.flow_root_node_id
+            detail_parent_node_id = decision_profile_node_id or self.flow_root_node_id
+            if decision_profile_node_id and self.flow_run is not None:
+                if self.outfit_enabled and self.flow_outfit_node_id and self.flow_outfit_node_id in (self.flow_run.get("nodes") or {}):
+                    outfit_node = self.flow_run["nodes"][self.flow_outfit_node_id]
+                    updated_deps = list(dict.fromkeys([
+                        *(outfit_node.get("dependencies") or ()),
+                        decision_profile_node_id,
+                    ]))
+                    illustration_flow.update(self.flow_run, self.flow_outfit_node_id, dependencies=updated_deps)
+                elif reserved_batch_node_id and reserved_batch_node_id in (self.flow_run.get("nodes") or {}):
+                    illustration_flow.update(
+                        self.flow_run,
+                        reserved_batch_node_id,
+                        dependencies=[decision_profile_node_id],
+                    )
             if self.outfit_enabled and self.flow_outfit_node_id:
                 detail_parent_node_id = self.flow_outfit_node_id
                 prior_outfit = await self._wait_prior_outfit(first_cut_index)
@@ -12572,7 +13035,7 @@ class _SimpleLiveSession:
                 async with self._outfit_lock:
                     if self.cancelled or illustration_flow.cancel_requested(self.flow_run):
                         raise asyncio.CancelledError()
-                    outfit_segmented = illustration_simple_pipeline._build_simple_batch_outfit_segmented(ordered_cuts)
+                    use_multi_cut_outfit = self._uses_multi_cut_envelope(len(ordered_cuts))
                     outfit_messages = illustration_simple_pipeline.build_simple_outfit_batch_messages(
                         prompts=self.prompts_map,
                         cuts=ordered_cuts,
@@ -12581,7 +13044,10 @@ class _SimpleLiveSession:
                         visual_profiles=self.visual_profiles,
                         lb_extra_system_prompt=self.extra_instruction,
                         extra_reference=self.extra_costume,
-                        segmented_override=outfit_segmented,
+                        segmented_override=batch_segmented,
+                        profile_ids_by_cut=batch_profile_ids_by_cut,
+                        profile_ids_by_name=self.latest_profile_ids,
+                        force_multi_cut=use_multi_cut_outfit,
                     )
 
                     def _validate_outfit(resp: str) -> tuple[bool, str]:
@@ -12592,6 +13058,7 @@ class _SimpleLiveSession:
                                 previous_outfit_state=prior_outfit,
                                 valid_names=valid_names,
                                 visual_profiles=self.visual_profiles,
+                                profile_ids_by_cut=batch_profile_ids_by_cut,
                             )
                             return True, ""
                         except Exception as exc:
@@ -12599,7 +13066,7 @@ class _SimpleLiveSession:
 
                     self._update_progress("call1", f"심플 의상 루프 추적 중 · {cut_range_label}")
                     try:
-                        illustration_flow._frontier.set((self.flow_root_node_id,))
+                        illustration_flow._frontier.set((decision_profile_node_id or self.flow_root_node_id,))
                         illustration_flow._reserved.set(self.flow_outfit_node_id)
                         raw_outfit_out = await illustration_context_pipeline._call_pipeline_llm(
                             "SIMPLE-OUTFIT",
@@ -12617,6 +13084,7 @@ class _SimpleLiveSession:
                             previous_outfit_state=prior_outfit,
                             valid_names=valid_names,
                             visual_profiles=self.visual_profiles,
+                            profile_ids_by_cut=batch_profile_ids_by_cut,
                         )
                         for cidx in cut_indices:
                             if cidx in patches_by_cut:
@@ -12707,13 +13175,6 @@ class _SimpleLiveSession:
                 self._acquire_cut_dispatch_slot(first_cut_index)
                 if inline_outfit_zone
                 else nullcontext()
-            )
-            batch_segmented = (
-                str(ordered_cuts[-1].get("accumulated_segmented") or "").strip()
-                or illustration_simple_pipeline.build_live_accumulated_segmented(
-                    self.cut_inputs, last_cut_index,
-                )
-                or illustration_simple_pipeline._build_simple_batch_segmented(ordered_cuts)
             )
             npc_started = False
             started_npc_keys: set[str] = set()
@@ -12893,6 +13354,8 @@ class _SimpleLiveSession:
                     baseline_moss_reference_names=self.initial_moss_reference_names,
                     session_moss_reference_names=batch_session_ref_delta,
                     force_multi_cut=use_multi_cut,
+                    profile_ids_by_cut=batch_profile_ids_by_cut,
+                    profile_ids_by_name=self.latest_profile_ids,
                 )
                 active_cuts_ref = [ordered_cuts]
                 active_base_scenes_ref = [base_scenes]
@@ -12924,6 +13387,8 @@ class _SimpleLiveSession:
                             require_outfit_zone=cur_req_outfit,
                             allow_partial=is_multi,
                             streaming=False,
+                            canvas_sizes=self.canvas_sizes,
+                            profile_ids_by_cut=batch_profile_ids_by_cut,
                         )
                     except Exception as exc:
                         return False, str(exc)
@@ -12988,6 +13453,8 @@ class _SimpleLiveSession:
                         baseline_moss_reference_names=self.initial_moss_reference_names,
                         session_moss_reference_names=retry_session_ref_delta,
                         force_multi_cut=use_multi_cut,
+                        profile_ids_by_cut=batch_profile_ids_by_cut,
+                        profile_ids_by_name=self.latest_profile_ids,
                     )
                     messages[:] = retry_msgs
                     active_cuts_ref[0] = remaining
@@ -13036,6 +13503,7 @@ class _SimpleLiveSession:
                                         ordered_cuts,
                                         valid_names=valid_names,
                                         visual_profiles=self.visual_profiles,
+                                        profile_ids_by_cut=batch_profile_ids_by_cut,
                                     )
                                     _apply_inline_outfit(clean_p, merged_map, early=True)
                                     print(
@@ -13050,6 +13518,7 @@ class _SimpleLiveSession:
                                     valid_names=valid_names,
                                     visual_profiles=self.visual_profiles,
                                     slot=int(cur_cuts[0].get("slot", target_cidx)),
+                                    profile_ids_by_name=batch_profile_ids_by_cut.get(target_cidx),
                                 )
                                 _apply_inline_outfit(
                                     {target_cidx: extracted} if extracted else {},
@@ -13098,6 +13567,8 @@ class _SimpleLiveSession:
                                     require_outfit_zone=False,
                                     allow_partial=True,
                                     streaming=True,
+                                    canvas_sizes=self.canvas_sizes,
+                                    profile_ids_by_cut=batch_profile_ids_by_cut,
                                 )
                                 for cidx, comp_id in (stream_parsed.get("manga_composition_ids_by_cut") or {}).items():
                                     if comp_id is not None and int(comp_id) not in self.used_manga_composition_ids:
@@ -13156,6 +13627,8 @@ class _SimpleLiveSession:
                         require_outfit_zone=active_require_outfit_ref[0],
                         allow_partial=is_multi,
                         streaming=False,
+                        canvas_sizes=self.canvas_sizes,
+                        profile_ids_by_cut=batch_profile_ids_by_cut,
                     )
                     if active_require_outfit_ref[0]:
                         _apply_inline_outfit(
@@ -13248,6 +13721,9 @@ class _SimpleLiveSession:
                     rf = self.session_npc_registration_futures.get(ckey)
                     if rf is not None and not rf.done():
                         rf.set_result(False)
+            if not profile_unlocked:
+                for cidx in cut_indices:
+                    self._profile_event(cidx).set()
             if not outfit_unlocked:
                 for cidx in cut_indices:
                     self.outfit_states.setdefault(cidx, copy.deepcopy(prior_outfit))
@@ -13352,8 +13828,9 @@ async def _get_or_create_simple_live_session(
         extra_costume = build_lb_extra_costume(active_bot, session_id, lb_cache)
         visual_profiles = build_effective_visual_profiles(active_bot, session_id, lb_cache)
         registered_names = list((visual_profiles or {}).keys())
-        canvas_sizes = _illustration_mask_canvas_sizes(active_bot)
+        canvas_sizes = _illustration_mask_canvas_sizes(active_bot, workshop=workshop)
         prompts_map = illustration_context_pipeline.load_prompt_files(workshop)
+        initial_state_before: dict = {}
         initial_outfit, past_text = await asyncio.to_thread(
             _load_recent_bot_outfit_state_sync,
             active_bot,
@@ -13362,6 +13839,7 @@ async def _get_or_create_simple_live_session(
             workshop=workshop,
             chats=chats,
             session_id=session_id,
+            state_before_out=initial_state_before,
         )
         session = illustration_context_pipeline.get_session(session_id)
         if session is None:
@@ -13388,6 +13866,7 @@ async def _get_or_create_simple_live_session(
             past_text=past_text,
             flow_run=flow_run,
             flow_root_node_id=flow_root_node_id,
+            initial_state_before=initial_state_before,
         )
         _SIMPLE_LIVE_SESSIONS[session_id] = live
         return live
@@ -13466,7 +13945,8 @@ async def _run_simple_keyvis_for_live_session(
         keyvis_profiles = []
         for name in names:
             char_profiles = illustration_context_pipeline._authority_values_for_name(live.visual_profiles, name)
-            base = illustration_simple_pipeline.resolve_visual_base(char_profiles, "") if isinstance(char_profiles, dict) else {}
+            kv_pid = illustration_simple_pipeline._lookup_profile_id(live.latest_profile_ids, name)
+            base = illustration_simple_pipeline.resolve_visual_base(char_profiles, kv_pid) if isinstance(char_profiles, dict) else {}
             keyvis_profiles.append({
                 "character": name,
                 "from_segment": "START",
@@ -13531,7 +14011,8 @@ async def _run_simple_keyvis_for_live_session(
         if share_simple_prefix:
             last_cut = live.cut_inputs.get(last_cut_index) or {}
             last_cut_segmented = (
-                str(last_cut.get("accumulated_segmented") or "").strip()
+                live._monotonic_segmented_by_cut.get(last_cut_index)
+                or str(last_cut.get("accumulated_segmented") or "").strip()
                 or illustration_simple_pipeline.build_live_accumulated_segmented(
                     live.cut_inputs, last_cut_index,
                 )
@@ -13653,6 +14134,7 @@ async def _run_simple_keyvis_for_live_session(
                 allowed_character_names=names,
                 toggles=toggles,
                 stream_notify=live._stream_notify,
+                canvas_sizes=live.canvas_sizes,
                 **({"mask_inline": True} if mask_inline else {}),
             )
 
@@ -13667,7 +14149,8 @@ async def _run_simple_keyvis_for_live_session(
 
         descriptor["visual_base_snapshot"] = {
             ch["name"]: illustration_simple_pipeline.resolve_visual_base(
-                illustration_context_pipeline._authority_values_for_name(live.visual_profiles, ch["name"]) or {}, "",
+                illustration_context_pipeline._authority_values_for_name(live.visual_profiles, ch["name"]) or {},
+                illustration_simple_pipeline._lookup_profile_id(live.latest_profile_ids, ch["name"]),
             )
             for ch in descriptor.get("characters") or []
             if isinstance(ch, dict) and ch.get("name")
@@ -13706,6 +14189,64 @@ async def _run_simple_keyvis_for_live_session(
         illustration_flow._run.reset(flow_tokens[0])
 
 
+async def _run_simple_original_asset_for_live_session(
+    live: _SimpleLiveSession,
+    *,
+    payload: dict,
+    used_slots: set[int],
+    resolved_character_names: list[str] | None = None,
+) -> dict:
+    """Run optional ORIGINAL-ASSET selection in Simple Mode inside the unified chapter flow run."""
+    flow_tokens = (
+        illustration_flow._run.set(live.flow_run),
+        illustration_flow._frontier.set((live.flow_root_node_id,)),
+        illustration_flow._node.set(None),
+        illustration_flow._reserved.set(None),
+        illustration_flow._branches.set(None),
+    )
+    try:
+        if live.cancelled or illustration_flow.cancel_requested(live.flow_run):
+            raise asyncio.CancelledError()
+        return await _select_original_asset_outputs(
+            payload=payload,
+            toggles=live.illust_toggles,
+            active_bot=live.active_bot,
+            used_slots=set(used_slots),
+            reserve_slot_count=0,
+            stream_notify=live._stream_notify,
+            llm_trace=live.llm_trace,
+            profile_authority="",
+            resolved_character_names=resolved_character_names,
+        )
+    except asyncio.CancelledError:
+        print(f"[ILLUST_SIMPLE] 원본 에셋 선택 취소: session={live.session_id}")
+        raise
+    except Exception as exc:
+        print(
+            f"[ILLUST_SIMPLE] 원본 에셋 선택 실패(일반 컷 유지): "
+            f"session={live.session_id}, bot={live.active_bot!r}, "
+            f"used_slots={sorted(used_slots)}, error={exc}"
+        )
+        traceback.print_exc()
+        requested = int(live.illust_toggles.get("original_asset_count") or 1)
+        return {
+            "items": [],
+            "images": [],
+            "failures": [
+                {"slot": None, "error": f"원본 에셋 선택 실패: {exc}"}
+                for _ in range(requested)
+            ],
+            "requested_count": requested,
+            "target_slotted": str(payload.get("target_slotted") or ""),
+        }
+    finally:
+        illustration_flow._branches.reset(flow_tokens[4])
+        illustration_flow._reserved.reset(flow_tokens[3])
+        illustration_flow._node.reset(flow_tokens[2])
+        illustration_flow._frontier.reset(flow_tokens[1])
+        illustration_flow._run.reset(flow_tokens[0])
+
+
 async def _run_and_finalize_simple_live_session(
     *,
     live: _SimpleLiveSession,
@@ -13728,6 +14269,7 @@ async def _run_and_finalize_simple_live_session(
         canon_session["simple_mode"] = True
 
     keyvis_task = None
+    original_asset_task = None
     history_finalize_attempted = False
     try:
         # Submit any cuts that weren't received during streaming (or all cuts resolved by CHARACTER-RESOLVE)
@@ -13735,6 +14277,33 @@ async def _run_and_finalize_simple_live_session(
         for cut in normalized_cuts:
             live.submit_cut(cut)
         tasks = live.flush_pending_batches()
+
+        # Optional original asset selection runs in parallel inside the same chapter flow run.
+        original_asset_enabled = (
+            bool(live.illust_toggles.get("original_asset_enabled", False))
+            and workshop != "emotion"
+        )
+        if original_asset_enabled:
+            used_slots = {
+                int(cut.get("slot", idx))
+                for idx, cut in enumerate(normalized_cuts)
+                if int(cut.get("slot", idx)) >= 0
+            }
+            original_asset_task = asyncio.create_task(
+                _run_simple_original_asset_for_live_session(
+                    live,
+                    payload=payload,
+                    used_slots=used_slots,
+                    resolved_character_names=(
+                        list(extra_used_names) if extra_used_names else None
+                    ),
+                )
+            )
+            print(
+                f"[ILLUST_SIMPLE] 원본 에셋 선택 병렬 시작: session={session_id}, "
+                f"used_slots={sorted(used_slots)}, "
+                f"requested={live.illust_toggles.get('original_asset_count', 1)}"
+            )
 
         # Optional KEYVIS (-1) runs inside the same chapter flow run.
         if live.illust_toggles.get("key_visual"):
@@ -13801,14 +14370,52 @@ async def _run_and_finalize_simple_live_session(
                     "error": live.cut_failures.get(idx) or "컷 생성 실패",
                 })
 
+        original_asset_requested = 0
+        if original_asset_task is not None:
+            try:
+                original_asset_result = await original_asset_task
+            except asyncio.CancelledError:
+                raise
+            except Exception as asset_exc:
+                print(f"[ILLUST_SIMPLE] 원본 에셋 합류 실패(일반 컷 유지): session={session_id}, error={asset_exc}")
+                requested_cnt = int(live.illust_toggles.get("original_asset_count") or 1)
+                original_asset_result = {
+                    "items": [],
+                    "images": [],
+                    "failures": [
+                        {"slot": None, "error": f"원본 에셋 선택 실패: {asset_exc}"}
+                        for _ in range(requested_cnt)
+                    ],
+                    "requested_count": requested_cnt,
+                }
+            successful_items.extend(original_asset_result.get("items") or [])
+            successful_images.extend(original_asset_result.get("images") or [])
+            failures.extend(original_asset_result.get("failures") or [])
+            original_asset_requested = int(original_asset_result.get("requested_count") or 0)
+            print(
+                f"[ILLUST_SIMPLE] 원본 에셋 합류 완료: session={session_id}, "
+                f"items={len(original_asset_result.get('items') or [])}, "
+                f"failures={len(original_asset_result.get('failures') or [])}"
+            )
+
         if not successful_images:
             raise RuntimeError(f"심플 모드 {len(normalized_cuts)}개 컷이 모두 실패했습니다")
 
         # Sort by slot (-1 KEYVIS first, then selected slots in narrative order).
-        pairs = sorted(zip(successful_items, successful_images), key=lambda p: int(p[0].get("slot", 0)))
+        raw_pairs = list(zip(successful_items, successful_images))
+        unique_pairs, duplicate_failures = _deduplicate_illustration_result_pairs(
+            raw_pairs,
+            session_id=session_id,
+        )
+        failures.extend(duplicate_failures)
+        pairs = sorted(unique_pairs, key=lambda p: int(p[0].get("slot", 0)))
         sorted_items = [p[0] for p in pairs]
         sorted_images = [p[1] for p in pairs]
-        requested_total = len(normalized_cuts) + (1 if live.illust_toggles.get("key_visual") else 0)
+        requested_total = (
+            len(normalized_cuts)
+            + (1 if live.illust_toggles.get("key_visual") else 0)
+            + original_asset_requested
+        )
         all_turn_names = list(dict.fromkeys([
             *live.all_used_names(),
             *(str(n).strip() for n in (extra_used_names or ()) if str(n or "").strip()),
@@ -13840,6 +14447,8 @@ async def _run_and_finalize_simple_live_session(
                         visual_profiles=live.visual_profiles,
                         used_names=all_turn_names,
                         updated_names=live.all_patched_outfit_names(),
+                        resolved_profile_ids=live.latest_profile_ids,
+                        resolved_profile_states=live.latest_profile_reasons,
                     )
                     illustration_chat_history.finalize_history(
                         history_plan,
@@ -13883,7 +14492,9 @@ async def _run_and_finalize_simple_live_session(
         if original_prompt_id in prompts:
             orig = prompts[original_prompt_id]
             orig["image_bytes"] = sorted_images[0]
-            orig["_serve_image_bytes_original"] = False
+            orig["_serve_image_bytes_original"] = (
+                str(sorted_items[0].get("kind") or "") == "original_asset"
+            )
             filename = f"ComfyUI_{original_prompt_id[:8]}.png"
             await complete_prompt_from_reschedule(
                 original_prompt_id,
@@ -13904,6 +14515,8 @@ async def _run_and_finalize_simple_live_session(
         reason = live.cancel_reason or "사용자가 심플 삽화 작업을 중단했습니다"
         if keyvis_task is not None and not keyvis_task.done():
             keyvis_task.cancel()
+        if original_asset_task is not None and not original_asset_task.done():
+            original_asset_task.cancel()
         await live.cancel(reason)
         if preprepared_history_plan is not None and not history_finalize_attempted:
             history_finalize_attempted = True
@@ -13921,6 +14534,8 @@ async def _run_and_finalize_simple_live_session(
         traceback.print_exc()
         if keyvis_task is not None and not keyvis_task.done():
             keyvis_task.cancel()
+        if original_asset_task is not None and not original_asset_task.done():
+            original_asset_task.cancel()
         await live.cancel(str(exc))
         if preprepared_history_plan is not None and not history_finalize_attempted:
             history_finalize_attempted = True
@@ -14046,7 +14661,7 @@ async def _process_illustration_simple_resolve_queue_item(
             {},
         )
         registered_names = list((effective_visual_profiles or {}).keys())
-        canvas_sizes = _illustration_mask_canvas_sizes(active_bot)
+        canvas_sizes = _illustration_mask_canvas_sizes(active_bot, workshop=workshop)
         prompts_map = illustration_context_pipeline.load_prompt_files(workshop)
 
         # Strip any stale «soya_cut» blocks without touching [Slot N] or [DRAW POINT].
@@ -14110,13 +14725,34 @@ async def _process_illustration_simple_resolve_queue_item(
             for entry in (character_result.get("current_characters") or [])
             if isinstance(entry, dict) and str(entry.get("name") or "").strip()
         ]
+        initial_state_before: dict = {}
         initial_outfit, past_text = await asyncio.to_thread(
             _extract_simple_history_context_from_plan,
             history_plan,
             registered_names,
             effective_visual_profiles,
             workshop=workshop,
+            state_before_out=initial_state_before,
         )
+        preresolved_by_cut: dict[int, dict[str, str]] = {}
+        preresolved_reasons: dict[str, str] = {}
+        if illustration_context_pipeline.is_decision_model_prediction_mode(illust_toggles):
+            cut_anchors = [
+                str(c.get("anchor_segment") or f"C{int(c.get('slot', idx)) + 1:03d}")
+                for idx, c in enumerate(normalized_cuts)
+            ]
+            by_anchor, latest_ids, latest_reasons = illustration_decision_model.profile_ids_for_anchors(
+                character_result,
+                cut_anchors,
+            )
+            for cut, anchor in zip(normalized_cuts, cut_anchors):
+                cidx = int(cut.get("cut_index", cut.get("slot", 0)))
+                anchor_map = dict(by_anchor.get(anchor.upper()) or {})
+                for cname, pid in latest_ids.items():
+                    anchor_map.setdefault(cname, pid)
+                if anchor_map:
+                    preresolved_by_cut[cidx] = anchor_map
+            preresolved_reasons = dict(latest_reasons)
 
         current_flow_run = illustration_flow._run.get()
         current_frontier = illustration_flow._frontier.get()
@@ -14139,6 +14775,9 @@ async def _process_illustration_simple_resolve_queue_item(
             flow_root_node_id=(current_frontier[0] if current_frontier else ""),
             register_cut0=False,
             initial_llm_trace=llm_trace,
+            initial_state_before=initial_state_before,
+            preresolved_profile_ids_by_cut=preresolved_by_cut,
+            preresolved_profile_reasons=preresolved_reasons,
         )
         live.attached_session_id = session_id
         async with _SIMPLE_LIVE_SESSIONS_LOCK:
@@ -14276,6 +14915,7 @@ async def _process_illustration_simple_attach_queue_item(item) -> dict:
             label=f"심플 실시간 삽화 · {session_id[:12]}",
         )
         if not live.batch_tasks and chats:
+            refreshed_state_before: dict = {}
             refreshed_outfit, refreshed_past = await asyncio.to_thread(
                 _load_recent_bot_outfit_state_sync,
                 live.active_bot,
@@ -14284,10 +14924,12 @@ async def _process_illustration_simple_attach_queue_item(item) -> dict:
                 workshop=workshop,
                 chats=chats,
                 session_id=session_id,
+                state_before_out=refreshed_state_before,
             )
             bounded_past_for_kv = refreshed_past
             if not live.batch_tasks:
                 live.initial_outfit_state = refreshed_outfit
+                live.initial_state_before = refreshed_state_before
                 live.past_text = refreshed_past
                 if live.outfit_enabled and live.flow_outfit_node_id:
                     init_table = illustration_simple_pipeline.build_simple_outfit_state_table(
@@ -15516,9 +16158,16 @@ async def handle_api_illustration_prompt_structure(request: web.Request) -> web.
         snapshot = _capture_illustration_runtime_snapshot(
             config, asset_instruction="", workshop=workshop,
         )
+        preview_bot = str(snapshot.get("bot_name") or "").strip()
+        preview_canvas_sizes = (
+            _illustration_mask_canvas_sizes(preview_bot, workshop=workshop)
+            if preview_bot and workshop != "emotion"
+            else None
+        )
         return web.json_response(build_prompt_structure(
             toggles=snapshot["illustration_context_toggles"], provider=snapshot["provider"],
-            workshop=workshop, background_auto=snapshot.get("background_mode") == "auto"),
+            workshop=workshop, background_auto=snapshot.get("background_mode") == "auto",
+            canvas_sizes=preview_canvas_sizes),
             headers={"Cache-Control": "no-store"})
     except ValueError as e:
         print(f"[ILLUST_CONTEXT] prompt structure 입력 파싱 실패: input={body!r}, error={e}")
@@ -16430,7 +17079,7 @@ async def handle_api_llm_test_stream(request: web.Request) -> web.StreamResponse
         else:
             print(f"[LLM_TEST_STREAM] images 무시: 항목 파싱 실패 (len={len(raw_images)}), 단일 image_b64 로 폴백")
     use_json = False  # 레거시 요청도 API 출력 형식을 강제하지 않는다.
-    target = (body.get("target") or "llm1").strip().lower()
+    target = llm_service.normalize_sp_slot_id((body.get("target") or "llm1").strip().lower())
     if target not in llm_service.LLM_SLOT_IDS:
         print(
             f"[LLM_TEST_STREAM] 요청 거부: 유효하지 않은 target={target!r}, "
@@ -16462,6 +17111,7 @@ async def handle_api_llm_test_stream(request: web.Request) -> web.StreamResponse
         "llm_sp2": (llm_service.callLLM_sp2, llm_service.callLLMVision_sp2),
         "llm_risu": (llm_service.callLLM_risu, llm_service.callLLMVision_risu),
         "llm_risu2": (llm_service.callLLM_risu2, llm_service.callLLMVision_risu2),
+        "llm_decision": (llm_service.callLLM_decision, llm_service.callLLMVision_decision),
     }
     cfg = llm_service.get_config()
     _suffix = "" if target == "llm1" else target[3:]
@@ -17355,12 +18005,14 @@ async def _enqueue_illustration_session_slot(
         "illustration_reference_regions": [
             {"name": character["name"], "ref": character["ref"]}
             for character in descriptor.get("characters") or []
-            if character.get("ref") in ("body", "face")
+            if character.get("ref") in ("body", "face", "both")
         ],
         "illustration_anonymous_partner_fragment": bool(
             descriptor.get("anonymous_partner_fragment", False)
         ),
     }
+    if descriptor.get("canvas"):
+        generated_body["illustration_canvas"] = list(descriptor["canvas"])
     if descriptor.get("kind") == "scene" and "call1_scene_state" in descriptor:
         generated_body["illustration_scene_detail_authoritative"] = True
     if attach_context:
@@ -22968,11 +23620,16 @@ async def handle_api_postprocess_preview(request: web.Request) -> web.Response:
         # 실제 생성 결과의 최종 사이즈를 재현한다.
         has_real_base = base_bytes is not None
         if base_bytes is None:
-            # 저장된 img_w/img_h로 더미 생성 (없으면 표준 삽화 비율 832x1216)
+            # 저장된 img_w/img_h로 더미 생성 (LLM 크기 결정 시 설정된 MP 기준 기본 크기 사용)
             from PIL import Image as _PILImage
             try:
-                _dw = max(64, int(_is.get("img_w", 832) or 832))
-                _dh = max(64, int(_is.get("img_h", 1216) or 1216))
+                if _is.get("llm_image_size_enabled"):
+                    _dw, _dh = default_llm_image_size(
+                        _is, character_count=2 if profile == "group" else 1,
+                    )
+                else:
+                    _dw = max(64, int(_is.get("img_w", 832) or 832))
+                    _dh = max(64, int(_is.get("img_h", 1216) or 1216))
             except (TypeError, ValueError):
                 _dw, _dh = 832, 1216
             dummy = _PILImage.new("RGB", (_dw, _dh), (60, 60, 90))
@@ -24070,7 +24727,21 @@ async def handle_api_reschedule_with_modified_prompt(
                         identity_names,
                     )
                 elif len(identity_names) > 1:
-                    raise ValueError("다인 캐릭터 교체에 필요한 고정 마스크 스냅샷이 없습니다")
+                    snapref_block_raw = str(source_blocks.get("SNAPREF") or "").strip()
+                    try:
+                        snapref_block = json.loads(snapref_block_raw) if snapref_block_raw else {}
+                    except (TypeError, ValueError):
+                        snapref_block = {}
+                    allow_unmasked_duo = (
+                        len(identity_names) <= 2
+                        and isinstance(snapref_block, dict)
+                        and (
+                            snapref_block.get("bbox_enabled") is False
+                            or bool(snapref_block.get("two_characters"))
+                        )
+                    )
+                    if not allow_unmasked_duo:
+                        raise ValueError("다인 캐릭터 교체에 필요한 고정 마스크 스냅샷이 없습니다")
                 print(
                     f"[RESCHEDULE_MOD:IDENTITY] 활성 봇/캐릭터 교체 검증 완료: "
                     f"backup={backup_name}, bot={src_bot_name!r}, "
@@ -28488,9 +29159,48 @@ async def handle_api_restore_manual_draw(request: web.Request) -> web.Response:
                         if dialogue_repair:
                             raw_body["illustration_dialogue_repair"] = dialogue_repair
                     elif manual_multi_char_mask_active:
-                        raw_body["illustration_multi_char"] = (
-                            await _build_restore_manual_multi_char_context(result)
-                        )
+                        manual_bypass_bbox = False
+                        manual_bypass_reason = ""
+                        try:
+                            from illustration_reference_assets import build_snapref_payload, should_bypass_anima_bbox
+                            from modes.bot_mode import _load_bot_data as _load_manual_bot_data
+                            manual_bot_data = _load_manual_bot_data()
+                            manual_bot = next((b for b in manual_bot_data.get("bots", []) if b.get("name") == bot_name), None)
+                            if manual_bot is not None:
+                                manual_settings = resolve_illust_settings(
+                                    manual_bot,
+                                    "group" if len(result_characters) >= 2 else "solo",
+                                    generation_mode="illustration",
+                                )
+                                selected_names = {
+                                    str(ch.get("name") or "").strip().casefold()
+                                    for ch in result_characters
+                                    if isinstance(ch, dict)
+                                }
+                                has_manual_anima_lora = any(
+                                    str(lora.get("BASE") or "").strip().casefold() == "anima"
+                                    and float(lora.get("str", 1.0)) != 0.0
+                                    for ch in manual_bot.get("characters", [])
+                                    if str(ch.get("name") or "").strip().casefold() in selected_names
+                                    for lora in (ch.get("loras_solo", ch.get("loras", [])) or [])
+                                    if isinstance(lora, dict)
+                                )
+                                manual_bypass_bbox, manual_bypass_reason = should_bypass_anima_bbox(
+                                    build_snapref_payload(manual_settings),
+                                    char_count=len(result_characters),
+                                    has_anima_char_loras=has_manual_anima_lora,
+                                )
+                        except Exception as exc:
+                            print(f"[RESTORE_MANUAL:MULTI_CHAR] ANIMA BBOX 설정 확인 실패, 기본 BBOX 유지: {exc}")
+                        if manual_bypass_bbox:
+                            print(
+                                f"[RESTORE_MANUAL:MULTI_CHAR] ANIMA BBOX 레퍼런스 OFF 적용: "
+                                f"characters={len(result_characters)}, reason={manual_bypass_reason}"
+                            )
+                        else:
+                            raw_body["illustration_multi_char"] = (
+                                await _build_restore_manual_multi_char_context(result)
+                            )
                     else:
                         print(
                             "[RESTORE_MANUAL:MULTI_CHAR] 마스크 설정에 따라 영역 계산 생략: "

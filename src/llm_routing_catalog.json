@@ -97,7 +97,7 @@
       "modality": "text",
       "group": "illustration_bot_creation",
       "defaults": {
-        "primary": "llm_sp2", "fallback_target": "none", "retry_delay_sec": 1,
+        "primary": "llm_sp", "fallback_target": "none", "retry_delay_sec": 1,
         "max_retries": 1, "fallback_retry_delay_sec": 1, "fallback_max_retries": 0
       }
     },
@@ -108,7 +108,7 @@
       "modality": "text",
       "group": "illustration_bot_creation",
       "defaults": {
-        "primary": "llm_sp2",
+        "primary": "llm_sp",
         "fallback_target": "none",
         "retry_delay_sec": 1,
         "max_retries": 1,
@@ -123,7 +123,7 @@
       "modality": "text",
       "group": "illustration_bot_creation",
       "defaults": {
-        "primary": "llm_sp2",
+        "primary": "llm_sp",
         "fallback_target": "none",
         "retry_delay_sec": 1,
         "max_retries": 0,

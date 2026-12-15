@@ -54761,7 +54761,8 @@
                 description: '출력 방식과 단계별 사용 여부를 설정합니다. OUTFIT·TIME & PLACE·PLAN은 독립적으로 끌 수 있으며, 생략한 판단은 원문을 받은 후속 LLM이 수행합니다.',
                 fields: [
                     {key: 'illustration_model_family', label: '그림 모델', type: 'select', skipSave: true, disabled: true, help: '그림 모델 설정에서 선택한 모델 계열을 자동으로 따릅니다. 모델 계열을 바꾸려면 그림 모델 설정에서 프리셋이나 그림 모델을 변경하세요.', options: [{value: 'moss', label: 'MOSS'}, {value: 'anima', label: 'ANIMA'}]},
-                    {key: 'illustration_output_mode', label: '출력 모드', type: 'select', help: '원본 에셋 장수는 에셋 선택 탭에서 설정합니다. 심플 모드는 컷 마커를 기준으로 실시간 또는 1회 호출로 생성합니다. 만화 삽화·일반 만화(심플) 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.', options: [{value: 'illustration', label: '일반 삽화'}, {value: 'illustration_simple', label: '일반 삽화(심플)'}, {value: 'original_asset', label: '원본 에셋'}, {value: 'both', label: '일반 삽화 + 원본 에셋'}, {value: 'manga_both', label: '만화 삽화 + 원본 에셋', mossOnly: true}, {value: 'manga', label: '만화 삽화', mossOnly: true}, {value: 'manga_simple', label: '일반 만화(심플)', mossOnly: true}], onchange: 'onIllustrationOutputModeChange(this)'},
+                    {key: 'illustration_output_mode', label: '출력 모드', type: 'select', help: '심플 모드는 컷 마커를 기준으로 실시간 또는 1회 호출로 생성합니다. 만화 삽화·일반 만화(심플) 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.', options: [{value: 'illustration', label: '일반 삽화'}, {value: 'illustration_simple', label: '일반 삽화(심플)'}, {value: 'manga', label: '만화 삽화', mossOnly: true}, {value: 'manga_simple', label: '일반 만화(심플)', mossOnly: true}], onchange: 'onIllustrationOutputModeChange(this)'},
+                    {key: 'original_asset_enabled', label: '원본 에셋 출력', type: 'toggle', help: '업로드된 원본 에셋을 함께 선택해 출력합니다. 출력 장수는 에셋 선택 탭에서 설정합니다.'},
                     {key: 'simple_llm_call_mode', label: '심플 LLM 호출 모드', type: 'select', help: '심플 모드에서 컷을 LLM에 전달하는 방식입니다. LLM 1회 호출은 응답이 끝날 때까지 모든 컷을 모아 LLM을 한 번만 호출합니다. LLM당 출력 수 배당은 아래에서 지정한 컷 수만큼 모일 때마다 나눠 호출합니다.', options: [{value: 'single', label: 'LLM 1회 호출'}, {value: 'per_llm', label: 'LLM당 출력 수 배당'}], onchange: 'onSimpleLlmCallModeChange(this)'},
                     {key: 'simple_cuts_per_llm', label: '심플 LLM당 출력 수', type: 'number', min: 1, max: 30, step: 1, help: 'LLM당 출력 수 배당 모드에서 LLM 1회 호출당 처리할 컷(삽화·만화 페이지) 수입니다. 1이면 컷이 닫힐 때마다 즉시 1장씩 호출하고, 2 이상이면 지정한 수만큼 모일 때마다(응답 완료 시 남은 컷 포함) 한 번에 묶어 호출해 입력 토큰을 줄입니다.'},
                     {key: 'genre', label: '장르', type: 'select', placeholder: 'Enter a genre, era, or world setting', help: '장르를 선택하거나 Custom에서 직접 입력하세요. 배경 묘사에 영향을 미칩니다.', options: [{value: '', label: 'Not specified'}, 'Medieval fantasy', 'Modern', 'Modern fantasy', 'Cyberpunk', 'Steampunk', 'Sci-fi / Space', 'Wuxia', 'Eastern fantasy', 'Historical', 'Post-apocalyptic'], onchange: 'onIllustrationContextToggleChange(this)'},
@@ -54787,9 +54788,9 @@
             },
             {
                 key: 'original_asset', title: '에셋 선택',
-                description: '현재 봇의 에셋 출력 지침과 대화 문맥을 읽고, 업로드 원본을 선택해 변환 없이 출력합니다. 파이프라인의 출력 모드가 원본 에셋 또는 둘 다일 때 활성화됩니다.',
+                description: '현재 봇의 에셋 출력 지침과 대화 문맥을 읽고, 업로드 원본을 선택해 변환 없이 출력합니다. 파이프라인의 원본 에셋 출력이 켜져 있을 때 활성화됩니다.',
                 fields: [
-                    {key: 'original_asset_count', label: '원본 에셋 출력 장수', type: 'number', min: 1, max: 30, help: '원본 에셋 또는 둘 다를 출력할 때 선택할 정확한 장수입니다. 선택 지침은 현재 봇의 에셋 출력 지침 세팅을 사용합니다.', dependsOn: ['original_asset_enabled']},
+                    {key: 'original_asset_count', label: '원본 에셋 출력 장수', type: 'number', min: 1, max: 30, help: '파이프라인의 원본 에셋 출력이 켜져 있을 때 선택할 정확한 장수입니다. 선택 지침은 현재 봇의 에셋 출력 지침 세팅을 사용합니다.', dependsOn: ['original_asset_enabled']},
                 ],
             },
             {
@@ -55347,13 +55348,11 @@
             updateIllustrationContextOptionLocks();
         }
 
-        // 출력 모드 드롭박스가 UI 원천. 모드를 파생 불린(illustration_enabled/
-        // original_asset_enabled)으로 전개해 종속 필드 잠금과 서버 저장값을 맞춘다.
+        // 출력 모드 드롭박스 변경 시 원본 에셋 토글은 독립 유지한다.
         function onIllustrationOutputModeChange(select) {
             const mode = select?.value || 'illustration';
             _illustrationContextToggles['illustration_output_mode'] = mode;
-            _illustrationContextToggles['illustration_enabled'] = ['illustration', 'illustration_simple', 'both', 'manga', 'manga_simple', 'manga_both', 'composite', 'composite_both'].includes(mode);
-            _illustrationContextToggles['original_asset_enabled'] = ['original_asset', 'both', 'manga_both', 'composite_both'].includes(mode);
+            _illustrationContextToggles['illustration_enabled'] = true;
             updateIllustrationContextOptionLocks();
         }
 
@@ -55639,7 +55638,7 @@
             if (!select) return;
             const mode = String(_comfyEmotionToggles?.illustration_output_mode || '');
             const composite = mode === 'composite' || mode === 'composite_both';
-            select.value = composite ? mode : '';
+            select.value = composite ? 'composite' : '';
             if (note) {
                 note.textContent = composite
                     ? '현재 합성 삽화 모드가 활성화되어 있습니다. 변경하면 즉시 저장됩니다.'
@@ -55671,8 +55670,7 @@
             const mode = value || 'illustration';
             const toggles = {...(_comfyEmotionToggles || _illustrationContextToggles || {})};
             toggles.illustration_output_mode = mode;
-            toggles.illustration_enabled = ['illustration', 'both', 'composite', 'composite_both'].includes(mode);
-            toggles.original_asset_enabled = ['original_asset', 'both', 'composite_both'].includes(mode);
+            toggles.illustration_enabled = true;
             _setComfyEmotionStatus('ce-output-status', '저장 중...');
             select.disabled = true;
             try {

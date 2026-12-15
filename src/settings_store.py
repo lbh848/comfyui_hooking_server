@@ -10,7 +10,23 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationErr
 from app_paths import SOURCE_DIR, config_root
 from json_store import write_json_atomic
 from configuration import migrate_legacy_config, read_document, settings_lock, settings_revision
-from llm_settings import LLM_SP, SLOT_DEFAULTS, SLOT_IDS, SLOT_PATTERN, default_llm_routing, migrate_document, validate_context_size
+from llm_settings import (
+    LLM_DECISION_SERVICE,
+    LLM_DECISION_SLOTS,
+    LLM_SP,
+    LLM_SP_DEFAULT_REASONING_EFFORT,
+    LLM_SP_DEFAULT_THINKING_MODE,
+    LLM_SP_DEFAULT_WORKFLOW,
+    SLOT_DEFAULTS,
+    SLOT_IDS,
+    SLOT_PATTERN,
+    default_llm_routing,
+    migrate_document,
+    validate_context_size,
+    validate_local_reasoning_effort,
+    validate_local_thinking_mode,
+    validate_local_workflow,
+)
 
 
 class SettingsValue(BaseModel):
@@ -94,6 +110,9 @@ class LlmSlot(SettingsValue):
     model: Text = ""
     alias: Text = ""
     risu_model_mode: Literal["model", "submodel"] = "model"
+    local_workflow: Annotated[str, AfterValidator(validate_local_workflow)] = LLM_SP_DEFAULT_WORKFLOW
+    local_thinking_mode: Annotated[str, AfterValidator(validate_local_thinking_mode)] = LLM_SP_DEFAULT_THINKING_MODE
+    local_reasoning_effort: Annotated[str, AfterValidator(validate_local_reasoning_effort)] = LLM_SP_DEFAULT_REASONING_EFFORT
     stream: bool = SLOT_DEFAULTS["stream"]
     vision_compress: bool = False
     gemini_base64: bool = False
@@ -180,8 +199,17 @@ class SettingsDocument(SettingsValue):
         if self.draft.llms:
             if {slot.id for slot in self.draft.llms} != set(SLOT_IDS):
                 raise ValueError("Exactly LLM1 through LLM10 and the configured special slots are required")
-            if any(slot.providerId and slot.providerId not in {p.id for p in self.draft.llmProviders} for slot in self.draft.llms):
-                raise ValueError("LLM has no matching provider")
+            providers_by_id = {p.id: p for p in self.draft.llmProviders}
+            for slot in self.draft.llms:
+                if not slot.providerId:
+                    continue
+                provider = providers_by_id.get(slot.providerId)
+                if provider is None:
+                    raise ValueError("LLM has no matching provider")
+                if slot.id in LLM_DECISION_SLOTS and provider.service != LLM_DECISION_SERVICE:
+                    raise ValueError("Decision slot must use a System One provider")
+                if slot.id not in LLM_DECISION_SLOTS and provider.service == LLM_DECISION_SERVICE:
+                    raise ValueError("System One provider can only be assigned to a decision slot")
         return self
 
 

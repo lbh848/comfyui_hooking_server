@@ -3,7 +3,7 @@ import DOMPurify from "dompurify";
 import { marked } from "marked";
 import {
   AlertCircle, BookOpen, Check, ChevronRight, GitBranch, History, ImagePlus, Images, LoaderCircle,
-  PanelLeftClose, PanelLeftOpen, RefreshCw, RotateCcw, Send, Settings, SlidersHorizontal,
+  PanelLeftClose, PanelLeftOpen, RefreshCw, RotateCcw, Search, Send, Settings, SlidersHorizontal,
   Sparkles, Square, Trash2, User, Wrench, X, ZoomIn,
 } from "lucide-react";
 import { Badge, Empty, Modal, SettingsTabs, Toggle } from "./components";
@@ -11,6 +11,7 @@ import { IllustrationFeedback, IllustrationLoading } from "./IllustBackups";
 import { useOptionalIllustrationFlowHistory, type IllustrationFlowHistoryEntry } from "./IllustrationFlowHistory";
 import { TagLabel } from "./TagTooltip";
 import { enc, illustrationMedia, illustrationRequest, query, useIllustrationResource, type IllustrationData } from "./illustration";
+import { isDecisionService, isDecisionSlot } from "./llm";
 import { useBotApi, useBotResource, type BotApi } from "./BotApiScope";
 import "./illust-bot-helper.css";
 
@@ -25,7 +26,74 @@ const ALLOWED_IMAGE_EXT = /\.(png|jpe?g|webp)$/i;
 const CHAR_PAGE_SIZE = 60;
 const LORE_PAGE_SIZE = 80;
 const BACKUP_PAGE_SIZE = 18;
+const OP_PAGE_SIZE = 15;
 const EMPTY_LIST: IllustrationData[] = [];
+
+type CardSearchScope =
+  | "all"
+  | "positive"
+  | "appearance"
+  | "default_outfit"
+  | "face_tags"
+  | "eye_tags"
+  | "absolute_tags"
+  | "negative"
+  | "meta";
+
+const CARD_SEARCH_SCOPE_OPTIONS: { value: CardSearchScope; label: string; fields: string[]; promptScope?: string }[] = [
+  { value: "all", label: "전체 (이름·카드 태그·정보)", fields: ["all"] },
+  { value: "positive", label: "긍정 태그 전체", fields: ["positive"] },
+  { value: "appearance", label: "외모 태그", fields: ["appearance"], promptScope: "외모 태그" },
+  { value: "default_outfit", label: "기본 복장 태그", fields: ["default_outfit"], promptScope: "기본 복장 태그" },
+  { value: "face_tags", label: "얼굴 태그", fields: ["face_tags"], promptScope: "얼굴 태그" },
+  { value: "eye_tags", label: "눈 태그", fields: ["eye_tags"], promptScope: "눈 태그" },
+  { value: "absolute_tags", label: "절대 태그", fields: ["absolute_tags"], promptScope: "절대 태그" },
+  { value: "negative", label: "부정 태그 (카드·공통)", fields: ["negative"], promptScope: "부정 태그(카드·공통)" },
+  { value: "meta", label: "카드 정보 (이름·별칭·기준)", fields: ["meta"], promptScope: "카드 정보" },
+];
+
+const CARD_FIELD_LABELS: Record<string, string> = {
+  character: "캐릭터",
+  appearance: "외모",
+  default_outfit: "복장",
+  face_tags: "얼굴",
+  eye_tags: "눈",
+  absolute_tags: "절대",
+  character_negative: "부정",
+  shared_character_negative: "공통부정",
+  label: "카드명",
+  gender_tag: "성별",
+  aliases: "별칭",
+  selection_guide: "기준",
+  visual_context: "외형참고",
+};
+
+type CardSearchMatch = {
+  character: string;
+  profile_index: number;
+  profile_id: string;
+  label: string;
+  matched_fields: Record<string, string[]>;
+  matched_tags: string[];
+};
+
+type CardSearchTagCount = {
+  tag: string;
+  count: number;
+  sub?: string;
+  desc?: string;
+};
+
+type CardSearchState = {
+  query: string;
+  scope: CardSearchScope;
+  totalCardsScanned: number;
+  totalMatchedChars: number;
+  totalMatchedCards: number;
+  hasMore: boolean;
+  matchedTagCounts: CardSearchTagCount[];
+  byCharacter: Map<string, CardSearchMatch[]>;
+};
 
 type StagedUpload = { id: string; file: File; name: string; previewUrl: string };
 type FocusLore = { source: string; entry_id: string; title: string };
@@ -196,6 +264,9 @@ function canRollbackSnapshot(snap: HelperSnapshotMeta | null | undefined, readOn
 
 const HelperSidebar = memo(function HelperSidebar({
   botName,
+  api,
+  readOnly,
+  dataRevision,
   sidebarTab,
   onChangeSidebarTab,
   characterRows,
@@ -219,8 +290,12 @@ const HelperSidebar = memo(function HelperSidebar({
   onPreviewImage,
   onOpenTagEditor,
   onRequestRulesCheck,
+  onPrefillPrompt,
 }: {
   botName: string;
+  api: BotApi;
+  readOnly: boolean;
+  dataRevision: unknown;
   sidebarTab: SidebarTab;
   onChangeSidebarTab: (tab: SidebarTab) => void;
   characterRows: CharacterRow[];
@@ -244,9 +319,15 @@ const HelperSidebar = memo(function HelperSidebar({
   onPreviewImage: (preview: { src: string; title: string }) => void;
   onOpenTagEditor?: (characterName: string, cardId?: string) => void;
   onRequestRulesCheck: () => void;
+  onPrefillPrompt: (text: string, selectRange?: [number, number]) => void;
 }) {
   const [charFilter, setCharFilter] = useState<"all" | "no_lore" | "no_appearance" | "no_face" | "no_guide">("all");
   const [charSearch, setCharSearch] = useState("");
+  const [charSearchQuery, setCharSearchQuery] = useState("");
+  const [charSearchScope, setCharSearchScope] = useState<CardSearchScope>("all");
+  const [cardSearch, setCardSearch] = useState<CardSearchState | null>(null);
+  const [cardSearchLoading, setCardSearchLoading] = useState(false);
+  const [cardSearchError, setCardSearchError] = useState("");
   const [loreSearch, setLoreSearch] = useState("");
   const [unlinkedLoreOnly, setUnlinkedLoreOnly] = useState(false);
   const [charVisibleCount, setCharVisibleCount] = useState(CHAR_PAGE_SIZE);
@@ -331,7 +412,61 @@ const HelperSidebar = memo(function HelperSidebar({
     return () => controller.abort();
   }, [backupsActivated, backupFilter, backupSearchQuery, backupRevision, loadBackupsPage]);
 
-  useEffect(() => { setCharVisibleCount(CHAR_PAGE_SIZE); }, [charSearch, charFilter]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setCharSearchQuery(charSearch.trim()), 220);
+    return () => window.clearTimeout(timer);
+  }, [charSearch]);
+
+  useEffect(() => {
+    if (!charSearchQuery) {
+      setCardSearch(null);
+      setCardSearchLoading(false);
+      setCardSearchError("");
+      return;
+    }
+    const controller = new AbortController();
+    const scopeOption = CARD_SEARCH_SCOPE_OPTIONS.find(item => item.value === charSearchScope) || CARD_SEARCH_SCOPE_OPTIONS[0];
+    setCardSearchLoading(true);
+    setCardSearchError("");
+    void api.request(
+      "bot_mode/helper/search_cards",
+      {
+        bot_name: botName,
+        query: charSearchQuery,
+        fields: scopeOption.fields,
+        include_character_name: charSearchScope === "all",
+        limit: 300,
+      },
+      controller.signal,
+    ).then(result => {
+      if (controller.signal.aborted) return;
+      const byCharacter = new Map<string, CardSearchMatch[]>();
+      for (const raw of (result.matches || []) as CardSearchMatch[]) {
+        const list = byCharacter.get(raw.character) || [];
+        list.push(raw);
+        byCharacter.set(raw.character, list);
+      }
+      setCardSearch({
+        query: charSearchQuery,
+        scope: charSearchScope,
+        totalCardsScanned: Number(result.total_cards_scanned || 0),
+        totalMatchedChars: Number(result.total_matched_characters || byCharacter.size),
+        totalMatchedCards: Number(result.total_matched_cards || 0),
+        hasMore: Boolean(result.has_more),
+        matchedTagCounts: ((result.matched_tag_counts || []) as CardSearchTagCount[]).slice(0, 8),
+        byCharacter,
+      });
+      setCardSearchLoading(false);
+    }).catch(err => {
+      if (controller.signal.aborted) return;
+      setCardSearch(null);
+      setCardSearchLoading(false);
+      setCardSearchError(err instanceof Error ? err.message : String(err));
+    });
+    return () => controller.abort();
+  }, [api, botName, charSearchQuery, charSearchScope, dataRevision]);
+
+  useEffect(() => { setCharVisibleCount(CHAR_PAGE_SIZE); }, [charSearch, charSearchScope, charFilter]);
   useEffect(() => { setLoreVisibleCount(LORE_PAGE_SIZE); }, [loreSearch, unlinkedLoreOnly]);
 
   const focusCharSet = useMemo(() => new Set(focusChars), [focusChars]);
@@ -341,17 +476,32 @@ const HelperSidebar = memo(function HelperSidebar({
   );
   const focusBackupSet = useMemo(() => new Set(focusBackups.map(item => item.name)), [focusBackups]);
 
+  const activeCardSearch = cardSearch && cardSearch.query === charSearchQuery && cardSearch.scope === charSearchScope ? cardSearch : null;
+
   const filteredCharacters = useMemo(() => {
     const q = charSearch.trim().toLowerCase();
     return characterRows.filter(row => {
-      if (q && !row.name.toLowerCase().includes(q)) return false;
+      if (charSearchQuery && activeCardSearch) {
+        if (!activeCardSearch.byCharacter.has(row.name)) return false;
+      } else if (q && !row.name.toLowerCase().includes(q)) {
+        return false;
+      }
       if (charFilter === "no_lore") return row.loreCount === 0;
       if (charFilter === "no_appearance") return !row.hasAppearance;
       if (charFilter === "no_face") return !row.hasFace;
       if (charFilter === "no_guide") return !row.hasGuide;
       return true;
     });
-  }, [characterRows, charSearch, charFilter]);
+  }, [characterRows, charSearch, charSearchQuery, activeCardSearch, charFilter]);
+
+  const matchedFilteredCardCount = useMemo(() => {
+    if (!activeCardSearch) return 0;
+    let total = 0;
+    for (const row of filteredCharacters) {
+      total += (activeCardSearch.byCharacter.get(row.name) || []).length;
+    }
+    return total;
+  }, [activeCardSearch, filteredCharacters]);
 
   const visibleCharacters = useMemo(
     () => filteredCharacters.slice(0, charVisibleCount),
@@ -411,7 +561,90 @@ const HelperSidebar = memo(function HelperSidebar({
 
       {sidebarTab === "characters" && <>
         <div className="illust-helper-sidebar-controls">
-          <input type="search" value={charSearch} placeholder="캐릭터 이름 검색" onChange={event => setCharSearch(event.target.value)} />
+          <div className="illust-helper-card-search-inputs">
+            <input
+              type="search"
+              value={charSearch}
+              placeholder="이름·태그·키워드 탐색 (예: petite, 쁘띠)"
+              aria-label="캐릭터 및 카드 일괄 탐색"
+              onChange={event => setCharSearch(event.target.value)}
+            />
+            <select
+              aria-label="카드 탐색 범위"
+              value={charSearchScope}
+              onChange={event => setCharSearchScope(event.target.value as CardSearchScope)}
+            >
+              {CARD_SEARCH_SCOPE_OPTIONS.map(opt => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
+            </select>
+          </div>
+          {charSearchQuery && (
+            <div className="illust-helper-search-summary" role="status" aria-live="polite">
+              {cardSearchLoading ? (
+                <span className="illust-helper-search-status"><LoaderCircle size={12} className="illust-helper-spin" />전체 카드 탐색 중…</span>
+              ) : cardSearchError ? (
+                <span className="field-error" style={{ margin: 0 }}>{cardSearchError}</span>
+              ) : activeCardSearch ? (
+                <>
+                  <div className="illust-helper-search-summary-head">
+                    <strong>
+                      {filteredCharacters.length}명 · {charFilter === "all" ? activeCardSearch.totalMatchedCards : matchedFilteredCardCount}개 카드 일치
+                      {charFilter !== "all" && activeCardSearch.hasMore ? "+" : ""}
+                    </strong>
+                    <small>총 {activeCardSearch.totalCardsScanned}개 탐색</small>
+                  </div>
+                  {activeCardSearch.matchedTagCounts.length > 0 && (
+                    <div className="illust-helper-search-tags" aria-label="일치한 태그">
+                      {activeCardSearch.matchedTagCounts.slice(0, 6).map(item => (
+                        <button
+                          key={item.tag}
+                          type="button"
+                          className="illust-helper-search-tag-pill"
+                          title={`'${item.tag}' 태그로 좁혀서 탐색 (${item.count}개 카드)`}
+                          onClick={() => setCharSearch(item.tag)}
+                        >
+                          <TagLabel tag={item.tag} sub={item.sub} description={item.desc} descriptions />
+                          <span>{item.count}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {filteredCharacters.length > 0 && (
+                    <div className="illust-helper-search-actions">
+                      {!readOnly && activeCardSearch.matchedTagCounts.length > 0 && (
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          disabled={disabled}
+                          onClick={() => {
+                            const topTag = activeCardSearch.matchedTagCounts[0].tag;
+                            const scopeOpt = CARD_SEARCH_SCOPE_OPTIONS.find(opt => opt.value === charSearchScope);
+                            const scopeText = scopeOpt?.promptScope ? `${scopeOpt.promptScope}에서 ` : "";
+                            onPrefillPrompt(`전체 캐릭터 카드의 ${scopeText}'${topTag}' 태그를 일괄 탐색해서 제거해줘.`);
+                          }}
+                        >
+                          <Search size={11} />'{activeCardSearch.matchedTagCounts[0].tag}' 제거 지시
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="button small"
+                        disabled={disabled}
+                        onClick={() => {
+                          const scopeOpt = CARD_SEARCH_SCOPE_OPTIONS.find(opt => opt.value === charSearchScope);
+                          const scopeText = scopeOpt?.promptScope ? `${scopeOpt.promptScope}에서 ` : "";
+                          onPrefillPrompt(`전체 캐릭터 카드의 ${scopeText}'${charSearchQuery}' 조건에 맞는 카드를 일괄 탐색해서 정리해줘.`);
+                        }}
+                      >
+                        헬퍼에 질의 입력
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </div>
+          )}
           <div className="illust-helper-filter-pills" role="group" aria-label="캐릭터 상태 필터">
             {([
               ["all", "전체"],
@@ -432,9 +665,11 @@ const HelperSidebar = memo(function HelperSidebar({
           </div>
         </div>
         <div className="illust-helper-sidebar-list" onScroll={handleCharListScroll}>
-          {!filteredCharacters.length && <p className="field-help" style={{ padding: 8 }}>조건에 맞는 캐릭터가 없습니다.</p>}
+          {!filteredCharacters.length && <p className="field-help" style={{ padding: 8 }}>조건에 맞는 캐릭터나 카드가 없습니다.</p>}
           {visibleCharacters.map(row => {
             const selected = focusCharSet.has(row.name);
+            const matchedCards = activeCardSearch?.byCharacter.get(row.name) || EMPTY_LIST;
+            const firstMatchedCardId = (matchedCards[0] as CardSearchMatch | undefined)?.profile_id || row.firstCardId;
             return (
               <div key={row.name} className={`illust-helper-char-row${selected ? " selected" : ""}`}>
                 <button
@@ -449,7 +684,7 @@ const HelperSidebar = memo(function HelperSidebar({
                   <div className="illust-helper-char-info">
                     <div className="illust-helper-char-name">
                       <span>{row.name}</span>
-                      <Badge>{row.profilesCount}</Badge>
+                      <Badge>{matchedCards.length ? `${matchedCards.length}/${row.profilesCount}` : row.profilesCount}</Badge>
                     </div>
                     <div className="illust-helper-char-meta">
                       <span className={`illust-helper-dot ${row.hasAppearance ? "ok" : "warn"}`}>외모</span>
@@ -457,6 +692,25 @@ const HelperSidebar = memo(function HelperSidebar({
                       <span className={`illust-helper-dot ${row.hasFace ? "ok" : "warn"}`}>얼굴</span>
                       <span className={`illust-helper-dot ${row.loreCount ? "ok" : "warn"}`}>로어 {row.loreCount}</span>
                     </div>
+                    {matchedCards.length > 0 && (
+                      <div className="illust-helper-char-matches">
+                        {(matchedCards as CardSearchMatch[]).slice(0, 2).map(mc => {
+                          const fieldSummary = Object.entries(mc.matched_fields || {})
+                            .filter(([key]) => key !== "character")
+                            .slice(0, 2)
+                            .map(([key, vals]) => `${CARD_FIELD_LABELS[key] || key}: ${(vals || []).slice(0, 2).join(", ")}`)
+                            .join(" · ");
+                          return (
+                            <span key={mc.profile_id || mc.profile_index} className="illust-helper-char-match-line">
+                              <strong>{mc.label}</strong>{fieldSummary ? ` · ${fieldSummary}` : ""}
+                            </span>
+                          );
+                        })}
+                        {matchedCards.length > 2 && (
+                          <span className="illust-helper-char-match-more">+{matchedCards.length - 2}개 카드 더 일치</span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </button>
                 {onOpenTagEditor && (
@@ -465,7 +719,7 @@ const HelperSidebar = memo(function HelperSidebar({
                     className="icon-button"
                     title={`${row.name} 캐릭터 태그 편집 열기`}
                     aria-label={`${row.name} 캐릭터 태그 편집 열기`}
-                    onClick={() => onOpenTagEditor(row.name, row.firstCardId)}
+                    onClick={() => onOpenTagEditor(row.name, firstMatchedCardId)}
                   >
                     <Settings size={14} />
                   </button>
@@ -716,6 +970,290 @@ const HelperSidebar = memo(function HelperSidebar({
   );
 });
 
+function operationMatchesFilter(op: IllustrationData, needle: string): boolean {
+  if (!needle) return true;
+  const preview = op.preview || {};
+  const parts: string[] = [
+    String(op.title || ""),
+    String(op.badge || ""),
+    String(op.reason || ""),
+    String(preview.character || ""),
+    String(preview.profile_label || ""),
+  ];
+  if (preview.tag_diffs && typeof preview.tag_diffs === "object") {
+    for (const diff of Object.values(preview.tag_diffs as Record<string, IllustrationData>)) {
+      parts.push(String(diff.label || ""));
+      for (const entry of (diff.added || []) as IllustrationData[]) parts.push(String(entry.tag || ""), String(entry.desc || ""));
+      for (const entry of (diff.removed || []) as IllustrationData[]) parts.push(String(entry.tag || ""), String(entry.desc || ""));
+    }
+  }
+  return parts.join(" ").toLowerCase().includes(needle);
+}
+
+const ProposalOperationsSection = memo(function ProposalOperationsSection({
+  prop,
+  checkedIds,
+  tagOverrides,
+  readOnly,
+  busy,
+  running,
+  isApplied,
+  api,
+  onSelectProposalOps,
+  onToggleProposalOp,
+  onToggleTagOverride,
+  onOpenTagEditor,
+}: {
+  prop: IllustrationData;
+  checkedIds: string[];
+  tagOverrides: TagOverrideMap;
+  readOnly: boolean;
+  busy: boolean;
+  running: boolean;
+  isApplied: boolean;
+  api: BotApi;
+  onSelectProposalOps: (proposalId: string, opIds: string[]) => void;
+  onToggleProposalOp: (proposalId: string, opId: string, checked: boolean) => void;
+  onToggleTagOverride: (proposalId: string, opId: string, field: string, mode: "add" | "remove", tag: string) => void;
+  onOpenTagEditor?: (characterName: string, cardId?: string) => void;
+}) {
+  const allOps: IllustrationData[] = Array.isArray(prop.operations) ? prop.operations : EMPTY_LIST;
+  const isLarge = allOps.length > 8;
+  const [opSearch, setOpSearch] = useState("");
+  const [visibleCount, setVisibleCount] = useState(OP_PAGE_SIZE);
+
+  useEffect(() => { setVisibleCount(OP_PAGE_SIZE); }, [opSearch, prop.id]);
+
+  const needle = opSearch.trim().toLowerCase();
+  const filteredOps = useMemo(
+    () => (needle ? allOps.filter(op => operationMatchesFilter(op, needle)) : allOps),
+    [allOps, needle],
+  );
+  const displayedOps = isLarge ? filteredOps.slice(0, visibleCount) : filteredOps;
+  const remainingCount = filteredOps.length - displayedOps.length;
+  const appliedIdSet = useMemo(() => new Set<string>(prop.applied_ids || []), [prop.applied_ids]);
+  const filteredApplicableIds = useMemo(
+    () => filteredOps.filter(op => isOpApplicable(op, readOnly) && !appliedIdSet.has(op.id)).map(op => op.id),
+    [filteredOps, readOnly, appliedIdSet],
+  );
+
+  return <>
+    {isLarge && (
+      <div className="illust-helper-proposal-filter">
+        <input
+          type="search"
+          value={opSearch}
+          placeholder="변경 카드 필터 (캐릭터·카드명·태그)"
+          aria-label="변경 제안 내 카드 검색"
+          onChange={event => setOpSearch(event.target.value)}
+        />
+        <span className="field-help">
+          {needle ? `검색 ${filteredOps.length} / ${allOps.length}건` : `전체 ${allOps.length}건`}
+        </span>
+        {needle && !isApplied && filteredApplicableIds.length > 0 && (
+          <div className="illust-actions">
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={busy || running}
+              onClick={() => onSelectProposalOps(prop.id, [...new Set([...checkedIds, ...filteredApplicableIds])])}
+            >
+              표시 선택
+            </button>
+            <button
+              type="button"
+              className="button small"
+              disabled={busy || running}
+              onClick={() => {
+                const visibleSet = new Set(filteredApplicableIds);
+                onSelectProposalOps(prop.id, checkedIds.filter(id => !visibleSet.has(id)));
+              }}
+            >
+              표시 해제
+            </button>
+          </div>
+        )}
+      </div>
+    )}
+
+    <div className="illust-helper-op-list">
+      {!displayedOps.length && <p className="field-help" style={{ margin: 0 }}>필터 조건에 맞는 변경 항목이 없습니다.</p>}
+      {displayedOps.map((op: IllustrationData) => {
+        const opApplicable = isOpApplicable(op, readOnly);
+        const checked = opApplicable && checkedIds.includes(op.id);
+        const opApplied = appliedIdSet.has(op.id);
+        const composite = `${prop.id}:${op.id}`;
+        const opOv = tagOverrides[composite] || {};
+        const preview = op.preview || {};
+
+        return (
+          <div key={op.id} className={`illust-helper-op-card${op.valid ? "" : " invalid"}`}>
+            <div className="illust-helper-op-head">
+              <label className="illust-helper-op-title">
+                {opApplicable && !opApplied && !isApplied && (
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={busy || running}
+                    onChange={event => onToggleProposalOp(prop.id, op.id, event.target.checked)}
+                  />
+                )}
+                {op.thumbnail_url && (
+                  <span className="illust-helper-char-thumb" style={{ width: 28, height: 28 }}>
+                    <img src={api.media(withThumbnailParam(op.thumbnail_url))} alt="" width={28} height={28} loading="lazy" decoding="async" />
+                  </span>
+                )}
+                <Badge tone={op.valid ? "lavender" : "rose"}>{op.badge || op.kind}</Badge>
+                <strong>{op.title}</strong>
+                {opApplied && <Badge tone="green">반영됨</Badge>}
+              </label>
+              {onOpenTagEditor && preview.character && ["update_character_card", "update_character_shared_negative", "add_character_profile"].includes(op.kind) && (
+                <button type="button" className="button secondary small" onClick={() => onOpenTagEditor(preview.character, preview.profile_id)}>
+                  <Settings size={12} />태그 편집
+                </button>
+              )}
+            </div>
+
+            {op.reason && <p className="illust-helper-op-reason">{op.reason}</p>}
+            {op.kind === "update_tracked_state" && (preview.history_title || preview.target_label) && (
+              <div className="illust-helper-op-context">
+                {preview.history_title && <span title={preview.history_id || preview.history_title}>채팅: {preview.history_title}</span>}
+                {preview.target_label && <span>대상: {preview.target_label}</span>}
+              </div>
+            )}
+            {op.valid && readOnly && !opApplicable && !opApplied && (
+              <p className="field-help" style={{ margin: 0 }}>배포 봇 읽기 전용 항목으로 적용할 수 없습니다. 최근 추적 상태 변경안만 적용할 수 있습니다.</p>
+            )}
+            {!!op.warnings?.length && op.warnings.map((w: string, i: number) => <p key={i} className="field-error" style={{ margin: 0 }}>{w}</p>)}
+
+            {/* Tag Diff Chips */}
+            {preview.tag_diffs && Object.entries(preview.tag_diffs as Record<string, IllustrationData>).map(([fieldKey, diff]) => {
+              const fOv = opOv[fieldKey] || { exclude_add: [], exclude_remove: [] };
+              const interactive = !opApplied && !isApplied && opApplicable && op.kind !== "add_character_profile";
+              return (
+                <div key={fieldKey} className="illust-helper-tag-diff-row">
+                  <div className="illust-helper-tag-diff-label">
+                    <span>{diff.label || fieldKey}</span>
+                    <span>유지 {diff.kept_count}개 · +{diff.added.length} / -{diff.removed.length}{interactive ? " (칩 클릭 시 제외)" : ""}</span>
+                  </div>
+                  <div className="illust-helper-tag-diff-chips">
+                    {(diff.added as IllustrationData[]).map(entry => {
+                      const excluded = fOv.exclude_add.includes(entry.tag);
+                      return (
+                        <button
+                          key={`+${entry.tag}`}
+                          type="button"
+                          disabled={!interactive}
+                          className={`illust-helper-diff-chip add${excluded ? " excluded" : ""}`}
+                          onClick={() => onToggleTagOverride(prop.id, op.id, fieldKey, "add", entry.tag)}
+                          title={interactive ? (excluded ? "클릭하여 추가에 다시 포함" : "클릭하여 이 추가 태그 제외") : undefined}
+                        >
+                          + <TagLabel tag={entry.tag} sub={entry.sub} description={entry.desc} descriptions />
+                        </button>
+                      );
+                    })}
+                    {(diff.removed as IllustrationData[]).map(entry => {
+                      const excluded = fOv.exclude_remove.includes(entry.tag);
+                      return (
+                        <button
+                          key={`-${entry.tag}`}
+                          type="button"
+                          disabled={!interactive}
+                          className={`illust-helper-diff-chip remove${excluded ? " excluded" : ""}`}
+                          onClick={() => onToggleTagOverride(prop.id, op.id, fieldKey, "remove", entry.tag)}
+                          title={interactive ? (excluded ? "클릭하여 삭제에 다시 포함" : "클릭하여 이 태그 유지") : undefined}
+                        >
+                          - <TagLabel tag={entry.tag} sub={entry.sub} description={entry.desc} descriptions />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* Metadata Diffs */}
+            {Array.isArray(preview.meta_diffs) && preview.meta_diffs.map((md: IllustrationData) => (
+              <div key={md.field} className="illust-helper-meta-diff">
+                <strong>{md.label}</strong>
+                <div className="illust-helper-diff-pane before">{md.before || "(비어 있음)"}</div>
+                <div className="illust-helper-diff-pane after">{md.after || "(비어 있음)"}</div>
+              </div>
+            ))}
+
+            {/* Lore Link/Unlink Preview */}
+            {Array.isArray(preview.entries) && preview.entries.length > 0 && (
+              <ul className="illust-helper-rule-diff-list">
+                {preview.entries.map((entry: IllustrationData) => (
+                  <li key={`${entry.source}:${entry.entry_id}`} className={op.kind === "link_character_lore" ? "add" : "remove"}>
+                    <strong>{op.kind === "link_character_lore" ? "+" : "-"} {entry.title}</strong>
+                    <small>({entry.source}{entry.keys?.length ? ` · 키: ${entry.keys.join(", ")}` : ""})</small>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {/* Lore Upsert Content Diff */}
+            {op.kind === "upsert_character_lore" && preview.after && (
+              <div className="illust-helper-meta-diff">
+                <strong>{preview.after.title} · 활성화키: {(preview.after.keys || []).join(", ") || "없음"}</strong>
+                <div className="illust-helper-diff-pane before">{preview.before ? preview.before.content || "(본문 없음)" : "(신규 항목)"}</div>
+                <div className="illust-helper-diff-pane after">{preview.after.content || "(본문 없음)"}</div>
+              </div>
+            )}
+
+            {/* Word Rules Diff */}
+            {op.kind === "update_word_rules" && Array.isArray(preview.changes) && (
+              <ul className="illust-helper-rule-diff-list">
+                {preview.changes.map((chg: IllustrationData, idx: number) => (
+                  <li key={idx} className={chg.action === "add" ? "add" : chg.action === "remove" ? "remove" : ""}>
+                    <Badge>{chg.action === "add" ? "추가" : chg.action === "remove" ? "삭제" : "수정"}</Badge>
+                    <span>{chg.summary}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {/* Positive Rules Diff */}
+            {op.kind === "update_positive_rules" && (
+              <div className="illust-helper-tag-diff-row">
+                <div className="illust-helper-tag-diff-label">
+                  <span>모든 봇 공통 POSITIVE 규칙</span>
+                </div>
+                <div className="illust-helper-tag-diff-chips">
+                  {(preview.whitelist_added || []).map((t: string) => <span key={`wa:${t}`} className="illust-helper-diff-chip add">+ 화이트: {t}</span>)}
+                  {(preview.whitelist_removed || []).map((t: string) => <span key={`wr:${t}`} className="illust-helper-diff-chip remove">- 화이트: {t}</span>)}
+                  {(preview.blacklist_added || []).map((t: string) => <span key={`ba:${t}`} className="illust-helper-diff-chip add">+ 블랙: {t}</span>)}
+                  {(preview.blacklist_removed || []).map((t: string) => <span key={`br:${t}`} className="illust-helper-diff-chip remove">- 블랙: {t}</span>)}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+
+    {isLarge && remainingCount > 0 && (
+      <div className="illust-helper-proposal-more">
+        <button
+          type="button"
+          className="button secondary small"
+          onClick={() => setVisibleCount(count => Math.min(filteredOps.length, count + OP_PAGE_SIZE))}
+        >
+          더 보기 ({remainingCount}건 남음)
+        </button>
+        <button
+          type="button"
+          className="button small"
+          onClick={() => setVisibleCount(filteredOps.length)}
+        >
+          모두 보기
+        </button>
+      </div>
+    )}
+  </>;
+});
+
 const HelperFeed = memo(function HelperFeed({
   feedRef,
   onScroll,
@@ -775,10 +1313,11 @@ const HelperFeed = memo(function HelperFeed({
           <Sparkles size={26} />
           <h3>무엇을 도와드릴까요?</h3>
           <p>
-            왼쪽에서 캐릭터·로어북·최근 삽화 백업을 고르거나 <code>@이름</code>으로 지목해서 편하게 지시해 보세요.<br />
-            필요할 때 헬퍼가 알아서 백업 이미지·프롬프트·최근 추적 상태·카드·로어북·매칭 규칙·대표 이미지를 확인하고 변경 전/후 카드로 정리해 드립니다.
+            왼쪽에서 캐릭터·카드 태그·로어북·최근 삽화 백업을 탐색·선택하거나 <code>@이름</code>으로 지목해서 편하게 지시해 보세요.<br />
+            필요할 때 헬퍼가 알아서 전체 카드 일괄 탐색·백업 이미지·프롬프트·최근 추적 상태·로어북·매칭 규칙·대표 이미지를 확인하고 변경 전/후 카드로 정리해 드립니다.
           </p>
           <div className="illust-helper-welcome-caps">
+            <Badge>전체 카드 일괄 탐색·수정</Badge>
             <Badge>최근 추적 상태(복장·머리·프로필) 수정</Badge>
             <Badge>최근 삽화 백업 불러오기·진단</Badge>
             <Badge>태그 추가·정리 (한글 툴팁)</Badge>
@@ -907,161 +1446,20 @@ const HelperFeed = memo(function HelperFeed({
                   )}
                 </div>
 
-                <div className="illust-helper-op-list">
-                  {prop.operations.map((op: IllustrationData) => {
-                    const opApplicable = isOpApplicable(op, readOnly);
-                    const checked = opApplicable && checkedIds.includes(op.id);
-                    const opApplied = (prop.applied_ids || []).includes(op.id);
-                    const composite = `${prop.id}:${op.id}`;
-                    const opOv = tagOverrides[composite] || {};
-                    const preview = op.preview || {};
-
-                    return (
-                      <div key={op.id} className={`illust-helper-op-card${op.valid ? "" : " invalid"}`}>
-                        <div className="illust-helper-op-head">
-                          <label className="illust-helper-op-title">
-                            {opApplicable && !opApplied && !isApplied && (
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                disabled={busy || running}
-                                onChange={event => onToggleProposalOp(prop.id, op.id, event.target.checked)}
-                              />
-                            )}
-                            {op.thumbnail_url && (
-                              <span className="illust-helper-char-thumb" style={{ width: 28, height: 28 }}>
-                                <img src={api.media(withThumbnailParam(op.thumbnail_url))} alt="" width={28} height={28} loading="lazy" decoding="async" />
-                              </span>
-                            )}
-                            <Badge tone={op.valid ? "lavender" : "rose"}>{op.badge || op.kind}</Badge>
-                            <strong>{op.title}</strong>
-                            {opApplied && <Badge tone="green">반영됨</Badge>}
-                          </label>
-                          {onOpenTagEditor && preview.character && ["update_character_card", "update_character_shared_negative", "add_character_profile"].includes(op.kind) && (
-                            <button type="button" className="button secondary small" onClick={() => onOpenTagEditor(preview.character, preview.profile_id)}>
-                              <Settings size={12} />태그 편집
-                            </button>
-                          )}
-                        </div>
-
-                        {op.reason && <p className="illust-helper-op-reason">{op.reason}</p>}
-                        {op.kind === "update_tracked_state" && (preview.history_title || preview.target_label) && (
-                          <div className="illust-helper-op-context">
-                            {preview.history_title && <span title={preview.history_id || preview.history_title}>채팅: {preview.history_title}</span>}
-                            {preview.target_label && <span>대상: {preview.target_label}</span>}
-                          </div>
-                        )}
-                        {op.valid && readOnly && !opApplicable && !opApplied && (
-                          <p className="field-help" style={{ margin: 0 }}>배포 봇 읽기 전용 항목으로 적용할 수 없습니다. 최근 추적 상태 변경안만 적용할 수 있습니다.</p>
-                        )}
-                        {!!op.warnings?.length && op.warnings.map((w: string, i: number) => <p key={i} className="field-error" style={{ margin: 0 }}>{w}</p>)}
-
-                        {/* Tag Diff Chips */}
-                        {preview.tag_diffs && Object.entries(preview.tag_diffs as Record<string, IllustrationData>).map(([fieldKey, diff]) => {
-                          const fOv = opOv[fieldKey] || { exclude_add: [], exclude_remove: [] };
-                          const interactive = !opApplied && !isApplied && opApplicable && op.kind !== "add_character_profile";
-                          return (
-                            <div key={fieldKey} className="illust-helper-tag-diff-row">
-                              <div className="illust-helper-tag-diff-label">
-                                <span>{diff.label || fieldKey}</span>
-                                <span>유지 {diff.kept_count}개 · +{diff.added.length} / -{diff.removed.length}{interactive ? " (칩 클릭 시 제외)" : ""}</span>
-                              </div>
-                              <div className="illust-helper-tag-diff-chips">
-                                {(diff.added as IllustrationData[]).map(entry => {
-                                  const excluded = fOv.exclude_add.includes(entry.tag);
-                                  return (
-                                    <button
-                                      key={`+${entry.tag}`}
-                                      type="button"
-                                      disabled={!interactive}
-                                      className={`illust-helper-diff-chip add${excluded ? " excluded" : ""}`}
-                                      onClick={() => onToggleTagOverride(prop.id, op.id, fieldKey, "add", entry.tag)}
-                                      title={interactive ? (excluded ? "클릭하여 추가에 다시 포함" : "클릭하여 이 추가 태그 제외") : undefined}
-                                    >
-                                      + <TagLabel tag={entry.tag} sub={entry.sub} description={entry.desc} descriptions />
-                                    </button>
-                                  );
-                                })}
-                                {(diff.removed as IllustrationData[]).map(entry => {
-                                  const excluded = fOv.exclude_remove.includes(entry.tag);
-                                  return (
-                                    <button
-                                      key={`-${entry.tag}`}
-                                      type="button"
-                                      disabled={!interactive}
-                                      className={`illust-helper-diff-chip remove${excluded ? " excluded" : ""}`}
-                                      onClick={() => onToggleTagOverride(prop.id, op.id, fieldKey, "remove", entry.tag)}
-                                      title={interactive ? (excluded ? "클릭하여 삭제에 다시 포함" : "클릭하여 이 태그 유지") : undefined}
-                                    >
-                                      - <TagLabel tag={entry.tag} sub={entry.sub} description={entry.desc} descriptions />
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          );
-                        })}
-
-                        {/* Metadata Diffs */}
-                        {Array.isArray(preview.meta_diffs) && preview.meta_diffs.map((md: IllustrationData) => (
-                          <div key={md.field} className="illust-helper-meta-diff">
-                            <strong>{md.label}</strong>
-                            <div className="illust-helper-diff-pane before">{md.before || "(비어 있음)"}</div>
-                            <div className="illust-helper-diff-pane after">{md.after || "(비어 있음)"}</div>
-                          </div>
-                        ))}
-
-                        {/* Lore Link/Unlink Preview */}
-                        {Array.isArray(preview.entries) && preview.entries.length > 0 && (
-                          <ul className="illust-helper-rule-diff-list">
-                            {preview.entries.map((entry: IllustrationData) => (
-                              <li key={`${entry.source}:${entry.entry_id}`} className={op.kind === "link_character_lore" ? "add" : "remove"}>
-                                <strong>{op.kind === "link_character_lore" ? "+" : "-"} {entry.title}</strong>
-                                <small>({entry.source}{entry.keys?.length ? ` · 키: ${entry.keys.join(", ")}` : ""})</small>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-
-                        {/* Lore Upsert Content Diff */}
-                        {op.kind === "upsert_character_lore" && preview.after && (
-                          <div className="illust-helper-meta-diff">
-                            <strong>{preview.after.title} · 활성화키: {(preview.after.keys || []).join(", ") || "없음"}</strong>
-                            <div className="illust-helper-diff-pane before">{preview.before ? preview.before.content || "(본문 없음)" : "(신규 항목)"}</div>
-                            <div className="illust-helper-diff-pane after">{preview.after.content || "(본문 없음)"}</div>
-                          </div>
-                        )}
-
-                        {/* Word Rules Diff */}
-                        {op.kind === "update_word_rules" && Array.isArray(preview.changes) && (
-                          <ul className="illust-helper-rule-diff-list">
-                            {preview.changes.map((chg: IllustrationData, idx: number) => (
-                              <li key={idx} className={chg.action === "add" ? "add" : chg.action === "remove" ? "remove" : ""}>
-                                <Badge>{chg.action === "add" ? "추가" : chg.action === "remove" ? "삭제" : "수정"}</Badge>
-                                <span>{chg.summary}</span>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-
-                        {/* Positive Rules Diff */}
-                        {op.kind === "update_positive_rules" && (
-                          <div className="illust-helper-tag-diff-row">
-                            <div className="illust-helper-tag-diff-label">
-                              <span>모든 봇 공통 POSITIVE 규칙</span>
-                            </div>
-                            <div className="illust-helper-tag-diff-chips">
-                              {(preview.whitelist_added || []).map((t: string) => <span key={`wa:${t}`} className="illust-helper-diff-chip add">+ 화이트: {t}</span>)}
-                              {(preview.whitelist_removed || []).map((t: string) => <span key={`wr:${t}`} className="illust-helper-diff-chip remove">- 화이트: {t}</span>)}
-                              {(preview.blacklist_added || []).map((t: string) => <span key={`ba:${t}`} className="illust-helper-diff-chip add">+ 블랙: {t}</span>)}
-                              {(preview.blacklist_removed || []).map((t: string) => <span key={`br:${t}`} className="illust-helper-diff-chip remove">- 블랙: {t}</span>)}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                <ProposalOperationsSection
+                  prop={prop}
+                  checkedIds={checkedIds}
+                  tagOverrides={tagOverrides}
+                  readOnly={readOnly}
+                  busy={busy}
+                  running={running}
+                  isApplied={isApplied}
+                  api={api}
+                  onSelectProposalOps={onSelectProposalOps}
+                  onToggleProposalOp={onToggleProposalOp}
+                  onToggleTagOverride={onToggleTagOverride}
+                  onOpenTagEditor={onOpenTagEditor}
+                />
 
                 {!!prop.apply_errors?.length && (
                   <IllustrationFeedback error={prop.apply_errors.join("\n")} />
@@ -1147,6 +1545,7 @@ const HelperComposer = memo(function HelperComposer({
   disabled,
   uploadsRef,
   clearUploadsRef,
+  prefillRef,
   onAddFocusChar,
   onRemoveFocusChar,
   onAddFocusLore,
@@ -1165,6 +1564,7 @@ const HelperComposer = memo(function HelperComposer({
   disabled: boolean;
   uploadsRef: MutableRefObject<StagedUpload[]>;
   clearUploadsRef: MutableRefObject<() => void>;
+  prefillRef: MutableRefObject<((text: string, selectRange?: [number, number]) => void) | null>;
   onAddFocusChar: (name: string) => void;
   onRemoveFocusChar: (name: string) => void;
   onAddFocusLore: (lore: FocusLore) => void;
@@ -1195,6 +1595,19 @@ const HelperComposer = memo(function HelperComposer({
       setUploads([]);
     }
     setUploadError("");
+  };
+  prefillRef.current = (text: string, selectRange?: [number, number]) => {
+    setInputText(text);
+    setMentionDismissed(true);
+    const endPos = selectRange ? selectRange[1] : text.length;
+    setCursorPos(endPos);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      if (selectRange) el.setSelectionRange(selectRange[0], selectRange[1]);
+      else el.setSelectionRange(text.length, text.length);
+    });
   };
 
   useEffect(() => () => {
@@ -1530,6 +1943,7 @@ export function IllustBotHelper({
   const followBottom = useRef(true);
   const uploadsRef = useRef<StagedUpload[]>([]);
   const clearUploadsRef = useRef<() => void>(() => {});
+  const prefillComposerRef = useRef<((text: string, selectRange?: [number, number]) => void) | null>(null);
   const previousPendingId = useRef("");
   const lastSessionSignature = useRef("");
   const sessionRef = useRef<IllustrationData | null>(null);
@@ -1717,7 +2131,7 @@ export function IllustBotHelper({
   const slotOptions = useMemo(() => {
     const slots = (connections.data?.slots || {}) as Record<string, { model?: string; alias?: string; service?: string }>;
     return Object.entries(slots)
-      .filter(([, info]) => Boolean(String(info?.model || "").trim()))
+      .filter(([id, info]) => !isDecisionSlot(id) && !isDecisionService(info?.service) && Boolean(String(info?.model || "").trim()))
       .sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }))
       .map(([id, info]) => ({
         id,
@@ -1792,6 +2206,16 @@ export function IllustBotHelper({
     setSidebarTab("backups");
     setMobilePane("context");
   }, []);
+  const handlePrefillPrompt = useCallback((text: string, selectRange?: [number, number]) => {
+    setMobilePane("chat");
+    prefillComposerRef.current?.(text, selectRange);
+  }, []);
+  const handleStartCardSearchPrompt = useCallback(() => {
+    const placeholder = "찾을 태그";
+    const template = `전체 캐릭터 카드에서 '${placeholder}' 태그를 일괄 탐색해서 제거해줘.`;
+    const start = template.indexOf(placeholder);
+    handlePrefillPrompt(template, [start, start + placeholder.length]);
+  }, [handlePrefillPrompt]);
 
   async function updateHelperSettings(changes: { slot?: string; auto_apply?: boolean }) {
     setActionError("");
@@ -2057,6 +2481,9 @@ export function IllustBotHelper({
           {/* Left Context Sidebar */}
           <HelperSidebar
             botName={botName}
+            api={api}
+            readOnly={readOnly}
+            dataRevision={characters}
             sidebarTab={sidebarTab}
             onChangeSidebarTab={setSidebarTab}
             characterRows={characterRows}
@@ -2080,12 +2507,22 @@ export function IllustBotHelper({
             onPreviewImage={setImagePreview}
             onOpenTagEditor={stableOpenTagEditor}
             onRequestRulesCheck={handleRequestRulesCheck}
+            onPrefillPrompt={handlePrefillPrompt}
           />
 
           {/* Right Main Chat & Visual Diff Workspace */}
           <section className="illust-helper-main" aria-label="헬퍼 대화 및 변경안">
             <div className="illust-helper-quickbar">
               <span className="illust-helper-quickbar-label">빠른 작업</span>
+              <button
+                type="button"
+                className="illust-helper-quickchip illust-helper-quickchip-search"
+                disabled={running || busy}
+                title="입력창에 전체 카드 일괄 탐색 지시문을 채웁니다."
+                onClick={handleStartCardSearchPrompt}
+              >
+                <Search size={11} />카드 일괄 탐색
+              </button>
               {QUICK_PROMPTS.map(item => (
                 <button
                   key={item.label}
@@ -2131,6 +2568,7 @@ export function IllustBotHelper({
               disabled={running || busy}
               uploadsRef={uploadsRef}
               clearUploadsRef={clearUploadsRef}
+              prefillRef={prefillComposerRef}
               onAddFocusChar={handleAddFocusChar}
               onRemoveFocusChar={handleRemoveFocusChar}
               onAddFocusLore={handleAddFocusLore}

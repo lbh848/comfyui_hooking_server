@@ -76,7 +76,7 @@ export function IllustStyleRef({ value, readOnly, inventory, onChange }: {
   const settings = normalizeStyleRef(value);
   const remainingSlots = Math.max(0, MAX_STYLE_REF_IMAGES - settings.images.length);
   const imageUrl = (id: string) => `${scope.apiPrefix}/${scope.prefix}/style-ref/image/${enc(id)}`;
-  const hasV2sAdapter = inventory.loras.some(item => /snapref[_-]?v2s/i.test(`${item.path || ""} ${item.name || ""}`));
+  const hasStyleRefAdapter = inventory.loras.some(item => /snapref[_-]?(?:v3|v2s)/i.test(`${item.path || ""} ${item.name || ""}`));
 
   function update(patch: Partial<StyleRefSettings>) {
     if (readOnly) return;
@@ -195,12 +195,12 @@ export function IllustStyleRef({ value, readOnly, inventory, onChange }: {
         <Toggle label="STYLE_REF 사용" checked={settings.enabled} disabled={readOnly} onChange={enabled => update({ enabled })} />
         <span>{settings.enabled ? "켜짐" : "꺼짐"}</span>
       </div>
-      <span className="field-help">SnapRef v2s 스타일 모드로 등록한 이미지의 화풍(선·색감·조명·명암)만 추출해 ANIMA 생성에 적용합니다. 공통 LoRA와 함께 사용할 수 있으며, 끄면 기존 설정 그대로 동작합니다.</span>
+      <span className="field-help">SnapRef v3 스타일 모드로 등록한 이미지의 화풍(선·색감·조명·명암)만 추출해 ANIMA 생성에 적용합니다. 공통 LoRA와 함께 사용할 수 있으며, 끄면 기존 설정 그대로 동작합니다.</span>
     </div>
 
-    {!inventory.loading && !inventory.error && !hasV2sAdapter && (
+    {!inventory.loading && !inventory.error && !hasStyleRefAdapter && (
       <p className="field-error" role="status">
-        STYLE_REF를 실행하려면 <code>snapref_v2s_pre1.safetensors</code> 모델이 필요합니다. 설정의 업데이트 → 순차적 업데이트 또는 개별적 업데이트 → 5. 누락 모델 다운로드로 설치하거나 <code>models/loras</code> 폴더에 추가하세요.
+        STYLE_REF를 실행하려면 <code>snapref_v3.safetensors</code> 모델이 필요합니다. 설정의 업데이트 → 순차적 업데이트 또는 개별적 업데이트 → 5. 누락 모델 다운로드로 설치하거나 <code>models/loras</code> 폴더에 추가하세요.
       </p>
     )}
 
@@ -259,7 +259,7 @@ export function IllustStyleRef({ value, readOnly, inventory, onChange }: {
       <div className="illust-lora-entry-heading">
         <div>
           <h3 className="illust-lora-heading">화풍 참조 이미지 · {settings.images.length} / {MAX_STYLE_REF_IMAGES}장</h3>
-          <p className="field-help">PNG, JPEG, WebP 이미지를 직접 업로드하거나 봇·에셋에서 가져올 수 있습니다. 여러 장을 등록하면 화풍이 더 안정되며, 각 카드의 가중치로 반영 비중을 조절할 수 있습니다.</p>
+          <p className="field-help">PNG, JPEG, WebP, AVIF 이미지를 직접 업로드하거나 봇·에셋에서 가져올 수 있습니다. 여러 장을 등록하면 화풍이 더 안정되며, 각 카드의 가중치로 반영 비중을 조절할 수 있습니다.</p>
         </div>
         <div className="illust-actions">
           <button type="button" className="button secondary" disabled={readOnly || uploading || remainingSlots <= 0} onClick={() => setPickerOpen(true)}>
@@ -273,7 +273,7 @@ export function IllustStyleRef({ value, readOnly, inventory, onChange }: {
       <input
         ref={fileInput}
         type="file"
-        accept="image/png,image/jpeg,image/webp"
+        accept="image/png,image/jpeg,image/webp,image/avif"
         multiple
         hidden
         disabled={readOnly || uploading}

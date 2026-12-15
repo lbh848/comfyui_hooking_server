@@ -124,6 +124,11 @@ fieldset.illust-bot-generation-columns { margin: 0; padding: 0; border: 0; }
 .illust-bot-generation-dependent { padding: 16px 0 0 16px; border-top: 1px solid var(--line); border-left: 2px solid var(--line); }
 .illust-bot-generation-seed { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin: 16px 0 0; padding: 0; border: 0; min-width: 0; }
 .illust-bot-generation-seed > .field { flex: 1 1 180px; }
+.illust-bot-generation-llm-sizes { display: grid; gap: 6px; min-width: 0; }
+.illust-bot-generation-llm-sizes > span { font-size: 12px; font-weight: 600; color: var(--ink); }
+.illust-bot-generation-llm-size-list { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.illust-bot-generation-llm-size-chip { display: inline-flex; align-items: baseline; gap: 5px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: color-mix(in srgb, var(--lavender) 35%, var(--panel)); font-size: 11px; font-variant-numeric: tabular-nums; line-height: 1.4; }
+.illust-bot-generation-llm-size-chip strong { color: var(--rose-dark); font-weight: 650; }
 /* 만화 페이지 해상도는 여러 개를 동시에 켤 수 있는 체크박스 목록이다. */
 .illust-bot-generation-sizes { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 0; margin: 16px 0 0; padding: 0; border: 0; min-width: 0; }
 .illust-bot-generation-sizes > legend { margin-bottom: 4px; padding: 0; font-size: 12px; font-weight: 650; }

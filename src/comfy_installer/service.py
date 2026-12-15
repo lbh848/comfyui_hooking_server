@@ -1419,6 +1419,7 @@ class ComfyInstallerService:
             "workflow_pack_extra_paths.style_lora_training_anima_v2": 166,
             "workflow_pack_extra_paths.style_lora_training_moss_v2": 169,
             "debug_workflow_source_path": 170,
+            "qwen4_strata_workflow_source_path": 175,
             "video_workflow_source_paths.i2v": 180,
             "video_workflow_source_paths.first_last": 190,
             "video_workflow_source_paths.ref2v": 200,
@@ -1801,10 +1802,34 @@ class ComfyInstallerService:
                 return plan
             if revision != plan["revision"]:
                 raise InstallerServiceError("모델 또는 공유 상태가 변경되었습니다. 정리 목록을 다시 확인하세요.")
+            self._release_local_llm_before_cleanup(selected_item_ids)
             result = cleanup.delete(plan)
             if result.get("deletedCount"):
                 mark_managed_workflows_cleaned(self.comfy_root, selected_item_ids)
             return result
+
+    def _release_local_llm_before_cleanup(self, selected_item_ids: list[str]) -> None:
+        from llm_settings import LLM_SP_WORKFLOWS
+        local_bindings = set(LLM_SP_WORKFLOWS)
+        if not (set(selected_item_ids) & local_bindings):
+            return
+        try:
+            import urllib.request
+            from comfy_runtime import DEFAULT_COMFY_PORTS
+            from configuration import read_config
+            config = read_config(self.config_path) if self.config_path.is_file() else {}
+            port = int(config.get("comfyui_port", DEFAULT_COMFY_PORTS[1]))
+            host = os.environ.get("REAL_COMFY_HOST", "127.0.0.1")
+            req = urllib.request.Request(
+                f"http://{host}:{port}/soya/local_llm/release",
+                data=json.dumps({"stop_servers": True, "source": "workflow_cleanup"}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=15):
+                pass
+        except Exception:
+            pass
 
     def start_workflow_models(self, *, release_version: str, selected_item_ids: list[str], civitai_key: str = "") -> dict:
         if not (self.comfy_root / "main.py").is_file() or not uv_python_path(self.comfy_root / ".venv").is_file():
@@ -1816,9 +1841,11 @@ class ComfyInstallerService:
         by_id = {model["id"]: model for model in manifest.models}
         from .model_installer import missing_models
         models = missing_models(models=[by_id[identity] for identity in selection.model_ids], comfy_root=self.comfy_root)
+        from .strata_runtime import WORKFLOW_BINDING as STRATA_BINDING, is_strata_runtime_installed
+        needs_strata_runtime = STRATA_BINDING in selected_item_ids and not is_strata_runtime_installed(self.comfy_root)
         library = self.workflow_library_status()
         installed_hashes = {item["sha256"] for item in library["workflow_files"]}
-        if not models and all(hashlib.sha256(Path(path).read_bytes()).hexdigest() in installed_hashes for path in selection.workflow_files):
+        if not models and not needs_strata_runtime and all(hashlib.sha256(Path(path).read_bytes()).hexdigest() in installed_hashes for path in selection.workflow_files):
             raise InstallerServiceError("워크플로우가 이미 설치되어 있습니다. 목록을 새로고침하세요.")
         if any(model.get("auth") == "civitai" for model in models) and not civitai_key.strip():
             raise InstallerServiceError("기타 API 관리에서 Civitai API 키를 입력하세요.")
@@ -1831,16 +1858,21 @@ class ComfyInstallerService:
     def _run_workflow_models(self, *, models: list[dict], release_version: str, selected_item_ids: list[str], civitai_key: str) -> None:
         try:
             self._set_phase("models")
-            from llm_settings import LLM_SP
-            if LLM_SP["workflow_binding"] in selected_item_ids:
-                from .gemma4_vision import install_gemma4_backend, install_gemma4_runtime
+            from .gemma4_vision import install_gemma4_backend, install_gemma4_runtime
+            from .strata_runtime import WORKFLOW_BINDING as STRATA_BINDING, install_strata_runtime, prepare_strata_qwen4_model
+            if "gemma4_workflow_source_path" in selected_item_ids:
                 install_gemma4_backend(comfy_root=self.comfy_root, cancel_event=self._cancel, log=self._log)
                 install_gemma4_runtime(comfy_root=self.comfy_root, downloader=self.downloader,
+                                       cancel_event=self._cancel, log=self._log, progress=self._set_progress)
+            if STRATA_BINDING in selected_item_ids:
+                install_strata_runtime(comfy_root=self.comfy_root, downloader=self.downloader,
                                        cancel_event=self._cancel, log=self._log, progress=self._set_progress)
             from .model_installer import missing_models
             remaining = missing_models(models=models, comfy_root=self.comfy_root)
             results = install_models(models=remaining, comfy_root=self.comfy_root, downloader=self.downloader,
                                      civitai_key=civitai_key, cancel_event=self._cancel, log=self._log, progress=self._set_progress)
+            if STRATA_BINDING in selected_item_ids and not self._cancel.is_set():
+                prepare_strata_qwen4_model(comfy_root=self.comfy_root, cancel_event=self._cancel, log=self._log)
             if self._cancel.is_set():
                 raise InstallerServiceError("모델 설치를 중단했습니다.")
             self._set_phase("workflow_files")

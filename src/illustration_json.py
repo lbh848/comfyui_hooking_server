@@ -18,8 +18,10 @@ from pathlib import Path
 import workflow_profiles
 
 from illustration_reference_assets import (
+    AGGREGATED_REFERENCE_REFS,
     REFERENCE_REFS,
     moss_reference_active,
+    moss_reference_cache_max,
     moss_reference_delivery,
     moss_reference_fidelity,
     moss_reference_strength,
@@ -1106,7 +1108,7 @@ def moss_reference_roster(fields: dict, bot_dir, *, limit: int | None = None) ->
             continue
         images, face = _moss_character_paths(entry, bot_root)
         if images or face:
-            ref = entry.get("ref") if entry.get("ref") in REFERENCE_REFS else None
+            ref = entry.get("ref") if entry.get("ref") in AGGREGATED_REFERENCE_REFS else None
             roster.append({"name": name, "entry": entry, "images": images, "face": face, "ref": ref})
         if limit is not None and len(roster) >= limit:
             break
@@ -1216,7 +1218,7 @@ def _moss_reference_from_existing(fields: dict, assets: dict, layout: dict) -> l
         if per_char_mode in {"none", "face_only", "face", "representative"}:
             mode = per_char_mode
         else:
-            ref = entries[0].get("ref") if entries[0].get("ref") in REFERENCE_REFS else None
+            ref = entries[0].get("ref") if entries[0].get("ref") in AGGREGATED_REFERENCE_REFS else None
             mode = moss_reference_delivery(settings, ref)
         if mode == "face_only":
             chosen = [(faces[0], "face")] if faces else ([(general[0], "representative")] if general else [])
@@ -1287,6 +1289,7 @@ def build_moss_reference(fields: dict, bot_dir, assets: dict, layout: dict) -> d
         "strength": strength,
         "fidelity": fidelity,
         "megapixels": megapixels,
+        "cache_max": moss_reference_cache_max(settings),
         "background": "auto",
     }
 
@@ -1745,7 +1748,7 @@ def build_illustration_json(positive: str, negative: str, *, input_dir,
                     print(f"[SnapRef] {entry['CHAR']}: 대표 이미지가 없어 얼굴 이미지 사용")
                 if images:
                     reference = {"CHAR": entry["CHAR"], "asset": embed(images[0])}
-                    if entry.get("ref") in REFERENCE_REFS:
+                    if entry.get("ref") in AGGREGATED_REFERENCE_REFS:
                         reference["ref"] = entry["ref"]
                     if face:
                         reference["face_asset"] = embed(face)
@@ -1767,6 +1770,15 @@ def build_illustration_json(positive: str, negative: str, *, input_dir,
     preprocess_reference_images(payload)
     embed_style_ref_images(payload)
     multi = fields.get("MULTI_CHAR", {})
+    if not multi.get("enable") and snapref.get("enabled"):
+        ref_chars = list(dict.fromkeys(
+            str(item.get("CHAR") or "")
+            for item in (snapref.get("references") or [])
+            if isinstance(item, dict) and item.get("asset")
+        ))
+        snapref["two_characters"] = (len(ref_chars) == 2)
+    else:
+        snapref["two_characters"] = False
     if multi.get("enable") and "REGION_MASK" not in fields:
         directory = input_path(mask_location)
         images = sorted(p for p in directory.glob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)

@@ -5,9 +5,10 @@ from modes.illustration_prompt_assembly import input_variables, prompt_join, sym
 from modes.moss_prompt_contract import is_moss_natural_detail, select_detail_prompt_key
 
 
-def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", workshop="illustration", background_auto=False):
+def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", workshop="illustration", background_auto=False, canvas_sizes=None):
     # The caller supplies a read-only settings snapshot. Generation inputs remain
     # named placeholders; no session, history or LLM access is needed here.
+    preview_canvas_sizes = canvas_sizes if isinstance(canvas_sizes, dict) and canvas_sizes else {"solo": (756, 756), "group": (1152, 768)}
     prompts = pipeline.load_prompt_files(workshop) if prompts is None else prompts
     prompts_path = "prompts/lighbd_emotion/" if pipeline.normalize_workshop(workshop) == "emotion" else "prompts/lighbd/"
     toggles = pipeline.merged_toggles(toggles if toggles is not None else {
@@ -130,6 +131,7 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
         explicit_part = prompt_part(
             "call2_explicit", "NSFW 및 물리 접촉 지침", "공유 프롬프트",
             rendered=explicit, condition="NSFW ON일 때만 포함")
+        decision_mode = pipeline.is_decision_model_prediction_mode(toggles)
         for selection_key, manga_selection in (("character", False), ("manga_character", True)):
             if manga_selection and not moss:
                 continue
@@ -138,27 +140,44 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
                 for_generation=True)
             stage(selection_key,
                   "MANGA-CHARACTER-RESOLVE · 등장인물·만화 사건 선택" if manga_selection else "CHARACTER-RESOLVE · 등장인물·감정 선택" if emotion else "CHARACTER-RESOLVE · 등장인물·장면 선택",
-                  "현재 등장인물과 1~5컷으로 요약할 사건 범위·페이지 삽입 앵커를 한 번에 결정합니다." if manga_selection else
-                  "현재 등장인물과 삽화 앵커를 정하고, 앵커마다 캐릭터 한 명과 그 감정을 한 번에 예측합니다." if emotion else
-                  "현재 등장인물과 삽화 앵커를 한 번에 결정합니다.",
-                  ["현재 대화의 등록 인물", "선택된 원문 앵커·캐릭터 한 명·짧은 감정" if emotion else "선택된 원문 앵커·등장인물·짧은 선택 의도"],
+                  (
+                      "판단 모델이 확정해 둔 등록 등장인물·프로필을 바탕으로 미등록 인물(NPC)과 만화 사건·페이지 앵커만 선택합니다."
+                      if decision_mode and manga_selection else
+                      "판단 모델이 확정해 둔 등록 등장인물·프로필을 바탕으로 미등록 인물(NPC)과 삽화 앵커·감정만 선택합니다."
+                      if decision_mode and emotion else
+                      "판단 모델이 확정해 둔 등록 등장인물·프로필을 바탕으로 미등록 인물(NPC)과 삽화 앵커·장면 요약만 선택합니다."
+                      if decision_mode else
+                      "현재 등장인물과 1~5컷으로 요약할 사건 범위·페이지 삽입 앵커를 한 번에 결정합니다."
+                      if manga_selection else
+                      "현재 등장인물과 삽화 앵커를 정하고, 앵커마다 캐릭터 한 명과 그 감정을 한 번에 예측합니다."
+                      if emotion else
+                      "현재 등장인물과 삽화 앵커를 한 번에 결정합니다."
+                  ),
+                  (["미등록 인물 후보", "선택된 원문 앵커·캐릭터 한 명·짧은 감정" if emotion else "선택된 원문 앵커·등장인물·짧은 선택 의도"]
+                   if decision_mode else
+                   ["현재 대화의 등록 인물", "선택된 원문 앵커·캐릭터 한 명·짧은 감정" if emotion else "선택된 원문 앵커·등장인물·짧은 선택 의도"]),
                   shared_parts + [explicit_part, prompt_part("manga_select" if manga_selection else "call2_select", "만화 사건 선택 지침" if manga_selection else "통합 장면 선택 지침", "MANGA-CHARACTER-RESOLVE" if manga_selection else "CHARACTER-RESOLVE"),
                                   prompt_part("character_resolve", "등장인물 판단 지침", "CHARACTER-RESOLVE")],
                   builders.resolution_messages(False, names, {}, "", "_input_", "_input_", "_input_", prompts["character_resolve"],
                       selection=builders.selection_messages(prompts, role_context, "_input_", selection_toggles, {}, "_input_", "",
                                                             emotion=emotion),
                       anchors=["C001", "C002"], emotion=emotion,
-                      background_context={"world": "_input_", "cards": [{"id": "_input_", "name": "_input_", "description": "_input_"}]} if emotion and background_auto else None),
-                  condition="만화 삽화 또는 만화 삽화 + 원본 에셋" if manga_selection else "일반 삽화·원본 에셋 모드",
-                  notes=("등장인물·요약할 사건·페이지 삽입 위치만 고릅니다. 컷 구성과 대본은 PLAN ON이면 계획자가, OFF이면 DETAIL이 준비합니다. " if manga_selection else "")
+                      background_context={"world": "_input_", "cards": [{"id": "_input_", "name": "_input_", "description": "_input_"}]} if emotion and background_auto else None,
+                      pre_resolved_characters=names if decision_mode else None),
+                  condition=("만화 삽화 모드 · 판단 모델 활용" if decision_mode else "만화 삽화 모드") if manga_selection else ("일반 삽화 모드 · 판단 모델 활용" if decision_mode else "일반 삽화 모드"),
+                  notes=("판단 모델 활용 모드에서는 DECISION-CHARACTER와 DECISION-PROFILE이 먼저 등록 등장인물과 다중 프로필을 연속 예측하고, 후단 LLM은 미등록 인물 후보와 장면 선택만 담당합니다. " if decision_mode else "")
+                  + ("등장인물·요약할 사건·페이지 삽입 위치만 고릅니다. 컷 구성과 대본은 PLAN ON이면 계획자가, OFF이면 DETAIL이 준비합니다. " if manga_selection else "")
                   + ("CURRENT에서 전체 등장인물과 요청 앵커를 선택하고, 앵커마다 삽화에 그릴 캐릭터 한 명과 한 단어 수준의 감정을 예측합니다. " if emotion else
                      "CURRENT에서 전체 등장인물과 요청 장면을 선택합니다. ")
-                  + "과거 문맥·저장 상태는 장면 이해에만 사용합니다. 이미지당 최대 캐릭터가 1명이면 CURRENT의 등록 봇 캐릭터(사용자 페르소나 제외)를 우선하고, 해당 참여자가 없을 때만 전체 CURRENT 인물에서 고릅니다. LoRA 유무는 선택 우선순위에 영향을 주지 않습니다. 프로필 판정 결과는 받지 않습니다."
-                  + ("" if manga_selection else " 원본 에셋 전용 요청에서는 장면 선택 입력과 출력을 생략합니다."))
+                  + "과거 문맥·저장 상태는 장면 이해에만 사용합니다. 이미지당 최대 캐릭터가 1명이면 CURRENT의 등록 봇 캐릭터(사용자 페르소나 제외)를 우선하고, 해당 참여자가 없을 때만 전체 CURRENT 인물에서 고릅니다. LoRA 유무는 선택 우선순위에 영향을 주지 않습니다. 프로필 판정 결과는 받지 않습니다.")
         stage("profile", "PROFILE-RESOLVE · 프로필 시점 해석", "빈 START·C 시간표에서 초기 프로필과 변경점·근거를 예측하고 서버가 나머지 칸을 이어 채웁니다.",
               ["초기·변경 프로필과 판단 근거", "서버가 채운 프로필 시간표"], [prompt_part("profile_resolve", "프로필 선택 지침", "PROFILE-RESOLVE")],
               builders.resolution_messages(True, names, {}, "_input_", "_input_", "", "_input_", prompts["profile_resolve"], anchors=["C001", "C002"]),
-              condition="여러 프로필이 등록된 등장인물만 · " + ("한번에 예측" if toggles["profile_resolve_mode"] == "combined" else "캐릭터별 예측"),
+              condition=(
+                  "판단 모델 활용 모드에서는 LLM PROFILE-RESOLVE 대신 판단 모델(DECISION-PROFILE)을 사용합니다."
+                  if decision_mode else
+                  "여러 프로필이 등록된 등장인물만 · " + ("한번에 예측" if toggles["profile_resolve_mode"] == "combined" else "캐릭터별 예측")
+              ),
               notes="단일 프로필은 바로 사용합니다. 이전 저장 프로필을 현재 원문의 변화에 맞춰 갱신합니다. 프로필과 근거는 다음 변경점까지 이어받으며 노드 상세에서 표를 확인합니다. 추적 히스토리에 최종 상태·변경 기록을 저장해 다음 대화에 사용합니다. 사용자 페르소나는 자료가 있을 때 포함합니다.")
         if emotion:
             stage("background_card", "배경 카드 예측", "선택된 배경 중 새 카드에만 이미지 프롬프트를 작성합니다.",
@@ -264,7 +283,7 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
               ["장면별 MOSS 레이아웃", "캐릭터·사물 bbox"] if moss else
               ["카메라·장면 태그", "캐릭터별 긍정 태그", "보충 묘사 태그"],
               detail_shared_parts + [explicit_part] + [prompt_part(detail_key, detail_prompt_label, "DETAIL-MANGA · MOSS" if moss_manga else "DETAIL-MOSS" if moss else "DETAIL 합성 삽화" if composite else "DETAIL-MANGA" if manga else "DETAIL")],
-              builders.detail_messages(detail_system, batch, [], canvas_sizes={"solo": (756, 756), "group": (1152, 768)}, **detail_inputs),
+              builders.detail_messages(detail_system, batch, [], canvas_sizes=preview_canvas_sizes, **detail_inputs),
               notes=("MOSS 만화 페이지는 모델이 page(hierarchy/flow/boundaries/instruction/caption) + panels(panelId·shape·camera·focus·actors·objects·dialogue) + cross_panel_actors를 출력하고, 서버가 이를 multi_panel MOSS items로 평면화합니다. 기본 2~5개의 주 컷이며 1컷은 명시적인 전면 컷 요청에만 사용합니다. 컷·인물 bbox는 모델이 abs_centralized/yxyx 절대 좌표로 계산합니다. 서버는 좌표를 클램프하고, 정확히 맞닿는 직선 경계에 검은 구분선 항목을 추가합니다. 컷을 넘는 몸은 원래 컷의 시점과 배율을 유지합니다."
                      + (" 자연어 방식에서는 태그 목록 대신 자연어 영어 문장으로 페이지·컷·인물·사물 묘사를 작성합니다." if moss_natural else "")
                      if moss_manga else
@@ -280,7 +299,7 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
         if not emotion and not moss:
             inline_detail = builders.detail_messages(
                 detail_system, batch, [], **detail_inputs, mask_inline=True,
-                mask_prompt=prompts["multi_char_mask"], canvas_sizes={"solo": (756, 756), "group": (1152, 768)})
+                mask_prompt=prompts["multi_char_mask"], canvas_sizes=preview_canvas_sizes)
             detail_stage["variants"] = [{"key": "separate", "label": "별도 LLM으로 예측",
                 **{key: detail_stage[key] for key in ("messages", "input_variables", "system_parts", "outputs", "notes")}},
                 {"key": "inline", "label": "현재 모델에서 예측", "messages": inline_detail,
@@ -305,11 +324,12 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
                 toggles, include_scene_count_limit=False, include_server_limits=False)
             keyvis_messages = builders.keyvis_context_messages(keyvis_system, "_input_", [], tracking, "_input_", "_input_", time_place=time_place,
                                                              prior_status=prior_status, prior_time_place=prior_time_place, toggles=toggles,
+                                                             canvas_sizes=preview_canvas_sizes,
                                                              genre_prompt=prompts.get("genre", ""),
                                                              genre_secondary_prompt=prompts.get("genre_secondary", ""),
                                                              genre_secondary_crossover_prompt=prompts.get("genre_secondary_crossover", ""), moss=moss)
             if not moss:
-                keyvis_messages.append(builders.keyvis_task_message(3, "_input_", names))
+                keyvis_messages.append(builders.keyvis_task_message(3, "_input_", names, canvas_sizes=preview_canvas_sizes))
             stage("keyvis", "KEYVIS · 대표 만화" if moss_manga else "KEYVIS · 대표 이미지", "전체 문맥에서 대표 이미지의 순간과 구도를 독립적으로 선택합니다.",
                   ["대표 만화 페이지"] if moss_manga else ["대표 이미지 태그"],
                   [prompt_part("call2_keyvis_manga", "대표 만화 지침", "KEYVIS")] if moss_manga else [compatibility_part,
@@ -343,11 +363,11 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
                     genre_secondary_crossover_prompt=prompts.get("genre_secondary_crossover", ""), moss=moss)
                 if not moss:
                     combined_context.append(builders.keyvis_task_message(
-                        3, "_input_", names, mask_inline=variant_mask_inline))
+                        3, "_input_", names, mask_inline=variant_mask_inline, canvas_sizes=preview_canvas_sizes))
                 combined = builders.detail_messages(
                     detail_system, batch, [], **detail_inputs, keyvis_messages=combined_context,
                     mask_inline=variant_mask_inline, mask_prompt=prompts["multi_char_mask"],
-                    canvas_sizes={"solo": (756, 756), "group": (1152, 768)}, moss=moss)
+                    canvas_sizes=preview_canvas_sizes, moss=moss)
                 detail_stage.setdefault("variants", []).append({
                     "key": "keyvis_moss" if moss else variant_key,
                     "label": "DETAIL-MANGA · KEYVIS 만화 함께 작성" if moss_manga else "DETAIL-MOSS · KEYVIS 함께 작성" if moss else label,
@@ -377,11 +397,11 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
                 keyvis_system, "_input_", [], tracking, "_input_", "_input_",
                 time_place=time_place, prior_status=prior_status, prior_time_place=prior_time_place,
                 mask_inline=True, mask_prompt=prompts["multi_char_mask"],
-                canvas_sizes={"solo": (756, 756), "group": (1152, 768)}, positive_note="_input_", toggles=toggles,
+                canvas_sizes=preview_canvas_sizes, positive_note="_input_", toggles=toggles,
                 genre_prompt=prompts.get("genre", ""),
                 genre_secondary_prompt=prompts.get("genre_secondary", ""),
                 genre_secondary_crossover_prompt=prompts.get("genre_secondary_crossover", ""), moss=moss)
-            inline_keyvis.append(builders.keyvis_task_message(3, "_input_", names, mask_inline=True))
+            inline_keyvis.append(builders.keyvis_task_message(3, "_input_", names, mask_inline=True, canvas_sizes=preview_canvas_sizes))
             keyvis_stage["variants"] = [{"key": "separate", "label": "별도 LLM으로 예측",
                 **{key: keyvis_stage[key] for key in ("messages", "input_variables", "system_parts", "outputs", "notes")}},
                 {"key": "inline", "label": "현재 모델에서 예측", "messages": inline_keyvis,

@@ -12,6 +12,7 @@ import { defaultSamplingOptions } from "./comfySampling";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
 import { useIllustrationSaveReport } from "./IllustrationSaveStatus";
 import { useModelSettingsRequest, useModelSettingsResource, useModelSettingsScope } from "./ModelSettingsScope";
+import { workflowTab } from "./WorkflowInstallShortcut";
 
 const pretty = (value: unknown) => JSON.stringify(value, null, 2);
 const stageLabels: Record<string, string> = {
@@ -156,7 +157,7 @@ export function IllustWorkflow({ preset, readOnly, builtinUnlockToken, onPresetC
         </select></label>}
         {draft[scope.typeKey].includes("chansub") && <label className="field">챈섭 프롬프트 계열<select value={draft.chansub_workflow_type} disabled={readOnly || hybrid} onChange={event => setDraft({ ...draft, chansub_workflow_type: event.target.value })}><option value="anima">ANIMA</option><option value="sdxl">SDXL</option></select></label>}</div>
         {profile && !catalog.loading && !model?.workflows.length && <p className="field-help">워크플로우 관리의 {scope.category} 섹션에서 이 모델의 워크플로우를 설치한 뒤 목록을 새로고침하세요.</p>}
-        <IllustrationFeedback error={autosave.error || autosave.inputError || catalog.error} />
+        <IllustrationFeedback error={autosave.error || autosave.inputError || catalog.error} workflowTab={workflowTab(scope.category)} />
         {autosave.error && <div className="illust-actions"><button type="button" className="button" disabled={autosave.busy || !!autosave.inputError} onClick={() => void autosave.retry()}><RefreshCw size={14} />자동 저장 다시 시도</button><button type="button" className="button" disabled={autosave.busy} onClick={reloadPresets}>저장된 프리셋 다시 불러오기</button></div>}
       </fieldset></form>
     </div></Panel>
@@ -246,10 +247,10 @@ function WorkflowEditor({ active, presetId, profile, modelKey, path, inventory, 
     json: "JSON",
   };
   return <Panel title={`${name} · 모델·샘플링·LoRA`} aside={<div className="illust-actions"><span role="status"><Badge tone={autosave.error || autosave.inputError ? "rose" : undefined}>{autosave.status}</Badge></span><button className="button" disabled={dirty || autosave.busy} onClick={resource.reload}><RefreshCw size={14} />다시 불러오기</button></div>}><div className="illust-body">
-    {!path ? <Empty title="그림 모델을 선택하세요">그림 모델과 워크플로우를 선택하면 세부 설정을 불러옵니다.</Empty> : !resource.data ? <IllustrationLoading error={resource.error} retry={resource.reload} /> : <form ref={form} noValidate className="illust-form" onSubmit={event => { event.preventDefault(); void autosave.retry(); }}><fieldset className="illust-form">
+    {!path ? <Empty title="그림 모델을 선택하세요">그림 모델과 워크플로우를 선택하면 세부 설정을 불러옵니다.</Empty> : !resource.data ? <IllustrationLoading error={resource.error} retry={resource.reload} workflowTab={workflowTab(scope.category)} /> : <form ref={form} noValidate className="illust-form" onSubmit={event => { event.preventDefault(); void autosave.retry(); }}><fieldset className="illust-form">
       <p className="field-help">{readOnly ? "배포 프리셋은 읽기 전용입니다. 복제하거나 배포 풀기를 눌러 편집하세요." : "변경 사항은 현재 프리셋에 자동 저장되며, 다음 생성부터 적용됩니다."}</p>
       <SettingsTabs label={`${name} 설정 항목`} values={tabs} value={activeSection} onChange={setSection} />
-      <IllustrationFeedback error={error || inventory.error} />
+      <IllustrationFeedback error={error || inventory.error} workflowTab={workflowTab(scope.category)} />
       <div hidden={activeSection !== "json"}><label className="field">워크플로우 설정 JSON<textarea className="illust-prompt-editor" readOnly={readOnly} rows={24} spellCheck={false} value={text} onChange={event => setText(event.target.value)} /></label></div>
       {fields && <>
         <div hidden={activeSection !== "models"}><div className="illust-form">
@@ -356,7 +357,7 @@ function WorkflowEditor({ active, presetId, profile, modelKey, path, inventory, 
           <IllustStyleRef value={fields.STYLE_REF} readOnly={readOnly} inventory={inventory} onChange={next => update("STYLE_REF", next)} />
         </div>}
       </>}
-      <IllustrationFeedback error={autosave.error || (!error ? autosave.inputError : "")} /><div className="illust-actions">{autosave.error && <><button type="button" className="button" disabled={autosave.busy || !!autosave.inputError} onClick={() => void autosave.retry()}><RefreshCw size={14} />자동 저장 다시 시도</button><button type="button" className="button" disabled={autosave.busy} onClick={() => { setText(baseline); resource.reload(); }}>저장된 설정 다시 불러오기</button></>}<button type="button" className="button" disabled={!dirty || autosave.busy} onClick={() => setText(baseline)}>저장 전 변경 취소</button><button type="button" className="button" disabled={!!error} onClick={() => { const url = URL.createObjectURL(new Blob([text], { type: "application/json" })); const link = document.createElement("a"); link.href = url; link.download = `${scope.prefix}-${modelKey}-settings.json`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }}><Download size={14} />설정 JSON 다운로드</button></div>
+      <IllustrationFeedback error={autosave.error || (!error ? autosave.inputError : "")} workflowTab={workflowTab(scope.category)} /><div className="illust-actions">{autosave.error && <><button type="button" className="button" disabled={autosave.busy || !!autosave.inputError} onClick={() => void autosave.retry()}><RefreshCw size={14} />자동 저장 다시 시도</button><button type="button" className="button" disabled={autosave.busy} onClick={() => { setText(baseline); resource.reload(); }}>저장된 설정 다시 불러오기</button></>}<button type="button" className="button" disabled={!dirty || autosave.busy} onClick={() => setText(baseline)}>저장 전 변경 취소</button><button type="button" className="button" disabled={!!error} onClick={() => { const url = URL.createObjectURL(new Blob([text], { type: "application/json" })); const link = document.createElement("a"); link.href = url; link.download = `${scope.prefix}-${modelKey}-settings.json`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }}><Download size={14} />설정 JSON 다운로드</button></div>
     </fieldset></form>}
   </div></Panel>;
 }

@@ -63,6 +63,7 @@ WORKFLOW_GROUPS = {
     "utility_workflow_source_path": ("공통", "삽화 유틸리티"),
     "debug_workflow_source_path": ("공통", "디버깅"),
     "gemma4_workflow_source_path": ("공통", "Gemma4 이미지 분석"),
+    "qwen4_strata_workflow_source_path": ("공통", "Qwen4 35B-A3B (Strata)"),
     "workflow_pack_extra_paths.experimental_seethrough_bf16": ("실험적", "See-through"),
     "workflow_pack_extra_paths.experimental_seethrough_nf4": ("실험적", "See-through"),
 }
@@ -306,9 +307,11 @@ def workflow_catalog(service) -> dict:
         if preset_error:
             installation["installBlockedReason"] = preset_error
         if not model_error and not preset_error and isinstance(model_ids, list) and all(model_id in models_by_id for model_id in model_ids):
+            from comfy_installer.strata_runtime import WORKFLOW_BINDING as STRATA_BINDING, is_strata_runtime_installed
             from comfy_installer.model_installer import missing_models
             missing = missing_models(models=[models_by_id[model_id] for model_id in model_ids], comfy_root=service.comfy_root)
-            installation.update(modelsInstalled=not missing, missingModelCount=len(missing),
+            runtime_missing = identity == STRATA_BINDING and not is_strata_runtime_installed(service.comfy_root)
+            installation.update(modelsInstalled=not missing and not runtime_missing, missingModelCount=len(missing),
                                 missingModelBytes=sum(model["size"] for model in missing), installBlockedReason="")
         items.append({
             **installation,

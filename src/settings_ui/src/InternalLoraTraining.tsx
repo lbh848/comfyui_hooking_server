@@ -5,6 +5,7 @@ import { contextParams, loraRequest, prefix, query, trainingDefaults, type LoraC
 import { trainingFields as fields } from "./LoraTrainingFields";
 import { LoraTrainingPresetPicker, trainingProfileLabel, type TrainingProfile } from "./LoraTrainingPresets";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
+import { isMissingWorkflowFileError, WorkflowInstallShortcut } from "./WorkflowInstallShortcut";
 
 const animaProjectProfiles: readonly TrainingProfile[] = ["anima", "sdxl"];
 const mossProjectProfiles: readonly TrainingProfile[] = ["moss"];
@@ -67,7 +68,10 @@ export function InternalLoraTraining({ context, detail, refresh, notify, trainin
       <LoraTrainingPresetPicker profiles={presetProfiles} value={config.training_preset_id || ""} disabled={locked} onChange={(settings, id) => { setError(""); setSaveDelay(0); setConfig(current => ({ ...(category === "asset" ? current : {}), ...settings, training_preset_id: id })); }} />
     </div>
     {(error || autosave.error || autosave.inputError) && <p className="field-error" role="alert">{error || autosave.error || autosave.inputError}</p>}
-    {autosave.error && <button type="button" className="button" disabled={locked} onClick={() => void autosave.retry()}>자동 저장 다시 시도</button>}
+    {(autosave.error || isMissingWorkflowFileError(error || autosave.error || autosave.inputError)) && <div className="internal-lora-toolbar">
+      {autosave.error && <button type="button" className="button" disabled={locked} onClick={() => void autosave.retry()}>자동 저장 다시 시도</button>}
+      {isMissingWorkflowFileError(error || autosave.error || autosave.inputError) && <WorkflowInstallShortcut tab="학습" />}
+    </div>}
     <div className="internal-lora-toolbar"><button type="button" className="button" disabled={locked} onClick={() => void act(() => preview())}>프롬프트 Raw 보기</button>{(category !== "bot" || character) && <button type="button" className="button primary" disabled={locked} onClick={() => void act(() => train(), "학습을 큐에 추가했습니다.")}><Play size={14} />{category === "bot" ? "선택 캐릭터 학습" : "학습 시작"}</button>}{category === "bot" && <button type="button" className="button primary" disabled={locked || !detail.characters.some((card: LoraData) => !card.skip_training && card.training_images.length)} onClick={() => void act(() => train(true), "전체 캐릭터 학습을 큐에 추가했습니다.")}>전체 순차 학습 시작</button>}{category === "style" && presetProfiles.includes("sdxl") && <button type="button" className="button" disabled={locked} onClick={() => void act(() => train(false, true), "ANIMA·SDXL 학습을 큐에 추가했습니다.")}>ANIMA + SDXL 학습</button>}</div>
     {category === "bot" && character && <div className="internal-lora-toolbar"><button type="button" className="button danger" disabled={busy} onClick={() => { if (window.confirm(`${character.name} · ${character.visual_card_label} 카드를 이 프로젝트에서 제거할까요?`)) void act(() => loraRequest("bot_lora/character/remove", params), "캐릭터 카드를 제거했습니다."); }}>프로젝트에서 캐릭터 제거</button></div>}
   </form></Panel>
