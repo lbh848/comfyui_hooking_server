@@ -113,8 +113,20 @@ export function useAssetCharacterSettings(draft: AssetRecord, setDraft: Dispatch
     } catch (cause) { setScopeError(cause instanceof Error ? cause.message : "그룹 변경 실패"); return false; }
     finally { scopeWriting.current = false; setScopeBusy(false); }
   }
+  async function duplicateCharacter(targetName: string, source: string) {
+    if (scopeWriting.current) return false;
+    const clean = targetName.trim();
+    if (!clean) throw new Error("캐릭터 이름을 입력하세요.");
+    scopeWriting.current = true; setScopeBusy(true);
+    try {
+      if (!locked && !await beforeCharacterChange(clean)) return false;
+      await assetRequest("asset_mode/tags", { action: "duplicate_character", name: clean, source });
+      selectCharacter(clean, await assetRequest("asset_mode/tags"), false);
+      return true;
+    } finally { scopeWriting.current = false; setScopeBusy(false); }
+  }
   // Autosave accepts newer edits while a request is in flight. Only scope/lock
   // changes block typing; disabling a focused field during autosave blurs it.
   return { ...autosave, busy: autosave.busy || scopeBusy, scopeBusy, error: scopeError || autosave.error,
-    beforeCharacterChange, selectCharacter, selectGallery, changeSettings, applySavedSettings, selected: !!name, scope: name ? scope : undefined, locked, unlocked: !!unlockToken, unlockToken, scopeAction };
+    beforeCharacterChange, selectCharacter, selectGallery, changeSettings, applySavedSettings, duplicateCharacter, selected: !!name, scope: name ? scope : undefined, locked, unlocked: !!unlockToken, unlockToken, scopeAction };
 }

@@ -21,6 +21,7 @@ import uuid
 from typing import Any
 
 import illustration_flow
+from llm_token_usage import usage_history_fields
 from modes import illustration_context_pipeline, lighbd_service, llm_service
 from modes.illustration_prompt_assembly import prompt_join, variable
 
@@ -1065,10 +1066,14 @@ def _history_record(
         "input": messages,
         "output": _raw_text(raw),
         "prompt_tokens": prompt_tokens,
-        **({"cached_tokens": int(usage["cached_tokens"])} if usage.get("cached_tokens") is not None else {}),
         "completion_tokens": completion_tokens,
+        **usage_history_fields(usage),
         "elapsed": round(elapsed_value, 3),
-        "tps": round(completion_tokens / elapsed_value, 1) if elapsed_value else 0.0,
+        "tps": (
+            round(float(usage["tps"]), 1)
+            if usage.get("tps") is not None
+            else (round(completion_tokens / elapsed_value, 1) if elapsed_value else 0.0)
+        ),
         "status": str(status or ""),
         "error": str(error or ""),
         "queue_item_id": queue_item_id,

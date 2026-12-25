@@ -126,7 +126,7 @@
         "primary": "llm_sp",
         "fallback_target": "none",
         "retry_delay_sec": 1,
-        "max_retries": 0,
+        "max_retries": 1,
         "fallback_retry_delay_sec": 1,
         "fallback_max_retries": 0
       }
@@ -240,23 +240,8 @@
       }
     },
     {
-      "key": "classify_face_tags",
-      "label": "얼굴/눈 태그 분류",
-      "kind": "비전",
-      "modality": "vision",
-      "group": "illustration_bot_creation",
-      "defaults": {
-        "primary": "llm1",
-        "fallback_target": "none",
-        "retry_delay_sec": 1,
-        "max_retries": 2,
-        "fallback_retry_delay_sec": 1,
-        "fallback_max_retries": 2
-      }
-    },
-    {
-      "key": "refine_lb_extra",
-      "label": "외모/복장 태그 정제",
+      "key": "tag_classify_refine",
+      "label": "태그 분류 및 정제",
       "kind": "비전",
       "modality": "vision",
       "group": "illustration_bot_creation",
@@ -392,6 +377,21 @@
     {
       "key": "asset_auto_representative",
       "label": "에셋·배경 자동 대표 설정",
+      "kind": "비전/JSON",
+      "modality": "vision",
+      "group": "asset_management",
+      "defaults": {
+        "primary": "llm1",
+        "fallback_target": "none",
+        "retry_delay_sec": 1,
+        "max_retries": 1,
+        "fallback_retry_delay_sec": 1,
+        "fallback_max_retries": 0
+      }
+    },
+    {
+      "key": "emotion_preset_studio",
+      "label": "AI 감정 프리셋",
       "kind": "비전/JSON",
       "modality": "vision",
       "group": "asset_management",

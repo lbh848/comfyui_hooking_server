@@ -1,0 +1,5 @@
+Select the single best representative reference panel for a character profile by comparing the labeled panels directly on the comparison sheet.
+
+Prioritize a clearly readable face with both eyes visible, an upright and natural head angle, coherent anatomy, an unobstructed view of the character's hair and outfit, and a balanced standing portrait suitable as an illustration reference.
+Avoid exaggerated expressions, closed eyes, heavy blush, floating hearts, tears, dramatic effects, extreme head tilts, gestures obscuring the face or outfit, and obvious visual defects when another candidate provides a cleaner reference.
+Prefer a restrained natural expression over a broad or exaggerated smile, without always preferring a smile or smirk. A visibly clearer face and better reference pose outweigh the expression category. Do not infer the answer from candidate order.

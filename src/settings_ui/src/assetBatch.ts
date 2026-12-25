@@ -57,12 +57,13 @@ export function extractAssetChainGroup(name: string): string {
 
 export type AssetChainGroupInfo = { key: string; label: string; count: number };
 
-export function buildAssetChainGroups(names: string[]): {
+export function buildAssetChainGroups(names: string[], explicitGroups?: Record<string, string>): {
   groups: AssetChainGroupInfo[];
   resolveGroup: (name: string) => string;
 } {
   const counts = new Map<string, number>();
   for (const name of names) {
+    if (explicitGroups?.[name]) continue;
     const raw = extractAssetChainGroup(name);
     if (!raw) continue;
     counts.set(raw, (counts.get(raw) || 0) + 1);
@@ -71,6 +72,8 @@ export function buildAssetChainGroups(names: string[]): {
     [...counts.entries()].filter(([, count]) => count >= 2).map(([key]) => key),
   );
   const resolveGroup = (name: string) => {
+    const explicit = explicitGroups?.[name];
+    if (explicit) return explicit;
     const raw = extractAssetChainGroup(name);
     return raw && majorGroups.has(raw) ? raw : ASSET_CHAIN_GROUP_OTHER;
   };

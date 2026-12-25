@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { usePageVisible } from "./ModalWorkspace";
+import type { IllustrationData } from "./illustration";
 
 type WorkflowItem = { id: string; name: string; filename: string; bindings: string[]; source: string; localPaths: string[] };
 type WorkflowGroup = { category: string; name: string; itemIds: string[] };
@@ -22,6 +23,23 @@ export function illustrationPresetFamily(preset: { config?: Record<string, unkno
   // Presets saved before the model selection existed fall back to the file name.
   const paths = (preset?.config?.illustration_workflow_source_paths || {}) as Record<string, unknown>;
   return isMossWorkflow(String(paths.v3_anima || "")) ? "moss" : "anima";
+}
+
+export function syncTogglesToModelFamily(current: IllustrationData | null, family: "moss" | "anima" | ""): IllustrationData | null {
+  if (!current || !family) return current;
+  const revertManga = family !== "moss" && ["manga", "manga_both", "manga_simple", "manga_secondary_simple"].includes(current.illustration_output_mode);
+  if (current.illustration_model_family === family && !revertManga) return current;
+  return {
+    ...current,
+    illustration_model_family: family,
+    ...(revertManga
+      ? {
+          illustration_output_mode: current.illustration_output_mode === "manga_secondary_simple"
+            ? "illustration_secondary_simple"
+            : current.illustration_output_mode === "manga_simple" ? "illustration_simple" : "illustration",
+        }
+      : {}),
+  };
 }
 
 export function workflowPathKey(path: string): string {

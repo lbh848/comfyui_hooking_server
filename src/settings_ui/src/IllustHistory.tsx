@@ -193,10 +193,25 @@ function HistoryStates({ states, participants, profileOptions, botName, onChange
     const chain = tracked.call1_status_history?.length ? tracked.call1_status_history : tracked.call1_status ? [tracked.call1_status] : [];
     const raw = chain[chain.length - 1]; const tags = raw === undefined ? { outfit: "", hair: "" } : historyStatusTags(raw);
     const updateStatus = (value: string) => update({ call1_status: value, ...(tracked.call1_status_history?.length ? { call1_status_history: [...chain.slice(0, -1), value] } : {}) });
+    const updateTags = (nextTags: IllustrationData) => {
+      const outfit = String(nextTags.outfit || "");
+      const hair = String(nextTags.hair || "");
+      if (!outfit.trim() && !hair.trim()) {
+        const nextEntry: IllustrationData = { canonical_name: name, ...tracked };
+        delete nextEntry.call1_status;
+        delete nextEntry.call1_status_history;
+        onChange({ ...states, [key]: nextEntry });
+        return;
+      }
+      const payload: IllustrationData = {};
+      if (outfit) payload.outfit = outfit;
+      if (hair) payload.hair = hair;
+      updateStatus(JSON.stringify(payload));
+    };
     const imageUrl = profile?.rep_image ? api.media(`/api/bot_mode/image/${enc(botName)}/${enc(registeredName)}/${enc(profile.rep_image)}`) : "";
     return <fieldset className="illust-history-state" key={key}><legend>{name}</legend><div className="illust-fields">
       {(options.length > 0 || tracked.active_visual_profile_id) && <><div className="illust-history-profile-picker">{imageUrl && <button type="button" className="illust-image-button" aria-label={`${name} 대표 이미지 확대`} onClick={() => setPreview({ name, src: imageUrl })}><img className="illust-profile-thumb" src={imageUrl} alt={`${name} 대표 이미지`} /></button>}<label className="field">적용 프로필 카드<select aria-label={`${name} 적용 프로필 카드`} value={tracked.active_visual_profile_id || ""} onChange={event => update({ active_visual_profile_id: event.target.value, active_visual_profile_state: "" })}><option value="">대화와 설정으로 판단</option>{options.map(item => <option key={item.id} value={item.id}>{item.label} · {item.id}</option>)}{tracked.active_visual_profile_id && !profile && <option value={tracked.active_visual_profile_id}>{tracked.active_visual_profile_id} · 저장된 카드</option>}</select></label></div><label className="field">프로필 상태·판단 근거 (선택)<textarea rows={3} value={tracked.active_visual_profile_state || ""} onChange={event => update({ active_visual_profile_state: event.target.value })} /></label></>}
-      {tags ? ["outfit", "hair"].map(field => <label className="field" key={field}>{field === "outfit" ? "복장" : "머리"}<textarea rows={3} aria-label={`${name} ${field === "outfit" ? "복장" : "머리"}`} placeholder={field === "outfit" ? "저장된 복장 태그 없음" : "저장된 머리 태그 없음"} value={tags[field] || ""} onChange={event => updateStatus(JSON.stringify({ ...tags, [field]: event.target.value }))} /></label>) : <label className="field">저장된 상태 원문<textarea rows={4} value={illustrationText(raw)} onChange={event => updateStatus(event.target.value)} /></label>}
+      {tags ? ["outfit", "hair"].map(field => <label className="field" key={field}>{field === "outfit" ? "복장" : "머리"}<textarea rows={3} aria-label={`${name} ${field === "outfit" ? "복장" : "머리"}`} placeholder={field === "outfit" ? "기본 프로필 복장 유지" : "기본 프로필 머리 유지"} value={tags[field] || ""} onChange={event => updateTags({ ...tags, [field]: event.target.value })} /></label>) : <label className="field">저장된 상태 원문<textarea rows={4} value={illustrationText(raw)} onChange={event => updateStatus(event.target.value)} /></label>}
     </div>{chain.length > 1 && <details className="illust-section illust-history-past"><summary>이전 변경 기록 {chain.length - 1}개 · 읽기 전용</summary>{chain.slice(0, -1).map((value: string, index: number) => {
       const previous = historyStatusTags(value);
       return <dl key={index}><dt>이전 상태 {index + 1}</dt><dd />{(previous ? [['복장', previous.outfit], ['머리', previous.hair]] : [['저장된 상태 원문', illustrationText(value)]]).map(([label, text]) => <div key={label}><dt>{label}</dt><dd>{text || "(비어 있음)"}</dd></div>)}</dl>;

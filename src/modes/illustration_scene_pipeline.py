@@ -36,9 +36,9 @@ from modes.visual_profiles import profile_by_id, resolve_visual_base
 from manga_page_vocabulary import (
     ACTOR_PANEL_RELATION, BALLOON, BALLOON_TAIL, BOUNDARY_PHRASES,
     PAGE_BOUNDARIES, PANEL_CAMERA_ANGLE, SHARED_DIVIDER_PREFIX,
-    PANEL_CAMERA_DISTANCE, PANEL_EDGE, PANEL_FOCUS, PANEL_SHAPE, balloon_caption,
-    describe_actor_visual, describe_speaker_target,
-    normalize_choice, panel_caption, resolve_balloon_tail,
+    PANEL_CAMERA_DISTANCE, PANEL_EDGE, PANEL_FOCUS, PANEL_FRAME_CONTOUR, PANEL_SLANT_DIRECTION,
+    PANEL_SHAPE, balloon_caption, describe_actor_visual, describe_speaker_target,
+    normalize_choice, panel_caption, resolve_balloon_tail, slant_phrase,
 )
 
 
@@ -343,8 +343,132 @@ def sanitize_state_table_negatives(
     return cleaned_table
 
 
+def _normalize_profile_id(value: object) -> str:
+    return str(value or "").strip()
+
+
+def profile_id_changed(prev_profile_id: object, next_profile_id: object) -> bool:
+    """Return True iff both profile IDs are non-empty and refer to different cards."""
+    prev_id = _normalize_profile_id(prev_profile_id)
+    next_id = _normalize_profile_id(next_profile_id)
+    return bool(prev_id and next_id and prev_id != next_id)
+
+
+def _lookup_folded_value(mapping: dict | None, name: str) -> str:
+    if not isinstance(mapping, dict) or not name:
+        return ""
+    direct = mapping.get(name)
+    if _normalize_profile_id(direct):
+        return _normalize_profile_id(direct)
+    folded = str(name).strip().casefold()
+    for key, value in mapping.items():
+        if str(key or "").strip().casefold() == folded and _normalize_profile_id(value):
+            return _normalize_profile_id(value)
+    return ""
+
+
+def clean_tracked_override_state(state: object) -> dict[str, str]:
+    """Keep only non-empty ``outfit``/``hair`` string overrides."""
+    if not isinstance(state, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for field in ("outfit", "hair"):
+        val = state.get(field)
+        if isinstance(val, str) and val.strip():
+            cleaned[field] = val.strip()
+    return cleaned
+
+
+def apply_profile_switch_reset(
+    state_map: dict[str, dict[str, str]] | None,
+    prev_profile_ids: dict[str, str] | None,
+    next_profile_ids: dict[str, str] | None,
+) -> dict[str, dict[str, str]]:
+    """Drop carried-over outfit/hair overrides for characters whose profile card changed."""
+    if not isinstance(state_map, dict) or not state_map:
+        return {}
+    result = deepcopy(state_map)
+    if not prev_profile_ids or not next_profile_ids:
+        return result
+    for name in list(result.keys()):
+        prev_id = _lookup_folded_value(prev_profile_ids, name)
+        next_id = _lookup_folded_value(next_profile_ids, name)
+        if profile_id_changed(prev_id, next_id):
+            print(
+                f"[ILLUST_CONTEXT:OUTFIT] 프로필 전환으로 이전 추적 상태 초기화: "
+                f"character={name!r}, prev={prev_id!r}, next={next_id!r}"
+            )
+            result.pop(name, None)
+    return result
+
+
+def resolve_canonical_tracked_name(
+    raw_name: object,
+    *,
+    valid_names: list[str] | set[str] | None = None,
+    visual_profiles: dict | None = None,
+    existing_names: list[str] | set[str] | None = None,
+) -> str | None:
+    """Resolve ``raw_name`` to a canonical known character name, rejecting typos."""
+    cleaned = str(raw_name or "").strip()
+    if not cleaned:
+        return None
+    has_roster = bool(valid_names) or bool(visual_profiles)
+    canonical_by_folded: dict[str, str] = {}
+    for source in (existing_names or (), valid_names or (), (visual_profiles or {}).keys()):
+        for candidate in source:
+            cname = str(candidate or "").strip()
+            if cname:
+                canonical_by_folded.setdefault(cname.casefold(), cname)
+    folded = cleaned.casefold()
+    if folded in canonical_by_folded:
+        return canonical_by_folded[folded]
+    if isinstance(visual_profiles, dict) and visual_profiles:
+        alias_matches: list[str] = []
+        seen_matches: set[str] = set()
+        for cname, prof in visual_profiles.items():
+            canonical = str(cname or "").strip()
+            if not canonical or not isinstance(prof, dict):
+                continue
+            aliases: list[object] = list(prof.get("aliases") or ())
+            for vp in prof.get("profiles") or ():
+                if isinstance(vp, dict):
+                    aliases.extend(vp.get("aliases") or ())
+            if any(str(a or "").strip().casefold() == folded for a in aliases):
+                canon_key = canonical.casefold()
+                if canon_key not in seen_matches:
+                    seen_matches.add(canon_key)
+                    alias_matches.append(canonical)
+        if len(alias_matches) == 1:
+            return canonical_by_folded.get(alias_matches[0].casefold(), alias_matches[0])
+    if has_roster:
+        return None
+    return cleaned
+
+
+def _normalized_outfit_tag_set(raw_text: str) -> set[str]:
+    tokens: set[str] = set()
+    for part in str(raw_text or "").split(","):
+        token = " ".join(part.strip().lower().split())
+        if token:
+            tokens.add(token)
+    return tokens
+
+
+def outfit_matches_default_profile(outfit_text: str, base: dict | None) -> bool:
+    """Return True iff ``outfit_text`` has the exact same normalized tag set as ``base['outfit']``."""
+    if not isinstance(base, dict) or not str(outfit_text or "").strip():
+        return False
+    default_tags = pipeline.visual_tag_values(base.get("outfit") or [])
+    if not default_tags:
+        return False
+    default_set = {" ".join(str(tag).strip().lower().split()) for tag in default_tags if str(tag or "").strip()}
+    emitted_set = _normalized_outfit_tag_set(outfit_text)
+    return bool(default_set and emitted_set and emitted_set == default_set)
+
+
 def previous_statuses(names: list[str], history_plan: dict | None) -> dict[str, list[str]]:
-    """Resolve tag checkpoints by field; keep legacy prose events losslessly."""
+    """Resolve active override tag checkpoints by field; keep legacy prose events losslessly."""
     states = (history_plan or {}).get("state_before") or {}
     result = {}
     for name in names:
@@ -375,19 +499,38 @@ def previous_statuses(names: list[str], history_plan: dict | None) -> dict[str, 
                     print(f"[ILLUST_CONTEXT:OUTFIT] JSON 상태 해석 실패, 원문 상태 보존: character={name!r}, input={status!r}")
                     traceback.print_exc()
                     break
-                if (not isinstance(checkpoint, dict) or not checkpoint
+                if (not isinstance(checkpoint, dict)
                         or any(field not in ("outfit", "hair") or not isinstance(value, str)
                                for field, value in checkpoint.items())):
                     print(f"[ILLUST_CONTEXT:OUTFIT] 필드 체크포인트 외 원문 상태 보존: character={name!r}, input={status!r}")
                     break
                 current.update(checkpoint)
             else:
-                result[name] = [json.dumps(current, ensure_ascii=False)]
+                cleaned_current = clean_tracked_override_state(current)
+                if cleaned_current:
+                    result[name] = [json.dumps(cleaned_current, ensure_ascii=False)]
+                else:
+                    print(f"[ILLUST_CONTEXT:OUTFIT] 저장된 활성 오버라이드 없음, 기본 프로필 사용: character={name!r}")
                 continue
             result[name] = list(chain)
             continue
         status = tracked.get("call1_status") if isinstance(tracked, dict) else None
         if isinstance(status, str) and status.strip():
+            if status.lstrip().startswith("{"):
+                try:
+                    parsed_single = json.loads(status)
+                except json.JSONDecodeError:
+                    parsed_single = None
+                if (isinstance(parsed_single, dict)
+                        and all(field in ("outfit", "hair") and isinstance(value, str)
+                                for field, value in parsed_single.items())):
+                    cleaned_single = clean_tracked_override_state(parsed_single)
+                    if cleaned_single:
+                        print(f"[ILLUST_CONTEXT:OUTFIT] 구형 단일 OUTFIT 상태만 사용(이전 변경 내역 없음): character={name!r}")
+                        result[name] = [json.dumps(cleaned_single, ensure_ascii=False)]
+                    else:
+                        print(f"[ILLUST_CONTEXT:OUTFIT] 저장된 활성 오버라이드 없음, 기본 프로필 사용: character={name!r}")
+                    continue
             print(f"[ILLUST_CONTEXT:OUTFIT] 구형 단일 OUTFIT 상태만 사용(이전 변경 내역 없음): character={name!r}")
             result[name] = [status]
         else:
@@ -413,12 +556,15 @@ def previous_time_places(names: list[str], history_plan: dict | None) -> dict:
 
 def parse_state(text: str, names: list[str], slots: list[int], *,
                 fields=("outfit", "hair"), stage="OUTFIT", segment_slots=None,
-                optional_initial_names: set[str] | frozenset[str] | None = None) -> dict:
+                optional_initial_names: set[str] | frozenset[str] | None = None,
+                require_initial: bool | None = None) -> dict:
     """Read sparse string checkpoints; Python never interprets their meaning."""
     raw = _json_response(text, stage)
     # A lost OUTFIT checkpoint corrupts every following inherited state. Let
     # the existing routed validator retry the whole call before publishing it.
     warning_only = stage != "OUTFIT"
+    if require_initial is None:
+        require_initial = stage != "OUTFIT"
     optional_initial = {str(name).casefold() for name in (optional_initial_names or ())}
     aspects = "/".join(fields)
     if not slots:
@@ -439,31 +585,66 @@ def parse_state(text: str, names: list[str], slots: list[int], *,
             for field, tags in state.items():
                 if field not in fields or not isinstance(tags, str):
                     _fail(stage, f"{aspects} 필드/문자열과 다른 출력", {slot: {name: state}}, warning=warning_only)
-    first = raw.get(f"SLOT{slots[0]}", {})
-    for name in names:
-        state = first.get(name, {}) if isinstance(first, dict) else {}
-        if not isinstance(state, dict) or not set(fields) <= state.keys():
-            _fail(
-                stage,
-                f"첫 SLOT의 {aspects} 초기값 누락",
-                {"character": name, "first_slot": slots[0], "input": raw},
-                warning=warning_only or (name.casefold() in optional_initial),
-            )
+    if require_initial:
+        first = raw.get(f"SLOT{slots[0]}", {})
+        for name in names:
+            state = first.get(name, {}) if isinstance(first, dict) else {}
+            if not isinstance(state, dict) or not set(fields) <= state.keys():
+                _fail(
+                    stage,
+                    f"첫 SLOT의 {aspects} 초기값 누락",
+                    {"character": name, "first_slot": slots[0], "input": raw},
+                    warning=warning_only or (name.casefold() in optional_initial),
+                )
     return raw
 
 
-def fill_state_table(changes: dict, names: list[str], slots: list[int | str]) -> dict:
+def fill_state_table(
+    changes: dict,
+    names: list[str],
+    slots: list[int | str],
+    *,
+    initial_states: dict[str, dict[str, str]] | None = None,
+    profile_ids_by_slot: dict[str, dict[str, str]] | None = None,
+    initial_profile_ids: dict[str, str] | None = None,
+    drop_empty_fields: bool = False,
+) -> dict:
     """Forward-fill each person's fields until that field's next checkpoint.
 
-    An explicitly supplied empty string replaces the prior value too. It is
-    never confused with an omitted field, and no tag merging is performed.
+    When ``drop_empty_fields`` is enabled (override-only outfit/hair tracking),
+    an empty string explicitly removes that field back to the selected Profile
+    default, and a profile-card switch clears carried-over overrides first.
     """
     names = list(dict.fromkeys([*names, *(name for values in changes.values()
                                         if isinstance(values, dict) for name in values)]))
-    current = {name: {} for name in names}
+    current = {
+        name: clean_tracked_override_state((initial_states or {}).get(name))
+        if initial_states is not None else {}
+        for name in names
+    }
+    prev_pid = {
+        name: _lookup_folded_value(initial_profile_ids, name)
+        for name in names
+    }
     states = {}
     for slot in slots:
         key = f"SLOT{slot}" if isinstance(slot, int) else slot
+        slot_pids = None
+        if isinstance(profile_ids_by_slot, dict):
+            slot_pids = profile_ids_by_slot.get(key)
+            if slot_pids is None:
+                slot_pids = profile_ids_by_slot.get(slot)
+        if isinstance(slot_pids, dict):
+            for name in names:
+                curr_pid = _lookup_folded_value(slot_pids, name)
+                if profile_id_changed(prev_pid.get(name), curr_pid):
+                    print(
+                        f"[ILLUST_CONTEXT:OUTFIT] 프로필 전환으로 슬롯 추적 상태 초기화: "
+                        f"character={name!r}, slot={key!r}, prev={prev_pid.get(name)!r}, next={curr_pid!r}"
+                    )
+                    current[name] = {}
+                if curr_pid:
+                    prev_pid[name] = curr_pid
         values = changes.get(key, {})
         if not isinstance(values, dict):
             print(f"[ILLUST_CONTEXT:STATE] 인물별 연결이 없는 상태를 원문 changes에 보존: slot={key}, input={values!r}")
@@ -471,7 +652,18 @@ def fill_state_table(changes: dict, names: list[str], slots: list[int | str]) ->
             continue
         for name, value in values.items():
             if isinstance(current.get(name), dict) and isinstance(value, dict):
-                current[name].update(value)
+                if drop_empty_fields:
+                    for field, field_val in value.items():
+                        if isinstance(field_val, str):
+                            stripped = field_val.strip()
+                            if not stripped:
+                                current[name].pop(field, None)
+                            else:
+                                current[name][field] = stripped
+                        else:
+                            current[name][field] = field_val
+                else:
+                    current[name].update(value)
             else:
                 current[name] = deepcopy(value)
         states[key] = deepcopy(current)
@@ -623,7 +815,11 @@ def slice_scene(plan: dict, *, slot_map: dict[str, int], profile_result: dict,
                 character=name,
                 slot=scene["slot"],
             )
-            character["state"] = character_state
+            character_state = clean_tracked_override_state(character_state)
+            if character_state.get("outfit") and outfit_matches_default_profile(character_state["outfit"], base):
+                character_state.pop("outfit", None)
+            if character_state:
+                character["state"] = character_state
         if time_place is not None:
             character["time_place"] = deepcopy(time_place.get(f"SLOT{scene['slot']}", {}).get(name, {}))
         scene["characters"].append(character)
@@ -803,7 +999,8 @@ def _manga_attach_note(panel: dict, panel_ids: dict[str, int] | None) -> str:
 
 def _manga_panel_item(number: int, panel: dict, width: int, height: int,
                       panel_ids: dict[str, int] | None = None, *,
-                      boundaries: str = "separated") -> dict | None:
+                      boundaries: str = "separated",
+                      slanted_edges: dict[str, str] | None = None) -> dict | None:
     shape = normalize_choice(panel.get("shape"), PANEL_SHAPE, "regular", "shape")
     distance = normalize_choice(panel.get("camera_distance"), PANEL_CAMERA_DISTANCE,
                                 "medium", "camera_distance")
@@ -815,7 +1012,8 @@ def _manga_panel_item(number: int, panel: dict, width: int, height: int,
     attach_note = _manga_attach_note(panel, panel_ids)
     caption = panel_caption(number, panel, shape=shape, camera_distance=distance,
                             camera_angle=angle, focus=focus,
-                            shared_dividers=boundaries == "touching" or bool(attach_note))
+                            shared_dividers=boundaries == "touching" or bool(attach_note),
+                            slanted_edges=slanted_edges)
     if attach_note:
         caption = f"{caption} {attach_note}"
     bbox = _moss_bbox(panel.get("bbox"), f"panels[{number - 1}].bbox", width, height)
@@ -1046,12 +1244,14 @@ def _relieve_balloon_actor_head_overlap(
     other_inset_boxes: list[list[int]],
     page_height: int,
     panel_number: int,
+    balloon_area: list[int] | None = None,
 ) -> None:
     """Keep speech balloons from erasing an actor's head or pushing them out of an inset."""
     if panel_item is None or not actor_items or not dialogue_items:
         return
     pbox = panel_item["bbox"]
     py0, px0, py1, px1 = pbox
+    balloon_y0 = py0 if balloon_area is None else balloon_area[0]
     panel_h = max(1, py1 - py0)
     half_h = page_height // 2
 
@@ -1078,7 +1278,7 @@ def _relieve_balloon_actor_head_overlap(
             if by0 > py0 + panel_h * 0.25:
                 continue
             max_bh = max(86, int(round(panel_h * (0.26 if spoken_len <= 20 else 0.32))))
-            new_by0 = max(py0 + 6, min(by0, py0 + 12))
+            new_by0 = max(balloon_y0 + 6, min(by0, balloon_y0 + 12))
             new_bh = min(bh, max_bh)
             new_by1 = new_by0 + new_bh
             if new_by1 < by1:
@@ -1167,6 +1367,16 @@ def _manga_object_item(number: int, obj: dict, field: str, width: int, height: i
     }
 
 
+def _shift_bbox_into_area(bbox: list[int], area: list[int]) -> list[int]:
+    """Move a box inside ``area`` at its own size, cropping only an axis that cannot fit."""
+    shifted = list(bbox)
+    for low, high in ((0, 2), (1, 3)):
+        size = min(bbox[high] - bbox[low], area[high] - area[low])
+        shifted[low] = max(area[low], min(bbox[low], area[high] - size))
+        shifted[high] = shifted[low] + size
+    return shifted
+
+
 def _manga_dialogue_item(
     number: int,
     dialogue: dict,
@@ -1179,6 +1389,7 @@ def _manga_dialogue_item(
     panel_shape: str = "regular",
     excluded_boxes: list[list[int]] | None = None,
     camera_distance: str | None = None,
+    balloon_area: list[int] | None = None,
 ) -> dict | None:
     spoken = pipeline.multi_char_mask._prompt_text(
         dialogue.get("text"), f"{field}.text", required=False)
@@ -1215,6 +1426,9 @@ def _manga_dialogue_item(
                     bbox, field, width, height, panel_bbox, is_actor=False)
                 if contained is not None:
                     bbox = contained
+        if balloon_area is not None:
+            # Unlike a straight border, a slanted rule would cut through a balloon on it.
+            bbox = _shift_bbox_into_area(bbox, balloon_area)
         # Prevent abnormally tall vertical dialogue towers (e.g. 340x840) that cause
         # MOSS to duplicate the spoken line at top and bottom of the balloon box.
         bw = bbox[3] - bbox[1]
@@ -1261,7 +1475,7 @@ def _manga_dialogue_item(
             seen_visible.add(actor_name.casefold())
             visible_names.append(actor_name)
     speaker_visible = speaker_actor is not None
-    effective_panel_bbox = list(panel_bbox) if panel_bbox is not None else [
+    effective_panel_bbox = list(balloon_area or panel_bbox) if panel_bbox is not None else [
         -height // 2, -width // 2, height // 2, width // 2
     ]
     return {
@@ -1283,58 +1497,209 @@ def _manga_dialogue_item(
     }
 
 
-def _manga_shared_dividers(panels: list[dict], width: int, height: int) -> list[dict]:
-    """Project exact shared straight edges to thin ink-rule layout items.
+# The edge each contour slants, then the shared edges it falls back to instead of vanishing.
+_CONTOUR_EDGES = {
+    "slanted_top": ("top", "bottom", "right", "left"),
+    "slanted_bottom": ("bottom", "top", "right", "left"),
+    "slanted_side": ("right", "left", "bottom", "top"),
+    # One slanted edge already narrows a panel toward one end.
+    "tapered": ("bottom", "top", "right", "left"),
+}
+
+
+def _manga_contour_edges(panel: dict) -> tuple[str, ...]:
+    """Return the edges a panel's ``frame_contour`` may slant, best first; empty when straight."""
+    return _CONTOUR_EDGES.get(normalize_choice(
+        panel.get("frame_contour"), PANEL_FRAME_CONTOUR, "straight", "frame_contour"), ())
+
+
+def _manga_slant_direction(panels: list[dict], page_order: int) -> str:
+    """Return the first valid ``slant_direction`` among the panels slanting one edge.
+
+    When none has one, it alternates by the page's order in the reply.
+    """
+    directions = (normalize_choice(panel.get("slant_direction"), PANEL_SLANT_DIRECTION, "", "slant_direction")
+                  for panel in panels)
+    return next(filter(None, directions), PANEL_SLANT_DIRECTION[page_order % 2])
+
+
+def _manga_own_slanted_edges(panel: dict, page_order: int) -> dict[str, str]:
+    """Map the slanted edge of a panel that shares no edge to its direction."""
+    return {edge: _manga_slant_direction([panel], page_order) for edge in _manga_contour_edges(panel)[:1]}
+
+
+# Target slope of a slanted shared edge, and the share of a neighbor's depth it may use up.
+_SLANT_DEGREES = 10
+_SLANT_MAX_DEPTH_SHARE = 0.2
+# The balloon scout rounds to a 16px grid and may end a few pixels outside the area it is given.
+_BALLOON_GRID_CLEARANCE = 8
+
+
+def _manga_slant_at(line: dict, position: float) -> float:
+    """Return where the center of a slanted line runs at ``position``."""
+    along = 2 * (position - line["start"]) / (line["end"] - line["start"]) - 1
+    if line["slant_direction"] == "falling":
+        along = -along
+    return line["at"] - along * (line["reach"] - line["thickness"] / 2)
+
+
+def _manga_shared_edges(panels: list[dict], width: int, height: int, page_order: int = 0) -> list[dict]:
+    """List every exact shared edge between rectangular panels with its divider box.
 
     An enclosing bbox cannot locate an irregular/slanted frame edge. Only
     ordinary rectangular panels qualify; panel and actor boxes never move.
     Each unordered pair is visited once, so reciprocal attachments cannot
     duplicate the stroke. Small model-authored gaps are not silently bridged.
+    Touching collinear edges share one ``line``; a panel's ``frame_contour``
+    slants that whole line, so its neighbors can never disagree about it.
     """
     rectangular = {"regular", "wide", "tall"}
-    regions = [
-        box
+    regions = {
+        index: box
         for index, panel in enumerate(panels)
         if str(panel.get("shape") or "regular").strip().lower() in rectangular
         and (box := _moss_bbox(panel.get("bbox"), f"panels[{index}].bbox", width, height)) is not None
-    ]
-    thickness = max(2, round(min(width, height) / 192))
-    before, after = thickness // 2, thickness - thickness // 2
-    dividers = []
-    seen = set()
-    for index, box in enumerate(regions):
-        for other in regions[index + 1:]:
+    }
+    edges: list[dict] = []
+    lines: list[dict] = []
+    for position, (index, box) in enumerate(regions.items()):
+        for other_index, other in list(regions.items())[position + 1:]:
             y0, x0, y1, x1 = box
             v0, u0, v1, u1 = other
             left, right = max(x0, u0), min(x1, u1)
             top, bottom = max(y0, v0), min(y1, v1)
             if left < right and (y1 == v0 or v1 == y0):
-                edge = y1 if y1 == v0 else y0
-                line, direction = [edge - before, left, edge + after, right], "horizontal"
+                at, direction, start, end = y1 if y1 == v0 else y0, "horizontal", left, right
+                sides = ("bottom", "top") if y1 == v0 else ("top", "bottom")
             elif top < bottom and (x1 == u0 or u1 == x0):
-                edge = x1 if x1 == u0 else x0
-                line, direction = [top, edge - before, bottom, edge + after], "vertical"
+                at, direction, start, end = x1 if x1 == u0 else x0, "vertical", top, bottom
+                sides = ("right", "left") if x1 == u0 else ("left", "right")
             else:
                 continue
-            line = _moss_bbox(line, "shared_divider.bbox", width, height)
-            if line is None:
+            line = {"direction": direction, "at": at, "start": start, "end": end,
+                    "panel_edges": {(index, sides[0]), (other_index, sides[1])}, "requested_by": set()}
+            for joined in [entry for entry in lines if entry["direction"] == direction and entry["at"] == at
+                           and entry["start"] <= end and start <= entry["end"]]:
+                line["start"] = min(line["start"], joined["start"])
+                line["end"] = max(line["end"], joined["end"])
+                line["panel_edges"] |= joined["panel_edges"]
+                lines.remove(joined)
+                for edge in edges:
+                    if edge["line"] is joined:
+                        edge["line"] = line
+            lines.append(line)
+            edges.append({"start": start, "end": end, "line": line})
+
+    for index in regions:
+        line = next((line for side in _manga_contour_edges(panels[index])
+                     for line in lines if (index, side) in line["panel_edges"]), None)
+        if line is not None:
+            line["requested_by"].add(index)
+
+    thickness = max(2, round(min(width, height) / 192))
+    slanted = [line for line in lines if line["requested_by"]]
+    for line in slanted:
+        line["slant_direction"] = _manga_slant_direction(
+            [panels[index] for index in sorted(line["requested_by"])], page_order)
+        # A shallow neighbor flattens the slope; one with two slanted sides splits its allowance
+        # and must keep room for a balloon unless the panel is already that small.
+        axis, min_depth = (0, 0.12 * height) if line["direction"] == "horizontal" else (1, 0.24 * width)
+        reach = (thickness + math.tan(math.radians(_SLANT_DEGREES)) * (line["end"] - line["start"])) / 2
+        for index, _side in line["panel_edges"]:
+            depth = regions[index][axis + 2] - regions[index][axis]
+            sharing = sum(other["direction"] == line["direction"]
+                          and any(index == member for member, _ in other["panel_edges"]) for other in slanted)
+            reach = min(reach, _SLANT_MAX_DEPTH_SHARE * depth / sharing,
+                        max(depth - min_depth, 0.1 * depth) / sharing)
+        line["thickness"] = thickness
+        line["reach"] = max(thickness, int(reach))
+    for edge in edges:
+        line = edge["line"]
+        start, end, at = edge["start"], edge["end"], line["at"]
+        before, after = thickness // 2, thickness - thickness // 2
+        if line["requested_by"]:
+            start, end, before, after = line["start"], line["end"], line["reach"], line["reach"]
+        else:
+            # A straight rule that ends on a slanted line follows it instead of stopping at its middle.
+            for slant in slanted:
+                if slant["direction"] != line["direction"] and slant["start"] <= at <= slant["end"]:
+                    meeting = round(_manga_slant_at(slant, at))
+                    start = meeting if start == slant["at"] else start
+                    end = meeting if end == slant["at"] else end
+        edge["bbox"] = ([at - before, start, at + after, end] if line["direction"] == "horizontal"
+                        else [start, at - before, end, at + after])
+    return edges
+
+
+def _manga_slanted_edges(shared_edges: list[dict]) -> dict[int, dict[str, str]]:
+    """Map each panel index to its slanted shared edges and their directions."""
+    slanted: dict[int, dict[str, str]] = {}
+    for edge in shared_edges:
+        line = edge["line"]
+        if line["requested_by"]:
+            for index, side in sorted(line["panel_edges"]):
+                slanted.setdefault(index, {})[side] = line["slant_direction"]
+    return slanted
+
+
+def _manga_balloon_area(panel_index: int, panel_bbox: list[int] | None,
+                        shared_edges: list[dict]) -> list[int] | None:
+    """Return the panel box clear of its slanted dividers, or None when it has none.
+
+    The balloon scout only sees a rectangle, so a slanted side is pulled in as far as the
+    line reaches into this panel. Panel, actor and caption boxes keep the authored edge.
+    """
+    if panel_bbox is None:
+        return None
+    area = None
+    for edge in shared_edges:
+        line = edge["line"]
+        for index, side in line["panel_edges"] if line["requested_by"] else ():
+            if index != panel_index:
                 continue
-            key = tuple(line)
-            if key in seen:
-                continue
-            seen.add(key)
-            views = "upper and lower" if direction == "horizontal" else "left and right"
-            dividers.append({
-                "label": "object",
-                "caption": (f"{SHARED_DIVIDER_PREFIX} {direction} ink rule separating the {views} views. "
-                            "Artwork directly touches both sides of this line."),
-                "bbox": line,
-            })
+            area = area or list(panel_bbox)
+            position = ("top", "left", "bottom", "right").index(side)
+            along = 1 if line["direction"] == "horizontal" else 0
+            inward = 1 if position < 2 else -1
+            reach = math.ceil(line["thickness"] / 2 + max(
+                inward * (_manga_slant_at(line, end) - line["at"])
+                for end in (panel_bbox[along], panel_bbox[along + 2])))
+            area[position] = line["at"] + inward * max(0, reach + _BALLOON_GRID_CLEARANCE)
+    return area
+
+
+def _manga_shared_dividers(panels: list[dict], width: int, height: int, page_order: int = 0) -> list[dict]:
+    """Project exact shared edges to ink-rule layout items, one per slanted line."""
+    dividers = []
+    seen = set()
+    for edge in _manga_shared_edges(panels, width, height, page_order):
+        line = edge["line"]
+        box = _moss_bbox(edge["bbox"], "shared_divider.bbox", width, height)
+        if box is None or tuple(box) in seen:
+            continue
+        seen.add(tuple(box))
+        vertical = line["direction"] == "vertical"
+        views = "left and right" if vertical else "upper and lower"
+        direction, slope = line["direction"], ""
+        if line["requested_by"]:
+            direction = "diagonal"
+            slope = f"It runs in one straight slant {slant_phrase(line['slant_direction'], vertical=vertical)}"
+            if vertical:
+                wider, narrower = (("left", "right") if line["slant_direction"] == "rising"
+                                   else ("right", "left"))
+                slope += f", so the {wider} view is wider at the top and the {narrower} view is wider at the bottom"
+            slope += ". "
+        dividers.append({
+            "label": "object",
+            "caption": (f"{SHARED_DIVIDER_PREFIX} {direction} ink rule separating the {views} views. "
+                        f"{slope}Artwork directly touches both sides of this line."),
+            "bbox": box,
+        })
     return dividers
 
 
 def _flatten_layered_manga_page(layout: dict, width: int, height: int,
-                                *, natural: bool = False) -> tuple[list[dict], str]:
+                                *, natural: bool = False, page_order: int = 0) -> tuple[list[dict], str]:
     """Flatten the model's layered page plan into MOSS items.
 
     Model-authored boxes are only clamped. Shared straight edges may receive
@@ -1464,8 +1829,12 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
         and (box := _moss_bbox(panel.get("bbox"), f"panels[{index}].bbox", width, height)) is not None
     }
     inset_boxes = list(inset_boxes_by_index.values())
+    # Only touching panels share an edge; elsewhere each panel keeps its own contour.
+    shared_edges = _manga_shared_edges(panels, width, height, page_order) if boundaries == "touching" else []
+    slanted_edges = (_manga_slanted_edges(shared_edges) if boundaries == "touching" else
+                     {index: _manga_own_slanted_edges(panel, page_order) for index, panel in enumerate(panels)})
     items: list[dict] = []
-    panel_records: list[tuple[int, str, list[int] | None, list[dict], object]] = []
+    panel_records: list[tuple[int, str, list[int] | None, list[dict], object, list[int] | None]] = []
     has_panel_dialogue = False
     for index, panel in enumerate(panels):
         number = index + 1
@@ -1474,8 +1843,9 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
             panel.get("camera_distance"), PANEL_CAMERA_DISTANCE, "medium", "camera_distance"
         )
         panel_item = _manga_panel_item(number, panel, width, height, panel_ids,
-                                       boundaries=boundaries)
+                                       boundaries=boundaries, slanted_edges=slanted_edges.get(index))
         panel_bbox = panel_item["bbox"] if panel_item is not None else None
+        balloon_area = _manga_balloon_area(index, panel_bbox, shared_edges)
         if panel_item is not None:
             for actor_visual in foreground_overlays.get(number, []):
                 panel_item["caption"] += (
@@ -1505,6 +1875,8 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
                     number, actor, f"panels[{index}].actors[{actor_index}]", width, height,
                     panel_bbox=panel_bbox, natural=natural)
                 if actor_item is not None:
+                    if panel_distance in ("close_up", "extreme_close_up"):
+                        actor_item["_closeup"] = True
                     parsed_actor_pairs.append((actor_item, str(actor.get("instruction") or "").strip()))
         for pair_idx, (actor_item, actor_instruction) in enumerate(parsed_actor_pairs):
             if actor_item.get("bbox") is not None:
@@ -1564,6 +1936,7 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
                     panel_shape=panel_shape,
                     excluded_boxes=inset_boxes if panel_shape == "borderless" else None,
                     camera_distance=panel.get("camera_distance"),
+                    balloon_area=balloon_area,
                 )
                 if dialogue_item is not None:
                     if panel_shape == "borderless" and inset_boxes and dialogue_item.get("bbox") is not None:
@@ -1587,6 +1960,7 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
             panel_bbox,
             panel_actors,
             panel.get("camera_distance"),
+            balloon_area,
         ))
         other_insets = [
             box for other_idx, box in inset_boxes_by_index.items()
@@ -1600,6 +1974,7 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
             other_inset_boxes=other_insets,
             page_height=height,
             panel_number=number,
+            balloon_area=balloon_area,
         )
         if index in inset_boxes_by_index and panel_item is not None:
             inset_boxes_by_index[index] = panel_item["bbox"]
@@ -1630,7 +2005,7 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
                             matching,
                             key=lambda rec: (rec[2][2] - rec[2][0]) * (rec[2][3] - rec[2][1]),
                         )
-            rec_number, rec_shape, rec_bbox, rec_actors, rec_distance = chosen
+            rec_number, rec_shape, rec_bbox, rec_actors, rec_distance, rec_balloon_area = chosen
             dialogue_item = _manga_dialogue_item(
                 rec_number,
                 dialogue,
@@ -1642,6 +2017,7 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
                 panel_shape=rec_shape,
                 excluded_boxes=inset_boxes if rec_shape == "borderless" else None,
                 camera_distance=rec_distance,
+                balloon_area=rec_balloon_area,
             )
             if dialogue_item is not None:
                 print(
@@ -1650,7 +2026,7 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
                 )
                 items.append(dialogue_item)
     if boundaries == "touching":
-        items.extend(_manga_shared_dividers(panels, width, height))
+        items.extend(_manga_shared_dividers(panels, width, height, page_order))
     items.extend(cross_items)
     # Refresh borderless panel inset exclusions after _relieve_balloon_actor_head_overlap
     # may have nudged inset boxes.
@@ -1775,6 +2151,10 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
             ) if text
         )
     raw_items = layout.get("items")
+    if (not isinstance(raw_items, list) or not raw_items) and isinstance(summary.get("items"), list):
+        if raw_items is None or summary["items"]:
+            print("[ILLUST_CONTEXT:DETAIL-MOSS] summary 내부로 중첩된 items 배열 복구")
+            raw_items = summary["items"]
     layered = isinstance(layout.get("panels"), list) and bool(layout.get("panels"))
     if layered and isinstance(raw_items, list) and raw_items:
         print("[ILLUST_CONTEXT:DETAIL-MANGA] panels와 items가 함께 있습니다; panels 우선")
@@ -1865,8 +2245,9 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
     if width < 16 or height < 16:
         raise ValueError(f"DETAIL-MOSS image_size 범위 오류: {width}x{height}")
     if layered:
+        page_order = int(scene.get("page_order", item["slot"]))
         parsed_items, layered_caption = _flatten_layered_manga_page(
-            layout, width, height, natural=natural)
+            layout, width, height, natural=natural, page_order=page_order)
         if layered_caption:
             caption = layered_caption
     else:
@@ -1924,16 +2305,24 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
     # character, mark it "both" so MOSS receives both representative and face
     # references instead of dropping the full-body reference.
     ref_by_character: dict[str, str] = {}
+    has_closeup_by_character: dict[str, bool] = {}
     for entry in character_items:
+        is_closeup = bool(entry.pop("_closeup", False))
+        key = entry["name"].casefold()
+        if is_closeup:
+            has_closeup_by_character[key] = True
         entry_ref = entry.pop("_ref", None)
         if entry_ref not in REFERENCE_REFS:
             continue
-        key = entry["name"].casefold()
         existing = ref_by_character.get(key)
         if existing is None:
             ref_by_character[key] = entry_ref
         elif existing != entry_ref:
             ref_by_character[key] = "both"
+    if multi_panel:
+        for key, agg_ref in list(ref_by_character.items()):
+            if agg_ref == "body" and has_closeup_by_character.get(key):
+                ref_by_character[key] = "both"
     # The descriptor's flat character list is an identity/reference catalog. In
     # a manga page the same person legitimately repeats once per panel, so keep
     # one entry per canonical name while the layout items retain every bbox.
@@ -1967,6 +2356,7 @@ def _parse_detail_moss_scene(item: dict, scene: dict, *, canvas_sizes=None,
             "page": deepcopy(layout.get("page") or {}),
             "panels": deepcopy(layout.get("panels") or []),
             "cross_panel_actors": deepcopy(layout.get("cross_panel_actors") or []),
+            "page_order": page_order,
         }
     source_context = scene.get("source_context")
     if isinstance(source_context, str) and source_context.strip():
@@ -2311,6 +2701,18 @@ def parse_detail_batch(text: str, scenes: list[dict], *, allow_partial: bool = F
             raw = document
         else:
             raw = pipeline._json_object_from_text(document, array_key="scenes")
+            if raw is None and moss:
+                from modes.illustration_simple_pipeline import _repair_simple_cut_page_boundary
+                unwrapped = pipeline._strip_structured_document_wrappers(document) or document
+                repaired_doc = _repair_simple_cut_page_boundary(unwrapped)
+                if repaired_doc != unwrapped:
+                    raw = pipeline._json_object_from_text(repaired_doc, array_key="scenes")
+                    if raw is not None:
+                        print("[ILLUST_CONTEXT:CALL2-DETAIL] summary/page 경계 닫는 괄호 누락 자동 복구 성공")
+                    elif allow_partial:
+                        raw, skipped_items = pipeline._recover_structured_scene_document(
+                            repaired_doc, streaming=False,
+                        )
             if raw is None and allow_partial:
                 raw, skipped_items = pipeline._recover_structured_scene_document(
                     document, streaming=False,
@@ -2579,7 +2981,7 @@ async def build_from_context(
     """Build ordinary descriptors without semantic state/post-DETAIL rewriting."""
     p = pipeline
     toggles = p.merged_toggles(toggles, for_generation=True)
-    manga = toggles["illustration_output_mode"] in ("manga", "manga_both", "manga_simple")
+    manga = p.is_manga_output_mode(toggles["illustration_output_mode"])
     composite = illustration_composite.enabled(toggles)
     emotion = p.normalize_workshop(workshop) == "emotion"
     if composite:
@@ -2818,10 +3220,65 @@ async def build_from_context(
                 "[ILLUST_CONTEXT:EMOTION_ASSET] 결정된 에셋 없음; "
                 "기존 감정 삽화 흐름을 유지합니다"
             )
+        state_before_map = (history or {}).get("state_before") or {}
+        state_before_profile_ids = {}
+        for name in names:
+            tracked_prev = next((
+                value for key, value in state_before_map.items()
+                if isinstance(value, dict)
+                and str(value.get("canonical_name") or key).strip().casefold() == name.casefold()
+            ), None)
+            prev_pid = _normalize_profile_id((tracked_prev or {}).get("active_visual_profile_id"))
+            if prev_pid:
+                state_before_profile_ids[name] = prev_pid
+        start_bases = {
+            name: active_profile(name, "START", profile_result, visual_profiles, segment_order)
+            for name in names
+        }
+        start_profile_ids = {
+            name: _normalize_profile_id((base or {}).get("visual_profile_id"))
+            for name, base in start_bases.items()
+            if _normalize_profile_id((base or {}).get("visual_profile_id"))
+        }
         baselines = {name: profile_for_detail(
-            name, active_profile(name, "START", profile_result, visual_profiles, segment_order),
+            name, start_bases.get(name) or {},
             extra_costume or extra_reference, visual_profiles,
         ) for name in names}
+        for name in names:
+            switch_segs = sorted({
+                str(event.get("segment_id") or "").strip().upper()
+                for event in profile_result.get("profile_events") or []
+                if isinstance(event, dict)
+                and str(event.get("character") or "").casefold() == name.casefold()
+                and str(event.get("segment_id") or "").strip().upper() in segment_order
+            }, key=segment_order.__getitem__)
+            switches = []
+            seen_switch_pid = start_profile_ids.get(name, "")
+            for seg in switch_segs:
+                sw_base = active_profile(name, seg, profile_result, visual_profiles, segment_order)
+                sw_pid = _normalize_profile_id((sw_base or {}).get("visual_profile_id"))
+                if sw_pid and sw_pid != seen_switch_pid:
+                    sw_profile = profile_for_detail(name, sw_base, extra_costume or extra_reference, visual_profiles)
+                    switches.append({
+                        "from_segment": seg,
+                        "id": sw_profile.get("id", sw_pid),
+                        "name": sw_profile.get("name", ""),
+                        "appearance": sw_profile.get("appearance") or [],
+                        "default_outfit": sw_profile.get("default_outfit") or [],
+                        "character_negative": sw_profile.get("character_negative") or "",
+                    })
+                    seen_switch_pid = sw_pid
+            if switches and isinstance(baselines.get(name), dict):
+                baselines[name]["profile_switches"] = switches
+        for name in names:
+            if profile_id_changed(state_before_profile_ids.get(name), start_profile_ids.get(name)):
+                if name in prior_status:
+                    print(
+                        f"[ILLUST_CONTEXT:OUTFIT] 프로필 전환으로 이전 추적 상태 초기화: "
+                        f"character={name!r}, prev={state_before_profile_ids.get(name)!r}, "
+                        f"next={start_profile_ids.get(name)!r}"
+                    )
+                    prior_status.pop(name, None)
         prior_status = sanitize_prior_statuses(
             prior_status,
             {name: str((baselines.get(name) or {}).get("character_negative") or "") for name in names},
@@ -2846,16 +3303,104 @@ async def build_from_context(
             def validate_state(response):
                 try:
                     parse_state(response, names, state_slots, segment_slots=segment_slots,
-                                optional_initial_names=pending_npc_names)
+                                optional_initial_names=pending_npc_names,
+                                require_initial=False)
                     return True, ""
                 except ValueError as exc:
                     return False, str(exc)
             call1_output = await p._call_pipeline_llm("OUTFIT", p._normalize_messages(state_messages),
                                                      stream_notify, result_validator=validate_state, json_mode=True)
             changes = parse_state(call1_output, names, state_slots, segment_slots=segment_slots,
-                                  optional_initial_names=pending_npc_names)
+                                  optional_initial_names=pending_npc_names,
+                                  require_initial=False)
+            initial_override_states = {}
+            for name, entries in prior_status.items():
+                if not isinstance(entries, list) or not entries:
+                    continue
+                folded_state = {}
+                for entry in entries:
+                    if isinstance(entry, str) and entry.lstrip().startswith("{"):
+                        try:
+                            parsed_entry = json.loads(entry)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(parsed_entry, dict):
+                            for field in ("outfit", "hair"):
+                                if isinstance(parsed_entry.get(field), str):
+                                    folded_state[field] = parsed_entry[field]
+                cleaned_init = clean_tracked_override_state(folded_state)
+                if cleaned_init:
+                    initial_override_states[name] = cleaned_init
+            slot_to_anchor = {f"SLOT{slot}": anchor for anchor, slot in (segment_slots or {}).items()}
+            profile_ids_by_slot: dict[str, dict[str, str]] = {}
+            bases_by_slot: dict[str, dict[str, dict]] = {}
+            last_anchor = "START"
+            for slot in state_slots:
+                slot_key = f"SLOT{slot}"
+                if slot_key in slot_to_anchor:
+                    last_anchor = slot_to_anchor[slot_key]
+                slot_pid_map: dict[str, str] = {}
+                slot_base_map: dict[str, dict] = {}
+                for name in names:
+                    active_base = active_profile(name, last_anchor, profile_result, visual_profiles, segment_order)
+                    if active_base:
+                        slot_base_map[name] = active_base
+                        active_pid = _normalize_profile_id(active_base.get("visual_profile_id"))
+                        if active_pid:
+                            slot_pid_map[name] = active_pid
+                profile_ids_by_slot[slot_key] = slot_pid_map
+                bases_by_slot[slot_key] = slot_base_map
+            running_has_override = {
+                name: dict(initial_override_states.get(name) or {})
+                for name in names
+            }
+            running_pid = dict(start_profile_ids)
+            normalized_changes = deepcopy(changes)
+            for slot in state_slots:
+                slot_key = f"SLOT{slot}"
+                slot_pids = profile_ids_by_slot.get(slot_key) or {}
+                slot_bases = bases_by_slot.get(slot_key) or {}
+                for name in names:
+                    curr_pid = slot_pids.get(name, "")
+                    if profile_id_changed(running_pid.get(name), curr_pid):
+                        running_has_override[name] = {}
+                    if curr_pid:
+                        running_pid[name] = curr_pid
+                    slot_entry = (normalized_changes.get(slot_key) or {}).get(name)
+                    if not isinstance(slot_entry, dict):
+                        continue
+                    if "outfit" in slot_entry and isinstance(slot_entry["outfit"], str):
+                        val = slot_entry["outfit"].strip()
+                        if val and outfit_matches_default_profile(val, slot_bases.get(name)):
+                            if running_has_override[name].get("outfit"):
+                                slot_entry["outfit"] = ""
+                            else:
+                                slot_entry.pop("outfit", None)
+                            running_has_override[name].pop("outfit", None)
+                        elif not val:
+                            running_has_override[name].pop("outfit", None)
+                        else:
+                            running_has_override[name]["outfit"] = val
+                    if "hair" in slot_entry and isinstance(slot_entry["hair"], str):
+                        val = slot_entry["hair"].strip()
+                        if not val:
+                            running_has_override[name].pop("hair", None)
+                        else:
+                            running_has_override[name]["hair"] = val
+                    if not slot_entry:
+                        normalized_changes[slot_key].pop(name, None)
+                if slot_key in normalized_changes and not normalized_changes[slot_key]:
+                    normalized_changes.pop(slot_key, None)
             table = sanitize_state_table_negatives(
-                fill_state_table(changes, names, state_slots),
+                fill_state_table(
+                    normalized_changes,
+                    names,
+                    state_slots,
+                    initial_states=initial_override_states,
+                    profile_ids_by_slot=profile_ids_by_slot,
+                    initial_profile_ids=start_profile_ids,
+                    drop_empty_fields=True,
+                ),
                 segment_slots=segment_slots,
                 profile_result=profile_result,
                 visual_profiles=visual_profiles,
@@ -2996,43 +3541,6 @@ async def build_from_context(
                 visual_profiles[character["name"]] = character
             extra_names = ",".join(dict.fromkeys([*(name.strip() for name in extra_names.split(",") if name.strip()),
                                                 *(character["name"] for character in npc_result["characters"])]))
-            if state_table is not None and pending_npc_names and state_slots:
-                first_key = f"SLOT{state_slots[0]}"
-                changes = deepcopy(state_table.get("changes") or {})
-                first_entries = changes.get(first_key) if isinstance(changes.get(first_key), dict) else {}
-                backfilled = False
-                for name in pending_npc_names:
-                    existing = first_entries.get(name) if isinstance(first_entries.get(name), dict) else {}
-                    if "outfit" in existing:
-                        continue
-                    npc_profile = profile_for_detail(
-                        name, active_profile(name, "START", profile_result, visual_profiles, segment_order),
-                        extra_costume or extra_reference, visual_profiles,
-                    )
-                    default_outfit = ", ".join(
-                        str(item.get("tag") or "").strip()
-                        for item in (npc_profile.get("default_outfit") or [])
-                        if isinstance(item, dict) and str(item.get("tag") or "").strip()
-                    )
-                    if default_outfit:
-                        changes.setdefault(first_key, {})
-                        if not isinstance(changes[first_key], dict):
-                            changes[first_key] = {}
-                        entry = changes[first_key].get(name)
-                        if not isinstance(entry, dict):
-                            entry = {}
-                            changes[first_key][name] = entry
-                        entry["outfit"] = default_outfit
-                        backfilled = True
-                if backfilled:
-                    state_table = sanitize_state_table_negatives(
-                        fill_state_table(changes, names, state_slots),
-                        segment_slots=segment_slots,
-                        profile_result=profile_result,
-                        visual_profiles=visual_profiles,
-                        segment_order=segment_order,
-                    )
-                    illustration_flow.record_call1_state_table(state_table)
         plan_profiles = []
         for name in names:
             profile_segments = {
@@ -3677,18 +4185,14 @@ async def build_from_context(
                         str(value.get("canonical_name") or key).casefold() == name.casefold()), name.casefold())
             stored = states_after.setdefault(key, {})
             stored["canonical_name"] = name
-            if tracking is not None:
-                chain = []
-                for slot in state_slots:
-                    slot_state = tracking[f"SLOT{slot}"].get(name)
-                    if not isinstance(slot_state, dict) or not slot_state:
-                        continue
-                    status = json.dumps(slot_state, ensure_ascii=False)
-                    if not chain or chain[-1] != status:
-                        chain.append(status)
-                if chain:
-                    stored["call1_status_history"] = chain
-                    stored["call1_status"] = chain[-1]
+            if tracking is not None and state_slots:
+                last_state = clean_tracked_override_state(
+                    (tracking.get(f"SLOT{state_slots[-1]}") or {}).get(name)
+                )
+                if last_state:
+                    serialized = json.dumps(last_state, ensure_ascii=False)
+                    stored["call1_status_history"] = [serialized]
+                    stored["call1_status"] = serialized
                 else:
                     stored.pop("call1_status_history", None)
                     stored.pop("call1_status", None)

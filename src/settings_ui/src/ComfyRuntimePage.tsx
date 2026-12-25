@@ -3,16 +3,29 @@ import { ChevronDown, ChevronRight, ExternalLink, Play, RefreshCw, Square, Termi
 import { Badge, Panel, Toggle } from "./components";
 import { useUnsavedChanges } from "./unsavedChanges";
 
+type VramManagementMode = "dynamic" | "disabled" | "workshop_beta";
 type Profile = {
   auto_start: boolean;
   enable_cors: boolean;
   listen_all: boolean;
   fast: boolean;
   disable_dynamic_vram: boolean;
+  vram_management_mode: VramManagementMode;
   vram_mode: string;
   cuda_device: number | null;
   extra_args: string;
 };
+const vramManagementHelp: Record<VramManagementMode, string> = {
+  dynamic: "ComfyUI의 DynamicVRAM 방식으로 VRAM과 RAM에 모델을 자동 배치합니다.",
+  disabled: "DynamicVRAM을 끄고 기존 ComfyUI 추정 방식으로 모델을 메모리에 불러옵니다.",
+  workshop_beta: "VRAM과 RAM 사이를 블록 단위로 양방향 교환해 8GB VRAM 환경에서도 대형 모델과 Strata 연동을 안정적으로 실행합니다.",
+};
+function resolveVramManagementMode(profile: Partial<Profile>): VramManagementMode {
+  if (profile.vram_management_mode === "dynamic" || profile.vram_management_mode === "disabled" || profile.vram_management_mode === "workshop_beta") {
+    return profile.vram_management_mode;
+  }
+  return profile.disable_dynamic_vram ? "disabled" : "dynamic";
+}
 type Configuration = { port: number; profile: Profile; revision: string };
 type Instance = {
   instance_id: number;
@@ -51,7 +64,13 @@ async function runtimeRequest<T>(path = "", body?: unknown, revision?: string, s
 }
 
 function editable(configuration: Configuration): Editable {
-  return { port: String(configuration.port), cuda_device: configuration.profile.cuda_device === null ? "" : String(configuration.profile.cuda_device), profile: { ...configuration.profile }, revision: configuration.revision };
+  const mode = resolveVramManagementMode(configuration.profile);
+  return {
+    port: String(configuration.port),
+    cuda_device: configuration.profile.cuda_device === null ? "" : String(configuration.profile.cuda_device),
+    profile: { ...configuration.profile, vram_management_mode: mode, disable_dynamic_vram: mode !== "dynamic" },
+    revision: configuration.revision,
+  };
 }
 
 function validate(draft: Editable): string {
@@ -225,7 +244,7 @@ export function ComfyRuntimePage() {
     setMessages((current) => ({ ...current, [selected]: "" }));
     setErrors((current) => ({ ...current, [selected]: "" }));
   }
-  function toggle(key: "auto_start" | "enable_cors" | "listen_all" | "fast" | "disable_dynamic_vram", label: string, help: string) {
+  function toggle(key: "auto_start" | "enable_cors" | "listen_all" | "fast", label: string, help: string) {
     return <div className="setting-row"><div><strong>{label}</strong><p>{help}</p></div><Toggle label={label} checked={draft.profile[key]} onChange={(value) => edit({ profile: { ...draft.profile, [key]: value } })} /></div>;
   }
   async function act(action: "start" | "stop" | "free-memory" | "reload") {
@@ -291,7 +310,14 @@ export function ComfyRuntimePage() {
               </div>
             </div>}
             {toggle("fast", "Fast 모드", "ComfyUI의 실험적 최적화를 활성화합니다.")}
-            {toggle("disable_dynamic_vram", "DynamicVRAM 비활성화", "기존 추정 방식으로 모델을 메모리에 불러옵니다.")}
+            <label className="field">VRAM 관리 방식<select value={draft.profile.vram_management_mode} onChange={(event) => {
+              const mode = event.target.value as VramManagementMode;
+              edit({ profile: { ...draft.profile, vram_management_mode: mode, disable_dynamic_vram: mode !== "dynamic" } });
+            }}>
+              <option value="dynamic">DynamicVRAM 활성화</option>
+              <option value="disabled">DynamicVRAM 비활성화</option>
+              <option value="workshop_beta">Comfy공방 관리(BETA)</option>
+            </select><span className="field-help">{vramManagementHelp[draft.profile.vram_management_mode]}</span></label>
             <label className="field">추가 실행 인자<input value={draft.profile.extra_args} placeholder="--fp32-vae --reserve-vram 1" autoComplete="off" spellCheck={false} onChange={(event) => edit({ profile: { ...draft.profile, extra_args: event.target.value } })} /><span className="field-help">공백이 있는 값은 큰따옴표로 감싸세요.</span></label>
           </fieldset>
           {validation && <p className="field-error" role="alert">{validation}</p>}

@@ -103,12 +103,13 @@ function applyEditableSide(original: IllustrationData | null | undefined, charac
   const base: IllustrationData = { canonical_name: characterName, ...(original || {}) };
   base.active_visual_profile_id = draft.profileId;
   base.active_visual_profile_state = draft.profileState;
-  const serialized = draft.isJson
-    ? JSON.stringify({ outfit: draft.outfit.trim(), hair: draft.hair.trim() })
-    : draft.rawText;
-  const hasAnyTag = draft.isJson
-    ? !!(draft.outfit.trim() || draft.hair.trim() || original?.call1_status || original?.call1_status_history?.length)
-    : !!(draft.rawText.trim() || original?.call1_status || original?.call1_status_history?.length);
+  const outfit = draft.outfit.trim();
+  const hair = draft.hair.trim();
+  const payload: IllustrationData = {};
+  if (outfit) payload.outfit = outfit;
+  if (hair) payload.hair = hair;
+  const serialized = draft.isJson ? JSON.stringify(payload) : draft.rawText;
+  const hasAnyTag = draft.isJson ? !!(outfit || hair) : !!draft.rawText.trim();
   if (hasAnyTag) {
     base.call1_status = serialized;
     // Keep one clean current checkpoint so stale tags in earlier entries cannot resurface.
@@ -284,8 +285,8 @@ export function IllustCharacterTrackedState({
         </select>
       </label>
       {side.isJson ? <div className="illust-tracked-tag-fields">
-        <label className="field">복장<textarea rows={2} aria-label={`${characterName} ${meta.label} 복장`} value={side.outfit} placeholder="추적된 복장 태그 없음" onChange={event => patchSide(sideKey, { outfit: event.target.value })} /></label>
-        <label className="field">머리<textarea rows={2} aria-label={`${characterName} ${meta.label} 머리`} value={side.hair} placeholder="추적된 머리 태그 없음" onChange={event => patchSide(sideKey, { hair: event.target.value })} /></label>
+        <label className="field">복장<textarea rows={2} aria-label={`${characterName} ${meta.label} 복장`} value={side.outfit} placeholder="기본 프로필 복장 유지 (변경된 복장만 추적)" onChange={event => patchSide(sideKey, { outfit: event.target.value })} /></label>
+        <label className="field">머리<textarea rows={2} aria-label={`${characterName} ${meta.label} 머리`} value={side.hair} placeholder="기본 프로필 머리 유지 (변경된 머리만 추적)" onChange={event => patchSide(sideKey, { hair: event.target.value })} /></label>
       </div> : <label className="field">저장된 상태 원문<textarea rows={3} value={side.rawText} onChange={event => patchSide(sideKey, { rawText: event.target.value })} /></label>}
     </section>;
   }

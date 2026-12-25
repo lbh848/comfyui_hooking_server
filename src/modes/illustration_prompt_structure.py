@@ -1,4 +1,6 @@
 """Current prompt composition, with input values represented only by variables."""
+import os
+
 from modes import illustration_context_pipeline as pipeline
 from modes import illustration_prompt_builders as builders
 from modes.illustration_prompt_assembly import input_variables, prompt_join, symbolic_prompts, variable
@@ -10,7 +12,6 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
     # named placeholders; no session, history or LLM access is needed here.
     preview_canvas_sizes = canvas_sizes if isinstance(canvas_sizes, dict) and canvas_sizes else {"solo": (756, 756), "group": (1152, 768)}
     prompts = pipeline.load_prompt_files(workshop) if prompts is None else prompts
-    prompts_path = "prompts/lighbd_emotion/" if pipeline.normalize_workshop(workshop) == "emotion" else "prompts/lighbd/"
     toggles = pipeline.merged_toggles(toggles if toggles is not None else {
         "focus": "_input_", "direction": "_input_", "speak_emotions": "_input_",
         "genre": "_input_", "npc_generation_instruction": "_input_",
@@ -21,7 +22,7 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
     toggles = pipeline.merged_toggles(saved_toggles, for_generation=True)
     illustration = toggles["illustration_enabled"]
     emotion = pipeline.normalize_workshop(workshop) == "emotion"
-    manga = toggles["illustration_output_mode"] in ("manga", "manga_both", "manga_simple")
+    manga = pipeline.is_manga_output_mode(toggles["illustration_output_mode"])
     composite = toggles["illustration_output_mode"] in ("composite", "composite_both")
     if manga:
         toggles.update(speak_enabled=False, supplement=True)
@@ -79,7 +80,8 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
     def prompt_part(key, label, editor_group, *, rendered=None, condition=""):
         content = rendered if rendered is not None else prompts[key]
         return part(label, content, "지침 편집 > " + editor_group + " > " + label, condition=condition,
-                    path=prompts_path + pipeline.PROMPT_FILES[key])
+                    path=os.path.relpath(pipeline.prompt_path(pipeline.PROMPT_FILES[key], workshop),
+                                         pipeline.BASE_DIR).replace(os.sep, "/"))
 
     def stage(key, title, purpose, outputs, system_parts, messages, *, condition="", notes="", variants=None, user_parts=None):
         messages = pipeline._normalize_messages(messages)
@@ -98,7 +100,13 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
 
     with symbolic_prompts():
         protected = pipeline.render_call2_prompt(prompts.get("call2_jailbreak", ""), toggles, include_server_limits=False)
-        genre = toggles.get("genre", "")
+        secondary_active = builders.is_secondary_orchestration_active(toggles)
+        secondary_fields = builders.resolve_bot_secondary_settings(toggles)
+        use_single_secondary = (
+            secondary_active
+            and secondary_fields["secondary_mode"] == "single"
+            and bool(secondary_fields["secondary_work_title"])
+        )
         genre_kwargs = builders.genre_role_kwargs(prompts, toggles)
         genre_context = builders.role_context(
             "", "", **{**genre_kwargs, "genre_secondary_prompt": "", "genre_secondary_crossover_prompt": ""})
@@ -106,14 +114,16 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
             "genre", "장르·세계관 공통 지침", "공유 프롬프트",
             rendered=genre_context, condition="커스텀 시스템 지침의 장르가 입력됐을 때 포함")
         genre_parts = [genre_part]
-        if genre == builders.SECONDARY_BOT_GENRE:
+        if secondary_active and use_single_secondary:
             genre_parts.append(prompt_part(
                 "genre_secondary", "2차봇 작품 배경 지침", "공유 프롬프트",
-                rendered=prompts.get("genre_secondary", ""), condition="장르가 2차봇일 때 포함"))
-        elif genre == builders.SECONDARY_BOT_CROSSOVER_GENRE:
+                rendered=prompts.get("genre_secondary", ""),
+                condition="출력 모드가 2차 삽화·2차 만화(단일 작품)일 때 포함"))
+        elif secondary_active:
             genre_parts.append(prompt_part(
                 "genre_secondary_crossover", "2차봇(크로스오버) 배경 지침", "공유 프롬프트",
-                rendered=prompts.get("genre_secondary_crossover", ""), condition="장르가 2차봇(크로스오버)일 때 포함"))
+                rendered=prompts.get("genre_secondary_crossover", ""),
+                condition="출력 모드가 2차 삽화·2차 만화(크로스오버)일 때 포함"))
         role_context = builders.role_context(protected, "_input_", **genre_kwargs)
         compatibility_part = prompt_part(
             "call2_jailbreak", "외부 LLM 호환성 지침", "공유 프롬프트",
@@ -131,6 +141,8 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
         explicit_part = prompt_part(
             "call2_explicit", "NSFW 및 물리 접촉 지침", "공유 프롬프트",
             rendered=explicit, condition="NSFW ON일 때만 포함")
+        hair_eye_color_part = part(
+            "머리·눈 색상 공통 규칙", builders.HAIR_EYE_COLOR_RULE, "서버 공통 규칙")
         decision_mode = pipeline.is_decision_model_prediction_mode(toggles)
         for selection_key, manga_selection in (("character", False), ("manga_character", True)):
             if manga_selection and not moss:
@@ -203,12 +215,12 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
                   condition="감정 삽화 공방 · 선택 장면이 있을 때만",
                   notes="STEP 2에서 NPC 카드 태그 예측 뒤에 실행합니다. 앵커마다 캐릭터·감정·활성 프로필·프로필 기본 복장·저장 복장 이름·이전 복장을 입력받고 짧은 복장 라벨 하나만 출력합니다. 같은 캐릭터라도 원문이 복장 변화를 뒷받침하면 앵커별로 다른 복장을 쓸 수 있습니다. 프로필 ID는 바꾸지 않습니다.")
         if not emotion:
-            stage("call1", "OUTFIT · 복장·머리 상태 추적", "빈 인물×SLOT 시간표를 입력하고 초기·변경 시점의 복장·헤어 태그만 출력합니다. 서버가 빈칸을 오른쪽으로 채웁니다.",
-                  ["SLOT별 초기·변경 태그", "서버가 채운 복장·헤어 시간표"],
-                  [prompt_part("call1_enhance", "복장·헤어스타일 상태 추적 지침", "OUTFIT")],
+            stage("call1", "OUTFIT · 복장·머리 상태 추적", "빈 인물×SLOT 시간표를 참고해 기본 프로필과 달라진 복장·헤어 오버라이드만 출력합니다. 서버가 변경점을 오른쪽으로 이어받고 빈 문자열은 기본 프로필로 해제합니다.",
+                  ["SLOT별 오버라이드·해제 태그", "서버가 채운 복장·헤어 시간표"],
+                  [hair_eye_color_part, prompt_part("call1_enhance", "복장·헤어스타일 상태 추적 지침", "OUTFIT")],
                   builders.call1_messages(prompts, names, {}, {}, "_input_", "_input_", slots=[0, 1], slotted="_input_", segment_slots={"C001": 0}),
                   condition="OUTFIT 설정 ON",
-                  notes="OFF이면 후속 LLM이 원문·이전 문맥에서 상태를 판단합니다. TIME & PLACE와 병렬입니다. 저장 이력이 없어도 과거 원문으로 상태를 복원하고, 저장 이력은 생략된 색상·형태 등을 보완합니다. 이후 원문의 변화가 우선하며 각 SLOT까지 적용합니다. 복장·헤어는 각각 새 태그가 나올 때까지 이어받고, 새 값은 해당 항목 전체를 교체합니다. OUTFIT 노드 상세에서 채워진 표를 봅니다.")
+                  notes="OFF이면 후속 LLM이 원문·이전 문맥에서 상태를 판단합니다. TIME & PLACE와 병렬입니다. 선택된 프로필 카드의 기본 복장·머리는 추적하지 않고 생략하며, 실제로 달라진 상태(오버라이드)만 기록합니다. 프로필 카드가 바뀌면 이전 카드 추적 상태는 자동 초기화되고, 기본 복장으로 돌아오면 빈 문자열(\"\")로 해제합니다. OUTFIT 노드 상세에서 채워진 표를 봅니다.")
         stage("time_place", "TIME & PLACE · 시간·장소·조명 추적", "캐릭터별 시간대·장소·조명을 복장·헤어와 독립적으로 추적합니다.",
               ["SLOT별 초기·변경 time/place/lighting", "서버가 채운 시간·장소·조명 시간표"],
               [prompt_part("time_place", "시간·장소·조명 추적 지침", "TIME & PLACE"), *genre_parts],
@@ -224,12 +236,16 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
         npc_parts = [prompt_part("npc_generation_moss" if moss else "npc_generation",
                                  "MOSS NPC 캐릭터 카드 생성 지침" if moss else "NPC 캐릭터 카드 생성 지침",
                                  "NPC 생성 노드"), npc_instruction_part, *genre_parts]
-        if genre == builders.SECONDARY_BOT_GENRE:
-            npc_parts.append(prompt_part("npc_generation_secondary", "2차봇 원작 캐릭터 이름 태그 지침", "NPC 생성 노드",
-                                         rendered=prompts.get("npc_generation_secondary", ""), condition="장르가 2차봇일 때 포함"))
-        elif genre == builders.SECONDARY_BOT_CROSSOVER_GENRE:
-            npc_parts.append(prompt_part("npc_generation_secondary_crossover", "2차봇(크로스오버) 원작 캐릭터 이름 태그 지침", "NPC 생성 노드",
-                                         rendered=prompts.get("npc_generation_secondary_crossover", ""), condition="장르가 2차봇(크로스오버)일 때 포함"))
+        if secondary_active and use_single_secondary:
+            npc_parts.append(prompt_part(
+                "npc_generation_secondary", "2차봇 원작 캐릭터 이름 태그 지침", "NPC 생성 노드",
+                rendered=prompts.get("npc_generation_secondary", ""),
+                condition="출력 모드가 2차 삽화·2차 만화(단일 작품)일 때 포함"))
+        elif secondary_active:
+            npc_parts.append(prompt_part(
+                "npc_generation_secondary_crossover", "2차봇(크로스오버) 원작 캐릭터 이름 태그 지침", "NPC 생성 노드",
+                rendered=prompts.get("npc_generation_secondary_crossover", ""),
+                condition="출력 모드가 2차 삽화·2차 만화(크로스오버)일 때 포함"))
         stage("npc_generation", "NPC 생성 노드", "미등록 등장인물의 성별·외모·복장·얼굴·눈과 대표 이미지를 생성하고 캐릭터 카드로 등록합니다.",
               ["성별 드롭다운 선택값·외모·복장·얼굴·눈 태그", "대표 이미지·등록된 캐릭터 카드"],
               npc_parts,
@@ -243,7 +259,7 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
             stage("plan", "PLAN · 선택 장면 구체화",
                   "선택된 앵커에서 그릴 순간을 판단하고, 프로필과 상태를 반영해 장면을 묘사합니다.",
                   ["구체화된 장면 계획"],
-                  shared_parts + [prompt_part("call2_plan", "선택 장면 구체화 지침", "PLAN")],
+                  shared_parts + [hair_eye_color_part, prompt_part("call2_plan", "선택 장면 구체화 지침", "PLAN")],
                   builders.plan_messages(prompts, role_context, batch, set(names), names if plan_toggles["character_limit"] == 1 else None, tracking, [], "_input_", "_input_", plan_toggles, time_place=time_place,
                                          prior_status=prior_status, prior_time_place=prior_time_place, registered_names=names),
                   condition="일반 삽화 모드 · PLAN 설정 ON",
@@ -282,9 +298,9 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
               ["page plan·panel inventory·cross-panel actors", "패널·캐릭터·사물·말풍선 절대 bbox"] if moss_manga else
               ["장면별 MOSS 레이아웃", "캐릭터·사물 bbox"] if moss else
               ["카메라·장면 태그", "캐릭터별 긍정 태그", "보충 묘사 태그"],
-              detail_shared_parts + [explicit_part] + [prompt_part(detail_key, detail_prompt_label, "DETAIL-MANGA · MOSS" if moss_manga else "DETAIL-MOSS" if moss else "DETAIL 합성 삽화" if composite else "DETAIL-MANGA" if manga else "DETAIL")],
+              detail_shared_parts + [explicit_part, hair_eye_color_part] + [prompt_part(detail_key, detail_prompt_label, "DETAIL-MANGA · MOSS" if moss_manga else "DETAIL-MOSS" if moss else "DETAIL 합성 삽화" if composite else "DETAIL-MANGA" if manga else "DETAIL")],
               builders.detail_messages(detail_system, batch, [], canvas_sizes=preview_canvas_sizes, **detail_inputs),
-              notes=("MOSS 만화 페이지는 모델이 page(hierarchy/flow/boundaries/instruction/caption) + panels(panelId·shape·camera·focus·actors·objects·dialogue) + cross_panel_actors를 출력하고, 서버가 이를 multi_panel MOSS items로 평면화합니다. 기본 2~5개의 주 컷이며 1컷은 명시적인 전면 컷 요청에만 사용합니다. 컷·인물 bbox는 모델이 abs_centralized/yxyx 절대 좌표로 계산합니다. 서버는 좌표를 클램프하고, 정확히 맞닿는 직선 경계에 검은 구분선 항목을 추가합니다. 컷을 넘는 몸은 원래 컷의 시점과 배율을 유지합니다."
+              notes=("MOSS 만화 페이지는 모델이 page(hierarchy/flow/boundaries/instruction/caption) + panels(panelId·shape·frame_contour·slant_direction·camera·focus·actors·objects·dialogue) + cross_panel_actors를 출력하고, 서버가 이를 multi_panel MOSS items로 평면화합니다. 기본 2~5개의 주 컷이며 1컷은 명시적인 전면 컷 요청에만 사용합니다. 컷·인물 bbox는 모델이 abs_centralized/yxyx 절대 좌표로 계산합니다. 서버는 좌표를 클램프하고, 정확히 맞닿는 직선 경계에 검은 구분선 항목을 추가합니다. 맞닿은 컷의 frame_contour가 기울어진 윤곽이면 공유 경계 전체를 하나의 사선 구분선으로 표현합니다. 컷을 넘는 몸은 원래 컷의 시점과 배율을 유지합니다."
                      + (" 자연어 방식에서는 태그 목록 대신 자연어 영어 문장으로 페이지·컷·인물·사물 묘사를 작성합니다." if moss_natural else "")
                      if moss_manga else
                      "MOSS는 장면마다 image_size를 입력받아 abs_centralized/yxyx 절대 bbox로 레이아웃을 출력합니다. "
@@ -338,6 +354,7 @@ def build_prompt_structure(prompts=None, *, toggles=None, provider="comfy", work
                       prompt_part("call2_common", "KEYVIS 공통 묘사 규칙", "KEYVIS",
                                   rendered=pipeline.render_call2_prompt(prompts["call2_common"], toggles, include_server_limits=False)),
                       explicit_part,
+                      *([] if moss else [hair_eye_color_part]),
                       prompt_part("call2_keyvis", "대표 이미지 지침", "KEYVIS",
                                   rendered=pipeline.render_call2_prompt(prompts["call2_keyvis"], toggles, include_server_limits=False)),
                       *([] if keyvis_inline else genre_parts)],

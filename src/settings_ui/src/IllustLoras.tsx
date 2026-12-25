@@ -9,7 +9,7 @@ import { defaultLoraTrigger as defaultTrigger, groupBotLoras, incompatibleLora, 
 import { useInternalLoraPicker } from "./useInternalLoraPicker";
 import { mediaUrl } from "./internalLora";
 
-function LoraPageLink({ name, url }: { name: string; url?: string }) {
+export function LoraPageLink({ name, url }: { name: string; url?: string }) {
   return url && httpUrl(url) ? <a className="illust-lora-page-link" href={url} target="_blank" rel="noopener noreferrer"
     aria-label={`${name} 모델 페이지 (새 탭)`} title="모델 페이지 (새 탭)"><ExternalLink size={13} aria-hidden="true" />페이지</a> : null;
 }

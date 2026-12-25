@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Panel, SettingsTabs } from "./components";
-import { illustrationRequest, useIllustrationAction, useIllustrationResource, type IllustrationData } from "./illustration";
+import { illustrationRequest, notifyIllustrationTogglesChanged, subscribeBotSecondarySettingsChanged, subscribeIllustrationTogglesChanged, useIllustrationAction, useIllustrationResource, type IllustrationData } from "./illustration";
 import { emotionIllustrationRequest, emotionScopePath } from "./emotionIllustration";
 import { IllustrationFeedback, IllustrationLoading } from "./IllustBackups";
 import { IllustGenerationLogs, IllustHistory } from "./IllustHistory";
@@ -11,8 +11,9 @@ import { EmotionPresetSettings, EMOTION_PRESET_CHAR_LIMIT } from "./EmotionPrese
 import { IllustPostprocess } from "./IllustPostprocess";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
 import { useUnsavedChanges } from "./unsavedChanges";
-import { illustrationPresetFamily } from "./illustrationModels";
+import { illustrationPresetFamily, syncTogglesToModelFamily } from "./illustrationModels";
 import { useIllustrationModelSelection } from "./IllustrationModelSelection";
+import { usePageVisible } from "./ModalWorkspace";
 
 const labels: Record<string, string> = {
   local_llm_load_after_generation: "생성이 끝나면, 공방-LLM 로드", image_model_load_at_detail: "DETAIL이 시작할 때 그림 모델 로드",
@@ -21,7 +22,7 @@ const labels: Record<string, string> = {
   moss_detail_prompt_mode: "MOSS DETAIL 작성 방식",
   moss_dialogue_repair_enabled: "말풍선 한국어 교정",
   manga_disable_bubbles: "말풍선 끄기",
-  outfit_enabled: "OUTFIT 복장·헤어 추적", time_place_enabled: "TIME & PLACE 시간·장소·조명 추적", npc_generation_enabled: "미등록 인물 자동 생성", npc_generation_deferred: "NPC 생성은 나중에", npc_lifetime: "미사용 수명 (회)", call2_plan_enabled: "PLAN 시각 계획",
+  outfit_enabled: "OUTFIT 복장·헤어 추적", time_place_enabled: "TIME & PLACE 시간·장소·조명 추적", npc_generation_enabled: "미등록 인물 자동 생성", npc_secondary_reference_image_enabled: "2차 NPC 원화 참고 이미지 검색", npc_secondary_reference_decision_enabled: "판단 모델 기반 원화 선정", npc_generation_deferred: "NPC 생성은 나중에", npc_lifetime: "미사용 수명 (회)", call2_plan_enabled: "PLAN 시각 계획",
   call1_context_turns: "OUTFIT 참조 대화 수", call2_context_turns: "DETAIL 참조 대화 수", call3_context_turns: "POST PROCESS 참조 대화 수",
   single_char_mask_enabled: "1인도 마스크",
   single_char_mask_skip_enabled: "면적 기준으로 1인 마스크 생략", single_char_mask_skip_area_percent: "생략 기준 면적 (%)",
@@ -43,8 +44,10 @@ const choices: Record<string, [string, string][]> = {
   illustration_output_mode: [
     ["illustration", "일반 삽화"],
     ["illustration_simple", "일반 삽화(심플)"],
+    ["illustration_secondary_simple", "2차 삽화"],
     ["manga", "만화 삽화"],
     ["manga_simple", "일반 만화(심플)"],
+    ["manga_secondary_simple", "2차 만화"],
   ],
   simple_llm_call_mode: [
     ["single", "LLM 1회 호출"],
@@ -89,7 +92,7 @@ const generationGroups: { id: string; title: string; description: string; sectio
       { title: "", keys: ["illustration_model_family", "illustration_output_mode", "original_asset_enabled", "character_profile_prediction_mode"] },
       { title: "심플 LLM 호출", keys: ["simple_llm_call_mode"], dependent: ["simple_cuts_per_llm"] },
       { title: "", keys: ["moss_detail_prompt_mode", "moss_dialogue_repair_enabled", "nsfw", "overthinking_prevention_enabled", "manga_composition_hint_enabled", "manga_disable_bubbles", "profile_context_translate", "profile_resolve_mode", "outfit_enabled", "time_place_enabled", "call2_plan_enabled"] },
-      { title: "NPC 생성", keys: ["npc_generation_enabled"], dependent: ["npc_lifetime"] },
+      { title: "NPC 생성", keys: ["npc_generation_enabled"], dependent: ["npc_secondary_reference_image_enabled", "npc_secondary_reference_decision_enabled", "npc_lifetime"] },
       { title: "", keys: ["key_visual", "postprocess_enabled"] },
     ],
   },
@@ -134,6 +137,8 @@ const emotionHiddenKeys = new Set([
   "moss_dialogue_repair_enabled",
   "manga_composition_hint_enabled",
   "manga_disable_bubbles",
+  "npc_secondary_reference_image_enabled",
+  "npc_secondary_reference_decision_enabled",
   "outfit_enabled", "call2_plan_enabled", "key_visual", "keyvis_in_detail_enabled",
   "minimal_background_description",
   "single_char_mask_enabled", "single_char_mask_skip_enabled", "single_char_mask_skip_area_percent",
@@ -172,7 +177,7 @@ const dependencies: Record<string, string[]> = {
   single_char_mask_skip_enabled: ["single_char_mask_enabled"],
   single_char_mask_skip_area_percent: ["single_char_mask_enabled", "single_char_mask_skip_enabled"],
   speak_emotions: ["speak_emotion_enabled"],
-  call1_context_turns: ["outfit_enabled"], npc_generation_deferred: ["npc_generation_enabled"],
+  call1_context_turns: ["outfit_enabled"], npc_generation_deferred: ["npc_generation_enabled"], npc_secondary_reference_image_enabled: ["npc_generation_enabled"], npc_secondary_reference_decision_enabled: ["npc_generation_enabled", "npc_secondary_reference_image_enabled"],
   call2_parallel_enabled: ["call2_plan_enabled"],
   call2_parallel_max_concurrency: ["call2_plan_enabled", "call2_parallel_enabled"],
 };
@@ -186,7 +191,7 @@ for (const suffix of ["enabled", "remaining", "progress_enabled", "progress_thre
 const fieldHelp: Record<string, string> = {
   local_llm_load_after_generation: "삽화 작업이 끝나면, LLM 모델을 GPU에 올립니다.",
   image_model_load_at_detail: "detail이 시작하는 시점에서 그림 모델을 미리 GPU에 올립니다.\n초기 웜업 시간을 LLM 생성 시간에 가릴 수 있습니다.",
-  illustration_output_mode: "심플 모드는 컷 마커를 기준으로 실시간 또는 1회 호출로 생성합니다. 만화 삽화·일반 만화(심플) 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.",
+  illustration_output_mode: "심플 모드는 컷 마커를 기준으로 실시간 또는 1회 호출로 생성합니다. 2차 삽화·2차 만화는 심플 베이스로 작품 배경과 단부루 이름 태그 매칭을 실행합니다. 만화 출력 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.",
   original_asset_enabled: "업로드된 원본 에셋을 함께 선택해 출력합니다. 출력 장수는 에셋 선택 탭에서 설정합니다.",
   character_profile_prediction_mode: "LLM으로만(Legacy)은 기존 LLM 방식으로 등장인물과 프로필을 예측합니다. 판단 모델 활용을 선택하면 일반 모드에서는 판단 모델이 등장인물과 다중 프로필을 연속 예측(캐시 유지)하고 후단 LLM이 미등록 인물·장면 선택만 담당하며, 심플 모드에서는 등장 캐릭터가 다중 프로필을 가질 때만 DETAIL 전에 프로필을 예측합니다.",
   simple_llm_call_mode: "심플 모드에서 컷을 LLM에 전달하는 방식입니다. LLM 1회 호출은 응답이 끝날 때까지 모든 컷을 모아 LLM을 한 번만 호출합니다. LLM당 출력 수 배당은 아래에서 지정한 컷 수만큼 모일 때마다 나눠 호출합니다.",
@@ -202,6 +207,8 @@ const fieldHelp: Record<string, string> = {
   outfit_enabled: "복장·헤어를 미리 추적합니다. 끄면 후속 단계가 원문과 프로필에서 현재 상태를 판단합니다.",
   time_place_enabled: "시간·장소·조명을 미리 추적하고 DETAIL이 해당 조건을 이어받습니다.",
   npc_generation_enabled: "대화에 등장한 미등록 인물의 외모와 복장을 정해 캐릭터 카드와 대표 이미지를 만듭니다. 얼굴 이미지(FACE)는 그 대표 이미지를 생성할 때 추적한 얼굴 영역을 잘라 저장합니다.",
+  npc_secondary_reference_image_enabled: "2차 삽화·2차 만화에서 신규 2차 NPC 카드를 처음 만들 때 나무위키 인포박스·웹 이미지 검색(Bing)·AniList 공식 프로필에서 참고 이미지를 찾아 LLM 비전 입력 맨 뒤에 1회 첨부합니다. 비전 미지원 모델이거나 검색에 실패하면 텍스트만으로 계속 진행합니다.",
+  npc_secondary_reference_decision_enabled: "판단 모델로 캐릭터 정체성과 원화 후보를 비교·검증해 단체샷·흑백·코스프레·부적합 이미지를 걸러냅니다. 끄거나 판단 모델이 설정되지 않았으면 비율·출처 우선순위로 바로 선택합니다.",
   npc_generation_deferred: "NPC 외형 예측은 그대로 먼저 진행하고, 대표 이미지 Comfy 호출만 이미지 생성 단계(STEP 6)로 미룹니다.",
   npc_lifetime: "같은 봇에서 삽화를 이 횟수만큼 연속 생성하는 동안 등장하지 않으면 자동 생성 캐릭터를 삭제합니다. 다시 등장하면 수명이 초기화됩니다. 캐릭터 카드에서 수명을 잠그면 잠금을 풀 때까지 남은 횟수를 유지합니다.",
   call2_plan_enabled: "장면을 미리 계획합니다. 끄면 DETAIL이 원문에서 직접 계획합니다.",
@@ -266,19 +273,6 @@ const changes = (current: IllustrationData, saved: IllustrationData | null) => O
 // A completed request must not replace edits made while it was in flight.
 const acceptSaved = (current: IllustrationData | null, sent: IllustrationData, stored: IllustrationData) => ({ ...stored, ...changes(current || {}, sent) });
 
-function syncTogglesToModelFamily(current: IllustrationData | null, family: "moss" | "anima" | ""): IllustrationData | null {
-  if (!current || !family) return current;
-  const revertManga = family !== "moss" && ["manga", "manga_both", "manga_simple"].includes(current.illustration_output_mode);
-  if (current.illustration_model_family === family && !revertManga) return current;
-  return {
-    ...current,
-    illustration_model_family: family,
-    ...(revertManga
-      ? { illustration_output_mode: current.illustration_output_mode === "manga_simple" ? "illustration_simple" : "illustration" }
-      : {}),
-  };
-}
-
 function ModelFamilyField({ value, presetName }: {
   value: "moss" | "anima" | ""; presetName?: string;
 }) {
@@ -317,6 +311,11 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
   const togglesResource = useIllustrationResource(scopedPath("illustration_context/toggles"), false, request);
   const promptsResource = useIllustrationResource(scopedPath("illustration_context/prompts"), false, request);
   const configResource = useIllustrationResource(scopedPath("illustration/config"), false, request);
+  const activeBotSecondary = useIllustrationResource(
+    scope === "illustration" && botSelected ? `bot_mode/secondary_settings?bot_name=${encodeURIComponent(botSelected)}` : null,
+    false,
+    request,
+  );
   // 그림 모델 설정이 최상위이며, 삽화 프롬프트 설정은 활성 프리셋의 모델 계열을 읽기 전용으로 따른다.
   const modelSelection = useIllustrationModelSelection();
   const modelPresetData = scope === "illustration" ? modelSelection.data : null;
@@ -332,14 +331,33 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
   const [savedToggles, setSavedToggles] = useState<IllustrationData | null>(null);
   const [savedConfig, setSavedConfig] = useState<IllustrationData | null>(null);
   const [savedPrompts, setSavedPrompts] = useState<IllustrationData | null>(null);
+  const syncSourceRef = useRef("illust-prompts:" + Math.random().toString(36).slice(2));
+  const pageVisible = usePageVisible();
+  const savedTogglesRef = useRef<IllustrationData | null>(null);
+  savedTogglesRef.current = savedToggles;
+  const modelFamilyRef = useRef<"moss" | "anima" | "">(modelFamily);
+  modelFamilyRef.current = modelFamily;
+  const botSelectedRef = useRef(botSelected);
+  botSelectedRef.current = botSelected;
+  const activeBotSecondaryLoadedRef = useRef(false);
+  activeBotSecondaryLoadedRef.current = !!activeBotSecondary.data;
+  const autosaveBusyRef = useRef(false);
+  const wasVisibleRef = useRef(pageVisible);
+  const lastFocusSyncAtRef = useRef(0);
+  const applyExternalToggles = useCallback((incoming: IllustrationData | null | undefined) => {
+    const synced = scope === "illustration"
+      ? syncTogglesToModelFamily(incoming || null, modelFamilyRef.current)
+      : (incoming || null);
+    if (!synced) return;
+    const prevSaved = savedTogglesRef.current;
+    savedTogglesRef.current = synced;
+    setToggles(current => current && prevSaved ? acceptSaved(current, prevSaved, synced) : synced);
+    setSavedToggles(synced);
+  }, [scope]);
   useEffect(() => {
     if (!togglesResource.data) return;
-    const synced = scope === "illustration"
-      ? syncTogglesToModelFamily(togglesResource.data.toggles, modelFamily)
-      : togglesResource.data.toggles;
-    setToggles(synced);
-    setSavedToggles(synced);
-  }, [togglesResource.data]);
+    applyExternalToggles(togglesResource.data.toggles);
+  }, [togglesResource.data, applyExternalToggles]);
   useEffect(() => { if (promptsResource.data) { setPrompts(promptsResource.data); setSavedPrompts(promptsResource.data); } }, [promptsResource.data]);
   useEffect(() => { if (configResource.data) { setConfig(configResource.data.config); setSavedConfig(configResource.data.config); } }, [configResource.data]);
   // 그림 모델 설정에서 활성 프리셋이나 모델 계열이 바뀌면 프롬프트 설정의
@@ -347,8 +365,54 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
   useEffect(() => {
     if (scope !== "illustration" || !modelFamily) return;
     setToggles(current => syncTogglesToModelFamily(current, modelFamily));
-    setSavedToggles(current => syncTogglesToModelFamily(current, modelFamily));
+    setSavedToggles(current => {
+      const next = syncTogglesToModelFamily(current, modelFamily);
+      savedTogglesRef.current = next;
+      return next;
+    });
   }, [modelFamily, scope]);
+  useEffect(() => {
+    const returned = !wasVisibleRef.current && pageVisible;
+    wasVisibleRef.current = pageVisible;
+    if (!returned || scope !== "illustration") return;
+    if (botSelectedRef.current) activeBotSecondary.reload();
+    if (!autosaveBusyRef.current) togglesResource.reload();
+  }, [pageVisible, scope, activeBotSecondary.reload, togglesResource.reload]);
+  useEffect(() => {
+    if (!pageVisible || scope !== "illustration") return;
+    const syncVisible = () => {
+      if (document.hidden) return;
+      const now = Date.now();
+      if (now - lastFocusSyncAtRef.current < 250) return;
+      lastFocusSyncAtRef.current = now;
+      if (botSelectedRef.current) activeBotSecondary.reload();
+      if (!autosaveBusyRef.current) togglesResource.reload();
+    };
+    window.addEventListener("focus", syncVisible);
+    document.addEventListener("visibilitychange", syncVisible);
+    return () => {
+      window.removeEventListener("focus", syncVisible);
+      document.removeEventListener("visibilitychange", syncVisible);
+    };
+  }, [pageVisible, scope, activeBotSecondary.reload, togglesResource.reload]);
+  useEffect(() => {
+    if (scope !== "illustration") return;
+    return subscribeIllustrationTogglesChanged(detail => {
+      if (detail.source === syncSourceRef.current || autosaveBusyRef.current) return;
+      applyExternalToggles(detail.toggles);
+    });
+  }, [scope, applyExternalToggles]);
+  useEffect(() => {
+    if (scope !== "illustration") return;
+    return subscribeBotSecondarySettingsChanged(detail => {
+      if (detail.botName !== botSelectedRef.current) return;
+      if (activeBotSecondaryLoadedRef.current) {
+        activeBotSecondary.mutate(() => detail.settings);
+      } else {
+        activeBotSecondary.reload();
+      }
+    });
+  }, [scope, activeBotSecondary.mutate, activeBotSecondary.reload]);
   const prevModelRevisionRef = useRef<string | undefined>(undefined);
   const configDirtyRef = useRef(false);
   configDirtyRef.current = !!config && !!savedConfig && !!Object.keys(changes(config, savedConfig)).length;
@@ -380,11 +444,19 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
       if (Object.keys(toggleChanges).length) {
         const latest = await request("illustration_context/toggles");
         const result = await request("illustration_context/toggles", { toggles: { ...latest.toggles, ...toggleChanges } });
-        setSavedToggles(result.toggles);
-        setToggles(current => acceptSaved(current, sentToggles, result.toggles));
+        const synced = scope === "illustration"
+          ? syncTogglesToModelFamily(result.toggles, modelFamilyRef.current) || result.toggles
+          : result.toggles;
+        savedTogglesRef.current = synced;
+        setSavedToggles(synced);
+        setToggles(current => acceptSaved(current, sentToggles, synced));
+        if (scope === "illustration" && synced) {
+          notifyIllustrationTogglesChanged(synced, syncSourceRef.current);
+        }
       }
     },
   });
+  autosaveBusyRef.current = autosave.busy;
   useUnsavedChanges({ label: "삽화 프롬프트 설정 · 지침 편집", dirty: promptDirty, busy: promptAction.busy, error: promptAction.error,
     detail: "지침 저장을 눌러 변경 사항을 저장하세요.", onReview: () => selectTab("prompts") });
 
@@ -406,18 +478,20 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
     // 만화 삽화 출력은 MOSS 그림 모델 전용이므로 ANIMA일 때는 선택할 수 없다.
     const outputModeOptions: ToggleOption[] = choices.illustration_output_mode.map(
       ([key, text]): ToggleOption => [key, text,
-        modelFamily === "anima" && ["manga", "manga_both", "manga_simple"].includes(key)]);
+        modelFamily === "anima" && ["manga", "manga_both", "manga_simple", "manga_secondary_simple"].includes(key)]);
     const retryPrefix = name.includes("_parallel_slow_retry_") ? name.split("_slow_retry_")[0] : "";
     const mossModel = modelFamily === "moss";
     if (name === "moss_detail_prompt_mode" && !mossModel) return null;
     // MOSS는 DETAIL-MOSS가 만든 bbox 객체 레이아웃을 그대로 쓰므로 V3 영역 마스크 설정을 제어하지 않는다.
     const maskKeys = ["single_char_mask_enabled", "single_char_mask_skip_enabled", "single_char_mask_skip_area_percent"];
     const maskLocked = mossModel && maskKeys.includes(name);
-    const mangaMode = ["manga", "manga_both", "manga_simple"].includes(effectiveToggles.illustration_output_mode);
-    const simpleMode = ["illustration_simple", "manga_simple"].includes(effectiveToggles.illustration_output_mode);
+    const mangaMode = ["manga", "manga_both", "manga_simple", "manga_secondary_simple"].includes(effectiveToggles.illustration_output_mode);
+    const simpleMode = ["illustration_simple", "illustration_secondary_simple", "manga_simple", "manga_secondary_simple"].includes(effectiveToggles.illustration_output_mode);
+    const secondaryMode = ["illustration_secondary_simple", "manga_secondary_simple"].includes(effectiveToggles.illustration_output_mode);
     const decisionMode = effectiveToggles.character_profile_prediction_mode === "decision_model";
     const simpleLlmCallMode = effectiveToggles.simple_llm_call_mode === "single" ? "single" : "per_llm";
     if ((name === "simple_llm_call_mode" || name === "simple_cuts_per_llm") && !simpleMode) return null;
+    if (["npc_secondary_reference_image_enabled", "npc_secondary_reference_decision_enabled"].includes(name) && !secondaryMode) return null;
     if (["manga_composition_hint_enabled", "manga_disable_bubbles"].includes(name) && !mangaMode) return null;
     const postprocessLocked = scope === "illustration" && mangaMode && !!effectiveToggles.manga_disable_bubbles && name === "postprocess_enabled";
     const planLocked = (mangaMode || simpleMode) && (name === "call2_plan_enabled" || (dependencies[name] || []).includes("call2_plan_enabled"));
@@ -432,7 +506,7 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
       : name === "moss_detail_prompt_mode" ? (effectiveToggles[name] || "tags")
       : name === "simple_llm_call_mode" ? simpleLlmCallMode
       : name === "simple_cuts_per_llm" ? (effectiveToggles[name] ?? 1)
-      : ["local_llm_load_after_generation", "image_model_load_at_detail", "original_asset_enabled", "nsfw_asset_generation_enabled", "overthinking_prevention_enabled", "npc_generation_deferred", "manga_disable_bubbles"].includes(name) ? effectiveToggles[name] ?? false : effectiveToggles[name];
+      : ["local_llm_load_after_generation", "image_model_load_at_detail", "original_asset_enabled", "nsfw_asset_generation_enabled", "overthinking_prevention_enabled", "npc_secondary_reference_image_enabled", "npc_secondary_reference_decision_enabled", "npc_generation_deferred", "manga_disable_bubbles"].includes(name) ? effectiveToggles[name] ?? false : effectiveToggles[name];
     const animaCappedCharLimit = name === "character_limit" && !mossModel && Number(rawValue) > 3;
     // Preserve the saved master switch so leaving manga/simple releases this override.
     const value = postprocessLocked || planLocked && name === "call2_plan_enabled" || simpleTimePlaceLocked || simpleProfileLocked && name === "profile_context_translate" || name === "moss_dialogue_repair_enabled" || maskLocked && ["single_char_mask_enabled", "single_char_mask_skip_enabled"].includes(name) ? false
@@ -489,7 +563,39 @@ export function IllustPrompts({ botSelected, scope = "illustration" }: { botSele
             }
             return <div key={group.id} role="tabpanel" id={`illust-generation-panel-${group.id}`} aria-labelledby={`illust-generation-tab-${group.id}`} data-generation-tab={group.id} hidden={generationTab !== group.id} className="illust-generation-content">
               <header className="illust-generation-heading"><h3>{group.title}</h3><p>{group.description}</p></header>
-              <div className="illust-generation-sections">{visibleSections.map(({ section, keyFields, dependentFields, advancedFields }, index) => <fieldset key={index} className={`illust-generation-section${section.title ? "" : " plain"}${section.paired ? " paired" : ""}`} disabled={!!section.mode && section.mode !== (["manga", "manga_both", "manga_simple"].includes(effectiveToggles.illustration_output_mode) ? "manga" : "illustration")}>
+              {scope === "illustration" && group.id === "pipeline" && activeBotSecondary.data && (!activeBotSecondary.data.bot_name || activeBotSecondary.data.bot_name === botSelected) && (() => {
+                const activeMode = String(effectiveToggles.illustration_output_mode || "");
+                const isSecondaryOutput = ["illustration_secondary_simple", "manga_secondary_simple"].includes(activeMode);
+                const botIsSecondary = activeBotSecondary.data.bot_type === "secondary";
+                const singleMissingWork = botIsSecondary
+                  && activeBotSecondary.data.secondary_mode !== "crossover"
+                  && !String(activeBotSecondary.data.secondary_work_title || "").trim();
+                const switchMode = (nextMode: string) => {
+                  setSaveDelay(0);
+                  setToggles(current => current && ({ ...current, illustration_output_mode: nextMode }));
+                };
+                if (botIsSecondary && !isSecondaryOutput) {
+                  return <div className="illust-mode-mismatch" role="status">
+                    <p>활성 봇(<strong>{botSelected}</strong>)은 <strong>2차봇 모드</strong>이지만 현재 출력 모드가 1차 모드입니다. 작품 배경 지침과 이름 태그 후보 매칭은 <strong>2차 삽화</strong> 또는 <strong>2차 만화</strong>에서 실행됩니다.</p>
+                    <div className="illust-actions">
+                      <button type="button" className="button primary small" onClick={() => switchMode("illustration_secondary_simple")}>2차 삽화로 전환</button>
+                      {modelFamily === "moss" && <button type="button" className="button secondary small" onClick={() => switchMode("manga_secondary_simple")}>2차 만화로 전환</button>}
+                    </div>
+                  </div>;
+                }
+                if (isSecondaryOutput && !botIsSecondary) {
+                  return <div className="illust-mode-mismatch" role="status">
+                    <p>현재 출력 모드는 <strong>{activeMode === "manga_secondary_simple" ? "2차 만화" : "2차 삽화"}</strong>이지만 활성 봇(<strong>{botSelected}</strong>)은 <strong>오리지널 봇 모드</strong>입니다. <strong>삽화용 봇 설정</strong>에서 <strong>2차봇 모드</strong>로 전환하거나 1차 출력 모드를 선택하세요.</p>
+                  </div>;
+                }
+                if (isSecondaryOutput && singleMissingWork) {
+                  return <div className="illust-mode-mismatch" role="status">
+                    <p>활성 봇(<strong>{botSelected}</strong>)의 단일 작품명이 비어 있습니다. <strong>삽화용 봇 설정 → 툴박스 → 2차봇 설정</strong>에서 작품명을 입력하세요.</p>
+                  </div>;
+                }
+                return null;
+              })()}
+              <div className="illust-generation-sections">{visibleSections.map(({ section, keyFields, dependentFields, advancedFields }, index) => <fieldset key={index} className={`illust-generation-section${section.title ? "" : " plain"}${section.paired ? " paired" : ""}`} disabled={!!section.mode && section.mode !== (["manga", "manga_both", "manga_simple", "manga_secondary_simple"].includes(effectiveToggles.illustration_output_mode) ? "manga" : "illustration")}>
                 {section.title && <legend>{section.title}</legend>}
                 <div className="illust-fields">{keyFields}</div>
                 {dependentFields.length > 0 && <div className="illust-generation-dependent"><div className="illust-fields">{dependentFields}</div></div>}

@@ -231,6 +231,19 @@ export function IllustRepresentativeBatch({ botName, characters, readOnly, onClo
                       {removeControl(row, profile, index)}
                     </div>
                     <p className="field-help">{row.baseOrder.length ? `${searchFor(profile) ? `파일명 일치 ${row.baseOrder.filter(image => image.filename.toLowerCase().includes(searchFor(profile))).length}건 · ` : ""}전체 ${row.baseOrder.length}장 · 최대 10장 표시` : "이미지 없음"}{!profile.removePending && !protectedProfile(profile) && targetFor(row, profile) && ` · ${profile.manualTarget ? "수동 지정 예정" : "자동 지정 예정"}: ${targetFor(row, profile)}`}</p>
+                    {profile.selectionGuide && <p className="field-help">{profile.selectionGuide.slice(0, 140)}{profile.selectionGuide.length > 140 ? "…" : ""}</p>}
+                    {!!profile.imageMatchHints?.length && <div className="illust-rep-batch-hint-chips">
+                      <span className="field-help">매칭 힌트</span>
+                      {profile.imageMatchHints.map(hint => (
+                        <button
+                          key={hint}
+                          type="button"
+                          className="button secondary small"
+                          disabled={busy || readOnly}
+                          onClick={() => updateProfile(row, profile, { useOwnSearch: true, ownSearch: hint })}
+                        >{hint}</button>
+                      ))}
+                    </div>}
                     {renderImages(row, profile)}
                   </section>)}
                 </>}

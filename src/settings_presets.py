@@ -12,11 +12,27 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from app_paths import data_root
+from llm_token_usage import usage_history_fields
 from modes.asset_mode import AssetMode, DEFAULT_TAGS, PRESET_MGMT_CATEGORIES, PRESET_VISIBILITY_CATEGORIES
 from modes.chain_preset_mode import ChainPresetMode
 from modes import preset_importer
 from settings_store import SettingsConflict
 from preset_catalog import load_builtin_presets, merge_expression_presets, normalize_preset_name, preset_catalog_only
+from preset_groups import (
+    PRESET_GROUP_FILENAME,
+    add_preset_group,
+    default_preset_groups_document,
+    delete_preset_group,
+    get_preset_group,
+    load_preset_groups,
+    normalize_preset_group_name,
+    prune_preset_groups,
+    public_preset_groups,
+    remove_preset_group_assignment,
+    rename_preset_group,
+    rename_preset_group_assignment,
+    set_preset_group_assignment,
+)
 from preset_locations import PRESET_LOCATIONS
 from configuration import settings_lock
 
@@ -28,9 +44,11 @@ class SettingsPresets(AssetMode):
         super().__init__()
         self.project_root = Path(project_root)
         self.storage_dir = data_root(project_root) / "asset_data"
+        self.groups_file = self.storage_dir / PRESET_GROUP_FILENAME
         self.builtin_file = PRESET_LOCATIONS["tags"].builtin_path(self.project_root)
         self.hidden = {}
         self.builtin_hidden = {}
+        self.preset_groups = default_preset_groups_document()
         self._builtin_unlock_tokens: set[str] = set()
         self.chains = ChainPresetMode(
             str(data_root(project_root) / "chain_presets"),
@@ -47,7 +65,7 @@ class SettingsPresets(AssetMode):
 
     def revision(self) -> str:
         digest = hashlib.sha256()
-        paths = [self.storage_dir / name for name in ("tags.json", "hidden_tags.json")]
+        paths = [self.storage_dir / name for name in ("tags.json", "hidden_tags.json", PRESET_GROUP_FILENAME)]
         paths.append(self.builtin_file)
         paths.extend(sorted(Path(self.chains.preset_dir).glob("*.json")))
         paths.extend(sorted(Path(self.chains.hidden_dir).glob("*.json")))
@@ -68,6 +86,9 @@ class SettingsPresets(AssetMode):
         self._tags = merge_expression_presets(self._tags)
         self.hidden = merge_expression_presets(self.hidden)
         self.builtin_hidden = self.builtin(hidden=True)
+        self.preset_groups = prune_preset_groups(
+            load_preset_groups(self.storage_dir), self._tags, self.hidden
+        )
 
     def builtin(self, *, hidden: bool = False) -> dict:
         presets = load_builtin_presets(self.project_root, hidden=hidden)
@@ -84,7 +105,8 @@ class SettingsPresets(AssetMode):
         with settings_lock(self.chains.catalog_path):
             self.load()
             return {**self.get_hidden_tags(), "builtin": self.builtin(), "builtin_hidden": self.builtin_hidden, "chains": self.chains.get_management_presets(),
-                    "revision": self.revision(), "capabilities": {"delete_presets": True, "replace_scope_conflicts": True}}
+                    "preset_groups": public_preset_groups(self.preset_groups),
+                    "revision": self.revision(), "capabilities": {"delete_presets": True, "replace_scope_conflicts": True, "preset_groups": True}}
 
     def load_hidden_tags(self):
         return copy.deepcopy(self.hidden)
@@ -143,14 +165,19 @@ class SettingsPresets(AssetMode):
             raise ValueError("배포 풀기로 잠금을 먼저 해제하세요.")
 
     def _persist_editor(self, builtin: dict | None = None):
-        additional_documents = None
+        additional_documents: dict[str, dict] = {}
         if builtin is not None:
             document = self._read(self.builtin_file, {"version": 1, "presets": {}})
             document["presets"] = builtin
             document["hidden"] = self.builtin_hidden
-            additional_documents = {str(self.builtin_file): document}
+            additional_documents[str(self.builtin_file)] = document
+        if (self.groups_file.is_file()
+                or self.preset_groups.get("groups")
+                or self.preset_groups.get("assignments")):
+            additional_documents[str(self.groups_file)] = self.preset_groups
         preset_importer._persist_transaction(self._tags, self.hidden,
-            storage_dir=str(self.storage_dir), additional_documents=additional_documents)
+            storage_dir=str(self.storage_dir),
+            additional_documents=additional_documents or None)
 
     def _delete_editor(self, body: dict) -> dict:
         if body.get("confirmed") is not True:
@@ -206,6 +233,10 @@ class SettingsPresets(AssetMode):
             for name, state in targets:
                 store = (self.builtin_hidden if state == "hidden" else builtin) if builtin is not None else self.hidden if state == "hidden" else self._tags
                 del store[category][name]
+                if builtin is None:
+                    other_store = self.hidden if state == "active" else self._tags
+                    if name not in other_store.get(category, {}):
+                        self.preset_groups = remove_preset_group_assignment(self.preset_groups, category, name)
             self._persist_editor(builtin)
         return {"success": True, "deleted_count": len(targets), "scope": scope, "revision": self.revision()}
 
@@ -213,6 +244,8 @@ class SettingsPresets(AssetMode):
         keys = ("category", "name", "tags_text", "operation", "original_name", "target_state")
         if any(key in body and not isinstance(body[key], str) for key in (*keys, "scope", "original_scope")):
             raise ValueError("프리셋 입력 형식을 확인하세요.")
+        if "group" in body and body["group"] is not None and not isinstance(body["group"], str):
+            raise ValueError("사용자 그룹 이름은 문자열이어야 합니다.")
         if not all(key in body for key in ("category", "name", "tags_text")):
             raise ValueError("프리셋 이름과 내용을 입력하세요.")
         if body["category"] == "composition_presets":
@@ -222,6 +255,10 @@ class SettingsPresets(AssetMode):
         original_scope = body.get("original_scope", scope) if operation == "update" else scope
         if scope not in ("local", "builtin") or original_scope not in ("local", "builtin"):
             raise ValueError("배포 또는 비배포를 선택하세요.")
+        has_group_field = "group" in body
+        requested_group = normalize_preset_group_name(body.get("group")) if has_group_field else ""
+        if scope == "builtin" and requested_group:
+            raise ValueError("배포 프리셋에는 사용자 지정 그룹을 지정할 수 없습니다.")
         replace_existing = body.get("replace_existing", False)
         if not isinstance(replace_existing, bool):
             raise ValueError("프리셋 덮어쓰기 여부를 확인하세요.")
@@ -233,6 +270,7 @@ class SettingsPresets(AssetMode):
         builtin = self.builtin() if touches_builtin else {}
         fields = {key: body[key] for key in keys if key in body}
         fields["name"] = normalize_preset_name(body["name"])
+        original_name = fields.get("original_name", "")
         result = self._edit_scope(original_scope, builtin, fields)
         if not result.get("success"):
             raise ValueError(result.get("error", "프리셋을 저장할 수 없습니다."))
@@ -247,8 +285,109 @@ class SettingsPresets(AssetMode):
             source = (self.builtin_hidden if result["state"] == "hidden" else builtin) if original_scope == "builtin" else self.hidden if result["state"] == "hidden" else self._tags
             del source[fields["category"]][result["name"]]
             result = {**destination, "operation": "update", "ref_updated": result.get("ref_updated", 0)}
+        assigned_group = ""
+        if scope == "local":
+            if operation == "update" and original_scope == "local":
+                next_group = requested_group if has_group_field else None
+                self.preset_groups = rename_preset_group_assignment(
+                    self.preset_groups, fields["category"], original_name, result["name"], next_group
+                )
+            else:
+                self.preset_groups = set_preset_group_assignment(
+                    self.preset_groups, fields["category"], result["name"], requested_group
+                )
+            assigned_group = get_preset_group(self.preset_groups, fields["category"], result["name"])
+        elif original_scope == "local":
+            self.preset_groups = remove_preset_group_assignment(self.preset_groups, fields["category"], original_name)
+            if result["name"] != original_name:
+                self.preset_groups = remove_preset_group_assignment(self.preset_groups, fields["category"], result["name"])
         self._persist_editor(builtin if touches_builtin else None)
-        return {**result, "scope": scope, "revision": self.revision()}
+        return {**result, "scope": scope, "group": assigned_group, "revision": self.revision()}
+
+    def _group_editor(self, body: dict) -> dict:
+        operation = str(body.get("operation") or "").strip().lower()
+        if operation == "create":
+            self.preset_groups = add_preset_group(self.preset_groups, body.get("name"))
+            self._persist_editor()
+            return {"success": True, "preset_groups": public_preset_groups(self.preset_groups), "revision": self.revision()}
+        if operation == "rename":
+            self.preset_groups = rename_preset_group(self.preset_groups, body.get("old_name"), body.get("new_name"))
+            self._persist_editor()
+            return {"success": True, "preset_groups": public_preset_groups(self.preset_groups), "revision": self.revision()}
+        if operation == "delete":
+            self.preset_groups = delete_preset_group(self.preset_groups, body.get("name"))
+            self._persist_editor()
+            return {"success": True, "preset_groups": public_preset_groups(self.preset_groups), "revision": self.revision()}
+        if operation == "assign":
+            category = body.get("category")
+            names = body.get("names")
+            if not isinstance(category, str) or category not in PRESET_VISIBILITY_CATEGORIES:
+                raise ValueError("그룹을 지정할 프리셋 카테고리를 선택하세요.")
+            if not isinstance(names, list) or not names or not all(isinstance(n, str) and n.strip() for n in names):
+                raise ValueError("그룹을 변경할 프리셋을 선택하세요.")
+            group = normalize_preset_group_name(body.get("group"))
+            active_cat = self._tags.get(category, {})
+            hidden_cat = self.hidden.get(category, {})
+            for name in names:
+                if name not in active_cat and name not in hidden_cat:
+                    raise ValueError(f"사용자 프리셋을 찾을 수 없습니다: {name}")
+            for name in names:
+                self.preset_groups = set_preset_group_assignment(self.preset_groups, category, name, group)
+            self._persist_editor()
+            return {"success": True, "group": group, "updated_count": len(names), "preset_groups": public_preset_groups(self.preset_groups), "revision": self.revision()}
+        raise ValueError("지원하지 않는 그룹 요청입니다.")
+
+    def save_batch_to_group(
+        self,
+        category: str,
+        items: list[dict],
+        group: str,
+        *,
+        overwrite: bool = True,
+    ) -> dict:
+        """Atomically save multiple local presets and assign them to one user group."""
+        if category not in PRESET_MGMT_CATEGORIES or category == "composition_presets":
+            raise ValueError("지원하지 않는 프리셋 카테고리입니다.")
+        normalized_group = normalize_preset_group_name(group)
+        if not isinstance(items, list) or not items:
+            raise ValueError("저장할 프리셋이 없습니다.")
+        with settings_lock(self.chains.catalog_path):
+            self.load()
+            cat_data = self._tags.setdefault(category, {})
+            saved_names: list[str] = []
+            conflicts: list[str] = []
+            prepared: list[tuple[str, list[str] | str]] = []
+            seen: set[str] = set()
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError("저장할 프리셋 형식을 확인하세요.")
+                name = normalize_preset_name(str(item.get("name") or ""))
+                if not name:
+                    raise ValueError("프리셋 이름이 비어 있습니다.")
+                if name in seen:
+                    raise ValueError(f"저장할 프리셋 이름이 중복되었습니다: {name}")
+                seen.add(name)
+                tags_text = str(item.get("tags_text") or "")
+                value, error = self._parse_managed_preset_value(category, tags_text)
+                if error:
+                    raise ValueError(f"{name}: {error}")
+                if not overwrite and (name in cat_data or name in self.hidden.get(category, {})):
+                    conflicts.append(name)
+                prepared.append((name, value))
+            if conflicts:
+                raise ValueError(f"이미 존재하는 프리셋이 있습니다: {', '.join(conflicts[:10])}")
+            for name, value in prepared:
+                cat_data[name] = value
+                self.preset_groups = set_preset_group_assignment(self.preset_groups, category, name, normalized_group)
+                saved_names.append(name)
+            self._persist_editor()
+            return {
+                "success": True,
+                "saved_count": len(saved_names),
+                "saved_names": saved_names,
+                "group": normalized_group,
+                "revision": self.revision(),
+            }
 
     @staticmethod
     def _draft(draft):
@@ -274,6 +413,8 @@ class SettingsPresets(AssetMode):
             return self._save_editor(body)
         if action == "delete":
             return self._delete_editor(body)
+        if action == "group":
+            return self._group_editor(body)
         scope = body.get("scope", "local")
         if scope not in ("local", "builtin"):
             raise ValueError("배포 또는 비배포를 선택하세요.")
@@ -392,8 +533,9 @@ async def classify_presets(body: dict, document: dict, history_writer=None) -> d
                 history.update(model=llm_service._base_config_get(f"llm_model{suffix}"),
                                service=llm_service._base_config_get(f"llm_service{suffix}"),
                                elapsed=elapsed, completion_tokens=tokens,
-                               prompt_tokens=usage.get("prompt_tokens"), ttft=usage.get("ttft"),
+                               prompt_tokens=usage.get("prompt_tokens"),
                                tps=tokens / elapsed if tokens is not None and elapsed else None)
+                history.update(usage_history_fields(usage))
                 try:
                     history_writer(history)
                 except Exception as exc:

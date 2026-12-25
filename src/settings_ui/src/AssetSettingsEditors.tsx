@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ArrowRight, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { Badge, Panel } from "./components";
 import { AssetForm } from "./AssetForm";
@@ -48,7 +49,7 @@ function SendDefaultsButton(props: EditorProps) {
 }
 
 // Settings retain a matched defaults/applied row for every field, including applied-only options.
-export function AssetSettingsEditor(props: EditorProps & { onDefaultsChange: (patch: AssetRecord) => void; makerOpen: boolean; onMakerToggle: () => void; makerToggleDisabled: boolean }) {
+export function AssetSettingsEditor(props: EditorProps & { onDefaultsChange: (patch: AssetRecord) => void; makerOpen: boolean; onMakerToggle: () => void; makerToggleDisabled: boolean; lockBanner?: ReactNode }) {
   const selection = useIllustrationModelSelection();
   const defaultSlot = props.section === "style" ? { ...props.defaults, asset_model_preset_id: props.slot.asset_model_preset_id, asset_workflow_type: props.slot.asset_workflow_type } : props.defaults;
   const defaults = assetCapabilities(assetModelPreset(defaultSlot, selection.data)?.config.asset_workflow_type || defaultSlot.asset_workflow_type);
@@ -59,6 +60,7 @@ export function AssetSettingsEditor(props: EditorProps & { onDefaultsChange: (pa
       {props.makerOpen ? <PanelRightClose size={17} aria-hidden="true" /> : <PanelRightOpen size={17} aria-hidden="true" />}{props.makerOpen ? "메이커 닫기" : "메이커 열기"}
     </button>
   }>
+    {props.lockBanner}
     <div className="asset-preset-columns">
       <div className="asset-setting-cell asset-defaults-cell" inert={props.makerOpen} aria-hidden={props.makerOpen}>
         <div className="asset-actions"><h3>{label} 기본값</h3><Badge>프리셋 선택</Badge></div><p className="field-help">선택한 값을 적용값으로 보냅니다. 항목 프리셋의 이름 변경·삭제·숨김은 프리셋 관리에서 할 수 있습니다.</p>

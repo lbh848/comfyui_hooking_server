@@ -252,6 +252,23 @@ class NpcGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("pose-tag", tagged)
         self.assertNotIn("smile-tag", default)
 
+    async def test_representative_descriptor_omits_storage_name_and_cards_do_not_duplicate_name_tag(self):
+        root = self.npc.parse_cards(
+            {"characters": [{**self.response["characters"][0], "name_tag_id": 1}]},
+            self.candidates,
+            name_tag_candidates={"Porter": [{"id": 1, "tag": r"porter \(work\)", "description": "test"}]},
+        )[0]
+        card = root["visual_cards"][0]
+        self.assertTrue(card["use_image_name_tag"])
+        self.assertEqual(card["image_name_tag"], r"porter \(work\)")
+        self.assertNotIn(r"porter \(work\)", [entry["tag"] for entry in card["appearance"]])
+        with_tag = self.npc.character_image_descriptor(root)["characters"][0]["positive"]
+        self.assertTrue(with_tag.startswith(r"1male, porter \(work\)"))
+
+        plain_root = self.npc.parse_cards(self.response, self.candidates)[0]
+        plain_positive = self.npc.character_image_descriptor(plain_root, npc=True)["characters"][0]["positive"]
+        self.assertNotIn("Porter", plain_positive)
+
     async def test_generated_face_is_embedded_alongside_original_representative(self):
         import shutil
         from modes.illust_prompt_builder import IllustPromptBuilder

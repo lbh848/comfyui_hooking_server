@@ -24,10 +24,10 @@ function LoraStatus({ entries }: { entries: IllustrationData[] }) {
   })}</ul>;
 }
 
-export function IllustCharacterSummary({ characterName, card, render, sharedNegative = "", trackedSummary = null, index, count, isDefault, references, imagesLoaded, imagesError, hasFace, saved, patch, patchLoading, patchError, readOnly, persona, dirty, busy, onChangeProfile, onPreview, onShowDetails, onEnter, onDelete, onRegenerate, npcLifetimeControls, onRename }: {
+export function IllustCharacterSummary({ characterName, card, render, sharedNegative = "", trackedSummary = null, index, count, isDefault, references, imagesLoaded, imagesError, hasFace, saved, patch, patchLoading, patchError, readOnly, persona, dirty, busy, secondaryBot = false, onChangeProfile, onPreview, onShowDetails, onEnter, onDelete, onRegenerate, npcLifetimeControls, onRename }: {
   characterName: string; card: IllustrationData; render: IllustrationData; sharedNegative?: string; trackedSummary?: CharacterTrackedSummary | null; index: number; count: number; isDefault: boolean;
   references: IllustrationData[]; imagesLoaded: boolean; imagesError: string; hasFace: boolean; saved: boolean;
-  patch?: IllustrationData; patchLoading: boolean; patchError: string; readOnly: boolean; persona: boolean; dirty: boolean; busy: boolean;
+  patch?: IllustrationData; patchLoading: boolean; patchError: string; readOnly: boolean; persona: boolean; dirty: boolean; busy: boolean; secondaryBot?: boolean;
   onChangeProfile: (index: number) => void; onPreview: (image: IllustrationData) => void; onShowDetails: () => void; onEnter?: () => void;
   onDelete?: () => void; npcLifetimeControls: ReactNode;
   onRegenerate?: (image: IllustrationData) => void; onRename?: () => void;
@@ -78,6 +78,7 @@ export function IllustCharacterSummary({ characterName, card, render, sharedNega
       </div>
       <dl className="illust-summary-settings">
         <div><dt>성별</dt><dd><span className="illust-summary-gender">{render.gender_tag || "1girl"}</span></dd></div>
+        {secondaryBot && <div><dt>이름 태그</dt><dd title={render.use_image_name_tag && render.image_name_tag ? String(render.image_name_tag) : undefined}>{render.use_image_name_tag && hasText(render.image_name_tag) ? <Status tone="ready" title={String(render.image_name_tag)}>{String(render.image_name_tag)}</Status> : <Status tone="missing">미설정 · 외형만</Status>}</dd></div>}
         <div><dt>선택 기준</dt><dd title={card.selection_guide || undefined}><Setting set={hasText(card.selection_guide)} /></dd></div>
         <div><dt>얼굴 이미지</dt><dd>{!saved ? <Status tone="missing">없음</Status> : imageStatus || <Status tone={hasFace ? "ready" : "missing"}>{hasFace ? "있음" : "없음"}</Status>}</dd></div>
         <div><dt>태깅</dt><dd title="대표 이미지에 저장된 태그·프롬프트 기준">{!references.length ? <Status tone="missing">대표 미설정</Status> : imageStatus || <Status tone={taggedCount === references.length ? "ready" : taggedCount ? "partial" : "missing"}>{taggedCount === references.length ? "완료" : taggedCount ? "일부" : "미설정"} · {taggedCount}/{references.length}</Status>}</dd></div>

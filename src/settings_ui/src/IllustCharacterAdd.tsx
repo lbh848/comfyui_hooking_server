@@ -12,12 +12,13 @@ import { hashFilesInWorker } from "./fileHashReader";
 import { characterLoreId, extractLoreAssetInstructions, matchCharacterLore, type CharacterLoreEntry } from "./characterLore";
 import { CharacterLoreImport } from "./IllustCharacterLore";
 import type { ImportedGlobalNote } from "./charxImages";
+import type { ImportedAssetScriptSource } from "./archiveAssetScripts";
 import { analyzeCbsSyntax } from "./cbsSyntax";
 import { saveBotArchives } from "./botArchives";
 import { LoreBatchCharsSelect, LoreBatchWarnings, LoreNpcImport } from "./IllustLoreNpcImport";
 import { IllustLoreImageReview } from "./IllustLoreImageReview";
 import {
-  buildLoreVisualCardPayload, cancelLoreNpcOperation, mergeLoreNpcCandidates, requestLoreNpc,
+  buildLoreVisualCardPayload, cancelLoreNpcOperation, getLoreNpcProfiles, mergeLoreNpcCandidates, requestLoreNpc, updateLoreNpcProfileNameTag,
   type AnalysisWarning, type LoreImageGroup, type LoreNpc, type LoreOperation,
 } from "./loreNpcShared";
 import { useModalWorkspace } from "./ModalWorkspace";
@@ -135,6 +136,8 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
   const [loreCandidates, setLoreCandidates] = useState<LoreNpc[]>([]);
   const [loreImageGroups, setLoreImageGroups] = useState<LoreImageGroup[]>([]);
   const [loreGroupAssignments, setLoreGroupAssignments] = useState<Record<number, string>>({});
+  const [loreGroupProfileAssignments, setLoreGroupProfileAssignments] = useState<Record<number, number | null>>({});
+  const [customLoreCharacters, setCustomLoreCharacters] = useState<string[]>([]);
   const [selectedMatchedChars, setSelectedMatchedChars] = useState<string[]>([]);
   const [selectedImagelessNpcs, setSelectedImagelessNpcs] = useState<string[]>([]);
   const [loreExcludedFileIndexes, setLoreExcludedFileIndexes] = useState<Set<number>>(() => new Set());
@@ -146,6 +149,7 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
   const [loreStopping, setLoreStopping] = useState(false);
   const [globalNotes, setGlobalNotes] = useState<ImportedGlobalNote[]>([]);
   const [globalNoteIndex, setGlobalNoteIndex] = useState(-1);
+  const [assetScripts, setAssetScripts] = useState<ImportedAssetScriptSource[]>([]);
   const [removeCbs, setRemoveCbs] = useState(false);
   const globalNoteLabel = useId();
   const globalNote = globalNotes[globalNoteIndex];
@@ -192,21 +196,38 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
   }, []);
   useEffect(() => setPage(0), [rules, botName, collecting, charxAnalysisMode]);
 
-  const { matchedLoreCandidates, imagelessLoreCandidates } = useMemo(() => {
-    if (!isLoreCharx) return { matchedLoreCandidates: [] as LoreNpc[], imagelessLoreCandidates: [] as LoreNpc[] };
+  const { matchedLoreCandidates, imagelessLoreCandidates, matchedCustomNames } = useMemo(() => {
+    if (!isLoreCharx) {
+      return {
+        matchedLoreCandidates: [] as LoreNpc[],
+        imagelessLoreCandidates: [] as LoreNpc[],
+        matchedCustomNames: [] as string[],
+      };
+    }
+    const candidateNames = new Set(loreCandidates.map(candidate => candidate.name));
     const activeCountByChar = new Map<string, number>();
     for (const candidate of loreCandidates) activeCountByChar.set(candidate.name, 0);
+    const customCountByChar = new Map<string, number>();
+    for (const name of customLoreCharacters) {
+      if (!candidateNames.has(name)) customCountByChar.set(name, 0);
+    }
     for (const group of loreImageGroups) {
       const assigned = loreGroupAssignments[group.id] ?? (group.character || "");
-      if (!assigned || !activeCountByChar.has(assigned)) continue;
+      if (!assigned) continue;
       const activeCount = group.indexes.filter(index => !loreExcludedFileIndexes.has(index)).length;
-      if (activeCount > 0) activeCountByChar.set(assigned, (activeCountByChar.get(assigned) || 0) + activeCount);
+      if (activeCount <= 0) continue;
+      if (activeCountByChar.has(assigned)) {
+        activeCountByChar.set(assigned, (activeCountByChar.get(assigned) || 0) + activeCount);
+      } else if (!candidateNames.has(assigned)) {
+        customCountByChar.set(assigned, (customCountByChar.get(assigned) || 0) + activeCount);
+      }
     }
     return {
       matchedLoreCandidates: loreCandidates.filter(candidate => (activeCountByChar.get(candidate.name) || 0) > 0),
       imagelessLoreCandidates: loreCandidates.filter(candidate => (activeCountByChar.get(candidate.name) || 0) === 0),
+      matchedCustomNames: [...customCountByChar.entries()].filter(([, count]) => count > 0).map(([name]) => name),
     };
-  }, [isLoreCharx, loreCandidates, loreImageGroups, loreGroupAssignments, loreExcludedFileIndexes]);
+  }, [isLoreCharx, loreCandidates, loreImageGroups, loreGroupAssignments, loreExcludedFileIndexes, customLoreCharacters]);
 
   const loreFileTargetByIndex = useMemo(() => {
     const map = new Map<number, string>();
@@ -352,12 +373,13 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
     setFiles([]); setEntries([]); setSelectionError(""); setSelectionStatus(""); setError(""); setResult(null); setPreflightId("");
     setExcludedCount(0);
     setLoreEntries([]); setLoreOverrides({});
-    setLoreCandidates([]); setLoreImageGroups([]); setLoreGroupAssignments({});
+    setLoreCandidates([]); setLoreImageGroups([]); setLoreGroupAssignments({}); setLoreGroupProfileAssignments({});
+    setCustomLoreCharacters([]);
     setSelectedMatchedChars([]); setSelectedImagelessNpcs([]);
     setLoreExcludedFileIndexes(new Set()); setLoreAnalysisWarnings([]);
     setLoreArchivesSaved(false); setLoreRegularImportDone(false);
     setLoreNpcResults(new Map()); setLoreNpcErrors(new Map());
-    setGlobalNotes([]); setGlobalNoteIndex(-1);
+    setGlobalNotes([]); setGlobalNoteIndex(-1); setAssetScripts([]);
   }
   async function stopLoreOperation() {
     const operation = loreOperation.current;
@@ -380,12 +402,13 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
     setCollecting(true); setFiles([]); setEntries([]); setSelectionError(""); setSelectionStatus(sourceMode === "charx" ? "봇·모듈 파일에서 이미지를 읽는 중…" : "이미지 파일을 읽는 중…");
     setExcludedCount(0);
     setLoreEntries([]); setLoreOverrides({});
-    setLoreCandidates([]); setLoreImageGroups([]); setLoreGroupAssignments({});
+    setLoreCandidates([]); setLoreImageGroups([]); setLoreGroupAssignments({}); setLoreGroupProfileAssignments({});
+    setCustomLoreCharacters([]);
     setSelectedMatchedChars([]); setSelectedImagelessNpcs([]);
     setLoreExcludedFileIndexes(new Set()); setLoreAnalysisWarnings([]);
     setLoreArchivesSaved(false); setLoreRegularImportDone(false);
     setLoreNpcResults(new Map()); setLoreNpcErrors(new Map());
-    setGlobalNotes([]); setGlobalNoteIndex(-1);
+    setGlobalNotes([]); setGlobalNoteIndex(-1); setAssetScripts([]);
     setResult(null); setPreflightId("");
     try {
       const selected = sourceMode === "charx" ? await readCharacterArchives(botFiles, moduleFiles, controller.signal, setSelectionStatus)
@@ -397,6 +420,8 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
       const selectedLore = "loreEntries" in selected ? selected.loreEntries as CharacterLoreEntry[] : [];
       setLoreEntries(selectedLore);
       const selectedNotes = "globalNotes" in selected ? selected.globalNotes as ImportedGlobalNote[] : [];
+      const selectedScripts = "assetScripts" in selected ? selected.assetScripts as ImportedAssetScriptSource[] : [];
+      setAssetScripts(selectedScripts);
       const loreAssetNotes = sourceMode === "charx" ? extractLoreAssetInstructions(selectedLore) : [];
       const combinedNotes = [...selectedNotes, ...loreAssetNotes];
       setGlobalNotes(combinedNotes);
@@ -411,16 +436,43 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
     } catch (readError) { if (!controller.signal.aborted) { setSelectionStatus(""); setSelectionError(`파일을 읽지 못했습니다: ${readError instanceof Error ? readError.message : String(readError)}`); } }
     finally { if (!controller.signal.aborted) { selection.current = null; setCollecting(false); } }
   }
+  function applyClassifiedImageGroups(
+    groups: LoreImageGroup[],
+    candidatesList: readonly LoreNpc[],
+    combinedWarnings: readonly AnalysisWarning[],
+  ) {
+    const nextAssignments: Record<number, string> = {};
+    const nextProfileAssignments: Record<number, number | null> = {};
+    const matchedSet = new Set<string>();
+    for (const group of groups) {
+      const target = group.character || "";
+      nextAssignments[group.id] = target;
+      nextProfileAssignments[group.id] = target && typeof group.profile_index === "number" ? group.profile_index : null;
+      if (target) matchedSet.add(target);
+    }
+    setLoreImageGroups(groups);
+    setLoreGroupAssignments(nextAssignments);
+    setLoreGroupProfileAssignments(nextProfileAssignments);
+    setLoreExcludedFileIndexes(new Set());
+    setExcludedCount(0);
+    setSelectedMatchedChars(candidatesList.filter(candidate => matchedSet.has(candidate.name)).map(candidate => candidate.name));
+    setSelectedImagelessNpcs(candidatesList
+      .filter(candidate => !matchedSet.has(candidate.name) && !registeredLower.has(candidate.name.toLowerCase()))
+      .map(candidate => candidate.name));
+    setLoreAnalysisWarnings([...combinedWarnings]);
+  }
   async function runImageClassification(
     operation: LoreOperation,
     archiveFiles: readonly BotBatchFile[],
     archiveNotes: readonly ImportedGlobalNote[],
     candidatesList: readonly LoreNpc[],
     baseWarnings: readonly AnalysisWarning[],
+    archiveScripts: readonly ImportedAssetScriptSource[] = [],
   ) {
     if (!archiveFiles.length || !candidatesList.length) {
       setLoreImageGroups([]);
       setLoreGroupAssignments({});
+      setLoreGroupProfileAssignments({});
       setSelectedMatchedChars([]);
       setSelectedImagelessNpcs(candidatesList.filter(candidate => !registeredLower.has(candidate.name.toLowerCase())).map(candidate => candidate.name));
       setLoreAnalysisWarnings([...baseWarnings]);
@@ -432,28 +484,22 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
         name: candidate.name,
         aliases: candidate.aliases,
         description: candidate.description,
+        ...(candidate.card.source_work ? { source_work: candidate.card.source_work } : {}),
+        ...((candidate.profiles?.length || 0) > 1 ? {
+          profiles: candidate.profiles!.map(profile => ({
+            label: profile.label,
+            aliases: profile.aliases,
+            ...(profile.selection_guide ? { selection_guide: profile.selection_guide.slice(0, 200) } : {}),
+          })),
+        } : {}),
       })),
       filenames: archiveFiles.map(item => item.file.name),
       global_notes: archiveNotes.map(note => note.content),
+      ...(archiveScripts.length ? { asset_scripts: archiveScripts } : {}),
     });
     const groups: LoreImageGroup[] = classified.groups || [];
     const groupWarnings: AnalysisWarning[] = classified.warnings || [];
-    const nextAssignments: Record<number, string> = {};
-    const matchedSet = new Set<string>();
-    for (const group of groups) {
-      const target = group.character || "";
-      nextAssignments[group.id] = target;
-      if (target) matchedSet.add(target);
-    }
-    setLoreImageGroups(groups);
-    setLoreGroupAssignments(nextAssignments);
-    setLoreExcludedFileIndexes(new Set());
-    setExcludedCount(0);
-    setSelectedMatchedChars(candidatesList.filter(candidate => matchedSet.has(candidate.name)).map(candidate => candidate.name));
-    setSelectedImagelessNpcs(candidatesList
-      .filter(candidate => !matchedSet.has(candidate.name) && !registeredLower.has(candidate.name.toLowerCase()))
-      .map(candidate => candidate.name));
-    setLoreAnalysisWarnings([...baseWarnings, ...groupWarnings]);
+    applyClassifiedImageGroups(groups, candidatesList, [...baseWarnings, ...groupWarnings]);
     return { groups, cancelled: Boolean(classified.cancelled || operation.controller.signal.aborted) };
   }
   async function analyzeByLore() {
@@ -464,17 +510,20 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
     setCharxAnalysisMode("lore");
     setCollecting(true); setSelectionError(""); setError(""); setResult(null); setPreflightId("");
     setLoreRegularImportDone(false); setLoreArchivesSaved(false);
+    setCustomLoreCharacters([]);
     setLoreNpcResults(new Map()); setLoreNpcErrors(new Map());
-    setLoreExcludedFileIndexes(new Set()); setExcludedCount(0);
+    setLoreExcludedFileIndexes(new Set()); setExcludedCount(0); setAssetScripts([]);
     setSelectionStatus("봇·모듈 파일에서 이미지와 로어북을 읽는 중…");
     try {
       const archive = await readCharacterArchives(botFiles, moduleFiles, operation.controller.signal, setSelectionStatus, false);
       if (operation.controller.signal.aborted) return;
       const loreAssetNotes = extractLoreAssetInstructions(archive.loreEntries);
       const combinedNotes = [...archive.globalNotes, ...loreAssetNotes];
+      const archiveScripts = archive.assetScripts || [];
       setFiles(archive.files);
       setLoreEntries(archive.loreEntries);
       setGlobalNotes(combinedNotes);
+      setAssetScripts(archiveScripts);
       setGlobalNoteIndex(
         combinedNotes.length === 1 ? 0
           : loreAssetNotes.length === 1 ? archive.globalNotes.length
@@ -484,8 +533,16 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
         setLoreCandidates([]); setLoreImageGroups([]); setLoreGroupAssignments({});
         throw new Error("선택한 파일에 분석할 로어북이 없습니다.");
       }
-      setSelectionStatus(`로어북 ${archive.loreEntries.length.toLocaleString()}개에서 인물과 외형 카드를 분석하는 중…`);
-      const data = await requestLoreNpc(api, botName, operation, "generate", { entries: archive.loreEntries, batch_chars: batchChars });
+      setSelectionStatus(archive.files.length
+        ? `로어북 ${archive.loreEntries.length.toLocaleString()}개와 이미지 ${archive.files.length.toLocaleString()}장을 함께 분석하는 중…`
+        : `로어북 ${archive.loreEntries.length.toLocaleString()}개에서 인물과 외형 카드를 분석하는 중…`);
+      const data = await requestLoreNpc(api, botName, operation, "generate", {
+        entries: archive.loreEntries,
+        batch_chars: batchChars,
+        filenames: archive.files.map(item => item.file.name),
+        global_notes: combinedNotes.map(note => note.content),
+        ...(archiveScripts.length ? { asset_scripts: archiveScripts } : {}),
+      });
       const found: LoreNpc[] = data.candidates || [];
       const issues: AnalysisWarning[] = data.warnings || [];
       const interrupted = Boolean(data.cancelled || operation.controller.signal.aborted);
@@ -504,7 +561,16 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
         setSelectionStatus(`로어북 분석 중지 · ${data.processed_batches ?? 0}/${data.batch_count ?? 0}묶음 처리 · 찾은 인물 ${visible.length}명${archive.files.length ? " · 이미지 다시 분류로 이어서 분류할 수 있습니다." : ""}`);
         return;
       }
-      const { groups, cancelled: classifyCancelled } = await runImageClassification(operation, archive.files, combinedNotes, visible, issues);
+      let groups: LoreImageGroup[];
+      let classifyCancelled = false;
+      if (Array.isArray(data.image_groups)) {
+        groups = data.image_groups;
+        applyClassifiedImageGroups(groups, visible, issues);
+      } else {
+        const classified = await runImageClassification(operation, archive.files, combinedNotes, visible, issues, archiveScripts);
+        groups = classified.groups;
+        classifyCancelled = classified.cancelled;
+      }
       const matchedFiles = groups.reduce((sum, group) => sum + (group.character ? group.count : 0), 0);
       const unmatchedFiles = groups.reduce((sum, group) => sum + (group.character ? 0 : group.count), 0);
       const heading = classifyCancelled ? "이미지 분류 중지" : "로어북 기반 분석 완료";
@@ -531,7 +597,7 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
     setLoreRegularImportDone(false);
     try {
       const nonImageWarnings = loreAnalysisWarnings.filter(warning => warning.source !== "이미지 분류");
-      const { groups, cancelled } = await runImageClassification(operation, files, globalNotes, loreCandidates, nonImageWarnings);
+      const { groups, cancelled } = await runImageClassification(operation, files, globalNotes, loreCandidates, nonImageWarnings, assetScripts);
       const matchedFiles = groups.reduce((sum, group) => sum + (group.character ? group.count : 0), 0);
       const unmatchedFiles = groups.reduce((sum, group) => sum + (group.character ? 0 : group.count), 0);
       setSelectionStatus(`${cancelled ? "이미지 분류 중지" : "이미지 분류 완료"} · 인물 ${loreCandidates.length}명 · 매칭 이미지 ${matchedFiles.toLocaleString()}장 · 미분류 ${unmatchedFiles.toLocaleString()}장`);
@@ -548,28 +614,58 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
   const handleLoreGroupChange = useCallback((groupId: number, nextCharacter: string) => {
     setResult(null); setPreflightId(""); setError(""); setLoreRegularImportDone(false);
     setLoreGroupAssignments(current => ({ ...current, [groupId]: nextCharacter }));
+    setLoreGroupProfileAssignments(current => ({ ...current, [groupId]: null }));
     if (nextCharacter) {
       setSelectedMatchedChars(current => current.includes(nextCharacter) ? current : [...current, nextCharacter]);
     }
   }, []);
-  const handleLoreNameTagChange = useCallback((name: string, nextTag: string) => {
+  const handleLoreGroupProfileChange = useCallback((groupId: number, nextProfileIndex: number | null) => {
+    setLoreRegularImportDone(false);
+    setLoreGroupProfileAssignments(current => ({ ...current, [groupId]: nextProfileIndex }));
+  }, []);
+  const handleLoreNameTagChange = useCallback((name: string, nextTag: string, profileIndex = 0) => {
     setLoreRegularImportDone(false);
     setLoreCandidates(current => current.map(item => item.name === name
-      ? { ...item, card: { ...item.card, name_tag: nextTag } }
+      ? updateLoreNpcProfileNameTag(item, profileIndex, nextTag)
       : item));
   }, []);
   const handleToggleMatched = useCallback((name: string, checked: boolean) => {
     setResult(null); setPreflightId(""); setLoreRegularImportDone(false);
     setSelectedMatchedChars(current => checked ? (current.includes(name) ? current : [...current, name]) : current.filter(value => value !== name));
   }, []);
+  const handleAssignCustomLoreName = useCallback((groupId: number, rawName: string): string | null => {
+    const trimmed = rawName.trim();
+    if (!trimmed) return "캐릭터 이름을 입력하세요.";
+    const folded = trimmed.toLowerCase();
+    const matchedCandidate = loreCandidates.find(candidate => candidate.name.toLowerCase() === folded);
+    if (matchedCandidate) {
+      handleLoreGroupChange(groupId, matchedCandidate.name);
+      return null;
+    }
+    const existingCanonical = Array.from(existingNames).find(name => name.toLowerCase() === folded);
+    if (!existingCanonical) {
+      const nameError = ComfyBotBatch.getStorageNameError(trimmed, "캐릭터 이름");
+      if (nameError) return nameError;
+    }
+    const canonicalName = existingCanonical || trimmed;
+    setResult(null); setPreflightId(""); setError(""); setLoreRegularImportDone(false);
+    setCustomLoreCharacters(current => current.some(name => name.toLowerCase() === canonicalName.toLowerCase()) ? current : [...current, canonicalName]);
+    setLoreGroupAssignments(current => ({ ...current, [groupId]: canonicalName }));
+    setLoreGroupProfileAssignments(current => ({ ...current, [groupId]: null }));
+    setSelectedMatchedChars(current => current.includes(canonicalName) ? current : [...current, canonicalName]);
+    return null;
+  }, [loreCandidates, existingNames, handleLoreGroupChange]);
   const handleToggleAllMatched = useCallback((checked: boolean) => {
     setResult(null); setPreflightId(""); setLoreRegularImportDone(false);
-    setSelectedMatchedChars(checked ? matchedLoreCandidates.map(candidate => candidate.name) : []);
-  }, [matchedLoreCandidates]);
+    setSelectedMatchedChars(checked ? [...matchedLoreCandidates.map(candidate => candidate.name), ...matchedCustomNames] : []);
+  }, [matchedLoreCandidates, matchedCustomNames]);
   const handleSelectNewMatched = useCallback(() => {
     setResult(null); setPreflightId(""); setLoreRegularImportDone(false);
-    setSelectedMatchedChars(matchedLoreCandidates.filter(candidate => !registeredLower.has(candidate.name.toLowerCase())).map(candidate => candidate.name));
-  }, [matchedLoreCandidates, registeredLower]);
+    setSelectedMatchedChars([
+      ...matchedLoreCandidates.filter(candidate => !registeredLower.has(candidate.name.toLowerCase())).map(candidate => candidate.name),
+      ...matchedCustomNames.filter(name => !registeredLower.has(name.toLowerCase())),
+    ]);
+  }, [matchedLoreCandidates, matchedCustomNames, registeredLower]);
   const handleToggleImageless = useCallback((name: string, checked: boolean) => {
     setSelectedImagelessNpcs(current => checked ? (current.includes(name) ? current : [...current, name]) : current.filter(value => value !== name));
   }, []);
@@ -630,6 +726,10 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
     () => matchedLoreCandidates.filter(candidate => selectedMatchedSet.has(candidate.name)),
     [matchedLoreCandidates, selectedMatchedSet],
   );
+  const checkedCustomNames = useMemo(
+    () => matchedCustomNames.filter(name => selectedMatchedSet.has(name)),
+    [matchedCustomNames, selectedMatchedSet],
+  );
   const pendingImagelessNpcs = useMemo(
     () => imagelessLoreCandidates.filter(candidate =>
       selectedImagelessSet.has(candidate.name)
@@ -654,8 +754,28 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
     if (!isLoreCharx) return [];
     return checkedMatchedCharacters
       .filter(candidate => !existingVisualCardNames.has(candidate.name.toLowerCase()))
-      .map(buildLoreVisualCardPayload);
-  }, [isLoreCharx, checkedMatchedCharacters, existingVisualCardNames]);
+      .map(candidate => {
+        const profileCount = getLoreNpcProfiles(candidate).length;
+        const profileHintsByIndex: Record<number, string[]> = {};
+        if (profileCount > 1) {
+          for (const group of loreImageGroups) {
+            const assigned = loreGroupAssignments[group.id] ?? (group.character || "");
+            if (assigned !== candidate.name) continue;
+            const hasActiveFile = group.indexes.some(index => !loreExcludedFileIndexes.has(index));
+            if (!hasActiveFile) continue;
+            const resolvedIndex = loreGroupProfileAssignments[group.id]
+              ?? (typeof group.profile_index === "number" ? group.profile_index : null);
+            if (typeof resolvedIndex === "number" && resolvedIndex >= 0 && resolvedIndex < profileCount) {
+              const hint = String(group.key || group.group || "").trim();
+              if (hint) {
+                profileHintsByIndex[resolvedIndex] = [...(profileHintsByIndex[resolvedIndex] || []), hint];
+              }
+            }
+          }
+        }
+        return buildLoreVisualCardPayload(candidate, profileHintsByIndex);
+      });
+  }, [isLoreCharx, checkedMatchedCharacters, existingVisualCardNames, loreImageGroups, loreGroupAssignments, loreGroupProfileAssignments, loreExcludedFileIndexes]);
   const count = (action: BotBatchEntry["action"]) => entries.filter(entry => entry.action === action).length;
   const hasLoreRegularWork = isLoreCharx && !loreRegularImportDone && (entries.length > 0 || loreCardPayloads.length > 0 || loreImports.length > 0 || !!globalNote);
   const ready = !comparing && !collecting && !busy && !error && !selectionError && !invalid.length &&
@@ -772,7 +892,13 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
             setProgress(`로어북 NPC ${index + 1}/${pendingImagelessNpcs.length}명 · ${candidate.name} 대표 이미지 생성 및 등록 중…`);
             try {
               const npcResult = await requestLoreNpc(api, botName, operation, "register", {
-                candidate: { name: candidate.name, aliases: candidate.aliases, description: candidate.description, card: candidate.card },
+                candidate: {
+                  name: candidate.name,
+                  aliases: candidate.aliases,
+                  description: candidate.description,
+                  card: candidate.card,
+                  ...(candidate.profiles?.length ? { profiles: candidate.profiles } : {}),
+                },
                 entries: candidate.entry_indexes.map(entryIndex => loreEntries[entryIndex]).filter(Boolean),
               });
               if (npcResult.cancelled) { operation.controller.abort(); cancelled = true; break; }
@@ -877,7 +1003,7 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
       ? (!hasLoreRegularWork && pendingImagelessNpcs.length > 0
         ? `선택한 NPC ${pendingImagelessNpcs.length}명 등록`
         : pendingImagelessNpcs.length > 0
-          ? `일괄추가 (일반 ${checkedMatchedCharacters.length}명 · NPC ${pendingImagelessNpcs.length}명)`
+          ? `일괄추가 (일반 ${checkedMatchedCharacters.length + checkedCustomNames.length}명 · NPC ${pendingImagelessNpcs.length}명)`
           : "일괄추가")
       : "일괄추가";
 
@@ -947,8 +1073,10 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
         loreEntries={loreEntries}
         groups={loreImageGroups}
         groupAssignments={loreGroupAssignments}
+        groupProfileAssignments={loreGroupProfileAssignments}
         excludedFileIndexes={loreExcludedFileIndexes}
         existingNames={existingNames}
+        customCharacters={customLoreCharacters}
         selectedMatched={selectedMatchedChars}
         selectedImageless={selectedImagelessNpcs}
         npcResults={loreNpcResults}
@@ -956,6 +1084,8 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
         disabled={busy || collecting}
         hasFiles={files.length > 0}
         onGroupChange={handleLoreGroupChange}
+        onGroupProfileChange={handleLoreGroupProfileChange}
+        onAssignCustomName={handleAssignCustomLoreName}
         onToggleMatched={handleToggleMatched}
         onToggleAllMatched={handleToggleAllMatched}
         onSelectNewMatched={handleSelectNewMatched}
@@ -1000,7 +1130,7 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
               {cbs.parts.map((part, index) => part.syntax ? <del key={index}>{part.text}</del> : <span key={index}>{part.text}</span>)}
             </div> : <textarea aria-labelledby={globalNoteLabel} readOnly rows={6} value={assetOutputInstruction} />}
           </div>
-          {removeCbs && <p className="field-help">빨간 배경과 취소선으로 표시한 CBS 문법만 저장할 때 제외합니다. 조건 안의 본문은 모두 유지합니다.</p>}
+          {removeCbs && <p className="field-help">빨간 배경과 취소선으로 표시한 CBS 문법만 저장할 때 제외합니다. {"{{user}}"}와 조건 안의 본문은 모두 유지합니다.</p>}
           <p className="field-help">{instructionLength.toLocaleString()}자{!instructionResource.data && !instructionResource.error ? " · 저장 설정 확인 중…" : ""}</p>
           <IllustrationFeedback error={instructionResource.error || instructionError} />
         </>}

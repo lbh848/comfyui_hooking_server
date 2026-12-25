@@ -5,7 +5,15 @@ import { IllustrationFeedback } from "./IllustBackups";
 import { IllustLoras } from "./IllustLoras";
 import { enc, useIllustrationResource, type IllustrationData } from "./illustration";
 import { loraRequest } from "./internalLora";
-import { batchLoras, type LoraBatchMode } from "./loraBatch";
+import {
+  batchLoras,
+  buildAllocationProfile,
+  buildCandidatePool,
+  matchProjectLora,
+  type LoraAllocationEntry,
+  type LoraAllocationMatchType,
+  type LoraBatchMode,
+} from "./loraBatch";
 import { internalPickerLoras, mergeLoraLibrary, selectedLora, selectedLoraPath } from "./loraPicker";
 import { ResourceThumbnail } from "./ResourceThumbnail";
 import type { Resources } from "./useResources";
@@ -16,11 +24,8 @@ type Target = { key: string; character: IllustrationData; card: IllustrationData
 type Plan = { target: Target; current: IllustrationData[]; after: IllustrationData[]; changed: boolean; reason: string };
 const targetKey = (name: string, id: string) => JSON.stringify([name, id]);
 const loraName = (item: IllustrationData) => item.name || selectedLoraPath(item).split("/").pop() || "LoRA";
-
-function allocationProfile(card: IllustrationData | undefined, label: string) {
-  return { label: card?.label || label, aliases: card?.aliases || [],
-    selection_guide: card?.selection_guide || "", visual_context: card?.visual_context || "" };
-}
+const toMatchType = (value: unknown, fallback: LoraAllocationMatchType): LoraAllocationMatchType =>
+  value === "exact" || value === "single" || value === "llm" || value === "unmatched" || value === "manual" ? value : fallback;
 
 function targetLoras(target: Target, kind: LoraKind): IllustrationData[] {
   const render = target.card.render_overrides || {};
@@ -54,7 +59,7 @@ export function IllustLoraBatch({ botName, inventory, readOnly, onClose, onChang
   const [strength, setStrength] = useState(0.5);
   const [loras, setLoras] = useState<IllustrationData[]>([]);
   const [excludedCandidates, setExcludedCandidates] = useState<Set<string>>(new Set());
-  const [allocatedPaths, setAllocatedPaths] = useState<Map<string, string> | null>(null);
+  const [allocations, setAllocations] = useState<Map<string, LoraAllocationEntry> | null>(null);
   const [allocationProgress, setAllocationProgress] = useState("");
   const allocationRequest = useRef<AbortController | null>(null);
   useEffect(() => () => allocationRequest.current?.abort(), []);
@@ -97,55 +102,136 @@ export function IllustLoraBatch({ botName, inventory, readOnly, onClose, onChang
   function candidates(target: Target): IllustrationData[] {
     if (source === "manual") return loras;
     let match;
-    if (allocatedPaths) {
-      match = projectByPath.get(allocatedPaths.get(target.key) || "");
+    if (allocations) {
+      const path = allocations.get(target.key)?.path;
+      match = path ? projectByPath.get(path) : undefined;
     } else {
-      const matching = projectLoras.filter(item => item.characterName?.toLocaleLowerCase() === target.character.name.toLocaleLowerCase());
-      match = matching.find(item => item.visualCardId === target.card.id) || matching.find(item => !item.visualCardId);
+      match = matchProjectLora(projectLoras, target.character.name, target.card.id);
     }
     return match ? [{ ...selectedLora(match, true), strength }] : [];
   }
   const candidateKey = (target: Target, item: IllustrationData) => JSON.stringify([target.key, selectedLoraPath(item)]);
+  const isEntryDecided = (entry: LoraAllocationEntry | undefined) => !!entry && (entry.path === null || projectByPath.has(entry.path));
   const projectReady = !!projectLoras.length && !botLoras.error;
-  const allocatedCount = allocatedPaths ? selected.filter(target => projectByPath.has(allocatedPaths.get(target.key) || "")).length : 0;
-  const allocationComplete = allocatedPaths !== null && allocatedCount === selected.length;
-  const sourceReady = mode === "clear" || source === "manual" || projectReady && (!allocatedPaths || allocationComplete);
+  const decidedCount = allocations ? selected.filter(target => isEntryDecided(allocations.get(target.key))).length : 0;
+  const assignedCount = allocations ? selected.filter(target => {
+    const entry = allocations.get(target.key);
+    return !!entry?.path && projectByPath.has(entry.path);
+  }).length : 0;
+  const unmatchedCount = decidedCount - assignedCount;
+  const allocationComplete = allocations !== null && decidedCount === selected.length;
+  const sourceReady = mode === "clear" || source === "manual" || projectReady && (!allocations || allocationComplete);
   const strengthValid = Number.isFinite(strength) && strength >= 0 && strength <= 1;
   const manualValid = loras.every(item => typeof item.strength === "number" && Number.isFinite(item.strength) && !!selectedLoraPath(item));
   function resetMatching() {
-    setAllocatedPaths(null); setExcludedCandidates(new Set()); setError(""); setAllocationProgress("");
+    setAllocations(null); setExcludedCandidates(new Set()); setError(""); setAllocationProgress("");
+  }
+  function updateAllocationOverride(key: string, nextPath: string) {
+    setAllocations(current => {
+      if (!current) return current;
+      const next = new Map(current);
+      next.set(key, nextPath
+        ? { path: nextPath, reason: "사용자가 직접 변경했습니다.", matchType: "manual" }
+        : { path: null, reason: "사용자가 건너뜀으로 변경했습니다.", matchType: "manual" });
+      return next;
+    });
   }
   async function allocateLoras() {
     if (busy || allocationRequest.current || readOnly || !projectReady || !selected.length) return;
     const sourceCharacters: IllustrationData[] = cards.data?.bots.find((item: IllustrationData) => item.name === sourceBotName)?.characters || [];
-    const pool = projectLoras.map(item => {
-      const profiles: IllustrationData[] = sourceCharacters.find(character => character.name === item.characterName)?.card_data?.character?.profiles || [];
-      const profile = item.visualCardId ? profiles.find(card => card.id === item.visualCardId) : profiles[0];
-      return { character: item.characterName, name: item.name, ...allocationProfile(profile, item.name) };
-    });
-    // A retry keeps complete characters. The review requires a valid choice for every card.
-    const next = new Map(allocationComplete ? undefined : allocatedPaths);
+    const pool = buildCandidatePool(projectLoras, sourceCharacters);
+    const allTargetCharacters = [...new Set(characters.map(character => String(character.name || "")).filter(Boolean))];
+    // A retry keeps already-decided characters (including confirmed unmatched ones).
+    const next = new Map<string, LoraAllocationEntry>(allocationComplete ? undefined : allocations ?? undefined);
+    const pendingTargetGroups = [...selectedGroups.entries()].filter(([, group]) => !group.every(target => isEntryDecided(next.get(target.key))));
+    if (!pendingTargetGroups.length) return;
     const failures: string[] = [];
     const controller = new AbortController();
     allocationRequest.current = controller;
-    setBusy(true); setError(""); setAllocatedPaths(new Map(next)); setExcludedCandidates(new Set());
+    setBusy(true); setError(""); setAllocations(new Map(next)); setExcludedCandidates(new Set());
     try {
-      let index = 0;
-      for (const [character, group] of selectedGroups) {
-        index++;
-        if (group.every(target => projectByPath.has(next.get(target.key) || ""))) continue;
-        setAllocationProgress(`LLM 배분 중 · ${index}/${selectedGroups.size}명 · ${character}`);
+      setAllocationProgress("LLM 배분 중 · 1/2단계 캐릭터 매칭 중…");
+      const stage1Targets = pendingTargetGroups.map(([character, group]) => ({
+        character,
+        profiles: Object.fromEntries(group.map(({ card }) => [card.id, buildAllocationProfile(card, card.label)])),
+      }));
+      let stage1;
+      try {
+        stage1 = await loraRequest("bot_lora/allocate", {
+          stage: "characters",
+          bot_name: botName,
+          source_bot_name: sourceBotName,
+          project_name: projectName,
+          all_target_characters: allTargetCharacters,
+          targets: stage1Targets,
+          candidates: pool,
+        }, controller.signal);
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        setError(cause instanceof Error ? cause.message : String(cause));
+        return;
+      }
+      const resolved = stage1?.resolved && typeof stage1.resolved === "object" ? stage1.resolved : {};
+      for (const [character, group] of pendingTargetGroups) {
+        const charResolved = resolved[character];
+        if (!charResolved || typeof charResolved !== "object") continue;
         try {
-          const profiles = Object.fromEntries(group.map(({ card }) => [card.id, allocationProfile(card, card.label)]));
-          const { assignments } = await loraRequest("bot_lora/allocate", { bot_name: botName, character, profiles, candidates: pool }, controller.signal);
-          const paths = group.map(({ card }) => {
-            const number = assignments?.[card.id];
-            const path = projectLoras[number - 1]?.path;
-            if (!Number.isInteger(number) || !path) throw new Error("프로필별 LoRA 배분 결과를 확인할 수 없습니다.");
-            return path;
+          const entries = group.map(({ card }) => {
+            const raw = charResolved[card.id];
+            if (!raw || typeof raw !== "object") throw new Error("프로필별 캐릭터 매칭 결과를 확인할 수 없습니다.");
+            if (raw.candidate === null || raw.candidate === undefined) {
+              return { path: null, reason: String(raw.reason || "원본 프로젝트에 이 캐릭터의 대표 LoRA가 없어 건너뜁니다."), matchType: "unmatched" as const };
+            }
+            const number = raw.candidate;
+            const path = Number.isInteger(number) ? projectLoras[number - 1]?.path : undefined;
+            if (!path) throw new Error("캐릭터 매칭 LoRA 결과를 확인할 수 없습니다.");
+            return { path, reason: String(raw.reason || ""), matchType: toMatchType(raw.match_type, "single") };
           });
-          group.forEach((target, i) => next.set(target.key, paths[i]));
-          setAllocatedPaths(new Map(next));
+          group.forEach((target, i) => next.set(target.key, entries[i]));
+        } catch (cause) {
+          failures.push(`${character} · ${cause instanceof Error ? cause.message : String(cause)}`);
+        }
+      }
+      setAllocations(new Map(next));
+      if (stage1?.failed_characters && typeof stage1.failed_characters === "object") {
+        for (const [character, cause] of Object.entries(stage1.failed_characters)) {
+          failures.push(`${character} · ${String(cause)}`);
+        }
+      }
+      const pendingProfiles: IllustrationData[] = Array.isArray(stage1?.pending_profiles) ? stage1.pending_profiles : [];
+      for (let i = 0; i < pendingProfiles.length; i++) {
+        const pending = pendingProfiles[i];
+        const character = String(pending?.character || "");
+        const group = selectedGroups.get(character);
+        if (!group) continue;
+        const candidateNumbers: number[] = Array.isArray(pending?.candidate_numbers) ? pending.candidate_numbers : [];
+        const charCandidates = candidateNumbers.map(number => Number.isInteger(number) ? pool[number - 1] : undefined).filter(Boolean);
+        if (!charCandidates.length) {
+          failures.push(`${character} · 매칭된 후보 LoRA를 확인할 수 없습니다.`);
+          continue;
+        }
+        setAllocationProgress(`LLM 배분 중 · 2/2단계 프로필 배분 · ${i + 1}/${pendingProfiles.length}명 · ${character}`);
+        try {
+          const profiles = Object.fromEntries(group.map(({ card }) => [card.id, buildAllocationProfile(card, card.label)]));
+          const { assignments } = await loraRequest("bot_lora/allocate", {
+            stage: "profiles",
+            bot_name: botName,
+            source_bot_name: sourceBotName,
+            project_name: projectName,
+            character,
+            profiles,
+            candidates: charCandidates,
+          }, controller.signal);
+          const entries = group.map(({ card }) => {
+            const raw = assignments?.[card.id];
+            const number = raw && typeof raw === "object" ? raw.candidate : raw;
+            const path = Number.isInteger(number) ? projectLoras[number - 1]?.path : undefined;
+            if (!path) throw new Error("프로필별 LoRA 배분 결과를 확인할 수 없습니다.");
+            const reason = raw && typeof raw === "object" && typeof raw.reason === "string" ? raw.reason : "";
+            return { path, reason, matchType: "llm" as const };
+          });
+          group.forEach((target, idx) => next.set(target.key, entries[idx]));
+          setAllocations(new Map(next));
         } catch (cause) {
           if (controller.signal.aborted) return;
           failures.push(`${character} · ${cause instanceof Error ? cause.message : String(cause)}`);
@@ -271,26 +357,50 @@ export function IllustLoraBatch({ botName, inventory, readOnly, onClose, onChang
               <fieldset className="illust-lora-batch-allocation">
                 <legend>대표 LoRA 배분 방식</legend>
                 <div className="illust-actions">
-                <button type="button" className="button secondary" aria-pressed={!allocatedPaths} disabled={readOnly || busy || !projectReady} onClick={resetMatching}>일치</button>
-                <button type="button" className="button secondary" aria-pressed={!!allocatedPaths} disabled={readOnly || busy || !projectReady} onClick={() => void allocateLoras()}>LLM 배분</button>
+                <button type="button" className="button secondary" aria-pressed={!allocations} disabled={readOnly || busy || !projectReady} onClick={resetMatching}>일치</button>
+                <button type="button" className="button secondary" aria-pressed={!!allocations} disabled={readOnly || busy || !projectReady} onClick={() => void allocateLoras()}>LLM 배분</button>
+                {busy && !!allocationProgress && <button type="button" className="button danger" onClick={() => allocationRequest.current?.abort()}>배분 중단</button>}
                 <button type="button" className="button secondary" disabled={busy} onClick={() => { resetMatching(); botLoras.reload(); }}>LoRA 목록 새로고침</button>
                 </div>
               </fieldset>
-              <p className="field-help" role="status">{allocationProgress || (allocatedPaths
-                ? `대표 LoRA 배분 · 프로필 카드 ${allocatedCount}/${selected.length}개`
-                : "일치는 캐릭터 이름과 프로필 카드로 찾습니다. LLM 배분은 에셋·프로필 출력 지침과 자연어 선택 기준을 참고해 모든 선택 카드에 대표 LoRA를 하나씩 제안합니다.")}</p>
+              <p className="field-help" role="status">{allocationProgress || (allocations
+                ? `대표 LoRA 배분 · 배분 ${assignedCount}개 · 미배분 ${unmatchedCount}개 (전체 ${selected.length}개)`
+                : "일치는 캐릭터 이름과 프로필 카드로 찾습니다(단일 LoRA만 있는 캐릭터는 자동 공유). LLM 배분은 먼저 같은 캐릭터를 판별해 없는 캐릭터는 건너뛰고, 여러 LoRA가 있는 캐릭터만 프로필 선택 기준에 맞춰 배분합니다.")}</p>
               <IllustrationFeedback error={botLoras.error} />
               {!botLoras.data && !botLoras.error && <p role="status">봇 LoRA를 불러오는 중…</p>}
               {botLoras.data && !projects.length && !botLoras.error && <Empty title="적용할 봇 LoRA가 없습니다">다른 원본 봇을 선택하거나 공방 로라에서 선택한 봇의 학습 결과에 대표 LoRA를 지정하세요.</Empty>}
-              {projects.includes(projectName) && <div className="illust-lora-batch-groups">{[...selectedGroups].map(([name, group]) => <details className="illust-lora-batch-group" key={name}>
-                <summary><strong>{name}</strong><span>프로필 카드 {group.length}개 · {allocatedPaths ? "배분" : "일치"} {group.filter(target => candidates(target).length > 0).length}개</span></summary>
-                <div className="illust-lora-batch-grid">{group.map(target => <section className="illust-lora-batch-card" key={target.key}>
-                <strong>[{target.index + 1}] {target.card.label}</strong>
-                {candidates(target).map(item => allocatedPaths ? <p className="field-help" key={selectedLoraPath(item)}>{loraName(item)} · {String(item.BASE).toUpperCase()}</p> : <label className="illust-lora-batch-candidate" key={selectedLoraPath(item)}><input type="checkbox" checked={!excludedCandidates.has(candidateKey(target, item))} onChange={event => {
-                  setExcludedCandidates(current => { const next = new Set(current); if (event.target.checked) next.delete(candidateKey(target, item)); else next.add(candidateKey(target, item)); return next; });
-                }} /><span>{loraName(item)} · {String(item.BASE).toUpperCase()}</span></label>)}
-                {!candidates(target).length && <p className="field-help">{allocatedPaths ? "배분 대기" : "매칭된 LoRA 없음 · 건너뜀"}</p>}
-              </section>)}</div></details>)}</div>}
+              {projects.includes(projectName) && <div className="illust-lora-batch-groups">{[...selectedGroups].map(([name, group]) => {
+                const groupAssigned = allocations ? group.filter(target => {
+                  const entry = allocations.get(target.key);
+                  return !!entry?.path && projectByPath.has(entry.path);
+                }).length : group.filter(target => candidates(target).length > 0).length;
+                const groupUnmatched = allocations ? group.filter(target => allocations.get(target.key)?.path === null).length : 0;
+                const groupPending = allocations ? group.length - groupAssigned - groupUnmatched : 0;
+                return <details className="illust-lora-batch-group" key={name}>
+                <summary><strong>{name}</strong><span>{allocations
+                  ? `프로필 카드 ${group.length}개 · 배분 ${groupAssigned}개${groupUnmatched ? ` · 미배분 ${groupUnmatched}개` : ""}${groupPending ? ` · 대기 ${groupPending}개` : ""}`
+                  : `프로필 카드 ${group.length}개 · 일치 ${groupAssigned}개`}</span></summary>
+                <div className="illust-lora-batch-grid">{group.map(target => {
+                  const entry = allocations?.get(target.key);
+                  return <section className="illust-lora-batch-card" key={target.key}>
+                  <strong>[{target.index + 1}] {target.card.label}</strong>
+                  {allocations ? (isEntryDecided(entry) ? <>
+                    <label className="field illust-lora-batch-override">배분 LoRA
+                      <select value={entry?.path || ""} disabled={readOnly || busy} onChange={event => updateAllocationOverride(target.key, event.target.value)}>
+                        <option value="">적합한 LoRA 없음 (건너뜀)</option>
+                        {projectLoras.map(item => <option key={item.path} value={item.path}>{item.name} · {String(item.family || "ANIMA").toUpperCase()}</option>)}
+                      </select>
+                    </label>
+                    {entry?.reason && <p className="field-help">{entry.reason}</p>}
+                  </> : <p className="field-help">배분 대기</p>) : <>
+                    {candidates(target).map(item => <label className="illust-lora-batch-candidate" key={selectedLoraPath(item)}><input type="checkbox" checked={!excludedCandidates.has(candidateKey(target, item))} onChange={event => {
+                      setExcludedCandidates(current => { const next = new Set(current); if (event.target.checked) next.delete(candidateKey(target, item)); else next.add(candidateKey(target, item)); return next; });
+                    }} /><span>{loraName(item)} · {String(item.BASE).toUpperCase()}</span></label>)}
+                    {!candidates(target).length && <p className="field-help">매칭된 LoRA 없음 · 건너뜀</p>}
+                  </>}
+                </section>;
+                })}</div></details>;
+              })}</div>}
             </>}
           </div>
         </>}

@@ -5,7 +5,7 @@ import copy
 from pathlib import Path
 
 from illustration_model_presets import IllustrationModelPresets
-from illustration_json import merge_shared_style_loras
+from illustration_json import COMMON_ARTIST_KEY, merge_common_artist_tags, merge_shared_style_loras
 from preset_locations import PRESET_LOCATIONS
 from style_ref_storage import STYLE_REF_KEY, enabled_style_ref
 
@@ -89,9 +89,12 @@ def apply_asset_preset(document, preset):
     for key, value in settings.items():
         if key == STYLE_REF_KEY:
             fields[key] = enabled_style_ref(value)
+        elif key == COMMON_ARTIST_KEY:
+            continue
         elif key != "STYLE_LORA_DATA":
             fields[key] = copy.deepcopy(value)
     if not fields.get("STYLE_LORA_ACTIVATE"):
         fields["STYLE_LORA_DATA"] = {"list": []}
+    merge_common_artist_tags(fields, settings.get(COMMON_ARTIST_KEY))
     merge_shared_style_loras(fields, settings.get("STYLE_LORA_DATA", {}))
     return document

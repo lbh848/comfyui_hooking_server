@@ -63,15 +63,27 @@ def register_llm_logs(app: web.Application, project_root: Path, schema: str, run
         serialized = json.dumps(raw_record, ensure_ascii=False, sort_keys=True)
         base_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
         record = raw_record
-        # Older logs can retain thinking text without a separate token count.
-        if record.get("reasoning_tokens") is None:
+        # Recompute estimated reasoning tokens from reasoning/answer ratio for
+        # logs lacking a provider-reported count (or stored with legacy estimates),
+        # without rewriting JSONL or changing base_hash identities.
+        if record.get("reasoning_tokens") is None or record.get("reasoning_tokens_estimated") is True:
             stats = output_token_stats(
-                "", str(record.get("reasoning_text") or record.get("reasoning") or ""),
+                str(record.get("output") or ""),
+                str(record.get("reasoning_text") or record.get("reasoning") or ""),
                 completion_tokens=record.get("completion_tokens"),
                 reasoning_chars=record.get("reasoning_chars") or 0,
             )
-            record = {**record, **{key: value for key, value in stats.items()
-                                  if key.startswith("reasoning_")}}
+            reasoning_fields = {
+                key: value for key, value in stats.items()
+                if key.startswith("reasoning_")
+            }
+            if reasoning_fields:
+                record = {**record, **reasoning_fields}
+            elif record.get("reasoning_tokens_estimated") is True:
+                record = {
+                    key: value for key, value in record.items()
+                    if key not in ("reasoning_tokens", "reasoning_tokens_estimated")
+                }
         # Existing history already contains finish details; show them without
         # rewriting logs or changing identities used by history links.
         if record.get("status") == "error":

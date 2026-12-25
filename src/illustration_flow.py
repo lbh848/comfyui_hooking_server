@@ -1154,6 +1154,110 @@ def record_reference_images(prompt_json, *, decoded_assets=None):
         update(run, generation["id"], dependencies=list(dict.fromkeys([*dependencies, *node_ids])))
 
 
+def record_secondary_reference_images(
+    entries: list[dict],
+    *,
+    parent_node_ids: tuple[str, ...] | list[str] | None = None,
+    target_node_id: str | None = None,
+    advance_frontier: bool = True,
+    layout_order_base: int = 0,
+) -> list[str]:
+    """Record fetched secondary-work NPC reference images as previewable flow nodes."""
+    run = _run.get()
+    if run is None or run.get("kind") != "illustration" or not entries:
+        return []
+    raw_parents = parent_node_ids if parent_node_ids is not None else (_frontier.get() or ())
+    dependencies = list(dict.fromkeys(str(n) for n in raw_parents if n and n in run["nodes"]))
+    now = time.time()
+    created_ids: list[str] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        image_bytes: bytes | None = None
+        raw_jpeg = entry.get("jpeg_bytes")
+        if isinstance(raw_jpeg, (bytes, bytearray)) and raw_jpeg:
+            image_bytes = bytes(raw_jpeg)
+        elif isinstance(entry.get("image_b64"), str) and entry["image_b64"]:
+            try:
+                decoded = base64.b64decode(entry["image_b64"], validate=True)
+                if decoded:
+                    image_bytes = decoded
+            except Exception:
+                image_bytes = None
+        if not image_bytes:
+            continue
+
+        char_name = str(entry.get("character_name") or "").strip() or "NPC"
+        digest = hashlib.sha256(image_bytes).hexdigest()[:12]
+        source = str(entry.get("source") or "").strip()
+        tier = str(entry.get("tier") or "").strip()
+        matched_tag = str(entry.get("matched_tag") or "").strip()
+        danbooru_tag = str(entry.get("danbooru_tag") or "").strip()
+        selected_by = str(entry.get("selected_by") or "heuristic").strip() or "heuristic"
+        item_id = str(entry.get("item_id") or "").strip()
+        prompt_label = str(entry.get("label") or "").strip()
+        summary_parts = [
+            part for part in (
+                source,
+                tier,
+                "판단 모델" if selected_by == "decision" else "휴리스틱",
+            ) if part
+        ]
+        summary = " · ".join(summary_parts)
+
+        node_id = add_node(
+            run,
+            f"2차 NPC 참고 원화 · {char_name}",
+            dependencies=dependencies,
+            kind="reference",
+            executor="process",
+            layout_group="secondary_reference_image",
+            layout_order=layout_order_base + index,
+            status="completed",
+            started_at=now,
+            ended_at=now,
+            summary=summary,
+        )
+        image_url = f"/api/illustration_flow?run={run['id']}&node={node_id}&image=1&v={digest}"
+        update(
+            run,
+            node_id,
+            image_url=image_url,
+            _preview_image=image_bytes,
+            input={"character": char_name, "danbooru_tag": danbooru_tag},
+            output={
+                "source": source,
+                "tier": tier,
+                "matched_tag": matched_tag,
+                "danbooru_tag": danbooru_tag,
+                "selected_by": selected_by,
+                "item_id": item_id,
+                "label": prompt_label,
+            },
+        )
+        created_ids.append(node_id)
+
+    if created_ids:
+        if target_node_id and target_node_id in run["nodes"]:
+            dep_set = set(dependencies)
+            existing_deps = list(run["nodes"][target_node_id].get("dependencies") or ())
+            updated_deps: list[str] = []
+            replaced = False
+            for dep in existing_deps:
+                if dep in dep_set:
+                    if not replaced:
+                        updated_deps.extend(created_ids)
+                        replaced = True
+                else:
+                    updated_deps.append(dep)
+            if not replaced:
+                updated_deps.extend(created_ids)
+            update(run, target_node_id, dependencies=list(dict.fromkeys(updated_deps)))
+        if advance_frontier:
+            _frontier.set(tuple(created_ids))
+    return created_ids
+
+
 def record_image_mask(image_bytes):
     """Keep the exact mask used by this image, independent of the shared input file."""
     run = _run.get()

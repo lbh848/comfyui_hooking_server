@@ -15,6 +15,7 @@ from asset_preset_scope import AssetPresetLock, write_scope_documents
 from illustration_image_sizes import (
     LLM_IMAGE_SIZE_MAX_MEGAPIXELS,
     LLM_IMAGE_SIZE_MIN_MEGAPIXELS,
+    parse_llm_image_size_aspect_ratios,
 )
 from json_store import write_json_atomic
 from manga_page_sizes import parse_manga_page_sizes
@@ -82,6 +83,13 @@ def normalize_settings(value, mode):
                 raise ValueError("그리기 설정 값을 확인하세요: manga_page_sizes")
             settings["manga_page_sizes"] = ",".join(
                 f"{width}x{height}" for width, height in selected_sizes)
+        if "llm_image_size_aspect_ratios" in settings:
+            selected_ratios = parse_llm_image_size_aspect_ratios(
+                settings["llm_image_size_aspect_ratios"]
+            )
+            if not selected_ratios:
+                raise ValueError("그리기 설정 값을 확인하세요: llm_image_size_aspect_ratios")
+            settings["llm_image_size_aspect_ratios"] = ",".join(selected_ratios)
         for key, item in settings.items():
             default = DEFAULT_ILLUST_SETTINGS[key]
             valid = True

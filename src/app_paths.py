@@ -160,7 +160,6 @@ def initialize_layout(project_root: str | Path = SOURCE_DIR, *, run_preset_backu
     destination = data_root(source)
     destination.mkdir(parents=True, exist_ok=True)
     for bundled_name, data_name in (
-        ("prompts", "prompts"),
         ("auto_complete", "auto_complete"),
         ("defaults/illustration", "asset_data"),
         ("defaults/fonts", "fonts"),

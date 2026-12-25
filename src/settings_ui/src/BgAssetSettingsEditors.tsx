@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ArrowRight, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { Badge, Panel } from "./components";
 import { BgAssetForm } from "./BgAssetForm";
@@ -58,6 +59,7 @@ export function BgAssetSettingsEditor(props: EditorProps & {
   makerOpen?: boolean;
   onMakerToggle?: () => void;
   makerToggleDisabled?: boolean;
+  lockBanner?: ReactNode;
 }) {
   const selection = useIllustrationModelSelection();
   const defaultSlot = { ...props.defaults, asset_model_preset_id: props.slot.asset_model_preset_id, asset_workflow_type: props.slot.asset_workflow_type };
@@ -71,6 +73,7 @@ export function BgAssetSettingsEditor(props: EditorProps & {
       {makerOpen ? <PanelRightClose size={17} aria-hidden="true" /> : <PanelRightOpen size={17} aria-hidden="true" />}{makerOpen ? "메이커 닫기" : "메이커 열기"}
     </button> : undefined}
   >
+    {props.lockBanner}
     <div className="asset-preset-columns">
       <div className="asset-setting-cell asset-defaults-cell" inert={makerOpen} aria-hidden={makerOpen}>
         <div className="asset-actions"><h3>배경 그림체 기본값</h3><Badge>프리셋 선택</Badge></div>

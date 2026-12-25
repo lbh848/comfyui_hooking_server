@@ -24,6 +24,17 @@ TYPE_FOLDERS = {
 }
 
 
+CIVITAI_HOSTS = frozenset({"civitai.com", "www.civitai.com", "civitai.red", "civitai.green"})
+CIVARCHIVE_HOSTS = frozenset({"civarchive.com", "www.civarchive.com", "civitaiarchive.com"})
+
+
+def link_source(url: str) -> str:
+    """Name the supported service that resolves this address, or an empty string."""
+    host = urlsplit(url).hostname
+    return ("civitai" if host in CIVITAI_HOSTS else "civarchive" if host in CIVARCHIVE_HOSTS
+            else "huggingface" if host == "huggingface.co" else "")
+
+
 class DownloadKindError(ValueError):
     def __init__(self, required_kind: str):
         self.required_kind = required_kind
@@ -94,7 +105,7 @@ class ResourceDownloadService:
 
     def _civitai(self, value: str, kind: str, keys: dict, requested_version: str | None) -> dict:
         parsed = urlsplit(value)
-        source = "civarchive" if parsed.hostname in {"civarchive.com", "www.civarchive.com", "civitaiarchive.com"} else "civitai"
+        source = "civarchive" if parsed.hostname in CIVARCHIVE_HOSTS else "civitai"
         if source == "civitai":
             self._headers("https://civitai.com", keys)
         model_match = re.match(r"^/models/(\d+)(?:/|$)", parsed.path)
@@ -231,7 +242,7 @@ class ResourceDownloadService:
                 host = urlsplit(value).hostname
                 if host == "huggingface.co" or (not host and not value.isdecimal() and "://" not in value):
                     group = self._huggingface(value, kind, keys)
-                elif value.isdecimal() or host in {"civitai.com", "www.civitai.com", "civitai.red", "civitai.green", "civarchive.com", "www.civarchive.com", "civitaiarchive.com"}:
+                elif value.isdecimal() or link_source(value) in {"civitai", "civarchive"}:
                     if not value.isdecimal():
                         public_url(value)
                     group = self._civitai(value, kind, keys, version_id)
@@ -246,6 +257,32 @@ class ResourceDownloadService:
                     group["requiredKind"] = error.required_kind
                 groups.append(group)
         return {"groups": groups}
+
+    def resolve_recorded_lora(self, url: str, keys: dict, *, name: str, size: int, sha256: str) -> dict:
+        """Find the linked LoRA file whose content was recorded by a transfer."""
+        group = self.resolve([url], "loras", keys)["groups"][0]
+        if group.get("error"):
+            raise ValueError(group["error"])
+        with self._lock:
+            files = [self._files[item["id"]] for item in group["files"]]
+        if sha256:
+            matches = ([file for file in files if file["sha256"] == sha256]
+                       or [file for file in files if not file["sha256"] and file["name"].casefold() == name.casefold()])
+            if not matches:
+                raise ValueError(f"링크에서 {name}과(와) 내용이 같은 파일을 찾지 못했습니다.")
+            return {**matches[0], "sha256": sha256}
+        # Civitai rounds sizes to a fraction of a kilobyte.
+        sized = [file for file in files if not size or abs(file["size"] - size) <= 1024]
+        matches = [file for file in sized if file["name"].casefold() == name.casefold()] or sized
+        if len(matches) != 1:
+            raise ValueError(f"링크에서 {name}에 해당하는 파일을 하나로 정할 수 없습니다. LoRA를 직접 설치하세요.")
+        return matches[0]
+
+    def download_file(self, file: dict, target: Path, keys: dict, job: dict, cancel: Event) -> None:
+        """Download one resolved file to a caller-chosen target, reporting progress in job."""
+        self._keys = dict(keys)
+        job.update(file=file, target=target)
+        self._download(job, cancel)
 
     def status(self) -> dict:
         with self._lock:
@@ -321,6 +358,8 @@ class ResourceDownloadService:
                             size = content_range[2] if response.status_code == 206 and content_range else int(response.headers.get("Content-Length") or 0) if response.status_code == 200 else 0
                     if not size:
                         raise ValueError("다운로드 파일 크기를 확인할 수 없습니다.")
+                if job.get("expected_size") and size != job["expected_size"]:
+                    raise ValueError("링크의 파일 크기가 기록된 크기와 다릅니다.")
                 self._update(job, size=size)
                 result = self.downloader.download(url=url, target=target, expected_size=size, expected_sha256=file["sha256"], headers=headers, cancel_event=cancel,
                     progress=lambda value: self._update(job, downloaded=value.get("downloaded", 0), speed=value.get("bytes_per_second", 0)))

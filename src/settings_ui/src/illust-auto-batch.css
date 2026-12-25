@@ -87,6 +87,26 @@
 .illust-auto-manual-candidates { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); gap: 16px; list-style: none; margin: 16px 0 0; padding: 0; }
 .illust-auto-manual-candidates > li { display: flex; flex-direction: column; min-width: 0; }
 .illust-auto-manual-candidates > li > .button { width: 100%; margin-top: auto; }
+.illust-auto-profile-summary { list-style: none; margin: 0; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; border-radius: 8px; background: var(--lavender); font-size: 12px; }
+.illust-auto-profile-summary > li { display: flex; justify-content: space-between; gap: 8px; }
+.illust-auto-profile-summary strong { overflow-wrap: anywhere; }
+.illust-auto-profile-summary span { flex-shrink: 0; color: var(--muted); }
+.illust-auto-group-assign { padding: 14px; margin-bottom: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--lavender); }
+.illust-auto-group-assign h4 { margin: 0 0 6px; font-size: 15px; }
+.illust-auto-group-assign-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.illust-auto-group-assign-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.illust-auto-group-assign-row > img { width: 44px; height: 56px; object-fit: cover; border-radius: 4px; flex-shrink: 0; background: var(--lavender); }
+.illust-auto-group-assign-meta { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 160px; overflow-wrap: anywhere; }
+.illust-auto-group-assign-row > .field { flex: 0 1 220px; min-width: 150px; }
+.illust-auto-detail-profiles { display: flex; flex-direction: column; gap: 16px; }
+.illust-auto-detail-profile { padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.illust-auto-detail-profile > header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.illust-auto-detail-cell { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.illust-auto-detail-cell .illust-auto-thumbnail { margin-bottom: 0; }
+.illust-rep-batch-hint-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+@media (max-width: 640px) {
+  .illust-auto-group-assign-row > .field { flex: 1 1 100%; }
+}
 @media (max-width: 640px) {
   .llm-tabs.illust-rep-batch-tabs { margin-bottom: 12px; }
   .illust-auto-steps { gap: 5px; padding-bottom: 10px; }

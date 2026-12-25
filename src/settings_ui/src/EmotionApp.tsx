@@ -275,7 +275,7 @@ function EmotionAppContent() {
         <div hidden={tab !== "background"}>
           {backgroundMounted && <EmotionBackgroundSettings mode={backgroundMode} onModeChange={setBackgroundMode} onPresetChange={setBackgroundPreset} botSelected={botSelected} />}
         </div>
-        {addingBot && <EmotionBotApiProvider><AddIllustrationBot onClose={() => setAddingBot(false)} onAdded={name => { setAddedBot({ name }); bots.reload(); setAddingBot(false); }} /></EmotionBotApiProvider>}
+        {addingBot && <EmotionBotApiProvider><AddIllustrationBot existingBotNames={bots.data?.bots || []} onClose={() => setAddingBot(false)} onAdded={name => { setAddedBot({ name }); bots.reload(); setAddingBot(false); }} /></EmotionBotApiProvider>}
         <footer className="page-footer">
           <span><Blend size={13} /> 감정 삽화</span>
           <span>Comfy공방 · 감정 삽화</span>

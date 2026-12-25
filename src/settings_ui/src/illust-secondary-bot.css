@@ -56,6 +56,9 @@
   .illust-secondary-batch-footer { flex-wrap: wrap; }
   .illust-secondary-batch-footer > .illust-actions { margin-left: auto; }
 }
+.illust-secondary-policy-note { padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--lavender) 45%, var(--panel)); }
+.illust-secondary-policy-note strong { display: block; font-size: 12px; margin-bottom: 4px; }
+.illust-secondary-policy-note p { margin: 0; }
 @media (max-width: 520px) {
   .illust-secondary-batch-modal > .modal-content > header { padding: 14px; }
   .illust-secondary-batch-body { padding: 14px; }

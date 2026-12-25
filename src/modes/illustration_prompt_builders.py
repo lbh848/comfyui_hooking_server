@@ -6,8 +6,8 @@ from copy import deepcopy
 from illustration_image_sizes import (
     default_llm_image_size,
     is_llm_image_size_enabled,
-    llm_image_size_megapixels,
     llm_image_size_options,
+    llm_image_size_options_for_canvas,
 )
 from manga_page_sizes import MANGA_PAGE_SIZES, parse_manga_page_sizes
 from manga_page_vocabulary import vocabulary as manga_page_vocabulary
@@ -34,11 +34,12 @@ def _reference_delivery_uses_llm(toggles, key: str) -> bool:
 
 SECONDARY_BOT_GENRE = "secondary_bot"
 SECONDARY_BOT_CROSSOVER_GENRE = "secondary_bot_crossover"
+_LEGACY_SECONDARY_GENRES = frozenset({SECONDARY_BOT_GENRE, SECONDARY_BOT_CROSSOVER_GENRE})
 _CROSSOVER_WORK_SPLIT_RE = re.compile(r"[,\n，、]+")
 
 
 def is_secondary_bot_genre(genre) -> bool:
-    return str(genre or "").strip() in (SECONDARY_BOT_GENRE, SECONDARY_BOT_CROSSOVER_GENRE)
+    return str(genre or "").strip() in _LEGACY_SECONDARY_GENRES
 
 
 def is_crossover_secondary_genre(genre) -> bool:
@@ -52,17 +53,106 @@ def parse_crossover_works(value) -> list[str]:
     return list(dict.fromkeys(part.strip() for part in _CROSSOVER_WORK_SPLIT_RE.split(text) if part.strip()))
 
 
+def resolve_bot_secondary_settings(bot: dict | None) -> dict:
+    """Resolve canonical bot-level secondary settings with non-destructive legacy migration."""
+    source = bot if isinstance(bot, dict) else {}
+    raw_genre = str(source.get("genre") or "").strip()
+    raw_bot_type = str(source.get("bot_type") or "").strip().lower()
+    raw_secondary_mode = str(source.get("secondary_mode") or "").strip().lower()
+
+    legacy_work_title = str(source.get("genre_work_title") or "").strip()
+    legacy_crossover_works = str(source.get("genre_crossover_works") or "").strip()
+    legacy_crossover_bg = str(source.get("genre_crossover_background") or "").strip()
+
+    secondary_work_title = str(source.get("secondary_work_title") or "").strip() or legacy_work_title
+    secondary_crossover_works = (
+        str(source.get("secondary_crossover_works") or "").strip() or legacy_crossover_works
+    )
+    secondary_crossover_background = (
+        str(source.get("secondary_crossover_background") or "").strip() or legacy_crossover_bg
+    )
+
+    if raw_bot_type in ("original", "secondary"):
+        bot_type = raw_bot_type
+    elif raw_genre in _LEGACY_SECONDARY_GENRES:
+        bot_type = "secondary"
+    else:
+        bot_type = "original"
+
+    if raw_secondary_mode in ("single", "crossover"):
+        secondary_mode = raw_secondary_mode
+    elif raw_genre == SECONDARY_BOT_CROSSOVER_GENRE:
+        secondary_mode = "crossover"
+    else:
+        secondary_mode = "single"
+
+    if raw_genre == SECONDARY_BOT_CROSSOVER_GENRE:
+        pure_genre = secondary_crossover_background
+    elif raw_genre == SECONDARY_BOT_GENRE:
+        pure_genre = ""
+    else:
+        pure_genre = raw_genre
+
+    return {
+        "bot_type": bot_type,
+        "secondary_mode": secondary_mode,
+        "secondary_work_title": secondary_work_title,
+        "secondary_crossover_works": secondary_crossover_works,
+        "secondary_crossover_background": secondary_crossover_background,
+        "genre": pure_genre,
+    }
+
+
+def is_secondary_orchestration_active(toggles: dict | None) -> bool:
+    """Return True only for secondary output modes or explicit secondary lore analysis."""
+    if not isinstance(toggles, dict):
+        return False
+    if toggles.get("_secondary_orchestration_active") is True:
+        return True
+    from modes.illustration_context_pipeline import is_secondary_output_mode
+    return is_secondary_output_mode(toggles.get("illustration_output_mode"))
+
+
+def _effective_secondary_fields(toggles: dict | None) -> dict:
+    """Resolve secondary fields from runtime toggles without exposing legacy genres."""
+    source = toggles if isinstance(toggles, dict) else {}
+    resolved = resolve_bot_secondary_settings(source)
+    return {
+        "secondary_mode": resolved["secondary_mode"],
+        "secondary_work_title": resolved["secondary_work_title"],
+        "secondary_crossover_works": resolved["secondary_crossover_works"],
+        "secondary_crossover_background": resolved["secondary_crossover_background"],
+        "genre": resolved["genre"],
+    }
+
+
 def genre_role_kwargs(prompts, toggles) -> dict:
     prompts = prompts or {}
     toggles = toggles or {}
+    secondary_active = is_secondary_orchestration_active(toggles)
+    effective = _effective_secondary_fields(toggles)
+    if not secondary_active:
+        return {
+            "genre": effective["genre"],
+            "genre_prompt": prompts.get("genre", ""),
+            "genre_work_title": "",
+            "genre_secondary_prompt": "",
+            "genre_crossover_background": "",
+            "genre_crossover_works": "",
+            "genre_secondary_crossover_prompt": "",
+            "secondary_active": False,
+            "secondary_mode": effective["secondary_mode"],
+        }
     return {
-        "genre": toggles.get("genre", ""),
+        "genre": effective["genre"],
         "genre_prompt": prompts.get("genre", ""),
-        "genre_work_title": toggles.get("genre_work_title", ""),
+        "genre_work_title": effective["secondary_work_title"],
         "genre_secondary_prompt": prompts.get("genre_secondary", ""),
-        "genre_crossover_background": toggles.get("genre_crossover_background", ""),
-        "genre_crossover_works": toggles.get("genre_crossover_works", ""),
+        "genre_crossover_background": effective["secondary_crossover_background"],
+        "genre_crossover_works": effective["secondary_crossover_works"],
         "genre_secondary_crossover_prompt": prompts.get("genre_secondary_crossover", ""),
+        "secondary_active": True,
+        "secondary_mode": effective["secondary_mode"],
     }
 
 
@@ -98,7 +188,7 @@ def profile_context_for_prompt(value):
     return result
 
 
-def tracked_state_timeline(tracking, anchors, label, *, names=None):
+def tracked_state_timeline(tracking, anchors, label, *, names=None, empty_means_default=False):
     """Send field checkpoints while retaining the expanded state table for the UI."""
     previous = {}
     changes = {}
@@ -113,13 +203,24 @@ def tracked_state_timeline(tracking, anchors, label, *, names=None):
                     field: value for field, value in state.items()
                     if not isinstance(prior, dict) or field not in prior or prior[field] != value
                 }
-                if changed_fields or name not in previous:
+                if isinstance(prior, dict):
+                    for field, prev_val in prior.items():
+                        if prev_val and (field not in state or not state[field]):
+                            changed_fields[field] = ""
+                if changed_fields or (not empty_means_default and name not in previous):
                     changed_characters[name] = changed_fields
             elif name not in previous or state != prior:
                 changed_characters[name] = state
-            previous[name] = state
+            previous[name] = dict(state) if isinstance(state, dict) else state
         if changed_characters:
             changes[anchors.get(slot, slot)] = changed_characters
+    if empty_means_default:
+        return (variable(json.dumps(changes, ensure_ascii=False), label)
+                + "\n\nThis timeline records active overrides from the selected Profile only, in source order. "
+                "When empty, or when a character or field is omitted with no earlier override—or cleared with an empty string `\"\"`—"
+                "use the selected Profile's `default_outfit` and baseline hairstyle (never treat empty or omitted outfit tracking as nudity). "
+                "Carry forward any active non-empty override independently until its next checkpoint or reset. "
+                "Apply a checkpoint from its anchor onward, never backward.")
     return (variable(json.dumps(changes, ensure_ascii=False), label)
             + "\n\nThis timeline lists initial values and changed fields only, in source order. "
             "At each source anchor, carry forward each character's latest value for each field independently "
@@ -139,15 +240,39 @@ def blank_state_table(names, slots):
     ])
 
 
+# Single owner of the hair/eye color rule for every image-description and
+# OUTFIT tracking prompt. The uppercase heading line keeps section-stripping
+# regexes for neighbouring OUTPUT blocks from consuming it.
+HAIR_EYE_COLOR_RULE = (
+    "HAIR AND EYE COLOR AUTHORITY\n"
+    "The selected Profile owns each character's hair and eye color in every image description. "
+    "Change it only when the story establishes a real physical change to that character (dyeing, bleaching, "
+    "a wig, colored contacts, or a literal transformation) or the user's own direction explicitly requests "
+    "another color; the new color then persists until the story reverses it. "
+    "An established change replaces the conflicting Profile hair/eye color tags, including tags other instructions say to preserve. "
+    "Describe paint, blood, dirt, snow, or any other substance as a surface condition over the unchanged Profile color. "
+    "Lighting, reflections, sheen, tint, mood, figurative language, and plain narrative color wording never change it: "
+    "if history, lore, character text, or CURRENT merely describes a color different from the Profile, the Profile wins. "
+    "Honor a conflicting color in prior or tracked state only when that state or the story gives its physical cause "
+    "(e.g. `dyed blonde hair`, `silver wig`); otherwise drop it as drift. "
+    "If the Profile defines no such color, a literal source color may be used."
+)
+
+
+def outfit_system_prompt(outfit_prompt):
+    """Prepend the shared hair/eye color rule to a standalone OUTFIT tracking prompt."""
+    return prompt_join("\n\n", (part for part in (HAIR_EYE_COLOR_RULE, outfit_prompt) if part))
+
+
 def call1_messages(prompts, names, prior_status, baselines, past_text, segmented,
                    *, slots=None, slotted="", segment_slots=None):
     anchors = list(segment_slots or {f"C{i + 1:03d}": slot for i, slot in enumerate(slots or [0])})
     return [
-        {"role": "system", "content": prompts["call1_enhance"]},
+        {"role": "system", "content": outfit_system_prompt(prompts["call1_enhance"])},
         {"role": "user", "content": "# CURRENT CANONICAL CHARACTERS\n" + variable(json.dumps(names, ensure_ascii=False), "현재 대화의 등록 인물")
-         + "\n\n# PREVIOUS SAVED OUTFIT STATE (RESOLVED START; LEGACY PROSE MAY BE CHRONOLOGICAL)\n"
+         + "\n\n# PREVIOUS SAVED OUTFIT STATE (ACTIVE OVERRIDES ONLY BEFORE CURRENT; OMITTED = SELECTED PROFILE DEFAULT)\n"
          + variable(json.dumps(prior_status, ensure_ascii=False), "이전 저장 상태")
-         + "\n\n# SELECTED PROFILE / LB.EXTRA BASELINE (DEFAULT LOOK FOR UNSAVED FIELDS, EXPLICIT RETURNS TO DEFAULT, OR NEW-DAY/ROUTINE TRANSITIONS)\n"
+         + "\n\n# SELECTED PROFILE / LB.EXTRA BASELINE (AUTHORITATIVE DEFAULT LOOK — OMIT UNCHANGED DEFAULT FIELDS FROM OUTPUT)\n"
          + variable(json.dumps(baselines, ensure_ascii=False), "프로필·복장 기준")
          + "\n\n# PAST HISTORY (CONTEXT; RECONSTRUCT ONLY FIELDS WITHOUT SAVED STATE)\n"
          + variable(past_text or "(none)", "과거 대화")
@@ -177,14 +302,14 @@ def time_place_messages(prompts, names, prior_state, past_text, segmented,
 
 def selection_messages(prompts, role_context, scene_count, toggles, prior_status, past_text, segment_catalog,
                        *, emotion=False):
-    from modes.illustration_context_pipeline import render_call2_prompt
+    from modes.illustration_context_pipeline import is_manga_output_mode, render_call2_prompt
 
     explicit = ""
     if toggles.get("nsfw"):
         explicit = render_call2_prompt(prompts.get("call2_explicit", ""), toggles, include_server_limits=False)
     else:
         print("[ILLUST_CONTEXT:SELECT] NSFW OFF: NSFW 및 물리 접촉 지침 제외")
-    selection_key = "manga_select" if toggles.get("illustration_output_mode") in ("manga", "manga_both", "manga_simple") else "call2_select"
+    selection_key = "manga_select" if is_manga_output_mode(toggles.get("illustration_output_mode")) else "call2_select"
     subject_note = (
         "Each scene_plan item selects exactly ONE depicted subject: record that subject's name (a registered identity "
         "or a depicted NPC candidate name) in character, and that subject's emotion at the anchor in emotion. The "
@@ -238,7 +363,7 @@ def selection_messages(prompts, role_context, scene_count, toggles, prior_status
 
 def plan_messages(prompts, role_context, batch, batch_names, single_names, tracking, plan_profiles, past_text, segmented, toggles,
                   *, segment_slots=None, time_place=None, prior_status=None, prior_time_place=None, registered_names=None):
-    system = role_context + "\n\n" + prompts["call2_plan"]
+    system = prompt_join("\n\n", (role_context, HAIR_EYE_COLOR_RULE, prompts["call2_plan"]))
     anchors = {f"SLOT{slot}": anchor for anchor, slot in (segment_slots or {}).items()}
     return [
         {"role": "system", "content": system},
@@ -293,40 +418,51 @@ def _emotion_asset_note(batch) -> str:
 
 
 def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, raw_json=False):
+    from modes.illustration_context_pipeline import is_manga_output_mode
     toggles = toggles or {}
     if not toggles.get("overthinking_prevention_enabled"):
         return detail_system
-    if toggles.get("illustration_output_mode") in ("manga", "manga_both", "manga_simple"):
+    if is_manga_output_mode(toggles.get("illustration_output_mode")):
         composition_hints = bool(toggles.get("manga_composition_hint_enabled"))
         if single_cut:
             emit_instruction = "emit the raw JSON object directly (no `<lb-xnai>` wrapper and no markdown fences)"
             emit_short = "emit the raw JSON object directly (no `<lb-xnai>` wrapper)"
-            budget = "at most ~10 short lines / ~150 words total"
+            budget = "at most ~8 short lines / ~180 words total — spend ~70% picturing vivid visual directing (poses, acting, camera) and only ~30% on compact layout/constraints"
             if composition_hints:
                 page_rule = (
-                    "- Never walk through panels one by one in thinking. Decide this page's shots, "
-                    "beats, framing, cast, interactions, and dialogue on the fly while writing the JSON.\n"
+                    "- Spend your thinking on visual directing—picturing each shot's camera viewpoint, "
+                    "expressive body acting, silhouette contrast, and emotional impact—NOT on drafting JSON prose, "
+                    "dialogue quotes, or pixel arithmetic.\n"
                 )
                 scratchpad = (
-                    "- Allowed scratchpad only: write at most ONE compact `slot:ID` pair "
-                    "(e.g., `C001:125`—no beat descriptions, panel counts, or notation) picking one "
-                    "unused `summary` composition ID from the catalog (excluding any ALREADY USED IDs), "
-                    "plus at most 1-2 short phrases for any scene-wide constraint (such as a "
-                    "`character_negative` exclusion). Pick directly from explicitly listed catalog IDs "
-                    "on the first pass—never derive or debate transpose algebra, notation syntax, or "
-                    "forbidden IDs.\n"
-                    f"- Stop thinking immediately after that single compact allocation and {emit_short}. "
+                    "- Allowed scratchpad only (3 compact blocks in order):\n"
+                    "  1. `Core:` one short phrase naming the emotional/dramatic impact the viewer must feel at a glance.\n"
+                    "  2. `Directing:` (main focus, 1 vivid visual line per panel) camera angle/distance + concrete body pose, shoulder angle/lean, weight, expression, and silhouette contrast "
+                    "(e.g., `P1(low 3/4): A lunges forward leaning in 3/4 stance, eyes fierce` / `P2(close-up): B recoils hunched in shadow, lantern slipping from loosening fingers`).\n"
+                    "  3. `Layout:` one line holding the single allowed layout check—"
+                    "`divided (<structure, slanted edge + direction>): <few-word scene reason> vs layered (<open inset area>): <few-word scene reason> -> <picked ID>`"
+                    "—with the pick taken from the catalog's preferred 2–3 panel IDs "
+                    "(4-panel IDs sparingly; no notation/transpose debate) "
+                    "+ canvas size (`portrait` or `square`) + any `character_negative`.\n"
+                    f"- Stop thinking immediately after those 3 compact blocks and {emit_short}. "
                     "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
                 )
             else:
                 page_rule = (
-                    "- Never walk through panels one by one in thinking. Decide this page's divided "
-                    "or layered layout, shots, beats, framing, cast, interactions, and dialogue on the fly "
-                    "while writing the JSON.\n"
+                    "- Spend your thinking on visual directing—picturing each shot's camera viewpoint, "
+                    "expressive body acting, silhouette contrast, and emotional impact—NOT on drafting JSON prose, "
+                    "dialogue quotes, or pixel arithmetic.\n"
                 )
                 scratchpad = (
-                    "- Allowed scratchpad only: at most 1-2 short phrases for any scene-wide constraint "
-                    f"(such as a `character_negative` exclusion), then stop thinking immediately and {emit_short}. "
+                    "- Allowed scratchpad only (3 compact blocks in order):\n"
+                    "  1. `Core:` one short phrase naming the emotional/dramatic impact the viewer must feel at a glance.\n"
+                    "  2. `Directing:` (main focus, 1 vivid visual line per panel) camera angle/distance + concrete body pose, shoulder angle/lean, weight, expression, and silhouette contrast "
+                    "(e.g., `P1(low 3/4): A lunges forward leaning in 3/4 stance, eyes fierce` / `P2(close-up): B recoils hunched in shadow, lantern slipping from loosening fingers`).\n"
+                    "  3. `Layout:` one line holding the single allowed layout check—"
+                    "`divided (<structure, slanted edge + direction>): <few-word scene reason> vs layered (<open inset area>): <few-word scene reason> -> <pick>`"
+                    "—for a roomy 2–3 panel page (4 panels sparingly) "
+                    "+ canvas size (`portrait` or `square`) + any `character_negative`.\n"
+                    f"- Stop thinking immediately after those 3 compact blocks and {emit_short}. "
                     "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
                 )
         elif composition_hints:
@@ -340,17 +476,16 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
             )
             budget = "at most ~15 short lines / ~250 words total across the entire request, regardless of page count"
             page_rule = (
-                "- Never walk through pages or panels one by one in thinking. Decide each page's shots, "
-                "beats, framing, cast, interactions, and dialogue on the fly while writing that page's JSON.\n"
+                "- Spend your thinking only on ultra-brief visual directing hooks and one scene-fit layout ID pick per page—"
+                "NOT on panel scripts, dialogue drafts, bbox math, or layout debates.\n"
             )
             scratchpad = (
-                "- Allowed scratchpad only: write at most ONE compact `slot:ID` line "
-                "(e.g., `C001:125, C002:2, ...`—no beat descriptions, panel counts, or notation) "
-                "assigning unique `summary` composition IDs with an approximate divided/layered split "
-                "across all assigned anchors (and `-1` if requested), plus at most 1-2 short phrases for "
-                "any batch-wide constraint (such as a `character_negative` exclusion). "
-                "Pick directly from explicitly listed catalog IDs on the first pass—never derive or "
-                "debate transpose algebra, notation syntax, or forbidden IDs.\n"
+                "- Allowed scratchpad only: write at most ONE compact line per page in "
+                "`<slot>:<ID>(<size>) | <core pose/camera hook> | divided: <few-word scene reason> vs layered: <few-word scene reason> -> <pick>` format, "
+                "assigning each page an unused `summary` ID that fits its scene (reuse only under the catalog exception) from the catalog's preferred 2–3 panel IDs "
+                "(4-panel IDs only sparingly) across all assigned anchors (and `-1` if requested), plus at most 1–2 short phrases "
+                "for any batch-wide constraint (such as `character_negative`). Pick directly from explicitly listed catalog IDs on the "
+                "first pass—never derive or debate transpose algebra, notation syntax, or forbidden IDs.\n"
                 f"- Stop thinking immediately after that single compact allocation and {emit_short}. "
                 "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
             )
@@ -363,15 +498,15 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
                 "emit the raw JSON object directly (no `<lb-xnai>` wrapper)"
                 if raw_json else "begin `<lb-xnai>`"
             )
-            budget = "at most ~10 short lines / ~150 words total across the entire request, regardless of page count"
+            budget = "at most ~15 short lines / ~220 words total across the entire request, regardless of page count"
             page_rule = (
-                "- Never walk through pages or panels one by one in thinking. Decide each page's divided "
-                "or layered layout, shots, beats, framing, cast, interactions, and dialogue on the fly "
-                "while writing that page's JSON.\n"
+                "- Spend your thinking on concise visual directing (core feeling, key pose/camera contrast), "
+                "NOT on panel scripts, dialogue drafts, or bbox math.\n"
             )
             scratchpad = (
-                "- Allowed scratchpad only: at most 1-2 short phrases for any batch-wide constraint "
-                f"(such as a `character_negative` exclusion), then stop thinking immediately and {emit_short}. "
+                "- Allowed scratchpad only: at most ONE compact line per page in `Core -> Directing(pose/camera) -> Layout` order (`slot: feeling | P1(low 3/4) A lunges -> P2(close-up) B recoils, lantern slipping | divided: <few-word scene reason> vs layered: <few-word scene reason> -> <pick>`; roomy 2–3 panels), "
+                "plus at most 1–2 short words for any batch-wide constraint (such as a `character_negative` exclusion), "
+                f"then stop thinking immediately and {emit_short}. "
                 "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
             )
         manga_discipline = (
@@ -386,10 +521,11 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
             "appearance/wardrobe templates or tag lists, `page.caption`, or `page.instruction` prose "
             "in thinking.\n"
             "- Never recite, summarize, or double-check system rules (enums, `character_negative`, "
-            "formatting, or final-check items) in thinking, never compare alternative layouts, and "
-            "never backtrack or revise an already chosen decision. Downstream \"plan/design/locate before\" "
-            "and final-check instructions are satisfied inline as you stream each JSON object's fields "
-            "in order—never by pre-solving pages or running verification passes in thinking.\n"
+            "formatting, or final-check items) in thinking, never compare alternative layouts beyond the "
+            "one short two-candidate Scene-Fit Layout Check per page, and "
+            "never backtrack or revise an already chosen decision. Handle rule/format compliance, "
+            "dialogue wording, and exact numeric bboxes inline while streaming JSON—never burn "
+            "thinking on rule-recitation or pixel-math passes.\n"
             + scratchpad
         )
         return prompt_join("\n\n", (manga_discipline, detail_system))
@@ -480,11 +616,19 @@ def _combined_keyvis_user_messages(keyvis_messages, *, has_prior_status=False,
     return result
 
 
+def _format_aspect_ratio_list(aspects: list[str]) -> str:
+    if len(aspects) == 1:
+        return aspects[0]
+    if len(aspects) == 2:
+        return f"{aspects[0]} or {aspects[1]}"
+    return ", ".join(aspects[:-1]) + f", or {aspects[-1]}"
+
+
 def _llm_image_size_options_block(canvas_sizes):
     """Build the shared candidate image-size block when LLM sizing is enabled."""
     if not is_llm_image_size_enabled(canvas_sizes):
         return ""
-    options = llm_image_size_options(llm_image_size_megapixels(canvas_sizes))
+    options = llm_image_size_options_for_canvas(canvas_sizes)
     payload = {
         "image_size_options": [
             {
@@ -502,7 +646,7 @@ def _llm_image_size_options_block(canvas_sizes):
     )
 
 
-def _llm_image_size_instruction(*, moss: bool = False, mask_inline: bool = False, keyvis: bool = False) -> str:
+def _llm_image_size_instruction(*, moss: bool = False, mask_inline: bool = False, keyvis: bool = False, canvas_sizes=None) -> str:
     """English instruction guiding the LLM to pick an image_size from image_size_options."""
     target = "the `keyvis` object" if keyvis else "each scene (and `keyvis` when requested)"
     extra = (
@@ -512,22 +656,48 @@ def _llm_image_size_instruction(*, moss: bool = False, mask_inline: bool = False
         "and vertical `y`/`height` against its chosen `image_size.height`."
         if mask_inline else ""
     )
+    options = llm_image_size_options_for_canvas(canvas_sizes) if canvas_sizes is not None else llm_image_size_options()
+    if len(options) == 1:
+        only = options[0]
+        return (
+            "IMAGE SIZE SELECTION\n"
+            f"Use the only supplied `image_size` from `image_size_options` "
+            f"(`{{\"width\": {only['width']}, \"height\": {only['height']}}}`, {only['aspect']}) for {target}. "
+            "Select it BEFORE writing coordinates or framing details, and emit it as "
+            f"`{{\"width\": {only['width']}, \"height\": {only['height']}}}`." + extra
+        )
+    portrait = [item["aspect"] for item in options if item["width"] < item["height"]]
+    balanced = [item["aspect"] for item in options if item["aspect"] in ("1:1", "3:4", "4:3")]
+    landscape = [item["aspect"] for item in options if item["width"] > item["height"]]
+    bullets = []
+    if portrait:
+        bullets.append(
+            "- Vertical framing (standing full body, tall architecture, vertical height or falling, dramatic solo silhouette): "
+            f"choose a portrait option (`width < height`, such as {_format_aspect_ratio_list(portrait)})."
+        )
+    if balanced:
+        bullets.append(
+            "- Centered close-up, reaction portrait, or balanced compact framing: "
+            f"choose a square or near-square option ({_format_aspect_ratio_list(balanced)})."
+        )
+    if landscape:
+        bullets.append(
+            "- Multi-character interaction, side-by-side cast, horizontal reclining/lying axis, wide action, or establishing scenery: "
+            f"choose a landscape or wide option (`width > height`, such as {_format_aspect_ratio_list(landscape)})."
+        )
+    guidance = ("\n".join(bullets) + "\n") if bullets else ""
     return (
         "IMAGE SIZE SELECTION\n"
         f"Choose `image_size` (`{{\"width\": W, \"height\": H}}`) for {target} directly from `image_size_options` "
         "to best fit that scene's composition, framing, camera angle, and visible cast rather than repeating one fixed aspect ratio:\n"
-        "- Vertical framing (standing full body, tall architecture, vertical height or falling, dramatic solo silhouette): "
-        "choose a portrait option (`width < height`, such as 9:16, 2:3, or 3:4).\n"
-        "- Centered close-up, reaction portrait, or balanced compact framing: "
-        "choose a square or near-square option (1:1, 3:4, or 4:3).\n"
-        "- Multi-character interaction, side-by-side cast, horizontal reclining/lying axis, wide action, or establishing scenery: "
-        "choose a landscape or wide option (`width > height`, such as 4:3, 3:2, or 16:9).\n"
+        + guidance
+        + "Choose strictly from the supplied `image_size_options`—never invent an aspect ratio or resolution outside that list. "
         "Select `image_size` from `image_size_options` BEFORE writing coordinates or framing details, and emit it as "
         "`{\"width\": W, \"height\": H}`." + extra
     )
 
 
-def _adapt_moss_system_for_llm_image_size(detail_system, *, keyvis: bool = False):
+def _adapt_moss_system_for_llm_image_size(detail_system, *, keyvis: bool = False, canvas_sizes=None):
     """Replace fixed-canvas wording in DETAIL-MOSS prompts when LLM sizing is enabled."""
     updated = detail_system.replace(
         "- `image_size`: `{\"width\": W, \"height\": H}` copied from the supplied scene. Use this size for every bbox in the scene.",
@@ -541,7 +711,7 @@ def _adapt_moss_system_for_llm_image_size(detail_system, *, keyvis: bool = False
         "uses the keyvis image_size it was given.",
         "chooses its image_size from image_size_options.",
     )
-    return prompt_join("\n\n", (updated, _llm_image_size_instruction(moss=True, keyvis=keyvis)))
+    return prompt_join("\n\n", (updated, _llm_image_size_instruction(moss=True, keyvis=keyvis, canvas_sizes=canvas_sizes)))
 
 
 def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", toggles=None,
@@ -622,7 +792,8 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
                if keyvis_messages else "Return the scenes object only; do not add a keyvis property."))
         # The ordinary assembly above already appended any emotion-label note.
         return messages
-    manga = (toggles or {}).get("illustration_output_mode") in ("manga", "manga_both", "manga_simple")
+    from modes.illustration_context_pipeline import is_manga_output_mode
+    manga = is_manga_output_mode((toggles or {}).get("illustration_output_mode"))
     llm_size = not manga and is_llm_image_size_enabled(canvas_sizes)
     mask_inline = mask_inline or manga
     batch_names = {character["name"] if isinstance(character, dict) else character
@@ -660,7 +831,7 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
             positive_note=str((toggles or {}).get("positive_note") or ""),
             include_ref_choice=anima_ref_choice)[0]["content"]
     if llm_size and not mask_inline:
-        detail_system = prompt_join("\n\n", (detail_system, _llm_image_size_instruction()))
+        detail_system = prompt_join("\n\n", (detail_system, _llm_image_size_instruction(canvas_sizes=canvas_sizes)))
     if keyvis_messages:
         if mask_inline:
             # Replace the generated scenes-only example with the combined root,
@@ -703,8 +874,8 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
         if manga and plan_profiles is not None and not kv_sections["profiles"] else ""
     )
     tracking_block = (
-        "# CURRENT TRACKED OUTFIT AND HAIRSTYLE (READ-ONLY)\n"
-        + tracked_state_timeline(tracking, anchors, "추적된 복장·머리 상태", names=batch_names)
+        "# CURRENT TRACKED OUTFIT AND HAIRSTYLE (READ-ONLY; ACTIVE OVERRIDES ONLY)\n"
+        + tracked_state_timeline(tracking, anchors, "추적된 복장·머리 상태", names=batch_names, empty_means_default=True)
         if manga and tracking is not None and not kv_sections["outfit"] else ""
     )
     time_place_block = (
@@ -875,8 +1046,11 @@ def _reference_choice_instruction(target_subject: str) -> str:
     """Shared LLM body-vs-face reference selection contract for ANIMA, MOSS, and MOSS manga."""
     return (
         f"REFERENCE CHOICE\n{target_subject} includes exactly one `ref` string: `body` or `face`. "
-        "Compare that subject's depicted outfit with the supplied selected Profile's `default_outfit`, "
+        "Always compare that subject's depicted outfit against that character's selected Profile's `default_outfit` "
+        "for THIS scene/cut (not an earlier cut's different Profile or `PRIOR_OUTFIT_STATE`), "
         "or the supplied reference outfit in `lb_extra` when there is no Profile. "
+        "When no tracked outfit override is active and the character is wearing their selected Profile's default outfit "
+        "(including right after transforming or switching into that Profile), use `body`. "
         "Use `body` when it is still essentially the supplied outfit with only minor changes. "
         "Use `face` when it is a different outfit or the supplied outfit has changed substantially, "
         "including major garment replacement or removal. Judge each character and each image independently. "
@@ -926,14 +1100,15 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
     panel/character/text items. A body that breaks the frame is emitted once as
     a cross-panel actor instead of being clipped into a panel.
     """
-    manga = (toggles or {}).get("illustration_output_mode") in ("manga", "manga_both", "manga_simple")
+    from modes.illustration_context_pipeline import is_manga_output_mode
+    manga = is_manga_output_mode((toggles or {}).get("illustration_output_mode"))
     llm_size = not manga and is_llm_image_size_enabled(canvas_sizes)
     natural = is_moss_natural_detail(toggles)
     composition_hints = manga and bool((toggles or {}).get("manga_composition_hint_enabled"))
     if not manga:
         detail_system = moss_instruction_fields(detail_system, natural=natural)
         if llm_size:
-            detail_system = _adapt_moss_system_for_llm_image_size(detail_system)
+            detail_system = _adapt_moss_system_for_llm_image_size(detail_system, canvas_sizes=canvas_sizes)
     if manga:
         from modes.illustration_context_pipeline import render_call2_prompt
         detail_system = prompt_sub(
@@ -1018,10 +1193,14 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
             # A page is one generated image, not a panel-sized ANIMA request.
             entry["page_format"] = "manga_multi_panel"
             entry["panel_count"] = (
-                "2-5 primary panels; choose any count to fit the source; panel counts may repeat, "
-                "but each allowed composition may be used only once per request; 1 only for an explicitly requested splash"
+                "2-3 roomy primary panels by default (use 4 only sparingly "
+                "when distinct beats or a junction panel genuinely require it; avoid cramped 5-panel grids); "
+                "panel counts may repeat, but a composition ID may repeat only under the catalog exception; "
+                "1 only for an explicitly requested splash"
                 if composition_hints else
-                "2-5 primary panels; 1 only for an explicitly requested splash")
+                "2-3 roomy primary panels by default (use 4 only sparingly "
+                "when distinct beats or a junction panel genuinely require it; avoid cramped 5-panel grids); "
+                "1 only for an explicitly requested splash")
             entry["page_size_options"] = options
         elif llm_size:
             # Do not pre-pick a size for the model; it chooses image_size from
@@ -1050,8 +1229,8 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
         if manga and plan_profiles is not None and not kv_sections["profiles"] else ""
     )
     tracking_block = (
-        "# CURRENT TRACKED OUTFIT AND HAIRSTYLE (READ-ONLY)\n"
-        + tracked_state_timeline(tracking, anchors, "추적된 복장·머리 상태", names=batch_names)
+        "# CURRENT TRACKED OUTFIT AND HAIRSTYLE (READ-ONLY; ACTIVE OVERRIDES ONLY)\n"
+        + tracked_state_timeline(tracking, anchors, "추적된 복장·머리 상태", names=batch_names, empty_means_default=True)
         if tracking is not None and not kv_sections["outfit"] else ""
     )
     time_place_block = (
@@ -1103,7 +1282,7 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
         keyvis_block = "# KEY VISUAL OUTPUT (SAME ROOT)\n"
         if manga:
             keyvis_block += ("Include slot -1 in the scenes array: one representative MANGA PAGE summarizing the entire CURRENT section. "
-                             "It uses the same layered page schema as every other scene; do not add a separate keyvis field. "
+                             "It uses the same page schema as every other scene; do not add a separate keyvis field. "
                              "Follow the KEY VISUAL-specific section coverage and preferred panel count. "
                              "Choose image_size from these page_size_options (already scaled):\n"
                              + variable(json.dumps({"page_size_options": manga_page_size_options(canvas_sizes)},
@@ -1138,8 +1317,8 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
         return_block = (
             "Return one JSON object inside <lb-xnai> with a scenes array for these exact page anchors: "
             + variable(json.dumps([scene["slot"] for scene in prepared] + ([-1] if keyvis_messages else [])), "출력할 원문 앵커 목록")
-            + ". Follow the layered schema (`image_size`, `page`, `panels`, `cross_panel_actors`; integer `bbox` on `panels` ONLY, NO `bbox` on actors, cross_panel_actors, objects, or dialogue). "
-            + ("Include a unique unused integer `summary` composition ID on every page (IDs 4 and 18 forbidden). " if composition_hints else "")
+            + ". Follow the page schema (`image_size`, `page`, `panels`, `cross_panel_actors`; integer `bbox` on `panels` ONLY, NO `bbox` on actors, cross_panel_actors, objects, or dialogue). "
+            + ("Include an integer `summary` composition ID on every page, distinct and unused unless the catalog exception applies (IDs 4 and 18 forbidden). " if composition_hints else "")
             + "Write all captions and instructions in English; write ONLY `dialogue[].text` in "
             + variable((toggles or {}).get("speak_language") or "한국어", "만화 대사 언어") + ". "
             + ("Slot -1 is the whole-section KEYVIS page in that same scenes array. " if keyvis_messages else "")
@@ -1150,7 +1329,7 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
         return_block = (
             "Return one JSON object inside <lb-xnai> with a scenes array for these exact C anchors: "
             + variable(json.dumps([scene["slot"] for scene in prepared]), "출력할 원문 앵커 목록")
-            + ". Follow the MOSS layout schema (`slot`, `image_size`, `summary: {\"caption\": \"...\"}`, `items`; NO `bbox` on character or standalone object items—emit `bbox` + `bbox_coord_space` + `bbox_format` ONLY for a framed inset). "
+            + ". Follow the MOSS layout schema (`slot`, `image_size`, `summary: {\"caption\": \"...\"}`, `items`; NO `bbox` on character or standalone object items—emit `bbox` + `bbox_coord_space` + `bbox_format` ONLY for a framed inset). Close \"summary\": {\"caption\": \"...\"} with \"}\" BEFORE \"items\": [...] (NEVER nest \"items\" inside \"summary\"). "
             + ("Also include the single `keyvis` object in the same JSON root. " if keyvis_messages else "")
             + 'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK with zero conflicts. '
             + "No prose outside the JSON."
@@ -1222,34 +1401,47 @@ def lb_extra_system_prompt_block(system_prompt):
 def role_context(protected, lb_extra_system_prompt, *, genre="", genre_prompt="",
                  genre_work_title="", genre_secondary_prompt="",
                  genre_crossover_background="", genre_crossover_works="",
-                 genre_secondary_crossover_prompt=""):
-    genre = str(genre or "").strip()
-    genre_context = (
-        "# GENRE AND WORLD SETTING\nDepiction genre: " + variable(genre, "묘사 장르")
-        + "\n\n" + genre_prompt
-    ) if genre else ""
-    if genre == SECONDARY_BOT_GENRE:
-        title = str(genre_work_title or "").strip()
-        if not title:
-            raise ValueError("2차봇의 작품명을 입력하세요.")
-        genre_context = prompt_join("\n\n", (part for part in (
-            "# GENRE AND WORLD SETTING\nSetting mode: existing fictional work\nSource work: "
-            + variable(title, "2차봇 작품명"), genre_prompt, genre_secondary_prompt,
-        ) if part))
-    elif genre == SECONDARY_BOT_CROSSOVER_GENRE:
-        background = str(genre_crossover_background or "").strip()
-        works = str(genre_crossover_works or "").strip()
-        header = "# GENRE AND WORLD SETTING\nSetting mode: crossover of existing fictional works"
-        if background:
-            header += "\nBaseline background genre: " + variable(background, "크로스오버 배경 장르")
-        if works:
-            header += (
-                "\nMain featured works (reference hint only; do not insert as background tags): "
-                + variable(works, "크로스오버 주요 등장 작품")
+                 genre_secondary_crossover_prompt="", secondary_active=None,
+                 secondary_mode=""):
+    raw_genre = str(genre or "").strip()
+    is_legacy_single = raw_genre == SECONDARY_BOT_GENRE
+    is_legacy_crossover = raw_genre == SECONDARY_BOT_CROSSOVER_GENRE
+    pure_genre = "" if (is_legacy_single or is_legacy_crossover) else raw_genre
+    use_secondary = bool(secondary_active) if secondary_active is not None else (is_legacy_single or is_legacy_crossover)
+    mode = str(secondary_mode or "").strip().lower()
+    if not mode:
+        mode = "crossover" if is_legacy_crossover else "single"
+    title = str(genre_work_title or "").strip()
+    works = str(genre_crossover_works or "").strip()
+    background = str(genre_crossover_background or "").strip() or pure_genre
+
+    genre_context = prompt_join("\n\n", (part for part in (
+        "# GENRE AND WORLD SETTING\nDepiction genre: " + variable(pure_genre, "묘사 장르"),
+        genre_prompt,
+    ) if part)) if pure_genre else ""
+    if use_secondary:
+        if mode == "single" and title:
+            header = (
+                "# GENRE AND WORLD SETTING\nSetting mode: existing fictional work\nSource work: "
+                + variable(title, "2차봇 작품명")
             )
-        genre_context = prompt_join("\n\n", (part for part in (
-            header, genre_prompt, genre_secondary_crossover_prompt,
-        ) if part))
+            if pure_genre:
+                header += "\nDepiction genre: " + variable(pure_genre, "묘사 장르")
+            genre_context = prompt_join("\n\n", (part for part in (
+                header, genre_prompt, genre_secondary_prompt,
+            ) if part))
+        else:
+            header = "# GENRE AND WORLD SETTING\nSetting mode: crossover of existing fictional works"
+            if background:
+                header += "\nBaseline background genre: " + variable(background, "크로스오버 배경 장르")
+            if works:
+                header += (
+                    "\nMain featured works (reference hint only; do not insert as background tags): "
+                    + variable(works, "크로스오버 주요 등장 작품")
+                )
+            genre_context = prompt_join("\n\n", (part for part in (
+                header, genre_prompt, genre_secondary_crossover_prompt,
+            ) if part))
     return prompt_join("\n\n", (part for part in (protected,
         lb_extra_system_prompt_block(lb_extra_system_prompt) if lb_extra_system_prompt else "",
         genre_context) if part))
@@ -1259,7 +1451,8 @@ def detail_system_prompt(protected, lb_extra_system_prompt, detail_prompt, *,
                          explicit_policy="", moss_manga=False, natural=False,
                          genre="", genre_prompt="", genre_work_title="",
                          genre_secondary_prompt="", genre_crossover_background="",
-                         genre_crossover_works="", genre_secondary_crossover_prompt=""):
+                         genre_crossover_works="", genre_secondary_crossover_prompt="",
+                         secondary_active=None, secondary_mode=""):
     """Build the shared DETAIL system prompt for both runtime and preview.
 
     Strips built-in SELECT/V3 preset boilerplate from active bot policies while
@@ -1276,13 +1469,15 @@ def detail_system_prompt(protected, lb_extra_system_prompt, detail_prompt, *,
         genre_crossover_background=genre_crossover_background,
         genre_crossover_works=genre_crossover_works,
         genre_secondary_crossover_prompt=genre_secondary_crossover_prompt,
+        secondary_active=secondary_active,
+        secondary_mode=secondary_mode,
     )
     projected_explicit = (
         moss_manga_explicit_fields(explicit_policy, natural=natural)
         if moss_manga and explicit_policy
         else explicit_policy
     )
-    parts = (context, projected_explicit, detail_prompt)
+    parts = (context, projected_explicit, HAIR_EYE_COLOR_RULE, detail_prompt)
     return prompt_join("\n\n", (part for part in parts if part))
 
 
@@ -1292,7 +1487,8 @@ def keyvis_system_prompt(prompts, *, explicit_policy="", moss=False,
 
     Combined DETAIL+KEYVIS calls already carry the compatibility envelope,
     active bot image policy, explicit policy, and shared illustration rules
-    in DETAIL, so KEYVIS contributes only its own role instructions.
+    (including HAIR_EYE_COLOR_RULE) in DETAIL, so KEYVIS contributes only its
+    own role instructions.
     """
     if moss_manga:
         return prompts["call2_keyvis_manga"]
@@ -1303,6 +1499,7 @@ def keyvis_system_prompt(prompts, *, explicit_policy="", moss=False,
         prompts.get("call2_job", ""),
         prompts.get("call2_common", ""),
         explicit_policy,
+        HAIR_EYE_COLOR_RULE,
         prompts.get("call2_keyvis", ""),
     ) if part))
 
@@ -1329,7 +1526,7 @@ def _registered_alias_reference(selected_names, registered_aliases) -> str:
     return "\n".join(lines)
 
 
-def resolution_messages(profile_inference_enabled, selected_names, tracked_state, catalog, segmented_current, card_identity_context, persona_context, profile_system, *, selection=None, anchors=None, draw_point_anchors=None, emotion=False, background_context=None, registered_aliases=None, pre_resolved_characters=None):
+def resolution_messages(profile_inference_enabled, selected_names, tracked_state, catalog, segmented_current, card_identity_context, persona_context, profile_system, *, selection=None, anchors=None, draw_point_anchors=None, emotion=False, background_context=None, registered_aliases=None, pre_resolved_characters=None, secondary_bot=False):
     # NPC candidates are part of the resolve contract regardless of whether the
     # NPC card-generation node is enabled. The toggle only controls card/image
     # creation, not whether unregistered participants are identified.
@@ -1404,7 +1601,14 @@ def resolution_messages(profile_inference_enabled, selected_names, tracked_state
             "subject is depicted (such as an environmental or anonymous-crowd view). "
             "A later stage may create their visual cards before PLAN/DETAIL; card generation can be "
             "disabled, but the scene cast still names the candidate. Preserve the active visible-subject "
-            "policy. Do not predict visual tags here.\n\n"
+            "policy. Do not predict visual tags here."
+            + (" Always set source_work to the canonical or English title of the existing fictional "
+               "work whenever narrative clues (name, school/faction, signature weapon/technique, title, "
+               "or summon lore) clearly identify an existing fictional character—even if the work title "
+               "itself is not written verbatim in the narrative. This inference is allowed for "
+               "source_work identification only; use \"\" only for genuinely original or unidentifiable characters."
+               if secondary_bot else "")
+            + "\n\n"
         ) if npc_extension else ""
         scene_fields = (
             "character (exactly ONE depicted subject: a registered name or a depicted NPC candidate name), "
@@ -1449,7 +1653,9 @@ def resolution_messages(profile_inference_enabled, selected_names, tracked_state
                if emotion else
                "Each npc_candidates item has name (a new stable English storage identifier), aliases ")
             + "(actual narrative names or titles), description (short English source-grounded identity and role), "
-            "and anchors (exact CURRENT C anchors in three-digit form). No extra fields."
+            + ("source_work (canonical or English title of the existing fictional work inferred from canonical clues if recognizable, or \"\" if original or unknown), "
+               if secondary_bot else "")
+            + "and anchors (exact CURRENT C anchors in three-digit form). No extra fields."
         ) if npc_extension else (
             "Return only a JSON object with characters and scene_plan arrays.\n"
             "Each top-level characters item has name (an exact registered name from the list above).\n"
@@ -1677,6 +1883,11 @@ def npc_generation_instruction_block(instruction):
     )
 
 
+def npc_world_context_block(toggles) -> str:
+    """Return only the structured genre/secondary-work header for card generation."""
+    return role_context("", "", **genre_role_kwargs({}, toggles))
+
+
 def npc_card_instructions(prompts, toggles, *, include_genre: bool = True):
     moss = (toggles or {}).get("illustration_model_family") == "moss"
     # MOSS uses its own card instruction so the existing ANIMA prompt is not
@@ -1693,12 +1904,17 @@ def npc_card_instructions(prompts, toggles, *, include_genre: bool = True):
 
 def npc_generation_messages(prompts, candidates, past_text, segmented, toggles, *, name_tag_candidates=None, include_genre: bool = True):
     from modes.illustration_npc import NPC_GENDER_TAGS
-    genre = str((toggles or {}).get("genre") or "").strip()
-    secondary_bot = is_secondary_bot_genre(genre)
+    secondary_bot = is_secondary_orchestration_active(toggles)
+    effective = _effective_secondary_fields(toggles)
+    use_single_secondary = (
+        secondary_bot
+        and effective["secondary_mode"] == "single"
+        and bool(effective["secondary_work_title"])
+    )
     secondary_npc_prompt = (
-        prompts.get("npc_generation_secondary_crossover")
-        if genre == SECONDARY_BOT_CROSSOVER_GENRE
-        else prompts.get("npc_generation_secondary") if genre == SECONDARY_BOT_GENRE else ""
+        prompts.get("npc_generation_secondary")
+        if use_single_secondary
+        else prompts.get("npc_generation_secondary_crossover") if secondary_bot else ""
     )
     return [
         {"role": "system", "content": prompt_join("\n\n", filter(None, [
@@ -1972,7 +2188,7 @@ def mask_messages(system_prompt, scene_payload, *, mask_inline=False, generation
              "FIELD OWNERSHIP\n`background_prompt` owns shared camera, framing, environment including static shared objects, time and lighting. `composition_prompt` owns placement, visible extent, body support, action, contact, occlusion and any permitted anonymous fragment. `regions[].character_prompt` owns only its subject's visible identity, current wardrobe or coverage and main pose/action, whether registered or NPC. Describe each fact once in its owning field. An anonymous fragment has no region or identity of its own.")
             + ("" if keyvis else " For a source-supported image with no independently depicted person, return an empty regions array and describe its composition without inventing a person."),
             _reference_choice_instruction("Every region") if include_ref_choice else "",
-            (_llm_image_size_instruction(mask_inline=True, keyvis=keyvis)
+            (_llm_image_size_instruction(mask_inline=True, keyvis=keyvis, canvas_sizes=canvas_sizes)
              if llm_size else
              "CANVAS\n" + variable(json.dumps({key: value for key, value in canvas_sizes.items()
                                                if key in ("solo", "group")}, ensure_ascii=False),
@@ -1994,19 +2210,22 @@ def keyvis_context_messages(keyvis_system, lb_extra_system_prompt, keyvis_profil
                             *, time_place=None, segment_slots=None, prior_status=None, prior_time_place=None,
                             mask_inline=False, mask_prompt="", canvas_sizes=None, positive_note="", toggles=None,
                             genre_prompt="", genre_secondary_prompt="", genre_secondary_crossover_prompt="", moss=False):
+    from modes.illustration_context_pipeline import is_manga_output_mode
     anchors = {f"SLOT{slot}": anchor for anchor, slot in (segment_slots or {}).items()}
-    manga = moss and (toggles or {}).get("illustration_output_mode") in ("manga", "manga_both", "manga_simple")
+    manga = moss and is_manga_output_mode((toggles or {}).get("illustration_output_mode"))
     combined_in_detail = bool(moss or (toggles or {}).get("keyvis_in_detail_enabled"))
     # Combined generation already receives genre, active bot image policy,
     # and regional mask instructions from DETAIL.
     if not combined_in_detail:
-        keyvis_system = role_context(
-            keyvis_system, "", genre=(toggles or {}).get("genre", ""), genre_prompt=genre_prompt,
-            genre_work_title=(toggles or {}).get("genre_work_title", ""),
-            genre_secondary_prompt=genre_secondary_prompt,
-            genre_crossover_background=(toggles or {}).get("genre_crossover_background", ""),
-            genre_crossover_works=(toggles or {}).get("genre_crossover_works", ""),
-            genre_secondary_crossover_prompt=genre_secondary_crossover_prompt)
+        role_kwargs = genre_role_kwargs(
+            {
+                "genre": genre_prompt,
+                "genre_secondary": genre_secondary_prompt,
+                "genre_secondary_crossover": genre_secondary_crossover_prompt,
+            },
+            toggles,
+        )
+        keyvis_system = role_context(keyvis_system, "", **role_kwargs)
     if not combined_in_detail and (mask_inline or (toggles or {}).get("multi_char_mask_enabled", False)):
         generation_system = prompt_join("\n\n", (part for part in (keyvis_system,
             lb_extra_system_prompt_block(lb_extra_system_prompt) if lb_extra_system_prompt else "") if part))
@@ -2015,7 +2234,7 @@ def keyvis_context_messages(keyvis_system, lb_extra_system_prompt, keyvis_profil
             positive_note=positive_note,
             include_ref_choice=_reference_delivery_uses_llm(toggles, "anima_reference_delivery"))[0]["content"]
     if not combined_in_detail and not moss and not mask_inline and not manga and is_llm_image_size_enabled(canvas_sizes):
-        keyvis_system = prompt_join("\n\n", (keyvis_system, _llm_image_size_instruction(keyvis=True)))
+        keyvis_system = prompt_join("\n\n", (keyvis_system, _llm_image_size_instruction(keyvis=True, canvas_sizes=canvas_sizes)))
     keyvis_messages = [{"role": "system", "content": keyvis_system}]
     if (lb_extra_system_prompt and not combined_in_detail and not manga
             and not (mask_inline or (toggles or {}).get("multi_char_mask_enabled", False))):
@@ -2023,12 +2242,12 @@ def keyvis_context_messages(keyvis_system, lb_extra_system_prompt, keyvis_profil
     keyvis_messages.append({"role": "user", "content": "# AUTHORITATIVE FIXED APPEARANCE BY STORY INSTANT\n"
         + variable(json.dumps(profile_context_for_prompt(keyvis_profiles), ensure_ascii=False), "시점별 확정 프로필")
         + ("\n\n# CHRONOLOGICAL OUTFIT AND HAIRSTYLE REFERENCES BY STORY INSTANT\n"
-        + tracked_state_timeline(tracking, anchors, "복장·머리 상태 타임라인")
+        + tracked_state_timeline(tracking, anchors, "복장·머리 상태 타임라인", empty_means_default=True)
            if tracking is not None else "")
-        + "\n\nA resolved Profile applies from its START/Cxxx anchor, including scenes anchored there and owns fixed identity, including inherent hair color, eye color and skin tone (do not alter, tint, or supplement them from atmospheric, poetic, lighting-sheen, or off-card narrative complexion prose—if the Profile omits a skin-tone tag, omit skin-tone words completely rather than importing narrative tan/bronzed/dark/pale skin; override hair color or skin tone only for an explicit dyeing, bleaching, wig, body-paint, or literal color-transformation event). When an outfit/hair checkpoint timeline is supplied, its carried-forward values own the current wardrobe and hairstyle/arrangement: "
-        + ("choose each panel's supported instant compatible with its own C anchor state, " if manga else
-           "choose one supported instant compatible with its own C anchor state, ")
-        + "preserving established items, garment colors and hair arrangement while keeping the Profile's inherent hair color, describing hair from the finished visual silhouette (omitting any Profile default hairstyle or unrendered hanging length/drape superseded by the anchor's tracked hair—never blending a superseded bun into tracked `hair down` or adding `long hair` to a fully gathered bun/updo with no hanging hair), and omitting any trait excluded by that character's Profile character_negative (applied only to its owner, never to other characters). When the timeline is absent, determine current outfit and hair from source chronology and earlier context—letting explicit source-established outfit or hairstyle changes supersede conflicting Profile defaults without blending superseded defaults or unrendered hanging length in—while applying Profile defaults whenever narrative and memory are silent or return to the character's usual look. Do not merge incompatible instants."})
+        + "\n\nA resolved Profile applies from its START/Cxxx anchor, including scenes anchored there and owns fixed identity, including inherent hair color, eye color and skin tone. The system instructions' HAIR AND EYE COLOR AUTHORITY also governs this Key Visual. Do not alter, tint, or supplement skin tone from atmospheric, poetic, lighting-sheen, or off-card narrative complexion prose—if the Profile omits a skin-tone tag, omit skin-tone words completely rather than importing narrative tan/bronzed/dark/pale skin; override skin tone only for an explicit body-paint or literal color-transformation event. When an outfit/hair checkpoint timeline is supplied, it records active overrides only: where a field has an active non-empty override at the anchor, that override owns the current wardrobe or hairstyle/arrangement; where the timeline is empty, omitted with no prior override, or cleared with `\"\"`, use that anchor's resolved Profile `default_outfit` and baseline hairstyle directly without grafting extra unprofiled garments from literary or lorebook prose (never treat empty or omitted outfit tracking as nudity). "
+        + ("Choose each panel's supported instant compatible with its own C anchor state, " if manga else
+           "Choose one supported instant compatible with its own C anchor state, ")
+        + "preserving established overrides, garment colors and hair arrangement while keeping the hair color assigned by HAIR AND EYE COLOR AUTHORITY, describing hair from the finished visual silhouette (omitting any Profile default hairstyle or unrendered hanging length/drape superseded by the anchor's tracked hair—never blending a superseded bun into tracked `hair down` or adding `long hair` to a fully gathered bun/updo with no hanging hair), and omitting any trait excluded by that character's Profile character_negative (applied only to its owner, never to other characters). When the timeline is absent, determine current outfit and hair from source chronology and earlier context—letting explicit source-established outfit or hairstyle changes supersede conflicting Profile defaults without blending superseded defaults or unrendered hanging length in—while applying Profile defaults whenever narrative and memory are silent, merely re-describe the Profile's default look, or return to the character's usual look. Do not merge incompatible instants."})
     if prior_status:
         keyvis_messages.append({"role": "user", "content": "# PREVIOUS SAVED OUTFIT (BEFORE CURRENT; APPLY SOURCE CHANGES)\n"
             + variable(json.dumps(prior_status, ensure_ascii=False), "이전 저장 복장")})

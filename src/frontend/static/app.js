@@ -20790,8 +20790,7 @@
             { key: 'extract_outfit',           label: '복장 추출',          kind: '텍스트', modality: 'text', group: 'outfit_workflow', locked: true },
             { key: 'enhance_outfit',           label: '복장 정제',          kind: '텍스트', modality: 'text', group: 'outfit_workflow', locked: true },
             { key: 'restore_workflow',         label: '수동 그리기/복원(LLM)', kind: '텍스트', modality: 'text', group: 'outfit_workflow' },
-            { key: 'classify_face_tags',       label: '얼굴/눈 태그 분류',  kind: '비전', modality: 'vision', group: 'asset_management' },
-            { key: 'refine_lb_extra',          label: '외모/복장 태그 정제',kind: '비전', modality: 'vision', group: 'asset_management' },
+            { key: 'tag_classify_refine',      label: '태그 분류 및 정제',  kind: '비전', modality: 'vision', group: 'asset_management' },
             { key: 'refine_lora_prompt',       label: 'LoRA/에셋/스타일 정제', kind: '비전', modality: 'vision', group: 'asset_management' },
             { key: 'refine_lora_test_setup',   label: '테스트 이미지 일괄 세팅(봇/에셋)',kind: '텍스트', modality: 'text', group: 'asset_management' },
             { key: 'lora_prompt_review',       label: 'LoRA 프롬프트 2차 검수', kind: '비전/JSON', modality: 'vision', group: 'developer_settings' },
@@ -38965,7 +38964,7 @@
                 updatePostprocessStatus(!checked);
                 showToast('후처리 설정 저장 실패: ' + (e.message || e));
             } finally {
-                input.disabled = ['manga', 'manga_both', 'manga_simple'].includes(_illustrationContextToggles.illustration_output_mode);
+                input.disabled = ['manga', 'manga_both', 'manga_simple', 'manga_secondary_simple'].includes(_illustrationContextToggles.illustration_output_mode);
             }
         }
 
@@ -53049,7 +53048,7 @@
 
         function applyIllustImageSizeLock() {
             updateChansubAdvancedOptions();
-            const manga = ['manga', 'manga_both', 'manga_simple'].includes(_illustrationContextToggles.illustration_output_mode);
+            const manga = ['manga', 'manga_both', 'manga_simple', 'manga_secondary_simple'].includes(_illustrationContextToggles.illustration_output_mode);
             for (const id of ['illust-img-w', 'illust-img-h']) {
                 const control = document.getElementById(id);
                 if (control) control.disabled = manga;
@@ -54761,7 +54760,7 @@
                 description: '출력 방식과 단계별 사용 여부를 설정합니다. OUTFIT·TIME & PLACE·PLAN은 독립적으로 끌 수 있으며, 생략한 판단은 원문을 받은 후속 LLM이 수행합니다.',
                 fields: [
                     {key: 'illustration_model_family', label: '그림 모델', type: 'select', skipSave: true, disabled: true, help: '그림 모델 설정에서 선택한 모델 계열을 자동으로 따릅니다. 모델 계열을 바꾸려면 그림 모델 설정에서 프리셋이나 그림 모델을 변경하세요.', options: [{value: 'moss', label: 'MOSS'}, {value: 'anima', label: 'ANIMA'}]},
-                    {key: 'illustration_output_mode', label: '출력 모드', type: 'select', help: '심플 모드는 컷 마커를 기준으로 실시간 또는 1회 호출로 생성합니다. 만화 삽화·일반 만화(심플) 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.', options: [{value: 'illustration', label: '일반 삽화'}, {value: 'illustration_simple', label: '일반 삽화(심플)'}, {value: 'manga', label: '만화 삽화', mossOnly: true}, {value: 'manga_simple', label: '일반 만화(심플)', mossOnly: true}], onchange: 'onIllustrationOutputModeChange(this)'},
+                    {key: 'illustration_output_mode', label: '출력 모드', type: 'select', help: '심플 모드는 컷 마커를 기준으로 실시간 또는 1회 호출로 생성합니다. 2차 삽화·2차 만화는 심플 베이스 2차봇 오케스트레이션 모드입니다. 만화 출력 모드는 MOSS 그림 모델에서만 선택할 수 있습니다.', options: [{value: 'illustration', label: '일반 삽화'}, {value: 'illustration_simple', label: '일반 삽화(심플)'}, {value: 'illustration_secondary_simple', label: '2차 삽화'}, {value: 'manga', label: '만화 삽화', mossOnly: true}, {value: 'manga_simple', label: '일반 만화(심플)', mossOnly: true}, {value: 'manga_secondary_simple', label: '2차 만화', mossOnly: true}], onchange: 'onIllustrationOutputModeChange(this)'},
                     {key: 'original_asset_enabled', label: '원본 에셋 출력', type: 'toggle', help: '업로드된 원본 에셋을 함께 선택해 출력합니다. 출력 장수는 에셋 선택 탭에서 설정합니다.'},
                     {key: 'simple_llm_call_mode', label: '심플 LLM 호출 모드', type: 'select', help: '심플 모드에서 컷을 LLM에 전달하는 방식입니다. LLM 1회 호출은 응답이 끝날 때까지 모든 컷을 모아 LLM을 한 번만 호출합니다. LLM당 출력 수 배당은 아래에서 지정한 컷 수만큼 모일 때마다 나눠 호출합니다.', options: [{value: 'single', label: 'LLM 1회 호출'}, {value: 'per_llm', label: 'LLM당 출력 수 배당'}], onchange: 'onSimpleLlmCallModeChange(this)'},
                     {key: 'simple_cuts_per_llm', label: '심플 LLM당 출력 수', type: 'number', min: 1, max: 30, step: 1, help: 'LLM당 출력 수 배당 모드에서 LLM 1회 호출당 처리할 컷(삽화·만화 페이지) 수입니다. 1이면 컷이 닫힐 때마다 즉시 1장씩 호출하고, 2 이상이면 지정한 수만큼 모일 때마다(응답 완료 시 남은 컷 포함) 한 번에 묶어 호출해 입력 토큰을 줄입니다.'},
@@ -54926,8 +54925,10 @@
             Array.from(modeSelect.options).forEach(option => {
                 if (option.dataset.illustMossOnly === 'true') option.disabled = family === 'anima';
             });
-            if (family === 'anima' && ['manga', 'manga_both', 'manga_simple'].includes(modeSelect.value)) {
-                modeSelect.value = modeSelect.value === 'manga_simple' ? 'illustration_simple' : 'illustration';
+            if (family === 'anima' && ['manga', 'manga_both', 'manga_simple', 'manga_secondary_simple'].includes(modeSelect.value)) {
+                modeSelect.value = modeSelect.value === 'manga_secondary_simple'
+                    ? 'illustration_secondary_simple'
+                    : modeSelect.value === 'manga_simple' ? 'illustration_simple' : 'illustration';
                 onIllustrationOutputModeChange(modeSelect);
             }
         }
@@ -55370,7 +55371,7 @@
             const outputMode = _illustrationContextToggles.illustration_output_mode || 'illustration';
             body.querySelectorAll('[data-illust-selection-mode]').forEach(group => {
                 const enabled = (group.dataset.illustSelectionMode === 'manga'
-                    ? ['manga', 'manga_both', 'manga_simple'] : ['illustration', 'illustration_simple', 'both', 'composite', 'composite_both']).includes(outputMode);
+                    ? ['manga', 'manga_both', 'manga_simple', 'manga_secondary_simple'] : ['illustration', 'illustration_simple', 'illustration_secondary_simple', 'both', 'composite', 'composite_both']).includes(outputMode);
                 group.disabled = !enabled;
                 group.classList.toggle('is-locked', !enabled);
                 group.setAttribute('aria-disabled', String(!enabled));
@@ -55401,8 +55402,8 @@
                 );
                 subpanel.classList.toggle('is-locked', fullyLocked);
             });
-            const manga = ['manga', 'manga_both', 'manga_simple'].includes(outputMode);
-            const simpleMode = ['illustration_simple', 'manga_simple'].includes(outputMode);
+            const manga = ['manga', 'manga_both', 'manga_simple', 'manga_secondary_simple'].includes(outputMode);
+            const simpleMode = ['illustration_simple', 'illustration_secondary_simple', 'manga_simple', 'manga_secondary_simple'].includes(outputMode);
             const simpleGroup = body.querySelector('[data-illust-simple-group]');
             const simpleCallModeControl = body.querySelector('[data-illust-toggle="simple_llm_call_mode"]');
             const simpleLlmCallMode = (simpleCallModeControl?.value || _illustrationContextToggles.simple_llm_call_mode) === 'single' ? 'single' : 'per_llm';

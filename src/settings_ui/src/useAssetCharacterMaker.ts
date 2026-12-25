@@ -41,6 +41,7 @@ export function useAssetCharacterMaker(draft: AssetRecord, character: ReturnType
   const [history, setHistory] = useState<CharacterHistory | null>(null);
   const [selectedId, setSelectedId] = useState("");
   const [busy, setBusy] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const writing = useRef(false);
@@ -82,7 +83,7 @@ export function useAssetCharacterMaker(draft: AssetRecord, character: ReturnType
     const controller = new AbortController();
     pendingId.current = "";
     pendingVersion.current = "";
-    setSelectedId(""); setError(""); setNotice("");
+    setSelectedId(""); setError(""); setNotice(""); setStopping(false);
     void reload(controller.signal);
     const focus = () => { if (!writing.current) void reload(controller.signal); };
     window.addEventListener("focus", focus);
@@ -96,7 +97,7 @@ export function useAssetCharacterMaker(draft: AssetRecord, character: ReturnType
   }, [data?.pending?.id, reload]);
 
   async function act(action: "snapshot" | "propose" | "generate" | "apply" | "rollback" | "reset", extra: AssetRecord = {}) {
-    if (!name || writing.current) return false;
+    if (!name || writing.current || stopping) return false;
     writing.current = true; setBusy(true); setError(""); setNotice("");
     ++requestSequence.current;
     try {
@@ -146,6 +147,45 @@ export function useAssetCharacterMaker(draft: AssetRecord, character: ReturnType
     finally { writing.current = false; setBusy(false); }
   }
 
+  async function cancel() {
+    if (!name || !data?.pending || stopping || writing.current) return false;
+    const currentPending = data.pending;
+    const wasGenerate = currentPending.phase === "generate";
+    const hadPass1 = (currentPending.deep_pass || 1) >= 2 || wasGenerate;
+    writing.current = true; setStopping(true); setError(""); setNotice("");
+    ++requestSequence.current;
+    try {
+      const result = await assetRequest("asset/character-maker", {
+        action: "cancel", name, request_id: currentPending.id,
+      }) as CharacterHistory;
+      if (currentName.current === name) {
+        pendingId.current = result.pending?.id || "";
+        pendingVersion.current = result.pending?.version_id || "";
+        setHistory(result);
+        const latestVersionId = result.versions.at(-1)?.id || "";
+        if (latestVersionId) setSelectedId(current => current || latestVersionId);
+        setNotice(
+          result.pending
+            ? "요청 상태를 다시 불러왔습니다."
+            : hadPass1
+              ? (wasGenerate
+                ? "이미지 생성을 중지했습니다. 이미 보관된 결과는 유지됩니다."
+                : "진행 중인 작업을 중지했습니다. 이미 보관된 결과는 유지됩니다.")
+              : "AI 요청을 중지했습니다."
+        );
+      }
+      return true;
+    } catch (cause) {
+      if (currentName.current === name) {
+        setError(cause instanceof Error ? cause.message : "작업 중지 요청에 실패했습니다.");
+      }
+      return false;
+    } finally {
+      writing.current = false;
+      setStopping(false);
+    }
+  }
+
   const selected = data?.versions.find(version => version.id === selectedId) || data?.versions.at(-1);
-  return { data, selected, select: setSelectedId, settings, busy, error, notice, act, reload, modelFamily, setModelFamily, activeModelFamily };
+  return { data, selected, select: setSelectedId, settings, busy, stopping, error, notice, act, cancel, reload, modelFamily, setModelFamily, activeModelFamily };
 }

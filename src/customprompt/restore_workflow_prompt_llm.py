@@ -678,15 +678,41 @@ async def run(
     started_at = time.time()
     result = None
     error_message = None
-    try:
-        from modes.llm_service import callLLMTask
+    usage: dict = {}
+    execution_complete: dict = {}
+    resolved_slot = ""
+    resolved_service = ""
+    resolved_model = ""
+    from llm_token_usage import resolve_usage_summary, usage_history_fields
 
+    def observe_execution(event):
+        event_type = str(event.get("type") or "")
+        if event_type == "attempt_start":
+            usage.clear()
+        elif event_type == "execution_complete":
+            execution_complete.update(event)
+
+    try:
+        from modes.llm_service import (
+            callLLMTask,
+            routing_primary_model,
+            routing_primary_service,
+            routing_primary_slot,
+        )
+
+        resolved_slot = str(routing_primary_slot("restore_workflow") or "")
+        resolved_service = str(routing_primary_service("restore_workflow") or "")
+        resolved_model = str(routing_primary_model("restore_workflow") or "")
         result = await callLLMTask(
             "restore_workflow",
             messages,
             json_mode=True,
             result_validator=validate_result,
+            metadata_sink=usage,
+            execution_observer=observe_execution,
         )
+        if execution_complete.get("llm_slot"):
+            resolved_slot = str(execution_complete["llm_slot"])
     except Exception as exc:
         error_message = f"{type(exc).__name__}: {exc}"
         print(f"{LOG_PREFIX} callLLMTask 예외: {error_message}")
@@ -709,8 +735,14 @@ async def run(
         _record_llm_history(history_logger, {
             "ts": datetime.datetime.now().isoformat(timespec="seconds"),
             "prompt_id": prompt_id,
+            "call_name": "restore_workflow",
+            "task_key": "restore_workflow",
+            "llm_slot": resolved_slot,
+            "service": resolved_service,
+            "model": resolved_model,
             "input": messages,
             "output": result or "",
+            **usage_history_fields(usage),
             "elapsed": elapsed,
             "status": "error",
             "error": message,
@@ -725,23 +757,31 @@ async def run(
         await _notify_llm_widget("error", {"error": str(exc)})
         return {"positive": "", "negative": ""}
 
-    estimated_tokens = max(1, len(str(result)) // 3)
-    estimated_tps = round(estimated_tokens / elapsed, 1) if elapsed > 0 else 0.0
+    completion_tokens, recorded_elapsed, recorded_tps = resolve_usage_summary(
+        usage, str(result), elapsed,
+    )
     await _notify_llm_widget("done", {
         "text": str(result),
-        "completion_tokens": estimated_tokens,
-        "elapsed": elapsed,
-        "tps": estimated_tps,
+        "completion_tokens": completion_tokens,
+        "elapsed": recorded_elapsed,
+        "tps": recorded_tps,
+        "ttft": usage.get("ttft"),
     })
     _record_llm_history(history_logger, {
         "ts": datetime.datetime.now().isoformat(timespec="seconds"),
         "prompt_id": prompt_id,
+        "call_name": "restore_workflow",
+        "task_key": "restore_workflow",
+        "llm_slot": resolved_slot,
+        "service": resolved_service,
+        "model": resolved_model,
         "input": messages,
         "output": result,
-        "completion_tokens": estimated_tokens,
-        "elapsed": elapsed,
-        "tps": estimated_tps,
-        "ttft": None,
+        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        "completion_tokens": completion_tokens,
+        **usage_history_fields(usage),
+        "elapsed": recorded_elapsed,
+        "tps": recorded_tps,
         "status": "ok",
     })
 

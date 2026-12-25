@@ -15,12 +15,13 @@ import time
 import traceback
 
 import illustration_flow
+from llm_token_usage import usage_history_fields
 from modes import bot_lora_mode as storage
 from modes import llm_service
 from modes.lighbd_service import _log_lighbd_history
 
 ROOT = Path(__file__).resolve().parents[1]
-PROMPTS = data_root(ROOT) / "prompts" / "auto_lora_prompt"
+PROMPTS = ROOT / "prompts" / "auto_lora_prompt"
 BACKUPS = data_root(ROOT) / "backups" / "lora_feedback"
 
 
@@ -139,7 +140,8 @@ async def feedback_call(manager, item, task_key, prompt_name, content, *, inputs
             "input": messages, "output": raw, "status": "error" if failure else "ok",
             "error": event.get("reason") or event.get("error") or "",
             "prompt_tokens": usage.get("prompt_tokens", 0), "completion_tokens": usage.get("completion_tokens", 0),
-            **({"cached_tokens": int(usage["cached_tokens"])} if usage.get("cached_tokens") is not None else {}),
+            **usage_history_fields(usage),
+            **({"tps": round(float(usage["tps"]), 1)} if usage.get("tps") is not None else {}),
             "elapsed": event.get("elapsed", time.time() - context.started_at),
         }
         _log_lighbd_history(record)

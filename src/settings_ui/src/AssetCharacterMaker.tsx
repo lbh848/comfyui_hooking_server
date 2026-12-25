@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useId, useRef, useState } from "react";
-import { Check, ImagePlus, MessageSquare, RotateCcw, Send, Trash2, Upload, X } from "lucide-react";
+import { Check, ImagePlus, MessageSquare, RotateCcw, Send, Square, Trash2, Upload, X } from "lucide-react";
 import { Badge, Empty, Modal, Panel } from "./components";
 import { assetPresetFields, type AssetRecord } from "./asset";
 import type { CharacterMakerModelFamily, CharacterMakerReasoningDepth, CharacterVersion, useAssetCharacterMaker } from "./useAssetCharacterMaker";
@@ -48,7 +48,7 @@ const kindLabels = { snapshot: "수동 보관", proposal: "AI 제안", apply: "A
 const valueLabels: Record<string, string> = {
   ...Object.fromEntries(assetPresetFields.filter(field => field[5] === "character").flatMap(([key, label, , raw]) => [[key, `${label} 프리셋`], [raw, label]])),
   natural_language: "자연어", natural_language_preset: "자연어 프리셋", snapref_enabled: "참조 이미지 사용", snapref_images: "참조 이미지",
-  snapref_strength: "참조 강도", snapref_mode: "참조 모드", snapref_megapixels: "참조 해상도", moss_ref_megapixels: "MOSS 참조 해상도", lora_enabled: "캐릭터 LoRA 사용", lora_list: "캐릭터 LoRA",
+  snapref_strength: "참조 강도", snapref_mode: "참조 방식", snapref_megapixels: "참조 해상도", moss_ref_megapixels: "MOSS 참조 해상도", lora_enabled: "캐릭터 LoRA 사용", lora_list: "캐릭터 LoRA",
   snapref_preprocess: "참조 이미지 전처리", snapref_secondary_reference: "참조 이미지 전달", snapref_fidelity: "참조 디테일 유지",
   snapref_strength_scale: "참조 강도 기준", snapref_face_images: "얼굴 참조 이미지", snapref_secondary_images: "두 번째 대표 이미지",
   face_lora_enabled: "Face LoRA 사용", face_lora_list: "Face LoRA", face_crop_top: "얼굴 상단 여백", face_crop_bottom: "얼굴 하단 여백",
@@ -90,8 +90,8 @@ export function AssetCharacterMaker({ maker, disabled, locked }: {
   uploadedImagesRef.current = uploadedImages;
   const modeLabelId = useId();
   const { data, selected } = maker;
-  const blocked = disabled || maker.busy || !data || !!data.pending;
-  const modeDisabled = disabled || maker.busy || !!data?.pending;
+  const blocked = disabled || maker.busy || maker.stopping || !data || !!data.pending;
+  const modeDisabled = disabled || maker.busy || maker.stopping || !!data?.pending;
   const activeModeMeta = makerModes.find(item => item.value === maker.modelFamily) || makerModes[0];
   const modeDiffersFromActiveModel = maker.modelFamily !== maker.activeModelFamily;
   const versions = data?.versions || [];
@@ -241,7 +241,7 @@ export function AssetCharacterMaker({ maker, disabled, locked }: {
               <div className="asset-maker-message-heading"><div className="asset-actions"><strong>v{version.number} · {kindLabels[version.kind]}</strong>{data?.active_version_id === version.id && <Badge tone="rose">현재 적용 기준</Badge>}</div><time dateTime={version.created_at}>{timestamp(version.created_at)}</time></div>
               <p>{version.message}</p>
               {version.image_url && <button type="button" className="asset-maker-image-button" aria-label={`v${version.number} 이미지 확대`} onClick={() => setPreview({ src: version.image_url!, title: `v${version.number} 캐릭터 이미지 확대`, alt: `v${version.number} 캐릭터 생성 결과` })}><img className="asset-maker-image" src={version.image_url} alt={`v${version.number} 캐릭터 생성 결과`} onLoad={scrollToLatest} /></button>}
-              {data?.pending?.phase === "generate" && data.pending.version_id === version.id && <p role="status">이미지 생성 중…</p>}
+              {data?.pending?.phase === "generate" && data.pending.version_id === version.id && <p role="status">{maker.stopping ? "이미지 생성을 중지하고 있습니다…" : "이미지 생성 중…"}</p>}
               {version.image_error && <div className="settings-feedback error"><p>{version.image_error}</p>{isMissingWorkflowFileError(version.image_error) && <WorkflowInstallShortcut tab="에셋" />}</div>}
               <button type="button" className="button" aria-pressed={selected?.id === version.id} onClick={() => select(version)}>v{version.number} 결과 비교</button>
             </article> : <Fragment key={version.id}>
@@ -264,7 +264,7 @@ export function AssetCharacterMaker({ maker, disabled, locked }: {
               {version.auto_refined && version.feedback_image_version_id && <span className="field-help">v{versions.find(item => item.id === version.feedback_image_version_id)?.number} 생성 이미지를 대조해 자동 보정했습니다.</span>}
               <p>{version.assistant_message || "변경된 값을 비교해 주세요."}</p>
               {version.image_url && <button type="button" className="asset-maker-image-button" aria-label={`v${version.number} 이미지 확대`} onClick={() => setPreview({ src: version.image_url!, title: `v${version.number} 캐릭터 이미지 확대`, alt: `v${version.number} 캐릭터 생성 결과` })}><img className="asset-maker-image" src={version.image_url} alt={`v${version.number} 캐릭터 생성 결과`} onLoad={scrollToLatest} /></button>}
-              {data?.pending?.phase === "generate" && data.pending.version_id === version.id && <p role="status">{data.pending.stage_label || "이미지 생성 중…"}</p>}
+              {data?.pending?.phase === "generate" && data.pending.version_id === version.id && <p role="status">{maker.stopping ? "이미지 생성을 중지하고 있습니다…" : (data.pending.stage_label || "이미지 생성 중…")}</p>}
               {version.image_error && <div className="settings-feedback error"><p>{version.image_error}</p>{isMissingWorkflowFileError(version.image_error) && <WorkflowInstallShortcut tab="에셋" />}</div>}
               <div className="asset-actions">
               <button className="button" aria-pressed={selected?.id === version.id} onClick={() => select(version)}>v{version.number} 결과 비교</button>
@@ -286,7 +286,7 @@ export function AssetCharacterMaker({ maker, disabled, locked }: {
                 </div>}
                 <p>{data.pending.message}</p>
               </article>}
-              <div className="asset-maker-pending" role="status"><div className="asset-actions"><strong>{data.pending.stage_label || "AI가 답변하고 있습니다…"}</strong>{data.pending.model_family && <Badge tone={data.pending.model_family === "moss" ? "lavender" : "neutral"}>{makerModeLabel(data.pending.model_family)}</Badge>}{data.pending.reasoning_depth === "deep" && <Badge tone="rose">깊게</Badge>}</div><p>다른 화면으로 이동해도 결과는 보관됩니다.</p></div>
+              <div className="asset-maker-pending" role="status"><div className="asset-actions"><strong>{maker.stopping ? "작업을 중지하고 있습니다…" : (data.pending.stage_label || "AI가 답변하고 있습니다…")}</strong>{data.pending.model_family && <Badge tone={data.pending.model_family === "moss" ? "lavender" : "neutral"}>{makerModeLabel(data.pending.model_family)}</Badge>}{data.pending.reasoning_depth === "deep" && <Badge tone="rose">깊게</Badge>}</div><p>다른 화면으로 이동해도 결과는 보관됩니다.</p></div>
             </>}
           </div>
           <form className={`asset-maker-compose${draggingFiles ? " is-dragging" : ""}`}
@@ -381,7 +381,8 @@ export function AssetCharacterMaker({ maker, disabled, locked }: {
                     </button>;
                   })}
                 </div>
-                <button className="button primary" disabled={blocked || !message.trim()}><Send size={14} />{data?.pending ? (data.pending.stage_label || (data.pending.phase === "generate" ? "이미지 생성 중…" : "응답 대기 중…")) : "전송"}</button>
+                <button type="submit" className="button primary" disabled={blocked || !message.trim()}><Send size={14} />{maker.stopping ? "중지 중…" : data?.pending ? (data.pending.stage_label || (data.pending.phase === "generate" ? "이미지 생성 중…" : "응답 대기 중…")) : "전송"}</button>
+                {data?.pending && <button type="button" className="button danger" disabled={disabled || maker.busy || maker.stopping} onClick={() => void maker.cancel()}><Square size={14} aria-hidden="true" />{maker.stopping ? "중지 중…" : "중지"}</button>}
               </div>
             </div>
             {reasoningDepth === "deep" && <span className="field-help asset-maker-compose-help">

@@ -67,3 +67,64 @@ export function useIllustrationAction() {
   }
   return { busy, error, message, run, clearError, clear };
 }
+
+const TAB_SYNC_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+const TOGGLES_EVENT = "illustration-toggles-changed";
+const TOGGLES_CHANNEL = "soya-illustration-toggles";
+const BOT_SECONDARY_EVENT = "illustration-bot-secondary-changed";
+const BOT_SECONDARY_CHANNEL = "soya-illustration-bot-secondary";
+
+export type IllustrationTogglesEvent = { toggles: IllustrationData; source?: string };
+export type BotSecondarySettingsEvent = { botName: string; settings: IllustrationData; source?: string };
+
+function dispatchCrossTabEvent<T>(eventName: string, channelName: string, detail: T) {
+  window.dispatchEvent(new CustomEvent<T>(eventName, { detail }));
+  if (typeof BroadcastChannel === "undefined") return;
+  try {
+    const channel = new BroadcastChannel(channelName);
+    channel.postMessage({ tabId: TAB_SYNC_ID, detail });
+    channel.close();
+  } catch {
+    /* BroadcastChannel may be unavailable in restricted contexts. */
+  }
+}
+
+function subscribeCrossTabEvent<T>(eventName: string, channelName: string, listener: (detail: T) => void): () => void {
+  const onWindowEvent = (event: Event) => {
+    const detail = (event as CustomEvent<T>).detail;
+    if (detail) listener(detail);
+  };
+  window.addEventListener(eventName, onWindowEvent);
+  let channel: BroadcastChannel | null = null;
+  if (typeof BroadcastChannel !== "undefined") {
+    try {
+      channel = new BroadcastChannel(channelName);
+      channel.onmessage = ({ data }) => {
+        if (!data || data.tabId === TAB_SYNC_ID || !data.detail) return;
+        listener(data.detail as T);
+      };
+    } catch {
+      channel = null;
+    }
+  }
+  return () => {
+    window.removeEventListener(eventName, onWindowEvent);
+    channel?.close();
+  };
+}
+
+export function notifyIllustrationTogglesChanged(toggles: IllustrationData, source?: string): void {
+  dispatchCrossTabEvent<IllustrationTogglesEvent>(TOGGLES_EVENT, TOGGLES_CHANNEL, { toggles, source });
+}
+
+export function subscribeIllustrationTogglesChanged(listener: (detail: IllustrationTogglesEvent) => void): () => void {
+  return subscribeCrossTabEvent<IllustrationTogglesEvent>(TOGGLES_EVENT, TOGGLES_CHANNEL, listener);
+}
+
+export function notifyBotSecondarySettingsChanged(botName: string, settings: IllustrationData, source?: string): void {
+  dispatchCrossTabEvent<BotSecondarySettingsEvent>(BOT_SECONDARY_EVENT, BOT_SECONDARY_CHANNEL, { botName, settings, source });
+}
+
+export function subscribeBotSecondarySettingsChanged(listener: (detail: BotSecondarySettingsEvent) => void): () => void {
+  return subscribeCrossTabEvent<BotSecondarySettingsEvent>(BOT_SECONDARY_EVENT, BOT_SECONDARY_CHANNEL, listener);
+}

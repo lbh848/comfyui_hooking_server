@@ -36,12 +36,20 @@ from comfy_allocation import (
     normalize_comfy_task_modal_parallel,
     normalize_comfy_task_vast_parallel,
 )
+from comfy_runtime import (
+    COMFY_PORT_CONFIG_KEYS,
+    DEFAULT_COMFY_PORTS,
+    ComfyRuntimeApiError,
+    request_comfy_memory_cleanup,
+    wait_for_comfy_memory_cleanup,
+)
 from modes import llm_service
 from modes.lora_export_utils import format_lora_export_filename
 
 
 # 원격 첫 컨테이너는 sd-scripts 런타임 부트스트랩까지 이 안에 끝내야 한다.
 LORA_TRAINING_TIMEOUT_SECONDS = 7_200
+LORA_TRAINING_MEMORY_CLEANUP_TIMEOUT_SECONDS = 30.0
 QUEUE_HISTORY_LIMIT = 10
 FINISHED_QUEUE_STATUSES = ("completed", "failed", "cancelled")
 CURRENT_COMFY_QUEUE_ITEM = ContextVar("comfy_queue_item", default=None)
@@ -287,6 +295,11 @@ LLM_TYPES = frozenset({
     "video_prompt_build",           # H3 I2V/FLF2V/REF2V 프롬프트 작성
 })
 
+_PREFIX_CACHE_QUEUE_TASKS = {
+    "bot_llm_face_tag_analysis": ("classify_face_tags", True),
+    "bot_lb_extra_refine": ("refine_lb_extra", False),
+}
+
 VIDEO_POSTPROCESS_TYPE = "video_postprocess"
 
 # 영상 업스케일러 모델값 -> 화면 표시명. 라벨에 사용자가 선택한 업스케일러를 반영하기 위함.
@@ -401,6 +414,7 @@ class QueueManager:
         self._llm_worker_tasks: dict[int, asyncio.Future] = {}  # wid -> Task
         self._llm_next_worker_id: int = 0
         self._llm_wakeup: asyncio.Event = asyncio.Event()
+        self._prefix_cache_warming: dict[str, set[str]] = {}
         # 챈섭은 로컬 GPU와 자원을 공유하지 않으므로 설정된 외부 워커풀에서 병행 처리한다.
         self._external_worker_task: Optional[asyncio.Future] = None
         self._external_worker_tasks: dict[int, asyncio.Future] = {}
@@ -523,6 +537,7 @@ class QueueManager:
             traceback.print_exc()
 
     def _cleanup_item_resources(self, item: QueueItem) -> None:
+        self._release_prefix_cache_warming(item, mark_warm=False)
         mask_directory = getattr(item, "_comfy_mask_directory", None)
         if item.type == "illustration" and mask_directory is not None:
             try:
@@ -882,7 +897,7 @@ class QueueManager:
             self._video_postprocess_wakeup.set()
         return cancelled
 
-    async def cancel_item(self, item_id: str, *, requeue: bool = False) -> bool:
+    async def cancel_item(self, item_id: str, *, requeue: bool = False, allow_running: bool = False, reason: str = "") -> bool:
         for item in self.items:
             if item.id == item_id:
                 submission = getattr(item, "_comfy_submission", None)
@@ -926,6 +941,8 @@ class QueueManager:
                     return True
                 if item.status in ("pending",):
                     item.status = "cancelled"
+                    if reason:
+                        item.error = str(reason)
                     item.completed_at = time.time()
                     print(f"[QUEUE] 항목 취소: id={item_id}, label={item.label}")
                     self._cleanup_item_resources(item)
@@ -937,6 +954,20 @@ class QueueManager:
                     self._modal_wakeup.set()
                     self._vast_wakeup.set()
                     self._video_postprocess_wakeup.set()
+                    return True
+                if allow_running and item.status in ("waiting", "processing"):
+                    cancel_reason = str(reason or "큐 실행이 취소되었습니다")
+                    item.status = "cancelled"
+                    item.error = cancel_reason
+                    task = (
+                        getattr(item, "_llm_execution_task", None)
+                        or getattr(item, "_execution_task", None)
+                        or getattr(item, "_illustration_execution_task", None)
+                    )
+                    if task is not None and not task.done():
+                        task.cancel(cancel_reason)
+                    print(f"[QUEUE] 실행 중 항목 취소 요청: id={item_id}, label={item.label}, reason={cancel_reason}")
+                    await self._notify_queue_updated()
                     return True
                 return False
         return False
@@ -1712,7 +1743,7 @@ class QueueManager:
                 continue
             # 레인부터 거른다. LLM 워커가 GPU 태깅 전체의 의존성을 검사하면 안 된다.
             if lane == "llm":
-                if item.type in LLM_TYPES and self._dependencies_ready(item):
+                if self._is_llm_item_dispatchable(item):
                     return True
                 continue
             execution_area = self._item_execution_area(item)[0]
@@ -2095,6 +2126,8 @@ class QueueManager:
                     str(execution_target or "local"),
                     item,
                 )
+            if item.status == "cancelled":
+                raise asyncio.CancelledError(item.error)
             illustration_execution_task = None
             cancelled_by_flow = False
             if getattr(item, "_illustration_flow", None):
@@ -2134,7 +2167,15 @@ class QueueManager:
                     if getattr(item, "_llm_execution_task", None) is llm_execution_task:
                         delattr(item, "_llm_execution_task")
             else:
-                result = await self._execute_item(item)
+                execution_task = asyncio.create_task(
+                    self._execute_item(item), name=f"queue-item-{item.id}",
+                )
+                item._execution_task = execution_task
+                try:
+                    result = await execution_task
+                finally:
+                    if getattr(item, "_execution_task", None) is execution_task:
+                        delattr(item, "_execution_task")
             if not cancelled_by_flow:
                 item.result = result
                 if getattr(item, "_runtime_cancelled", False):
@@ -2167,6 +2208,9 @@ class QueueManager:
             CURRENT_COMFY_QUEUE_ITEM.reset(item_token)
             if gate_cb_token is not None:
                 llm_service.reset_queue_gate_acquired_callback(gate_cb_token)
+            if is_llm:
+                self._release_prefix_cache_warming(item, mark_warm=(item.status == "completed"))
+                self._llm_wakeup.set()
         if getattr(item, "_comfy_requeue", False):
             item.status = "pending"
             item.started_at = None
@@ -3166,6 +3210,96 @@ class QueueManager:
         keep = set(alive[:target])
         return wid not in keep
 
+    def _prefix_cache_key_for_item(self, item: QueueItem) -> str:
+        task_info = _PREFIX_CACHE_QUEUE_TASKS.get(item.type)
+        if task_info is None:
+            return ""
+        if hasattr(item, "_cache_prefix_key"):
+            return str(getattr(item, "_cache_prefix_key") or "")
+        params = item.params if isinstance(item.params, dict) else {}
+        bot_name = str(params.get("bot_name") or "").strip()
+        char_name = str(params.get("char_name") or "").strip()
+        if not bot_name or not char_name:
+            item._cache_prefix_key = ""
+            return ""
+        _, face_only = task_info
+        try:
+            from importlib import import_module
+            bot_mode_module = import_module("modes.bot_mode")
+            scope_token = bot_mode_module.set_bot_scope(getattr(item, "_bot_scope", "illust"))
+            try:
+                key = str(
+                    bot_mode_module.tag_refinement_cache_prefix_key(
+                        bot_name, char_name, face_only=face_only,
+                    ) or ""
+                )
+            finally:
+                bot_mode_module.reset_bot_scope(scope_token)
+        except Exception:
+            key = ""
+        item._cache_prefix_key = key
+        return key
+
+    def _prefix_cache_slot_cap(self, item_type: str) -> int:
+        task_info = _PREFIX_CACHE_QUEUE_TASKS.get(item_type)
+        if task_info is None:
+            return 1
+        task_key, _ = task_info
+        try:
+            return max(1, int(llm_service.routing_primary_max_concurrency(task_key) or 1))
+        except Exception:
+            return 1
+
+    def _active_prefix_cache_count(self, item_type: str) -> int:
+        return sum(
+            1 for i in self.items
+            if i.type == item_type
+            and i.status in ("waiting", "processing")
+            and bool(self._prefix_cache_key_for_item(i))
+        )
+
+    def _is_prefix_cache_warm(self, prefix_key: str) -> bool:
+        if not prefix_key:
+            return False
+        try:
+            from importlib import import_module
+            bot_mode_module = import_module("modes.bot_mode")
+            return bool(bot_mode_module.is_tag_refinement_prefix_warm(prefix_key))
+        except Exception:
+            return False
+
+    def _release_prefix_cache_warming(self, item: QueueItem, *, mark_warm: bool = False) -> None:
+        warming_key = str(getattr(item, "_cache_prefix_warming_key", "") or "")
+        if hasattr(item, "_cache_prefix_warming_key"):
+            delattr(item, "_cache_prefix_warming_key")
+        if warming_key:
+            waiters = self._prefix_cache_warming.get(warming_key)
+            if waiters is not None:
+                waiters.discard(item.id)
+                if not waiters:
+                    self._prefix_cache_warming.pop(warming_key, None)
+        if mark_warm:
+            target_key = warming_key or str(getattr(item, "_cache_prefix_key", "") or "")
+            if target_key:
+                try:
+                    from importlib import import_module
+                    bot_mode_module = import_module("modes.bot_mode")
+                    bot_mode_module.mark_tag_refinement_prefix_warm(target_key)
+                except Exception:
+                    pass
+
+    def _is_llm_item_dispatchable(self, item: QueueItem) -> bool:
+        if item.status != "pending" or item.type not in LLM_TYPES or not self._dependencies_ready(item):
+            return False
+        if item.type in _PREFIX_CACHE_QUEUE_TASKS:
+            prefix_key = self._prefix_cache_key_for_item(item)
+            if prefix_key:
+                if self._active_prefix_cache_count(item.type) >= self._prefix_cache_slot_cap(item.type):
+                    return False
+                if prefix_key in self._prefix_cache_warming and not self._is_prefix_cache_warm(prefix_key):
+                    return False
+        return True
+
     def _pop_next_llm_item(self) -> Optional[QueueItem]:
         """대기 중인 LLM 아이템 중 우선순위가 가장 높은 것을 꺼내 waiting 으로 전환.
 
@@ -3173,16 +3307,27 @@ class QueueManager:
         실제 LLM API 호출을 시작(게이트 획득)하는 순간 _run_item_pipeline 이 등록한
         게이트 콜백이 'processing'으로 전환한다. 따라서 'processing' 곧 실제 동시 호출 수.
         """
-        pending = [
-            i for i in self.items
-            if i.status == "pending"
-            and i.type in LLM_TYPES
-            and self._dependencies_ready(i)
-        ]
+        pending = [i for i in self.items if self._is_llm_item_dispatchable(i)]
         if not pending:
             return None
         pending.sort(key=self._sort_key)
         item = pending[0]
+        if item.type in _PREFIX_CACHE_QUEUE_TASKS:
+            top_tier_key = self._sort_key(item)[:2]
+            top_tier = [i for i in pending if self._sort_key(i)[:2] == top_tier_key]
+            warm_item = next(
+                (
+                    candidate for candidate in top_tier
+                    if (prefix_key := self._prefix_cache_key_for_item(candidate))
+                    and self._is_prefix_cache_warm(prefix_key)
+                ),
+                None,
+            )
+            item = warm_item if warm_item is not None else top_tier[0]
+            chosen_prefix_key = self._prefix_cache_key_for_item(item)
+            if chosen_prefix_key and not self._is_prefix_cache_warm(chosen_prefix_key):
+                self._prefix_cache_warming.setdefault(chosen_prefix_key, set()).add(item.id)
+                item._cache_prefix_warming_key = chosen_prefix_key
         item.status = "waiting"
         item.started_at = time.time()
         item.progress = 0.0
@@ -5887,6 +6032,38 @@ class QueueManager:
             traceback.print_exc()
         return "unknown"
 
+    async def _release_comfy_memory_before_training(self, item: QueueItem, host: str, port: int) -> None:
+        """로컬 학습 제출 전에 같은 Comfy의 이전 모델이 해제될 때까지 기다린다."""
+        config = self.get_config() if self.get_config else {}
+        instance_id = next(
+            (instance for instance, key in COMFY_PORT_CONFIG_KEYS.items()
+             if str(config.get(key, DEFAULT_COMFY_PORTS[instance])) == str(port)),
+            1,
+        )
+        confirmed, status, reason = False, None, "상태 응답 없음"
+        try:
+            await request_comfy_memory_cleanup(instance_id=instance_id, port=port, host=host)
+            async with aiohttp.ClientSession() as session:
+                confirmed, status = await wait_for_comfy_memory_cleanup(
+                    session, f"http://{host}:{port}",
+                    timeout_seconds=LORA_TRAINING_MEMORY_CLEANUP_TIMEOUT_SECONDS,
+                )
+        except ComfyRuntimeApiError as exc:
+            reason = str(exc)
+        if confirmed:
+            print(f"[QUEUE-TRAIN] 학습 전 VRAM 정리 확인: item={item.id}, port={port}")
+            return
+        if status is not None:
+            running, pending = status.get("queue_running") or 0, status.get("queue_pending") or 0
+            reason = (
+                f"같은 Comfy에 다른 작업이 있음 (실행 {running}, 대기 {pending})"
+                if running or pending else "제한 시간 안에 모델이 해제되지 않음"
+            )
+        print(
+            "[QUEUE-TRAIN] 경고: 학습 전 VRAM 정리를 확인하지 못한 채 학습을 제출합니다: "
+            f"item={item.id}, port={port}, reason={reason}, status={status}"
+        )
+
     async def _monitor_training_ws(
         self,
         item: QueueItem,
@@ -6185,6 +6362,9 @@ class QueueManager:
             )
             raise RuntimeError("작업별 Comfy 포트 콜백이 설정되지 않았습니다")
         port = self.get_comfy_port_for_task(task_key)
+        # 얼굴 추출 등 학습이 아닌 작업은 로드된 모델을 그대로 재사용한다.
+        if item.type in ("asset_lora_training", "bot_lora_training", "instance_lora_training"):
+            await self._release_comfy_memory_before_training(item, host, port)
         client_id = f"queue_{uuid.uuid4().hex[:8]}"
         ws_url = f"ws://{host}:{port}/ws?clientId={client_id}"
 

@@ -140,7 +140,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                     async with preset_lock:
                         if action in {"unlock", "lock"}:
                             result = presets.builtin_lock(action, body)
-                        elif action in {"save", "delete", "hide", "restore", "commit"}:
+                        elif action in {"save", "delete", "hide", "restore", "commit", "group"}:
                             if not request.headers.get("If-Match"):
                                 return web.json_response({"error": "프리셋 목록을 먼저 불러오세요."}, status=428, headers=headers)
                             result = await asyncio.to_thread(presets.mutate, action, body, request.headers["If-Match"])
@@ -340,6 +340,11 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                 pass
         return response
 
+    def downloads_running() -> bool:
+        # A preset import installs LoRA files too, so it blocks the same operations.
+        return (model_preset_transfers.import_running()
+                or downloads is not None and downloads.status().get("state") == "running")
+
     async def resource_download(request: web.Request) -> web.Response:
         if request.method == "POST" and request.match_info.get("action", "start") in {"start", "resume"}:
             async with installer_lock:
@@ -379,6 +384,8 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                 keys = document["apiKeys"] if document else {}
                 if action in {"start", "resume"} and installer is not None and (await asyncio.to_thread(installer.status)).get("state") == "running":
                     raise ValueError("초기 설치가 끝난 뒤 모델을 설치하세요.")
+                if action in {"start", "resume"} and model_preset_transfers.import_running():
+                    raise ValueError("그림 모델 프리셋 임포트가 끝난 뒤 모델을 설치하세요.")
                 if action == "resolve":
                     if body.get("kind") not in ("models", "loras"):
                         raise ValueError("모델 또는 LoRA를 선택하세요.")
@@ -440,7 +447,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                     else:
                         if installer is not None and (await asyncio.to_thread(installer.status)).get("state") == "running":
                             return web.json_response({"error": "초기 설치가 끝난 뒤 모델 연결을 변경하세요."}, status=409, headers=headers)
-                        if downloads is not None and downloads.status().get("state") == "running":
+                        if downloads_running():
                             return web.json_response({"error": "모델·LoRA 다운로드를 일시 정지하거나 완료한 뒤 연결을 변경하세요."}, status=409, headers=headers)
                         if request.method == "DELETE":
                             result = await asyncio.to_thread(resource_library.disconnect_link, request.match_info["link_id"])
@@ -471,7 +478,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                 async with installer_lock:
                     if installer is not None and (await asyncio.to_thread(installer.status)).get("state") == "running":
                         return web.json_response({"error": "설치가 끝난 뒤 정보를 새로고침하세요."}, status=409, headers=headers)
-                    if downloads is not None and downloads.status().get("state") == "running":
+                    if downloads_running():
                         return web.json_response({"error": "다운로드가 끝난 뒤 정보를 새로고침하세요."}, status=409, headers=headers)
                     async with store_lock:
                         try:
@@ -495,7 +502,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
             raise web.HTTPForbidden()
         try:
             async with installer_lock, resource_lock:
-                if downloads is not None and downloads.status().get("state") == "running":
+                if downloads_running():
                     return web.json_response({"error": "모델·LoRA 다운로드를 일시 정지하거나 완료한 뒤 삭제하세요."}, status=409, headers=headers)
                 if installer is not None and (await asyncio.to_thread(installer.status)).get("state") == "running":
                     return web.json_response({"error": "초기 설치가 끝난 뒤 삭제하세요."}, status=409, headers=headers)
@@ -521,7 +528,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
             if not isinstance(body, dict) or not isinstance(body.get("folder"), str) or not isinstance(body.get("subfolder", ""), str):
                 raise ValueError("이동할 폴더를 확인하세요.")
             async with installer_lock, resource_lock:
-                if downloads is not None and downloads.status().get("state") == "running":
+                if downloads_running():
                     return web.json_response({"error": "모델·LoRA 다운로드를 일시 정지하거나 완료한 뒤 이동하세요."}, status=409, headers=headers)
                 if installer is not None and (await asyncio.to_thread(installer.status)).get("state") == "running":
                     return web.json_response({"error": "초기 설치가 끝난 뒤 이동하세요."}, status=409, headers=headers)
@@ -549,7 +556,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
             async with installer_lock:
                 if installer is not None and (await asyncio.to_thread(installer.status)).get("state") == "running":
                     return web.json_response({"error": "초기 설치가 끝난 뒤 업로드하세요."}, status=409, headers=headers)
-                if downloads is not None and downloads.status().get("state") == "running":
+                if downloads_running():
                     return web.json_response({"error": "모델·LoRA 다운로드를 일시 정지하거나 완료한 뒤 업로드하세요."}, status=409, headers=headers)
                 blockers = resource_library.installation_blockers()
                 if blockers:
@@ -629,7 +636,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                 blockers = []
                 if any(runtime.manager.is_running(instance_id=i) for i in (1, 2, 3)):
                     blockers.append("실행 중인 Comfy를 모두 종료한 뒤 E2E 검증을 시작하세요.")
-                if downloads is not None and downloads.status().get("state") == "running":
+                if downloads_running():
                     blockers.append("모델 다운로드가 끝난 뒤 E2E 검증을 시작하세요.")
                 if request.method == "GET":
                     if action == "status":
@@ -658,7 +665,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                     if state.get("state") == "running":
                         raise InstallerServiceError("진행 중인 설치·검증 작업이 끝난 뒤 다시 시도하세요.")
                     if action in {"cleanup-preview", "cleanup"}:
-                        if action == "cleanup" and downloads is not None and downloads.status().get("state") == "running":
+                        if action == "cleanup" and downloads_running():
                             raise InstallerServiceError("모델 다운로드를 일시 정지하거나 완료한 뒤 정리하세요.")
                         if action == "cleanup" and any(runtime.manager.is_running(instance_id=i) for i in (1, 2, 3)):
                             raise InstallerServiceError("실행 중인 Comfy를 모두 종료한 뒤 모델을 정리하세요.")
@@ -669,7 +676,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                             result = await asyncio.to_thread(installer.cleanup_workflow_models,
                                                             release_version=release, selected_item_ids=selected, revision=revision)
                     elif action == "install":
-                        if downloads is not None and downloads.status().get("state") == "running":
+                        if downloads_running():
                             raise InstallerServiceError("진행 중인 모델 다운로드가 끝난 뒤 설치하세요.")
                         async with store_lock:
                             document, _ = await asyncio.to_thread(store.read)
@@ -722,7 +729,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                 else:
                     if any(runtime.manager.is_running(instance_id=i) for i in (1, 2, 3)):
                         return web.json_response({"error": "실행 중인 Comfy를 모두 종료한 뒤 초기 설치를 실행하세요."}, status=409, headers=headers)
-                    if downloads is not None and downloads.status()["state"] == "running":
+                    if downloads_running():
                         return web.json_response({"error": "모델 다운로드가 끝난 뒤 초기 설치를 실행하세요."}, status=409, headers=headers)
                     if request.content_type != "application/json":
                         return web.json_response({"error": "JSON 형식으로 전송하세요."}, status=415, headers=headers)
@@ -777,7 +784,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                         result = await asyncio.to_thread(update_panel.clear_backups)
                     else:
                         if action not in {"fetch", "cancel"}:
-                            if downloads is not None and downloads.status()["state"] == "running":
+                            if downloads_running():
                                 return web.json_response({"error": "모델 다운로드가 끝난 뒤 업데이트하세요."}, status=409, headers=headers)
                         if action == "cancel":
                             await asyncio.to_thread(installer.cancel)
@@ -917,6 +924,13 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
     register_assets(app, internal_lora, SETTINGS_UI_SCHEMA)
     from settings_bg_assets import register_bg_assets
     register_bg_assets(app, internal_lora, SETTINGS_UI_SCHEMA)
+    from settings_model_preset_transfer import register_model_preset_transfer
+    model_preset_transfers = register_model_preset_transfer(
+        app, project_root, SETTINGS_UI_SCHEMA, library=resource_library, resource_lock=resource_lock,
+        installer_lock=installer_lock, api_keys=update_keys, save_preset=internal_lora.import_model_preset,
+        installer_status=lambda: installer.status() if installer is not None else {"state": "idle"},
+        downloads_status=lambda: downloads.status() if downloads is not None else {"state": "idle"},
+    )
     from settings_llm_logs import register_llm_logs
     record_llm_history = register_llm_logs(app, project_root, SETTINGS_UI_SCHEMA, internal_lora)
     from settings_memo import register_memo
@@ -929,7 +943,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
     register_live2d_lab(app, project_root, runtime, SETTINGS_UI_SCHEMA)
     app.router.add_get("/api/setting/autocomplete", autocomplete)
     app.router.add_get("/api/setting/presets", preset_requests)
-    app.router.add_post("/api/setting/presets/{action:save|delete|hide|restore|commit|validate|compare|trace|analyze|classify|unlock|lock}", preset_requests)
+    app.router.add_post("/api/setting/presets/{action:save|delete|hide|restore|commit|group|validate|compare|trace|analyze|classify|unlock|lock}", preset_requests)
     app.router.add_get("/api/setting/emotion-preset-groups", emotion_preset_groups)
     app.router.add_post("/api/setting/emotion-preset-groups/{action:create|save|duplicate|rename|delete|unlock|lock}", emotion_preset_groups)
     app.router.add_get("/api/setting/preset-assets/{path:.+}", preset_asset)
@@ -970,6 +984,8 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
     from settings_shutdown import register_program_shutdown
 
     async def prepare_shutdown() -> None:
+        # An import saves through the worker, so it must end before the worker does.
+        await model_preset_transfers.close()
         await stop_installer(app)
         await stop_external_connections()
         # Prevent an in-flight worker startup from outliving the cleanup signal.

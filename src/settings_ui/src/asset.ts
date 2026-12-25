@@ -39,7 +39,7 @@ export const assetPresetFields = [
   ["quality_preset", "ILXL 품질", "quality_presets", "raw_quality_tags", "ilxl", "style"],
   ["negative_preset", "ILXL 부정", "negative_presets", "raw_negative_tags", "ilxl", "style"],
   ["background_preset", "배경", "background_presets", "raw_background_tags", "", "style"],
-  ["character_negative_preset", "캐릭터 부정 태그", "character_negative_presets", "raw_character_negative_tags", "", "character"],
+  ["character_negative_preset", "캐릭터 부정", "character_negative_presets", "raw_character_negative_tags", "", "character"],
 ] as const;
 const assetSettingsKeys: Record<AssetSettingsSection, string[]> = {
   style: [],

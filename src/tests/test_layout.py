@@ -37,13 +37,13 @@ class LayoutTests(unittest.TestCase):
             app_url("unrecognized")
 
     def test_seed_defaults_preserves_user_edits_and_adds_missing_files(self):
-        prompts = self.source / "prompts"
-        prompts.mkdir()
-        (prompts / "example.txt").write_text("bundled", encoding="utf-8")
+        fonts = self.source / "defaults" / "fonts"
+        fonts.mkdir(parents=True)
+        (fonts / "example.txt").write_text("bundled", encoding="utf-8")
         initialize_layout(self.source)
-        saved = data_root(self.source) / "prompts" / "example.txt"
+        saved = data_root(self.source) / "fonts" / "example.txt"
         saved.write_text("user edit", encoding="utf-8")
-        (prompts / "new.txt").write_text("new default", encoding="utf-8")
+        (fonts / "new.txt").write_text("new default", encoding="utf-8")
         initialize_layout(self.source)
         self.assertEqual(saved.read_text(encoding="utf-8"), "user edit")
         self.assertEqual((saved.parent / "new.txt").read_text(encoding="utf-8"), "new default")

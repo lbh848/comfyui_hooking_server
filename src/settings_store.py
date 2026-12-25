@@ -16,6 +16,7 @@ from llm_settings import (
     LLM_SP,
     LLM_SP_DEFAULT_REASONING_EFFORT,
     LLM_SP_DEFAULT_THINKING_MODE,
+    LLM_SP_DEFAULT_VISION_DEVICE,
     LLM_SP_DEFAULT_WORKFLOW,
     SLOT_DEFAULTS,
     SLOT_IDS,
@@ -25,6 +26,7 @@ from llm_settings import (
     validate_context_size,
     validate_local_reasoning_effort,
     validate_local_thinking_mode,
+    validate_local_vision_device,
     validate_local_workflow,
 )
 
@@ -113,6 +115,7 @@ class LlmSlot(SettingsValue):
     local_workflow: Annotated[str, AfterValidator(validate_local_workflow)] = LLM_SP_DEFAULT_WORKFLOW
     local_thinking_mode: Annotated[str, AfterValidator(validate_local_thinking_mode)] = LLM_SP_DEFAULT_THINKING_MODE
     local_reasoning_effort: Annotated[str, AfterValidator(validate_local_reasoning_effort)] = LLM_SP_DEFAULT_REASONING_EFFORT
+    local_vision_device: Annotated[str, AfterValidator(validate_local_vision_device)] = LLM_SP_DEFAULT_VISION_DEVICE
     stream: bool = SLOT_DEFAULTS["stream"]
     vision_compress: bool = False
     gemini_base64: bool = False

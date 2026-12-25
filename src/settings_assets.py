@@ -11,13 +11,13 @@ CONFIG_KEYS = {
     "moss_asset_workflow_source_path",
 }
 READ_PATHS = {
-    "asset/character-maker", "asset/edit-options", "asset/postprocess",
+    "asset/character-maker", "asset/emotion-preset-studio", "asset/edit-options", "asset/postprocess",
     "asset/presets", "asset/style-presets", "asset/character-presets", "asset/workflow", "asset/sampling-options",
     "asset/config", "asset_mode/status", "asset_mode/tags", "asset_mode/characters",
     "chain_presets", "queue/status", "asset_mode/qwen_edit/composite_items",
 }
 WRITE_PATHS = {
-    "asset/character-maker", "asset/character-upload", "asset/postprocess", "asset/postprocess/preview",
+    "asset/character-maker", "asset/emotion-preset-studio", "asset/emotion-preset-studio/upload", "asset/character-upload", "asset/postprocess", "asset/postprocess/preview",
     "asset/auto-representative/plan", "asset/auto-representative/select",
     "asset/presets", "asset/style-presets", "asset/character-presets", "asset/workflow", "asset/style-ref/upload", "asset/style-ref/import", "asset/preview",
     "asset/config", "asset/enqueue", "asset_mode/tags", "asset_mode/upload_reference",
@@ -29,7 +29,7 @@ WRITE_PATHS = {
     "asset_mode/export", "asset/export", "asset/export/validate", "asset/export/jobs",
     "chain_presets/save", "chain_presets/delete", "chain_presets/manage",
 }
-MEDIA_PATTERN = r"/api/(?:asset/character-maker/image|asset/style-ref/image/[a-f0-9]{24}\.png|asset/export/download/[A-Za-z0-9_-]{8,64}|asset_mode/characters/[^/]+/outfits/[^/]+/expressions/[^/]+/images/[^/]+|asset_mode/qwen_edit/composite_items/[^/]+\.[pP][nN][gG])"
+MEDIA_PATTERN = r"/api/(?:asset/character-maker/image|asset/emotion-preset-studio/image|asset/style-ref/image/[a-f0-9]{24}\.png|asset/export/download/[A-Za-z0-9_-]{8,64}|asset_mode/characters/[^/]+/outfits/[^/]+/expressions/[^/]+/images/[^/]+|asset_mode/qwen_edit/composite_items/[^/]+\.[pP][nN][gG])"
 
 
 def allowed_asset_path(path: str, method: str) -> bool:
@@ -180,7 +180,10 @@ def register_asset_runtime(server) -> None:
 
     if getattr(server, "asset_mode", None) is not None:
         from asset_character_maker import register_character_maker_runtime
-        register_character_maker_runtime(server, lambda job: prepare_job(job, styles.read()["presets"]))
+        from asset_emotion_preset_studio import register_emotion_preset_studio_runtime
+        prepare_asset_job = lambda job: prepare_job(job, styles.read()["presets"])
+        register_character_maker_runtime(server, prepare_asset_job)
+        register_emotion_preset_studio_runtime(server, prepare_asset_job)
 
     async def preview(request: web.Request) -> web.Response:
         try:

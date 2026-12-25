@@ -6,6 +6,7 @@ AssetMode - 에셋 생성 모드
 
 from app_paths import data_root
 from preset_catalog import load_builtin_presets, preset_catalog_only, resolve_preset_tags
+from preset_groups import PRESET_GROUP_FILENAME, default_preset_groups_document, load_preset_groups
 from json_store import write_json_atomic
 from workflow_cache import copy_workflow_to_cache
 from asset_character_presets import AssetCharacterPresets
@@ -37,6 +38,7 @@ AUTOMATCH_DEFAULT_OUTFIT_DIR = "_automatch_defaults"
 # 프로젝트 루트 안의 안정 디렉터리를 사용하며 .gitignore로 배포에서 제외한다.
 CHARACTER_MAKER_TEMP_DIR = os.path.join(data_root(BASE_DIR), "character_maker_data")
 os.makedirs(CHARACTER_MAKER_TEMP_DIR, exist_ok=True)
+EMOTION_PRESET_STUDIO_DIR = os.path.join(data_root(BASE_DIR), "asset_emotion_preset_studio")
 # 캐릭터 메이커 단일 영속 세션 식별자. character_maker_mode.SINGLE_SESSION_ID 와
 # 동일한 값이어야 한다(순환 import 회피를 위해 이쪽에 리터럴로 정의).
 CHARACTER_MAKER_SINGLE_SESSION_ID = "default"
@@ -341,6 +343,10 @@ class AssetMode:
     def name_mapping_file(self) -> str:
         return self._name_mapping_file if self._name_mapping_file is not None else NAME_MAPPING_FILE
 
+    @property
+    def preset_groups_file(self) -> str:
+        return os.path.join(os.path.dirname(self.tags_file), PRESET_GROUP_FILENAME)
+
     def fork_for_execution(self) -> "AssetMode":
         """병렬 큐 레인에서 사용할 작업별 실행 상태를 만든다.
 
@@ -386,11 +392,14 @@ class AssetMode:
             self.ensure_upload_character()
 
     def _current_tags_file_stamp(self):
-        try:
-            stat = os.stat(self.tags_file)
-            return (stat.st_mtime_ns, stat.st_size)
-        except FileNotFoundError:
-            return None
+        stamps = []
+        for path in (self.tags_file, self.preset_groups_file):
+            try:
+                stat = os.stat(path)
+                stamps.append((stat.st_mtime_ns, stat.st_size))
+            except FileNotFoundError:
+                stamps.append(None)
+        return tuple(stamps)
 
     def _migrate_if_needed(self):
         """옛날 구조(캐릭터 하위 appearance/outfits/expressions 딕셔너리) → 새 구조로 변환."""
@@ -447,7 +456,19 @@ class AssetMode:
             presets, local = builtin.get(category, {}), tags.get(category, {})
             scopes[category] = {**dict.fromkeys(presets, "builtin"), **dict.fromkeys(local, "local")}
             tags[category] = {**presets, **local}
+        try:
+            groups_doc = load_preset_groups(Path(self.tags_file).parent)
+        except (ValueError, OSError):
+            groups_doc = default_preset_groups_document()
+        filtered_assignments = {}
+        for category, mapping in groups_doc.get("assignments", {}).items():
+            local_keys = {name for name, scope in scopes.get(category, {}).items() if scope == "local"}
+            kept = {name: group for name, group in mapping.items() if name in local_keys}
+            if kept:
+                filtered_assignments[category] = kept
         tags["preset_scopes"] = scopes
+        tags["preset_groups"] = filtered_assignments
+        tags["custom_preset_groups"] = list(groups_doc.get("groups", []))
         return tags
 
     # ─── 전역 외모 관리 ──────────────────────────────────
@@ -2111,7 +2132,7 @@ class AssetMode:
         progress_callback: Optional[Callable[[int, int], Awaitable[None]]] = None,
         moss_hrf_activate: bool = False,
     ) -> dict:
-        if storage_group not in ("", "automatch_defaults", "character_maker"):
+        if storage_group not in ("", "automatch_defaults", "character_maker", "emotion_preset_studio"):
             error_msg = f"지원하지 않는 에셋 저장 분류: {storage_group}"
             print(f"[ASSET] {error_msg}")
             return {"success": False, "error": error_msg}
@@ -2120,6 +2141,13 @@ class AssetMode:
                 and not re.fullmatch(r"asset-[0-9a-f]{64}", str(storage_session or ""))):
             error_msg = (
                 f"캐릭터 메이커 저장 세션 ID가 유효하지 않음: {storage_session!r}"
+            )
+            print(f"[ASSET] {error_msg}")
+            return {"success": False, "error": error_msg}
+        if (storage_group == "emotion_preset_studio"
+                and not re.fullmatch(r"studio-[0-9a-f]{12,64}", str(storage_session or ""))):
+            error_msg = (
+                f"AI 감정 프리셋 저장 세션 ID가 유효하지 않음: {storage_session!r}"
             )
             print(f"[ASSET] {error_msg}")
             return {"success": False, "error": error_msg}
@@ -2417,6 +2445,12 @@ class AssetMode:
                     storage_session,
                     "images",
                 )
+            elif storage_group == "emotion_preset_studio":
+                save_dir = os.path.join(
+                    EMOTION_PRESET_STUDIO_DIR,
+                    storage_session,
+                    "images",
+                )
             else:
                 save_dir = os.path.join(
                     self.asset_dir,
@@ -2470,19 +2504,19 @@ class AssetMode:
             except Exception as e:
                 print(f"[ASSET] 프롬프트 기록 저장 실패: {prompt_record_path} ({e})")
                 traceback.print_exc()
-                if storage_group == "character_maker":
+                if storage_group in ("character_maker", "emotion_preset_studio"):
                     try:
                         if os.path.isfile(filepath):
                             os.remove(filepath)
                     except Exception as cleanup_error:
                         print(
-                            f"[ASSET] 캐릭터 메이커 실패 이미지 정리 실패: "
+                            f"[ASSET] 임시 생성 실패 이미지 정리 실패: "
                             f"path={filepath}, error={cleanup_error}"
                         )
                         traceback.print_exc()
                     return {
                         "success": False,
-                        "error": "캐릭터 메이커 임시 프롬프트 기록 저장 실패",
+                        "error": "임시 프롬프트 기록 저장 실패",
                     }
 
             self._log("generate_saved", {
@@ -2512,7 +2546,7 @@ class AssetMode:
                 "asset_workspace": self.asset_workspace,
                 "generation_time": generation_time,
             }
-            if storage_group == "character_maker":
+            if storage_group in ("character_maker", "emotion_preset_studio"):
                 result["local_path"] = filepath
                 result["prompt_record_path"] = prompt_record_path
                 result["stable_model_reuse"] = stable_model_reuse
@@ -3562,53 +3596,66 @@ class AssetMode:
         })
         return {"success": True}
 
-    def delete_image(self, character: str, outfit: str, expression: str, filename: str) -> dict:
-        img_dir = os.path.join(
-            self.asset_dir,
-            self._safe_dirname(character),
-            self._safe_dirname(outfit),
-            self._safe_dirname(expression),
-        )
-        fpath = os.path.join(img_dir, filename)
-        if not os.path.isfile(fpath):
+    def _delete_image_file(self, expr_dir: Path, filename: str) -> dict:
+        if (
+            not isinstance(filename, str)
+            or not filename
+            or os.path.basename(filename) != filename
+            or filename in {".", ".."}
+            or "/" in filename
+            or "\\" in filename
+            or ":" in filename
+            or filename.startswith("_")
+        ):
+            return {"success": False, "error": "잘못된 파일 이름입니다."}
+
+        fpath = expr_dir / filename
+        try:
+            resolved_dir = expr_dir.resolve()
+            resolved_parent = fpath.parent.resolve()
+        except OSError:
+            return {"success": False, "error": "잘못된 파일 경로입니다."}
+        if resolved_parent != resolved_dir:
+            return {"success": False, "error": "잘못된 파일 경로입니다."}
+        if not fpath.is_file():
             return {"success": False, "error": "파일이 존재하지 않음"}
 
         os.remove(fpath)
-        _ASSET_ANIMATION_CACHE.pop(os.path.realpath(fpath), None)
+        _ASSET_ANIMATION_CACHE.pop(os.path.realpath(str(fpath)), None)
 
         # 프롬프트 JSON 삭제
         base, _ = os.path.splitext(filename)
-        prompt_path = os.path.join(img_dir, f"{base}_prompt.json")
-        if os.path.isfile(prompt_path):
+        prompt_path = expr_dir / f"{base}_prompt.json"
+        if prompt_path.is_file():
             os.remove(prompt_path)
 
         # 영상화 결과의 숨김 원본과 hover poster도 함께 정리한다.
         for companion_path in (
-            os.path.join(img_dir, "_raw", filename),
-            os.path.join(img_dir, "_posters", f"{base}.webp"),
+            expr_dir / "_raw" / filename,
+            expr_dir / "_posters" / f"{base}.webp",
         ):
             try:
-                if os.path.isfile(companion_path):
+                if companion_path.is_file():
                     os.remove(companion_path)
             except Exception as exc:
                 print(
                     "[ASSET_MODE] 영상 보조 파일 삭제 실패: "
-                    f"path={companion_path!r}, error={type(exc).__name__}: {exc}"
+                    f"path={str(companion_path)!r}, error={type(exc).__name__}: {exc}"
                 )
                 traceback.print_exc()
 
         for companion_dir in (
-            os.path.join(img_dir, "_raw"),
-            os.path.join(img_dir, "_posters"),
+            expr_dir / "_raw",
+            expr_dir / "_posters",
         ):
             try:
-                if os.path.isdir(companion_dir) and not os.listdir(companion_dir):
+                if companion_dir.is_dir() and not os.listdir(companion_dir):
                     os.rmdir(companion_dir)
             except OSError:
                 pass
 
-        rep_path = os.path.join(img_dir, "_representative.json")
-        if os.path.isfile(rep_path):
+        rep_path = expr_dir / "_representative.json"
+        if rep_path.is_file():
             try:
                 with open(rep_path, "r", encoding="utf-8") as f:
                     if json.load(f).get("filename") == filename:
@@ -3616,10 +3663,85 @@ class AssetMode:
             except Exception:
                 pass
 
+        return {"success": True}
+
+    def delete_image(self, character: str, outfit: str, expression: str, filename: str) -> dict:
+        try:
+            expr_dir = self._asset_delete_path(character, outfit, expression)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
+        res = self._delete_image_file(expr_dir, filename)
+        if not res.get("success"):
+            return res
         folder_removed = self._cleanup_empty_combination_dir(
             character, outfit, expression
         )
         return {"success": True, "folder_removed": folder_removed}
+
+    def delete_images(self, character: str, outfit: str, expression: str, filenames: list[str]) -> dict:
+        if not isinstance(filenames, list):
+            return {"success": False, "error": "삭제할 파일 목록 형식이 올바르지 않습니다."}
+        normalized_filenames = list(dict.fromkeys(
+            name.strip() for name in filenames if isinstance(name, str) and name.strip()
+        ))
+        if not normalized_filenames:
+            return {"success": False, "error": "삭제할 이미지를 선택하세요."}
+        try:
+            expr_dir = self._asset_delete_path(character, outfit, expression)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
+        if outfit.strip() in ("Lora", AUTOMATCH_DEFAULT_OUTFIT_DIR):
+            return {"success": False, "error": "정리할 수 없는 시스템 폴더입니다."}
+        if not expr_dir.is_dir():
+            return {"success": False, "error": "존재하지 않는 폴더입니다."}
+
+        deleted: list[str] = []
+        failed: list[dict] = []
+        for fname in normalized_filenames:
+            if os.path.splitext(fname)[1].lower() not in ASSET_MEDIA_EXTENSIONS:
+                failed.append({"filename": fname, "error": "삭제할 수 없는 파일 형식입니다."})
+                continue
+            try:
+                res = self._delete_image_file(expr_dir, fname)
+            except OSError as exc:
+                failed.append({"filename": fname, "error": str(exc)})
+                continue
+            if res.get("success"):
+                deleted.append(fname)
+            else:
+                failed.append({"filename": fname, "error": res.get("error", "삭제하지 못했습니다.")})
+
+        if deleted:
+            folder_removed = self._cleanup_empty_combination_dir(
+                character, outfit, expression
+            )
+            self._log("images_deleted", {
+                "character": character,
+                "outfit": outfit,
+                "expression": expression,
+                "deleted_count": len(deleted),
+                "failed_count": len(failed),
+                "folder_removed": folder_removed,
+            })
+        else:
+            folder_removed = False
+
+        if not deleted and failed:
+            return {
+                "success": False,
+                "error": failed[0]["error"],
+                "deleted_filenames": [],
+                "deleted_count": 0,
+                "failed": failed,
+                "folder_removed": False,
+            }
+        return {
+            "success": True,
+            "deleted_filenames": deleted,
+            "deleted_count": len(deleted),
+            "failed": failed,
+            "folder_removed": folder_removed,
+        }
 
     def _read_valid_representative(self, expr_dir: Path | str) -> str:
         """Return the representative filename only when its file exists in expr_dir."""

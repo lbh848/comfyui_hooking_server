@@ -3,7 +3,7 @@
   "presets": [
     {
       "id": "bg-asset-anima",
-      "name": "공방-배경 고속 애니마",
+      "name": "공방-ANIMA-배경 고속",
       "config": {
         "asset_workflow_type": "anima_only",
         "asset_workflow_source_paths": {
@@ -71,7 +71,7 @@
     },
     {
       "id": "bg-asset-anima-fast-8gb",
-      "name": "공방-배경 고속 애니마 8GB",
+      "name": "공방-ANIMA-배경 고속 8GB",
       "config": {
         "asset_workflow_type": "anima_only",
         "asset_workflow_source_paths": {
@@ -139,7 +139,7 @@
     },
     {
       "id": "99bf081f453b4b5c9e05be43eb4b27f6",
-      "name": "공방-배경 고속 애니마 (스케치스타일)",
+      "name": "공방-ANIMA-배경 고속 (스케치스타일)",
       "config": {
         "asset_workflow_type": "anima_only",
         "asset_workflow_source_paths": {

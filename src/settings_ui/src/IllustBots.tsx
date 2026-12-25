@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import "../../frontend/static/bot_visual_guide.js";
-import { ArrowLeft, ArrowLeftRight, ChevronRight, Copy, Crop, Images, LockKeyhole, LockKeyholeOpen, Pencil, Plus, RefreshCw, Sparkles, Trash2, Upload, X } from "lucide-react";
+import "../../frontend/static/bot_batch.js";
+import { ArrowLeft, ArrowLeftRight, Check, ChevronLeft, ChevronRight, Copy, Crop, Images, LockKeyhole, LockKeyholeOpen, Pencil, Plus, RefreshCw, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
 import { Badge, Empty, Modal, Panel } from "./components";
 import { IllustCharacterTags } from "./IllustCharacterTags";
-import { IllustSecondaryBotBatch } from "./IllustSecondaryBotBatch";
+import { IllustSecondaryBotBatch, secondaryBotBatchTitle } from "./IllustSecondaryBotBatch";
+import { IllustSecondaryBotSettings, secondaryBotSettingsTitle } from "./IllustSecondaryBotSettings";
 import { IllustBotGenerationSettings } from "./IllustBotGenerationSettings";
 import { CustomSystemInstruction, customSystemInstructionTitle } from "./IllustSystemInstruction";
 import { IllustMatchingRules } from "./IllustMatchingRules";
@@ -31,7 +33,9 @@ import { IllustAssetProfileAliasSettings, assetProfileAliasSettingsTitle } from 
 import { useModalWorkspace } from "./ModalWorkspace";
 import { assetProfileAliasSettingsSession, dataPreparationSession, clearWorkSession, useWorkSession } from "./illustrationWorkSession";
 import { useResources, type Resources } from "./useResources";
-import { enc, query, setBotDistributionToken, useIllustrationAction, useIllustrationResource, type IllustrationData } from "./illustration";
+import { enc, notifyBotSecondarySettingsChanged, notifyIllustrationTogglesChanged, query, setBotDistributionToken, subscribeBotSecondarySettingsChanged, subscribeIllustrationTogglesChanged, useIllustrationAction, useIllustrationResource, type IllustrationData } from "./illustration";
+import { useOptionalIllustrationModelSelection } from "./IllustrationModelSelection";
+import { illustrationPresetFamily, syncTogglesToModelFamily } from "./illustrationModels";
 import { IllustrationFeedback, IllustrationLoading } from "./IllustBackups";
 import { useBotApi } from "./BotApiScope";
 
@@ -57,20 +61,155 @@ function canonicalCharacterCardSnapshot(value: IllustrationData | null): string 
   });
 }
 
-export function AddIllustrationBot({ onClose, onAdded }: { onClose: () => void; onAdded: (name: string) => void }) {
+type IllustrationBotType = "original" | "secondary";
+
+function IllustrationBotModeChoices({
+  value,
+  name,
+  disabled,
+  selectedBadge,
+  secondaryMeta,
+  stacked = false,
+  onChange,
+}: {
+  value: IllustrationBotType | null;
+  name: string;
+  disabled: boolean;
+  selectedBadge: string;
+  secondaryMeta?: string;
+  stacked?: boolean;
+  onChange: (next: IllustrationBotType) => void;
+}) {
+  const isOriginal = value === "original";
+  const isSecondary = value === "secondary";
+  return <fieldset className="illust-bot-mode-fieldset" disabled={disabled}>
+    <legend className="sr-only">봇 모드 선택</legend>
+    <div className={`illust-bot-mode-grid${stacked ? " stacked" : ""}`}>
+      <label className="illust-bot-mode-card" data-mode="original" data-selected={isOriginal}>
+        <input type="radio" name={name} checked={isOriginal} onChange={() => onChange("original")} />
+        <span className="illust-bot-mode-card-copy">
+          <span className="illust-bot-mode-card-title"><strong>오리지널 봇 모드</strong>{isOriginal && <Badge tone="lavender">{selectedBadge}</Badge>}</span>
+          <span className="illust-bot-mode-card-desc">1차 오리지널 봇 기준의 기본 도구와 캐릭터 카드를 사용합니다.</span>
+        </span>
+      </label>
+      <label className="illust-bot-mode-card" data-mode="secondary" data-selected={isSecondary}>
+        <input type="radio" name={name} checked={isSecondary} onChange={() => onChange("secondary")} />
+        <span className="illust-bot-mode-card-copy">
+          <span className="illust-bot-mode-card-title"><strong>2차봇 모드</strong>{isSecondary && <Badge tone="rose">{selectedBadge}</Badge>}</span>
+          <span className="illust-bot-mode-card-desc">작품 설정과 단부루 이름 태그 일괄 설정을 사용합니다. 혼합 봇(오리지널·페르소나 포함)을 지원합니다.</span>
+          {isSecondary && secondaryMeta && <span className="illust-bot-mode-card-meta">{secondaryMeta}</span>}
+        </span>
+      </label>
+    </div>
+  </fieldset>;
+}
+
+export function AddIllustrationBot({ existingBotNames = [], onClose, onAdded }: { existingBotNames?: readonly string[]; onClose: () => void; onAdded: (name: string) => void }) {
   const api = useBotApi();
+  const emotionScope = api.scope === "emotion";
+  const [step, setStep] = useState<"name" | "mode">("name");
   const [newName, setNewName] = useState("");
+  const [botType, setBotType] = useState<IllustrationBotType | null>(null);
   const action = useIllustrationAction();
-  return <Modal title="봇 추가" onClose={onClose} closeDisabled={action.busy} backgroundable={false}>
-    <form className="illust-form" onSubmit={event => { event.preventDefault(); void action.run(async () => {
-      const name = newName.trim();
-      await api.request("bot_mode/action", { action: "add_bot", name });
-      onAdded(name);
-    }); }}>
-      <label className="field">새 봇 이름<input autoFocus required placeholder="영문, 숫자, _, -, ." value={newName} disabled={action.busy} onChange={event => setNewName(event.target.value)} /></label>
-      <IllustrationFeedback error={action.error} />
-      <div className="illust-actions"><button className="button primary" disabled={action.busy || !newName.trim()}><Plus size={14} />{action.busy ? "추가 중…" : "봇 추가"}</button><button type="button" className="button" disabled={action.busy} onClick={onClose}>취소</button></div>
-    </form>
+  const modeFieldName = useId();
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const modeContainerRef = useRef<HTMLDivElement>(null);
+  const hasSteppedRef = useRef(false);
+
+  const trimmedName = newName.trim();
+  const duplicateName = !!trimmedName && existingBotNames.some(item => item.toLocaleLowerCase() === trimmedName.toLocaleLowerCase());
+  const nameError = newName ? ComfyBotBatch.getStorageNameError(trimmedName, "봇 이름") || (duplicateName ? "이미 존재하는 봇 이름입니다. 다른 이름을 입력하세요." : "") : "";
+  const canAdvanceFromName = !!trimmedName && !nameError;
+
+  useEffect(() => {
+    if (emotionScope) return;
+    if (!hasSteppedRef.current) {
+      hasSteppedRef.current = true;
+      return;
+    }
+    if (step === "name") {
+      nameInputRef.current?.focus();
+    } else {
+      const target = modeContainerRef.current?.querySelector<HTMLInputElement>('input[type="radio"]:checked')
+        ?? modeContainerRef.current?.querySelector<HTMLInputElement>('input[type="radio"]');
+      target?.focus();
+    }
+  }, [emotionScope, step]);
+
+  if (emotionScope) {
+    return <Modal title="봇 추가" onClose={onClose} closeDisabled={action.busy} backgroundable={false}>
+      <form className="illust-form" onSubmit={event => {
+        event.preventDefault();
+        if (action.busy || !canAdvanceFromName) return;
+        void action.run(async () => {
+          await api.request("bot_mode/action", { action: "add_bot", name: trimmedName });
+          onAdded(trimmedName);
+        });
+      }}>
+        <label className="field">새 봇 이름<input autoFocus required placeholder="영문, 숫자, _, -, ." value={newName} disabled={action.busy} aria-invalid={!!nameError} onChange={event => { setNewName(event.target.value); action.clearError(); }} /></label>
+        <IllustrationFeedback error={nameError || action.error} />
+        <div className="illust-actions"><button className="button primary" disabled={action.busy || !canAdvanceFromName}><Plus size={14} />{action.busy ? "추가 중…" : "봇 추가"}</button><button type="button" className="button" disabled={action.busy} onClick={onClose}>취소</button></div>
+      </form>
+    </Modal>;
+  }
+
+  return <Modal title="봇 추가" onClose={onClose} closeDisabled={action.busy} backgroundable={false} className="illust-add-bot-modal">
+    <div className="illust-add-bot-wizard">
+      <ol className="illust-add-bot-steps" aria-label="봇 추가 단계">
+        <li aria-current={step === "name" ? "step" : undefined} data-completed={step === "mode" ? "true" : undefined}>
+          <span className="illust-add-bot-step-badge">{step === "mode" ? <Check size={12} aria-hidden="true" /> : 1}</span>
+          <span>새 봇 이름</span>
+        </li>
+        <li aria-current={step === "mode" ? "step" : undefined}>
+          <span className="illust-add-bot-step-badge">2</span>
+          <span>봇 모드 선택</span>
+        </li>
+      </ol>
+      {step === "name" ? <form key="name" className="illust-form" onSubmit={event => {
+        event.preventDefault();
+        if (action.busy || !canAdvanceFromName) return;
+        action.clearError();
+        setStep("mode");
+      }}>
+        <label className="field">새 봇 이름<input ref={nameInputRef} autoFocus required placeholder="영문, 숫자, _, -, ." value={newName} disabled={action.busy} aria-invalid={!!nameError} onChange={event => { setNewName(event.target.value); action.clearError(); }} /></label>
+        <p className="field-help">봇 이름을 입력한 뒤 다음 단계에서 오리지널 봇 모드 또는 2차봇 모드를 선택합니다.</p>
+        <IllustrationFeedback error={nameError || action.error} />
+        <div className="modal-actions illust-add-bot-actions">
+          <button type="button" className="button" disabled={action.busy} onClick={onClose}>취소</button>
+          <button type="submit" className="button primary" disabled={action.busy || !canAdvanceFromName}>다음<ChevronRight size={14} /></button>
+        </div>
+      </form> : <form key="mode" className="illust-form" onSubmit={event => {
+        event.preventDefault();
+        if (action.busy || !canAdvanceFromName || !botType) return;
+        const selectedType = botType;
+        void action.run(async () => {
+          await api.request("bot_mode/action", { action: "add_bot", name: trimmedName, bot_type: selectedType });
+          onAdded(trimmedName);
+        });
+      }}>
+        <div className="illust-add-bot-summary">
+          <span className="illust-add-bot-summary-label">새 봇 이름</span>
+          <strong className="illust-add-bot-summary-value">{trimmedName}</strong>
+        </div>
+        <p className="field-help">생성할 봇의 모드를 선택하세요. 추가한 뒤에도 봇 설정의 툴박스에서 변경할 수 있습니다.</p>
+        <div ref={modeContainerRef}>
+          <IllustrationBotModeChoices
+            value={botType}
+            name={modeFieldName}
+            disabled={action.busy}
+            selectedBadge="선택됨"
+            stacked
+            onChange={next => { setBotType(next); action.clearError(); }}
+          />
+        </div>
+        <IllustrationFeedback error={action.error} />
+        <div className="modal-actions illust-add-bot-actions">
+          <button type="button" className="button" disabled={action.busy} onClick={onClose}>취소</button>
+          <button type="button" className="button secondary" disabled={action.busy} onClick={() => { action.clearError(); setStep("name"); }}><ChevronLeft size={14} />이전</button>
+          <button type="submit" className="button primary" disabled={action.busy || !botType}><Plus size={14} />{action.busy ? "추가 중…" : "봇 추가"}</button>
+        </div>
+      </form>}
+    </div>
   </Modal>;
 }
 
@@ -90,7 +229,9 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
   const [helperBots, setHelperBots] = useState<string[]>([]);
   const [helperTagEdit, setHelperTagEdit] = useState<{ botName: string; characterName: string; cardId?: string } | null>(null);
   const [transferBot, setTransferBot] = useState<string | null>(null);
+  const [secondarySettingsBots, setSecondarySettingsBots] = useState<string[]>([]);
   const [secondaryBotBatches, setSecondaryBotBatches] = useState<{ name: string; characters: IllustrationData[] }[]>([]);
+  const togglesResource = useIllustrationResource(!emotionScope ? "illustration_context/toggles" : null, true);
   const [gallery, setGallery] = useState<{ botName: string; name: string } | null>(null);
   const listScroll = useRef(0);
   const [search, setSearch] = useState("");
@@ -136,18 +277,139 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
     setGallery(current => current && current.botName === targetBotName && removed.has(current.name) ? null : current);
   }, [resource.mutate]);
   const pageVisible = usePageVisible();
+  const syncSourceRef = useRef("illust-bots:" + Math.random().toString(36).slice(2));
+  const togglesLoadedRef = useRef(false);
+  togglesLoadedRef.current = !!togglesResource.data;
+  const botsLoadedRef = useRef(false);
+  botsLoadedRef.current = !!resource.data;
+  const lastFocusTogglesSyncAtRef = useRef(0);
+  const wasVisibleRef = useRef(pageVisible);
+  const prevModelRevisionRef = useRef<string | undefined>(undefined);
+  const modelSelection = useOptionalIllustrationModelSelection();
+  const modelPresetData = !emotionScope ? modelSelection?.data : null;
+  const activeModelPreset = (modelPresetData?.presets || []).find((item: IllustrationData) => item.id === modelPresetData?.active_id);
+  const modelFamily = modelPresetData ? illustrationPresetFamily(activeModelPreset) : "";
+  const patchBotSecondarySettings = useCallback((targetBotName: string, settings: IllustrationData) => {
+    if (!botsLoadedRef.current) return;
+    skipCatalogSyncRef.current = true;
+    resource.mutate(current => ({
+      ...current,
+      bots: (current?.bots || []).map((entry: IllustrationData) => {
+        if (entry.name !== targetBotName) return entry;
+        return {
+          ...entry,
+          bot_type: settings.bot_type,
+          secondary_mode: settings.secondary_mode,
+          secondary_work_title: settings.secondary_work_title,
+          secondary_crossover_works: settings.secondary_crossover_works,
+          secondary_crossover_background: settings.secondary_crossover_background,
+        };
+      }),
+    }));
+  }, [resource.mutate]);
   const onPreparationRunningChange = useDataPreparationRefresh(refreshCharacterStatus);
   useEffect(() => {
+    if (emotionScope) return;
+    const revision = modelPresetData?.revision;
+    if (prevModelRevisionRef.current !== undefined && revision && revision !== prevModelRevisionRef.current) {
+      togglesResource.reload();
+    }
+    if (revision) prevModelRevisionRef.current = revision;
+  }, [emotionScope, modelPresetData?.revision, togglesResource.reload]);
+  useEffect(() => {
+    const returned = !wasVisibleRef.current && pageVisible;
+    wasVisibleRef.current = pageVisible;
+    if (returned && !emotionScope) togglesResource.reload();
+  }, [pageVisible, emotionScope, togglesResource.reload]);
+  useEffect(() => {
     if (!pageVisible) return;
-    const refresh = () => { if (!document.hidden) refreshCharacterStatus(); };
+    const reloadToggles = () => {
+      if (emotionScope || document.hidden) return;
+      const now = Date.now();
+      if (now - lastFocusTogglesSyncAtRef.current < 250) return;
+      lastFocusTogglesSyncAtRef.current = now;
+      togglesResource.reload();
+    };
+    const refresh = () => {
+      if (!document.hidden) refreshCharacterStatus();
+      reloadToggles();
+    };
     window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
-  }, [pageVisible, refreshCharacterStatus]);
+    document.addEventListener("visibilitychange", reloadToggles);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", reloadToggles);
+    };
+  }, [pageVisible, emotionScope, refreshCharacterStatus, togglesResource.reload]);
+  useEffect(() => {
+    if (emotionScope) return;
+    return subscribeIllustrationTogglesChanged(detail => {
+      if (detail.source === syncSourceRef.current) return;
+      if (togglesLoadedRef.current) {
+        togglesResource.mutate(current => ({ ...current, toggles: detail.toggles }));
+      } else {
+        togglesResource.reload();
+      }
+    });
+  }, [emotionScope, togglesResource.mutate, togglesResource.reload]);
+  useEffect(() => {
+    if (emotionScope) return;
+    return subscribeBotSecondarySettingsChanged(detail => {
+      if (detail.source === syncSourceRef.current) return;
+      patchBotSecondarySettings(detail.botName, detail.settings);
+    });
+  }, [emotionScope, patchBotSecondarySettings]);
   const isBuiltin = (name: string) => distribution.data?.bots.some((item: IllustrationData) => item.name === name && item.scope === "builtin");
   const isLocked = (name: string) => !distribution.data || (isBuiltin(name) && !builtinUnlockToken);
   const locked = !!bot && isLocked(bot.name);
+  const isSecondaryBot = !emotionScope && bot?.bot_type === "secondary";
+  const effectiveToggles = !emotionScope ? syncTogglesToModelFamily(togglesResource.data?.toggles || null, modelFamily) : null;
+  const currentOutputMode = String(effectiveToggles?.illustration_output_mode || "");
+  const isSecondaryOutputMode = ["illustration_secondary_simple", "manga_secondary_simple"].includes(currentOutputMode);
+  const isMossModel = (modelFamily || String(effectiveToggles?.illustration_model_family || "")) === "moss";
   const distributionBusy = action.busy || distributionAction.busy || !distribution.data;
   const toolsReadOnly = locked || distributionBusy;
+  const changeBotType = (nextType: "original" | "secondary") => {
+    if (!bot || toolsReadOnly || (bot.bot_type === "secondary" ? "secondary" : "original") === nextType) return;
+    const targetBotName = bot.name;
+    void action.run(async () => {
+      const saved = await api.request("bot_mode/secondary_settings", { bot_name: targetBotName, bot_type: nextType });
+      if (saved) {
+        patchBotSecondarySettings(targetBotName, saved);
+        notifyBotSecondarySettingsChanged(targetBotName, saved, syncSourceRef.current);
+      }
+      resource.reload();
+    }, nextType === "secondary" ? "2차봇 모드로 전환했습니다." : "오리지널 봇 모드로 전환했습니다.");
+  };
+  const switchOutputMode = (nextMode: string, label: string) => {
+    if (!togglesResource.data?.toggles) return;
+    void action.run(async () => {
+      const latest = await api.request("illustration_context/toggles");
+      const result = await api.request("illustration_context/toggles", {
+        toggles: { ...(latest?.toggles || togglesResource.data?.toggles || {}), illustration_output_mode: nextMode },
+      });
+      if (result?.toggles) {
+        if (togglesLoadedRef.current) {
+          togglesResource.mutate(current => ({ ...current, toggles: result.toggles }));
+        } else {
+          togglesResource.reload();
+        }
+        notifyIllustrationTogglesChanged(result.toggles, syncSourceRef.current);
+      } else {
+        togglesResource.reload();
+      }
+    }, `출력 모드를 ${label}(으)로 전환했습니다.`);
+  };
+  const openSecondarySettings = (name: string) => {
+    const existing = openModals.find(entry => entry.title === secondaryBotSettingsTitle(name));
+    if (existing) existing.restore();
+    else setSecondarySettingsBots(current => current.includes(name) ? current : [...current, name]);
+  };
+  const openSecondaryBatch = (targetBot: IllustrationData) => {
+    const existing = openModals.find(entry => entry.title === secondaryBotBatchTitle(targetBot.name));
+    if (existing) existing.restore();
+    else setSecondaryBotBatches(current => current.some(item => item.name === targetBot.name) ? current : [...current, { name: targetBot.name, characters: targetBot.characters }]);
+  };
   const characterAdd = useCharacterAddDialogs(bots, name => isLocked(name) || distributionBusy, refreshCharacterStatus);
   useEffect(() => () => {
     setBotDistributionToken("");
@@ -183,7 +445,7 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
   }
 
   return <div className="illust-stack illust-bot-library">
-    <Panel title="봇" aside={<button className="button" disabled={action.busy || distributionAction.busy} onClick={() => { resource.reload(); distribution.reload(); }}><RefreshCw size={14} />봇 목록 새로고침</button>}>
+    <Panel title="봇" aside={<button className="button" disabled={action.busy || distributionAction.busy} onClick={() => { resource.reload(); distribution.reload(); if (!emotionScope) togglesResource.reload(); }}><RefreshCw size={14} />봇 목록 새로고침</button>}>
       <div className="illust-body illust-form">
         <div className="illust-preset-picker">
           <label className="field">편집할 봇<select value={distribution.data ? bot?.name || "" : ""} disabled={distributionBusy || !resource.data || !bots.length} onChange={event => openBot(event.target.value)}>
@@ -202,6 +464,7 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
         </div>
         {bot && <div className="illust-actions">
           {distribution.data && !emotionScope && <Badge>{isBuiltin(bot.name) ? locked ? "배포 · 읽기 전용" : "배포 · 편집 가능" : "사용자 · 편집 가능"}</Badge>}
+          {!emotionScope && <Badge tone={isSecondaryBot ? "rose" : "lavender"}>{isSecondaryBot ? "2차봇 모드" : "오리지널 봇 모드"}</Badge>}
           <span className="field-help">캐릭터 {bot.characters.length}명</span>
         </div>}
         {!emotionScope && builtinUnlockToken && bot && <label className="field">봇 구분<select value={isBuiltin(bot.name) ? "builtin" : "local"} disabled={distributionBusy} onChange={event => void changeDistribution("scope", { scope: event.target.value })}><option value="local">사용자 봇</option><option value="builtin">배포 봇</option></select></label>}
@@ -211,48 +474,86 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
         <IllustrationFeedback error={distributionAction.error || distribution.error} message={distributionAction.message} />
       </div>
     </Panel>
-    {bot && <Panel title="툴박스"><div className="illust-body illust-bot-toolbox" aria-label={`${bot.name} 봇 도구`}>
-      <button className="button" disabled={toolsReadOnly} onClick={() => characterAdd.open(bot.name)}><Plus size={14} />캐릭터 추가</button>
-      <button className="button" disabled={toolsReadOnly || !bot.characters.length} onClick={() => {
-        const existing = openModals.find(entry => entry.title === `${bot.name} · 대표 이미지 일괄 설정`);
-        if (existing) existing.restore();
-        else setRepresentativeBatches(current => current.some(item => item.name === bot.name) ? current : [...current, { name: bot.name, characters: bot.characters }]);
-      }}><Images size={14} />대표 이미지 일괄 설정</button>
-      <button className="button" disabled={toolsReadOnly || !bot.characters.length} onClick={() => {
-        const existing = openModals.find(entry => entry.title === `${bot.name} · 2차봇 자동 설정`);
-        if (existing) existing.restore();
-        else setSecondaryBotBatches(current => current.some(item => item.name === bot.name) ? current : [...current, { name: bot.name, characters: bot.characters }]);
-      }}>2차봇 자동 설정</button>
-      <button className="button" disabled={toolsReadOnly} onClick={() => openAssetProfileAliasSettings(bot.name)}>에셋·프로필·별칭 설정</button>
-      <button className="button" disabled={toolsReadOnly || !bot.characters.length} onClick={() => {
-        const existing = openModals.find(entry => entry.title === dataPreparationTitle(bot.name));
-        if (existing) existing.restore();
-        else setDataPreparationBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
-      }}>삽화 데이터 준비</button>
-      <button className="button" disabled={toolsReadOnly} onClick={() => setBotTool("generation")}>{botToolLabels.generation}</button>
-      <button className="button" disabled={toolsReadOnly} onClick={() => setBotTool("rules")}>{botToolLabels.rules}</button>
-      <button className="button" disabled={toolsReadOnly} onClick={() => setBotTool("extra")}>캐릭터 태그 일괄 관리</button>
-      <button className="button" disabled={toolsReadOnly} onClick={() => {
-        const existing = openModals.find(entry => entry.workshop === api.scope && entry.title === customSystemInstructionTitle(bot.name));
-        if (existing) existing.restore();
-        else setSystemInstructionBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
-      }}>커스텀 시스템 지침</button>
-      {!emotionScope && <button className="button" disabled={toolsReadOnly || !bot.characters.length} onClick={() => {
-        const existing = openModals.find(entry => entry.title === `${bot.name} · 로라 일괄 적용`);
-        if (existing) existing.restore();
-        else setLoraBatchBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
-      }}>로라 일괄 적용</button>}
-      {!emotionScope && <button className="button" disabled={distributionBusy} onClick={() => {
-        const existing = openModals.find(entry => entry.workshop === api.scope && entry.title === loreLinkingTitle(bot.name));
-        if (existing) existing.restore();
-        else setLoreLinkingBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
-      }}>로어북 연결</button>}
-      {!emotionScope && <button className="button" disabled={distributionBusy} onClick={() => {
-        const existing = openModals.find(entry => entry.workshop === api.scope && entry.title === botHelperTitle(bot.name));
-        if (existing) existing.restore();
-        else setHelperBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
-      }}><Sparkles size={14} />헬퍼</button>}
-      {!emotionScope && <button className="button" disabled={distributionBusy} onClick={() => setTransferBot(bot.name)}><ArrowLeftRight size={14} />익스포트/임포트</button>}
+    {bot && <Panel title="툴박스" aside={!emotionScope ? <Badge tone={isSecondaryBot ? "rose" : "lavender"}>{isSecondaryBot ? "2차봇 모드" : "오리지널 봇 모드"}</Badge> : undefined}><div className="illust-body illust-form">
+      {!emotionScope && <div className="illust-bot-mode-section">
+        <IllustrationBotModeChoices
+          value={isSecondaryBot ? "secondary" : "original"}
+          name={`illust-bot-mode-${bot.name}`}
+          disabled={toolsReadOnly}
+          selectedBadge="사용 중"
+          secondaryMeta={bot.secondary_mode === "crossover"
+            ? `크로스오버${bot.secondary_crossover_works ? ` · ${bot.secondary_crossover_works}` : ""}`
+            : `단일 작품 · ${bot.secondary_work_title || "작품명 미입력"}`}
+          onChange={changeBotType}
+        />
+        {currentOutputMode && (
+          isSecondaryBot && !isSecondaryOutputMode ? <div className="illust-mode-mismatch" role="status">
+            <p>이 봇은 <strong>2차봇 모드</strong>이지만 현재 출력 모드가 1차 모드입니다. 작품 배경 지침과 이름 태그 후보 매칭은 <strong>2차 삽화</strong> 또는 <strong>2차 만화</strong>에서 실행됩니다.</p>
+            <div className="illust-actions">
+              <button type="button" className="button primary small" disabled={action.busy} onClick={() => switchOutputMode("illustration_secondary_simple", "2차 삽화")}>2차 삽화로 전환</button>
+              {isMossModel && <button type="button" className="button secondary small" disabled={action.busy} onClick={() => switchOutputMode("manga_secondary_simple", "2차 만화")}>2차 만화로 전환</button>}
+            </div>
+          </div> : isSecondaryBot && bot.secondary_mode !== "crossover" && !String(bot.secondary_work_title || "").trim() ? <div className="illust-mode-mismatch" role="status">
+            <p>단일 작품 <strong>2차봇 모드</strong>의 작품명이 비어 있습니다. <strong>2차봇 설정</strong>에서 작품명을 입력하세요.</p>
+            <div className="illust-actions">
+              <button type="button" className="button secondary small" disabled={toolsReadOnly} onClick={() => openSecondarySettings(bot.name)}>2차봇 설정 열기</button>
+            </div>
+          </div> : !isSecondaryBot && isSecondaryOutputMode ? <div className="illust-mode-mismatch" role="status">
+            <p>현재 출력 모드는 <strong>{currentOutputMode === "manga_secondary_simple" ? "2차 만화" : "2차 삽화"}</strong>이지만 이 봇은 <strong>오리지널 봇 모드</strong>입니다.</p>
+            <div className="illust-actions">
+              <button type="button" className="button secondary small" disabled={action.busy} onClick={() => switchOutputMode(currentOutputMode === "manga_secondary_simple" ? "manga_simple" : "illustration_simple", currentOutputMode === "manga_secondary_simple" ? "일반 만화(심플)" : "일반 삽화(심플)")}>
+                {currentOutputMode === "manga_secondary_simple" ? "일반 만화(심플)로 전환" : "일반 삽화(심플)로 전환"}
+              </button>
+            </div>
+          </div> : null
+        )}
+      </div>}
+      <div className="illust-bot-toolbox" aria-label={`${bot.name} 봇 도구`}>
+        {isSecondaryBot && <button className="button primary" disabled={toolsReadOnly} onClick={() => openSecondarySettings(bot.name)}>2차봇 설정</button>}
+        <button className="button" disabled={toolsReadOnly} onClick={() => setBotTool("generation")}>{botToolLabels.generation}</button>
+        <button className="button" disabled={toolsReadOnly} onClick={() => characterAdd.open(bot.name)}><Plus size={14} />캐릭터 추가</button>
+        {!isSecondaryBot && <button className="button" disabled={toolsReadOnly} onClick={() => openAssetProfileAliasSettings(bot.name)}>에셋·프로필·별칭 설정</button>}
+        <button className="button" disabled={toolsReadOnly || !bot.characters.length} onClick={() => {
+          const existing = openModals.find(entry => entry.title === `${bot.name} · 대표 이미지 일괄 설정`);
+          if (existing) existing.restore();
+          else setRepresentativeBatches(current => current.some(item => item.name === bot.name) ? current : [...current, { name: bot.name, characters: bot.characters }]);
+        }}><Images size={14} />대표 이미지 일괄 설정</button>
+        <button className="button" disabled={toolsReadOnly || !bot.characters.length} onClick={() => {
+          const existing = openModals.find(entry => entry.title === dataPreparationTitle(bot.name));
+          if (existing) existing.restore();
+          else setDataPreparationBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
+        }}>삽화 데이터 준비</button>
+        {isSecondaryBot && <button className="button" disabled={toolsReadOnly || !bot.characters.length} onClick={() => openSecondaryBatch(bot)}>이름 태그 일괄 설정</button>}
+        <button className="button" disabled={toolsReadOnly} onClick={() => setBotTool("rules")}>{botToolLabels.rules}</button>
+        <button className="button" disabled={toolsReadOnly} onClick={() => setBotTool("extra")}>캐릭터 태그 일괄 관리</button>
+        <button className="button" disabled={toolsReadOnly} onClick={() => {
+          const existing = openModals.find(entry => entry.workshop === api.scope && entry.title === customSystemInstructionTitle(bot.name));
+          if (existing) existing.restore();
+          else setSystemInstructionBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
+        }}>커스텀 시스템 지침</button>
+        {!emotionScope && <button className="button" disabled={toolsReadOnly || !bot.characters.length} onClick={() => {
+          const existing = openModals.find(entry => entry.title === `${bot.name} · 로라 일괄 적용`);
+          if (existing) existing.restore();
+          else setLoraBatchBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
+        }}>로라 일괄 적용</button>}
+        {!emotionScope && <button className="button" disabled={distributionBusy} onClick={() => {
+          const existing = openModals.find(entry => entry.workshop === api.scope && entry.title === loreLinkingTitle(bot.name));
+          if (existing) existing.restore();
+          else setLoreLinkingBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
+        }}>로어북 연결</button>}
+        {!emotionScope && <button className="button" disabled={distributionBusy} onClick={() => {
+          const existing = openModals.find(entry => entry.workshop === api.scope && entry.title === botHelperTitle(bot.name));
+          if (existing) existing.restore();
+          else setHelperBots(current => current.includes(bot.name) ? current : [...current, bot.name]);
+        }}><Sparkles size={14} />헬퍼</button>}
+        {!emotionScope && <button className="button" disabled={distributionBusy} onClick={() => setTransferBot(bot.name)}><ArrowLeftRight size={14} />익스포트/임포트</button>}
+      </div>
+      {isSecondaryBot && <details className="illust-bot-secondary-aux">
+        <summary>오리지널·에셋 보조 도구</summary>
+        <div className="illust-bot-toolbox" aria-label={`${bot.name} 에셋 보조 도구`}>
+          <button className="button" disabled={toolsReadOnly} onClick={() => openAssetProfileAliasSettings(bot.name)}>에셋·프로필·별칭 설정</button>
+        </div>
+      </details>}
     </div></Panel>}
     {bot && gallery && <nav className="illust-breadcrumb" aria-label="봇 설정 위치">
       <button type="button" onClick={() => setGallery(null)}>{bot.name}</button><ChevronRight size={14} /><span aria-current="page">{gallery.name} · 전체 이미지</span>
@@ -274,6 +575,7 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
           const renderCharacter = (entry: IllustrationData) => <div key={entry.name} hidden={gallery ? gallery.botName !== item.name || gallery.name !== entry.name : !entry.name.toLocaleLowerCase().includes(term)}>
             <CharacterEditor botName={item.name} characterName={entry.name} cardData={entry.card_data} onReload={refreshCharacterStatus} embedded inventory={inventory} refreshKey={cardRevision}
               active={pageVisible && item.name === bot?.name}
+              secondaryBot={!emotionScope && item.bot_type === "secondary"}
               compact={viewMode === "compact"} patchStatus={item.name === bot?.name ? patchStatus.data?.[entry.name] : undefined} patchLoading={!patchStatus.data && !patchStatus.error} patchError={patchStatus.error}
               trackedHistories={!emotionScope && item.name === bot?.name ? (trackedHistories.data?.histories || []) : undefined}
               trackedLoading={!emotionScope && item.name === bot?.name && !trackedHistories.data && !trackedHistories.error}
@@ -296,6 +598,16 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
       </div>
     </div>
     {characterAdd.dialogs}
+    {secondarySettingsBots.map(name => {
+      const targetBot = bots.find(entry => entry.name === name);
+      return <IllustSecondaryBotSettings key={name} botName={name} readOnly={isLocked(name) || distributionBusy || !targetBot}
+        onClose={() => setSecondarySettingsBots(current => current.filter(entry => entry !== name))}
+        onSaved={refreshCharacterStatus}
+        onOpenNameTags={targetBot && targetBot.characters.length ? () => {
+          setSecondarySettingsBots(current => current.filter(entry => entry !== name));
+          openSecondaryBatch(targetBot);
+        } : undefined} />;
+    })}
     {secondaryBotBatches.map(item => <IllustSecondaryBotBatch key={item.name} botName={item.name} characters={item.characters} readOnly={isLocked(item.name) || distributionBusy || !bots.some(bot => bot.name === item.name)} onClose={() => setSecondaryBotBatches(current => current.filter(entry => entry.name !== item.name))} onChanged={refreshCharacterStatus} />)}
     {representativeBatches.map(item => <IllustRepresentativeBatch key={item.name} botName={item.name} characters={item.characters} readOnly={isLocked(item.name) || distributionAction.busy} onClose={() => setRepresentativeBatches(current => current.filter(entry => entry.name !== item.name))} onChanged={refreshCharacterStatus} onCharactersDeleted={removedNames => removeCharactersLocally(item.name, removedNames)} />)}
     {loraBatchBots.map(name => <IllustLoraBatch key={name} botName={name} inventory={inventory} readOnly={isLocked(name) || distributionBusy || !bots.some(item => item.name === name)} onClose={() => setLoraBatchBots(current => current.filter(value => value !== name))} onChanged={refreshCharacterStatus} />)}
@@ -348,14 +660,14 @@ export function IllustBots({ botSelected, addedBot, onBotSelected, onCatalogChan
   </div>;
 }
 
-export function CharacterEditor({ botName, characterName, cardData, onReload, onClose, initialCardId = "", tagsOnly = false, readOnly = false, embedded = false, gallery = false, onOpenImages, onEnter, onDelete, inventory, persona = false, onPersona, personaBusy = false, refreshKey = 0, active = true, compact = false, patchStatus, patchLoading = false, patchError = "", trackedHistories, trackedLoading = false, trackedError = "", onReloadTracked, allowRename = false, onRenamed, showProfileTree = false }: {
+export function CharacterEditor({ botName, characterName, cardData, onReload, onClose, initialCardId = "", tagsOnly = false, readOnly = false, embedded = false, gallery = false, onOpenImages, onEnter, onDelete, inventory, persona = false, onPersona, personaBusy = false, refreshKey = 0, active = true, compact = false, patchStatus, patchLoading = false, patchError = "", trackedHistories, trackedLoading = false, trackedError = "", onReloadTracked, allowRename = false, onRenamed, showProfileTree = false, secondaryBot = false }: {
   botName: string; characterName: string; onClose: () => void; initialCardId?: string; readOnly?: boolean;
   embedded?: boolean; gallery?: boolean; tagsOnly?: boolean; onOpenImages?: () => void; onEnter?: () => void; onDelete?: () => void; inventory?: Resources;
   persona?: boolean; onPersona?: (value: boolean) => void; personaBusy?: boolean;
   refreshKey?: number; active?: boolean; cardData?: IllustrationData; onReload?: () => void;
   compact?: boolean; patchStatus?: IllustrationData; patchLoading?: boolean; patchError?: string;
   trackedHistories?: IllustrationData[]; trackedLoading?: boolean; trackedError?: string; onReloadTracked?: () => void;
-  allowRename?: boolean; onRenamed?: (newName: string) => void; showProfileTree?: boolean;
+  allowRename?: boolean; onRenamed?: (newName: string) => void; showProfileTree?: boolean; secondaryBot?: boolean;
 }) {
   const api = useBotApi();
   const resource = useIllustrationResource(cardData ? null : api.path(`bot_mode/character_cards?${query({ bot_name: botName, character: characterName })}`));
@@ -366,7 +678,7 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
   const [discard, setDiscard] = useState(false);
   const [deleteImages, setDeleteImages] = useState<string[] | null>(null);
   const [selectedImageNames, setSelectedImageNames] = useState<string[]>([]);
-  const [deleteCard, setDeleteCard] = useState(false);
+  const [deleteCardId, setDeleteCardId] = useState<string | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
   const [preview, setPreview] = useState<IllustrationData | null>(null);
   const [faceCropTarget, setFaceCropTarget] = useState<IllustrationData | null>(null);
@@ -405,6 +717,17 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
   }, [initialCardId, data]);
   const card = draft?.profiles[index];
   const savedCard = base?.profiles.find((item: IllustrationData) => item.id === card?.id);
+  const isDeletableCard = (item: IllustrationData, itemIndex: number) =>
+    itemIndex > 0 && item.id !== draft?.default_visual_profile_id;
+  const deleteCardIndex = deleteCardId && draft
+    ? draft.profiles.findIndex((item: IllustrationData) => item.id === deleteCardId)
+    : -1;
+  const deleteCardTarget = deleteCardIndex >= 0 && draft && isDeletableCard(draft.profiles[deleteCardIndex], deleteCardIndex)
+    ? draft.profiles[deleteCardIndex]
+    : null;
+  const deleteCardLabel = deleteCardTarget
+    ? (String(deleteCardTarget.label || "").trim() || `카드 ${deleteCardIndex + 1}`)
+    : "";
   const [imagesActivated, setImagesActivated] = useState(active);
   useEffect(() => { if (active) setImagesActivated(true); }, [active]);
   const images = useIllustrationResource(card && imagesActivated ? api.path(`bot_mode/images?${query({ bot: botName, character: characterName, ...(savedCard ? { visual_card_id: card.id } : {}) })}`) : null, true);
@@ -793,10 +1116,9 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
   const tagEditor = draft && card && <IllustCharacterTags key={card.id}
     botName={botName} characterName={characterName} card={card} render={render} sharedNegative={draft.shared_character_negative || ""} index={index} references={references} face={face || undefined}
     imagesLoading={!images.data} imagesError={images.error} reloadImages={images.reload} saved={!!savedCard} savedReferences={savedCard?.render_overrides?.rep_images || []}
-    readOnly={readOnly} parentDirty={dirty} onClose={tagsOnly ? onClose : () => setDetail(null)} onSave={async (changes, sharedCharacterNegative) => {
+    readOnly={readOnly} parentDirty={dirty} secondaryBot={secondaryBot} onClose={tagsOnly ? onClose : () => setDetail(null)} onSave={async changes => {
       const next = {
         ...draft,
-        ...(sharedCharacterNegative !== undefined ? { shared_character_negative: sharedCharacterNegative } : {}),
         profiles: draft.profiles.map((item: IllustrationData) => item.id === card.id ? { ...item, ...changes } : item),
       };
       const result = await api.request("bot_mode/character_cards", { bot_name: botName, character: characterName, data: next, base });
@@ -806,7 +1128,16 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
       <CharacterImportedLore entries={draft.imported_lore || []} totalCount={Number(draft.imported_lore_count || 0)} botName={botName} characterName={characterName} />
       <div className="illust-card-slots" aria-label={`${characterName} 외형 카드`}>
         <strong>캐릭터 카드</strong>
-        {draft.profiles.map((item: IllustrationData, i: number) => <button type="button" key={item.id} className={`button ${index === i ? "primary" : ""}`} aria-pressed={index === i} aria-label={`${characterName} 카드 ${i + 1} · ${item.label}`} disabled={savingOrBusy} onClick={() => { setIndex(i); setDetail(null); }}>{i + 1}{item.id === draft.default_visual_profile_id ? " · 기본" : ""}</button>)}
+        {draft.profiles.map((item: IllustrationData, i: number) => {
+          const isSelected = index === i;
+          const isDefault = item.id === draft.default_visual_profile_id;
+          const deletable = isDeletableCard(item, i);
+          const cardLabel = String(item.label || "").trim() || `카드 ${i + 1}`;
+          return <div key={item.id} className={`illust-card-slot${isSelected ? " is-selected" : ""}${deletable ? " is-deletable" : ""}`}>
+            <button type="button" className="illust-card-slot-select" aria-pressed={isSelected} aria-label={`${characterName} 카드 ${i + 1} · ${cardLabel}`} title={cardLabel} disabled={savingOrBusy} onClick={() => { setIndex(i); setDetail(null); }}>{i + 1}{isDefault ? " · 기본" : ""}</button>
+            {deletable && <button type="button" className="illust-card-slot-delete" aria-label={`${characterName} 카드 ${i + 1} · ${cardLabel} 삭제`} title={`${i + 1}번 카드 삭제`} disabled={readOnly || savingOrBusy} onClick={() => setDeleteCardId(item.id)}><X size={13} aria-hidden="true" /></button>}
+          </div>;
+        })}
         <button type="button" className="button" aria-label={`${characterName} 카드 추가`} disabled={readOnly || savingOrBusy || draft.profiles.length >= (data?.max_cards ?? 0)} onClick={() => {
           const profiles = [...draft.profiles, {
             id: `card_${crypto.randomUUID().slice(0, 8)}`, label: `카드 ${draft.profiles.length + 1}`,
@@ -814,10 +1145,9 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
             render_overrides: { absolute_tags: "", character_negative: "", eye_prompt: "", eye_tags: "", face_loras: [], face_tags: "", gender_tag: render.gender_tag || "1girl", image_name_tag: "", loras: [], loras_solo: [], loras_group: [], rep_images: [], use_image_name_tag: false, use_profile_embedding: true },
           }]; setDraft({ ...draft, profiles }); setIndex(profiles.length - 1);
         }}><Plus size={14} />카드 추가</button>
-        {onDelete && <button type="button" className="icon-button illust-character-delete" aria-label={`${characterName} 캐릭터 삭제`} title="캐릭터 삭제" disabled={readOnly || savingOrBusy} onClick={onDelete}><X size={18} aria-hidden="true" /></button>}
       </div>
       <header className="illust-character-heading">
-        <div className="illust-actions"><h2>{characterName}</h2>{canRename && <button type="button" className="button secondary small" onClick={() => void flushAndRun(openRename)} disabled={savingOrBusy} aria-label={`${characterName} 캐릭터 이름 변경`}><Pencil size={13} aria-hidden="true" />이름 변경</button>}{npcLifetimeControls}<Badge>{referenceNames.length ? `대표 ${referenceNames.length}/3` : "대표 미설정"}</Badge>{readOnly && <Badge>읽기 전용</Badge>}</div>
+        <div className="illust-actions illust-character-heading-top"><h2>{characterName}</h2>{canRename && <button type="button" className="button secondary small" onClick={() => void flushAndRun(openRename)} disabled={savingOrBusy} aria-label={`${characterName} 캐릭터 이름 변경`}><Pencil size={13} aria-hidden="true" />이름 변경</button>}{npcLifetimeControls}<Badge>{referenceNames.length ? `대표 ${referenceNames.length}/3` : "대표 미설정"}</Badge>{readOnly && <Badge>읽기 전용</Badge>}{onDelete && <button type="button" className="button danger small illust-character-delete-button" aria-label={`${characterName} 캐릭터 삭제`} disabled={readOnly || savingOrBusy} onClick={onDelete}><Trash2 size={13} aria-hidden="true" />캐릭터 삭제</button>}</div>
         <div className="illust-actions">
           {showGallery ? <button type="button" className="button secondary" onClick={() => summaryMode || !embedded ? setLocalGallery(false) : onClose()}><ArrowLeft size={14} />캐릭터로 돌아가기</button> : <button type="button" className="button secondary" onClick={openImages}><Images size={14} />전체 이미지 보기{images.data ? ` · ${allGalleryImages.length}` : ""}</button>}
           <button type="button" className="button secondary" disabled={savingOrBusy} onClick={() => void flushAndRun(() => setDetail("tags"))}>캐릭터 태그 편집</button>
@@ -831,7 +1161,7 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
           <label className="field">
             <span className="illust-shared-field-label">캐릭터 공통 부정 태그 <Badge tone="lavender">모든 카드 공통</Badge></span>
             <input value={draft.shared_character_negative || ""} placeholder="예: double bun, halo (쉼표로 구분)" onChange={event => setDraft(current => current && ({ ...current, shared_character_negative: event.target.value }))} />
-            <span className="field-help">이 캐릭터의 모든 프로필 카드와 새로 추가하는 카드에 자동으로 함께 적용됩니다. 카드별 추가 부정 태그는 ‘캐릭터 태그 편집 &gt; 부정’ 탭에서 설정할 수 있습니다.</span>
+            <span className="field-help">이 캐릭터의 모든 프로필 카드와 새로 추가하는 카드에 자동으로 함께 적용됩니다. 카드별 추가 부정 태그는 ‘캐릭터 태그 편집 &gt; 절대/부정’ 탭에서 설정할 수 있습니다.</span>
           </label>
         </fieldset>
         <fieldset className="illust-card-metadata" disabled={busy || readOnly}>
@@ -929,7 +1259,6 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
         <div className="illust-actions">
           {autosave.error && <button type="button" className="button" disabled={readOnly || savingOrBusy} onClick={() => void autosave.retry()}><RefreshCw size={14} />저장 다시 시도</button>}
           <button type="button" className="button" disabled={readOnly || savingOrBusy || !draft.profiles.some((item: IllustrationData) => item.render_overrides?.rep_images?.length)} onClick={() => void flushAndRun(() => prepareAction.run(async () => { await api.request("illustration/prepare", { bot_name: botName, char_name: characterName }); }, "데이터 패치 작업을 작업 큐에 등록했습니다."))}>데이터 패치 시작</button>
-          <button type="button" className="button danger" disabled={readOnly || savingOrBusy || index === 0} onClick={() => setDeleteCard(true)}>현재 카드 삭제</button>
         </div>
       </footer>
       {detail === "tags" && tagEditor}
@@ -938,7 +1267,14 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
           {inventory && <IllustLoras profile="v3" value={render[detail] || []} inventory={inventory} onChange={value => updateRender({ [detail]: value })} character />}
         </fieldset><div className="modal-actions"><span className="field-help">변경한 내용은 자동으로 저장됩니다.</span><button type="button" className="button" onClick={() => setDetail(null)}>닫기</button></div>
       </Modal>}
-      {deleteCard && <Modal title="현재 카드 삭제" backgroundable={false} onClose={() => setDeleteCard(false)}><p>{characterName}의 {card.label}을 삭제할까요?</p><div className="modal-actions"><button type="button" className="button" onClick={() => setDeleteCard(false)}>취소</button><button type="button" className="button danger" disabled={readOnly || savingOrBusy} onClick={() => { setDraft({ ...draft, profiles: draft.profiles.filter((_: unknown, i: number) => i !== index) }); setIndex(0); setDeleteCard(false); }}>카드 삭제</button></div></Modal>}
+      {deleteCardTarget && <Modal title="카드 삭제" backgroundable={false} onClose={() => setDeleteCardId(null)}><p><strong>{characterName}</strong>의 <strong>{deleteCardIndex + 1}번 카드{deleteCardLabel !== `카드 ${deleteCardIndex + 1}` ? ` (${deleteCardLabel})` : ""}</strong>를 삭제할까요?</p><div className="modal-actions"><button type="button" className="button" onClick={() => setDeleteCardId(null)}>취소</button><button type="button" className="button danger" disabled={readOnly || savingOrBusy} onClick={() => {
+        const removedId = deleteCardTarget.id;
+        const removedIndex = deleteCardIndex;
+        setDraft(current => current && ({ ...current, profiles: current.profiles.filter((item: IllustrationData) => item.id !== removedId) }));
+        setIndex(current => current === removedIndex ? Math.max(0, removedIndex - 1) : current > removedIndex ? current - 1 : current);
+        if (index === removedIndex) setDetail(null);
+        setDeleteCardId(null);
+      }}>카드 삭제</button></div></Modal>}
       {deleteImages && <Modal title={deleteImages.length === 1 ? "이미지 삭제" : "선택한 이미지 삭제"} backgroundable={false} onClose={() => setDeleteImages(null)} closeDisabled={savingOrBusy}>
         <div className="illust-form">
           {deleteImages.length === 1
@@ -987,7 +1323,7 @@ export function CharacterEditor({ botName, characterName, cardData, onReload, on
       onRename={canRename ? () => void flushAndRun(openRename) : undefined}
       references={references} imagesLoaded={!!images.data} imagesError={images.error} hasFace={!!face} saved={!!savedCard}
       patch={savedCard?.id === base?.profiles[0]?.id ? patchStatus : patchStatus?.cards?.[card.id]} patchLoading={patchLoading} patchError={patchError}
-      readOnly={readOnly} persona={persona} dirty={dirty} busy={savingOrBusy} onChangeProfile={changeProfile} onPreview={setPreview}
+      readOnly={readOnly} persona={persona} dirty={dirty} busy={savingOrBusy} secondaryBot={secondaryBot} onChangeProfile={changeProfile} onPreview={setPreview}
       onShowDetails={() => setSummaryDetailsOpen(true)} onEnter={onEnter} onDelete={onDelete} onRegenerate={regenerateImage} /> : editor}
     {summaryMode && <IllustrationFeedback {...regeneration} />}
     {summaryMode && summaryDetailsOpen && <Modal title={`${characterName} · ${card?.label || "캐릭터"} · 상세 보기`} onClose={closeSummaryDetails} closeDisabled={savingOrBusy} backgroundable={false} className="illust-character-modal">{editor}</Modal>}

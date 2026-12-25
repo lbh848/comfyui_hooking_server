@@ -16,11 +16,20 @@ CHARACTER_LORE_AUTO_LINK_TASK = "character_lore_auto_link"
 LORE_NPC_GENERATION_TASK = "lore_npc_generation"
 CHARACTER_LORE_FILENAME = ".character_lore.json"
 CHARACTER_LORE_STORE_VERSION = 1
+LORE_NPC_MAX_CARDS_PER_BATCH = 5
+LORE_PROFILE_MAX_CHARS_PER_BATCH = 6
+LORE_PROFILE_MAX_ESTIMATED_PROFILES_PER_BATCH = 24
 
 _lore_store_lock = threading.RLock()
 _lore_store_caches: dict[str, JsonFileCache] = {}
 
 _IMAGE_EXT_RE = re.compile(r"\.(?:webp|png|jpe?g|gif|bmp|avif)$", re.IGNORECASE)
+_MARKDOWN_SUBHEADING_RE = re.compile(r"^#{2,4}\s+(.+?)\s*$", re.MULTILINE)
+_IMAGE_GUIDANCE_PRIORITY_RE = re.compile(
+    r"<img\b|\{\{(?:img|raw)::|\bimage\s+(?:output|command|protocol|tag|format|rule|prefix|asset)"
+    r"|\basset\s+(?:output|prompt|list|command)|이미지\s*(?:에셋|출력|태그|명령)|에셋\s*(?:출력|목록)",
+    re.IGNORECASE,
+)
 _DOT_SEP_RE = re.compile(r"\.(?!\s)")
 _OPAQUE_TOKEN_RE = re.compile(r"^(?:[0-9a-f]{12,}|\d+)$", re.IGNORECASE)
 _HINT_SPLIT_RE = re.compile(r"[^\w\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF]+")
@@ -38,25 +47,41 @@ _TITLE_WORD_PREFIXES = frozenset({
     "bishop", "captain", "general", "commander", "chief", "master", "elder",
     "doctor", "dr", "mr", "ms", "mrs", "miss", "gm", "the", "a", "an",
 })
+_VARIANT_SUBPREFIX_TOKENS = frozenset({
+    "alter", "ts", "genderbend", "girl", "boy", "female", "male", "fem", "futa",
+    "child", "young", "kid", "loli", "shota", "adult", "lily", "chibi", "sd",
+})
+_COMPOUND_TOKEN_SPLIT_RE = re.compile(r"(?:_|[^\w\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF])+")
+_SPACE_DOT_UNDERSCORE_SPLIT_RE = re.compile(r"[\s_.]+")
 
 
-def _strip_npc_output_schema(instructions: str) -> str:
-    """Remove STEP-2-only output schema examples before appending the lorebook schema."""
-    text = str(instructions or "").strip()
-    if not text:
-        return ""
-    stripped = re.sub(
-        r"\n*Return one JSON object,\s*with exactly one entry for each requested name[^\n]*\n+\{[^\n]*\}(?=\s*(?:\n\n|\Z))",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    )
-    return stripped.strip()
+def _normalize_roster_variants(raw_variants) -> list[str]:
+    if isinstance(raw_variants, str):
+        raw_variants = [raw_variants]
+    if not isinstance(raw_variants, list):
+        return []
+    result = []
+    seen = set()
+    for item in raw_variants:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()[:120]
+        if not cleaned:
+            continue
+        folded = cleaned.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        result.append(cleaned)
+        if len(result) >= 19:
+            break
+    return result
 
 
 def _parse_lore_npc_candidates(raw, anchors, *, secondary_bot):
     from modes.illustration_npc import lore_npc_card, parse_candidate
     from modes.llm_prompt_edit import parse_llm_json, salvage_json_array_objects
+    from modes.visual_profiles import MAX_VISUAL_CARDS
 
     issues = []
     result = parse_llm_json(raw, repair_closing_brackets=True)
@@ -78,10 +103,24 @@ def _parse_lore_npc_candidates(raw, anchors, *, secondary_bot):
         try:
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("인물 이름이 없습니다.")
+            raw_profiles = row.get("profiles") if isinstance(row.get("profiles"), list) else None
             fields = row.get("card", row)
+            raw_extras = row.get("extra_profiles") if isinstance(row.get("extra_profiles"), list) else None
+            if (
+                isinstance(fields, dict)
+                and not fields.get("appearance")
+                and not fields.get("gender_tag")
+                and raw_profiles
+                and isinstance(raw_profiles[0], dict)
+            ):
+                fields = {**row, **raw_profiles[0]}
+                if raw_extras is None:
+                    raw_extras = raw_profiles[1:]
+            elif raw_extras is None and raw_profiles:
+                raw_extras = raw_profiles
             description = row.get("description")
             if description is None and isinstance(fields, dict):
-                description = fields.get("visual_context")
+                description = fields.get("visual_context") or fields.get("selection_guide")
             if not isinstance(description, str) or not description.strip():
                 raise ValueError("인물 설명이 없습니다.")
             storage_name = "_".join(name.split())
@@ -91,13 +130,61 @@ def _parse_lore_npc_candidates(raw, anchors, *, secondary_bot):
             elif not isinstance(aliases, list):
                 aliases = []
             if storage_name != name.strip():
-                aliases.append(name.strip())
+                aliases = [*aliases, name.strip()]
             references = row.get("anchors")
             if type(references) is int:
                 references = [references]
             candidate = parse_candidate({**row, "name": storage_name, "aliases": aliases, "description": description,
                                          "anchors": references}, anchors, repair=True)
             candidate["card"] = lore_npc_card(candidate, fields, secondary_bot=secondary_bot)
+            primary_sig = (
+                candidate["card"]["gender_tag"],
+                tuple(tag.casefold() for tag in candidate["card"]["appearance"]),
+                tuple(tag.casefold() for tag in candidate["card"]["default_outfit"]),
+            )
+            extra_profiles = []
+            for extra_row in raw_extras or ():
+                if len(extra_profiles) >= MAX_VISUAL_CARDS - 1:
+                    break
+                if not isinstance(extra_row, dict):
+                    continue
+                raw_label = str(extra_row.get("label") or extra_row.get("name") or "").strip()
+                extra_label = raw_label[:80] or f"카드 {len(extra_profiles) + 2}"
+                extra_guide = str(extra_row.get("selection_guide") or extra_row.get("description") or "").strip()[:500] or extra_label
+                raw_extra_aliases = extra_row.get("aliases", [])
+                if isinstance(raw_extra_aliases, str):
+                    raw_extra_aliases = [raw_extra_aliases]
+                elif not isinstance(raw_extra_aliases, list):
+                    raw_extra_aliases = []
+                extra_aliases = list(dict.fromkeys(
+                    item.strip() for item in raw_extra_aliases if isinstance(item, str) and item.strip()
+                ))
+                extra_candidate = {
+                    **candidate,
+                    "name": storage_name,
+                    "aliases": extra_aliases,
+                    "description": extra_guide,
+                }
+                try:
+                    extra_card = lore_npc_card(extra_candidate, extra_row, secondary_bot=secondary_bot)
+                except ValueError as exc:
+                    issues.append(f"{storage_name} ({extra_label}) · {exc}")
+                    continue
+                extra_sig = (
+                    extra_card["gender_tag"],
+                    tuple(tag.casefold() for tag in extra_card["appearance"]),
+                    tuple(tag.casefold() for tag in extra_card["default_outfit"]),
+                )
+                generic_label = not raw_label or raw_label.casefold() in {"card_1", "카드 1", "primary", "default", storage_name.casefold()}
+                if extra_sig == primary_sig and generic_label:
+                    continue
+                extra_profiles.append({
+                    "label": extra_label,
+                    "selection_guide": extra_guide,
+                    "aliases": extra_aliases,
+                    "card": extra_card,
+                })
+            candidate["extra_profiles"] = extra_profiles
             candidates.append(candidate)
         except ValueError as exc:
             label = name.strip() if isinstance(name, str) and name.strip() else f"{index}번째 후보"
@@ -135,171 +222,1848 @@ def lore_entry_batches(entries, batch_chars):
 _lore_npc_batches = lore_entry_batches
 
 
-async def generate_lore_npc_cards(entries, bot, *, batch_chars=20000, toggles=None, workshop="illustration"):
-    from modes.illustration_context_pipeline import load_prompt_files
+def _lore_task_max_concurrency(task_key: str) -> int:
+    from modes.llm_service import routing_primary_max_concurrency
+
+    try:
+        return max(1, int(routing_primary_max_concurrency(task_key) or 1))
+    except Exception:
+        return 1
+
+
+async def _run_lore_batches(batches, concurrency: int, run_batch, *, warmup_first: bool = False) -> bool:
+    if not batches:
+        return False
+    start_index = 1
+    remaining_batches = batches
+    if warmup_first and len(batches) > 1 and concurrency > 1:
+        try:
+            first_cancelled = await run_batch(1, batches[0])
+        except asyncio.CancelledError:
+            return True
+        if first_cancelled:
+            return True
+        start_index = 2
+        remaining_batches = batches[1:]
+    worker_count = min(max(1, concurrency), len(remaining_batches))
+    pending = iter(enumerate(remaining_batches, start=start_index))
+    cancelled = False
+    workers: list[asyncio.Task] = []
+
+    def _cancel_other_workers(current: asyncio.Task | None = None) -> None:
+        for task in workers:
+            if task is not current and not task.done():
+                task.cancel()
+
+    async def _worker() -> None:
+        nonlocal cancelled
+        current = asyncio.current_task()
+        while not cancelled:
+            try:
+                number, batch = next(pending)
+            except StopIteration:
+                return
+            try:
+                batch_cancelled = await run_batch(number, batch)
+            except asyncio.CancelledError:
+                cancelled = True
+                _cancel_other_workers(current)
+                raise
+            if batch_cancelled:
+                cancelled = True
+                _cancel_other_workers(current)
+                return
+
+    workers.extend(asyncio.create_task(_worker()) for _ in range(worker_count))
+    try:
+        await asyncio.gather(*workers)
+    except asyncio.CancelledError:
+        cancelled = True
+        _cancel_other_workers()
+        await asyncio.gather(*workers, return_exceptions=True)
+    except Exception:
+        cancelled = True
+        _cancel_other_workers()
+        await asyncio.gather(*workers, return_exceptions=True)
+        raise
+    return cancelled
+
+
+def _merge_tag_lists(existing, incoming) -> list[str]:
+    merged = []
+    seen = set()
+    for raw in (*(existing or ()), *(incoming or ())):
+        tag = str(raw).strip()
+        if not tag:
+            continue
+        folded = tag.casefold()
+        if folded not in seen:
+            seen.add(folded)
+            merged.append(tag)
+    return merged
+
+
+def _verbatim_aliases_for_entries(aliases, entry_indexes, entries, *, extra_evidence_text: str = "") -> list[str]:
+    evidence_parts = []
+    for index in entry_indexes:
+        if 0 <= index < len(entries):
+            entry = entries[index]
+            evidence_parts.extend((entry["title"], *entry["keys"], *entry["secondary_keys"], entry["content"]))
+    if extra_evidence_text:
+        evidence_parts.append(extra_evidence_text)
+    evidence = "\n".join(evidence_parts).casefold()
+    kept = []
+    seen = set()
+    for raw in aliases or ():
+        alias = str(raw or "").strip()
+        if not alias:
+            continue
+        folded = alias.casefold()
+        if folded in seen or folded not in evidence:
+            continue
+        seen.add(folded)
+        kept.append(alias)
+    return kept
+
+
+def _compact_match_key(text: str) -> str:
+    return re.sub(r"[\W_]+", "", str(text or "").casefold())
+
+
+def _normalize_target_key(name: str) -> str:
+    return re.sub(r"[\s_]+", "_", str(name or "")).strip("_").casefold()
+
+
+def _parse_lore_roster_mentions(raw, anchors):
+    from modes.illustration_npc import parse_candidate
+    from modes.llm_prompt_edit import parse_llm_json, salvage_json_array_objects
+
+    issues = []
+    result = parse_llm_json(raw, repair_closing_brackets=True)
+    if result is None:
+        rows, skipped = salvage_json_array_objects(raw, ("characters", "candidates", "npc_candidates"))
+        if not rows:
+            raise ValueError("LLM 응답을 JSON으로 읽을 수 없습니다.")
+        if skipped:
+            issues.append(f"JSON 구문이 손상된 인물 항목 {skipped}개를 건너뛰고 {len(rows)}개를 복구했습니다.")
+    else:
+        rows = result
+        if isinstance(result, dict):
+            rows = next((result[key] for key in ("characters", "candidates", "npc_candidates") if key in result), None)
+        if not isinstance(rows, list):
+            raise ValueError("LLM 응답에서 인물 목록(characters)을 읽을 수 없습니다.")
+    mentions = []
+    for index, row in enumerate(rows, 1):
+        name = row.get("name") if isinstance(row, dict) else None
+        try:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("인물 이름이 없습니다.")
+            storage_name = "_".join(name.split())
+            aliases = row.get("aliases", [])
+            if isinstance(aliases, str):
+                aliases = [aliases]
+            elif not isinstance(aliases, list):
+                aliases = []
+            if storage_name != name.strip():
+                aliases = [*aliases, name.strip()]
+            references = row.get("anchors")
+            if type(references) is int:
+                references = [references]
+            identity = str(row.get("identity") or row.get("description") or "").strip()
+            if not identity:
+                identity = name.replace("_", " ").strip()
+            parsed = parse_candidate(
+                {**row, "name": storage_name, "aliases": aliases, "description": identity, "anchors": references},
+                anchors,
+                repair=True,
+            )
+            mentions.append({
+                "name": parsed["name"],
+                "aliases": parsed["aliases"],
+                "identity": parsed["description"],
+                "variants": _normalize_roster_variants(row.get("variants")),
+                "anchors": parsed["anchors"],
+            })
+        except ValueError as exc:
+            label = name.strip() if isinstance(name, str) and name.strip() else f"{index}번째 인물"
+            issues.append(f"{label} · {exc}")
+    return mentions, issues
+
+
+def _parse_lore_roster_reconciliation(raw, valid_ids, existing_roster):
+    from modes.bot_mode import validate_bot_storage_name
+    from modes.llm_prompt_edit import parse_llm_json
+
+    result = parse_llm_json(raw, repair_closing_brackets=True)
+    if isinstance(result, dict):
+        rows = result.get("merges")
+    elif isinstance(result, list):
+        rows = result
+    else:
+        raise ValueError("LLM 응답을 JSON으로 읽을 수 없습니다.")
+    if not isinstance(rows, list):
+        raise ValueError("LLM 응답에서 인물 통합 목록(merges)을 읽을 수 없습니다.")
+
+    existing_by_cf = {str(name).casefold(): name for name in existing_roster}
+    claimed_ids = set()
+    merges = []
+    issues = []
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            issues.append(f"통합 항목 {index}번 형식이 올바르지 않습니다.")
+            continue
+        raw_canonical = row.get("canonical")
+        if not isinstance(raw_canonical, str) or not raw_canonical.strip():
+            issues.append(f"통합 항목 {index}번의 canonical 이름이 없습니다.")
+            continue
+        canonical = "_".join(raw_canonical.split())
+        if canonical.casefold() in existing_by_cf:
+            canonical = existing_by_cf[canonical.casefold()]
+        else:
+            error = validate_bot_storage_name(canonical, "NPC 이름")
+            if error or "," in canonical or "\n" in canonical:
+                issues.append(f"{canonical} · {error or '이름에 쉼표나 줄바꿈을 사용할 수 없습니다.'}")
+                continue
+        raw_ids = row.get("ids")
+        if not isinstance(raw_ids, list):
+            issues.append(f"{canonical} · ids 배열이 없습니다.")
+            continue
+        ids = []
+        seen_local = set()
+        for raw_id in raw_ids:
+            if type(raw_id) is not int or raw_id not in valid_ids:
+                continue
+            if raw_id in seen_local:
+                continue
+            if raw_id in claimed_ids:
+                issues.append(f"{canonical} · 중복 참조된 후보 ID {raw_id}를 제외했습니다.")
+                continue
+            seen_local.add(raw_id)
+            ids.append(raw_id)
+        if not ids:
+            continue
+        if len(ids) == 1 and canonical.casefold() not in existing_by_cf:
+            continue
+        claimed_ids.update(ids)
+        merge_entry = {"canonical": canonical, "ids": ids}
+        variants = _normalize_roster_variants(row.get("variants"))
+        if variants:
+            merge_entry["variants"] = variants
+        merges.append(merge_entry)
+    return merges, issues
+
+
+def _join_identities(values, limit=400) -> str:
+    unique = []
+    seen = set()
+    for value in values:
+        text = str(value or "").strip()
+        if not text:
+            continue
+        folded = text.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        unique.append(text)
+    return "; ".join(unique)[:limit]
+
+
+def _merge_raw_roster_item(roster_map: dict, number: int, mention: dict, entries, existing_by_cf: dict) -> None:
+    name = mention["name"]
+    key = name.casefold()
+    canonical = existing_by_cf.get(key, name)
+    current = roster_map.setdefault(key, {
+        "name": canonical,
+        "aliases": [],
+        "identities": [],
+        "variants": [],
+        "entry_indexes": [],
+        "source_batches": set(),
+    })
+    current["source_batches"].add(number)
+    new_indexes = [int(anchor[1:]) - 1 for anchor in mention["anchors"]]
+    for index in new_indexes:
+        if 0 <= index < len(entries) and index not in current["entry_indexes"]:
+            current["entry_indexes"].append(index)
+    current["entry_indexes"].sort()
+    combined_aliases = _verbatim_aliases_for_entries(
+        [*current["aliases"], *mention["aliases"]], current["entry_indexes"], entries,
+    )
+    current["aliases"] = combined_aliases
+    identity = str(mention.get("identity") or "").strip()
+    if identity and identity.casefold() not in {item.casefold() for item in current["identities"]}:
+        current["identities"].append(identity)
+    current["variants"] = _normalize_roster_variants([*current["variants"], *(mention.get("variants") or ())])
+
+
+def _apply_roster_reconciliation(raw_roster, merges, entries, existing_roster) -> list[dict]:
+    existing_by_cf = {str(name).casefold(): name for name in existing_roster}
+    canonical_for_id = {}
+    merge_variants_by_key: dict[str, list[str]] = {}
+    for merge in merges:
+        target = merge["canonical"]
+        if target.casefold() in existing_by_cf:
+            target = existing_by_cf[target.casefold()]
+        target_key = target.casefold()
+        if merge.get("variants"):
+            merge_variants_by_key.setdefault(target_key, []).extend(merge["variants"])
+        for cid in merge["ids"]:
+            canonical_for_id[cid] = target
+
+    unified_map = {}
+    for idx, item in enumerate(raw_roster, 1):
+        target_name = canonical_for_id.get(idx, item["name"])
+        if target_name.casefold() in existing_by_cf:
+            target_name = existing_by_cf[target_name.casefold()]
+        key = target_name.casefold()
+        current = unified_map.setdefault(key, {
+            "name": target_name,
+            "raw_aliases": [],
+            "identities": [],
+            "raw_variants": list(merge_variants_by_key.get(key, ())),
+            "entry_indexes": set(),
+        })
+        current["entry_indexes"].update(item["entry_indexes"])
+        current["raw_aliases"].extend(item["aliases"])
+        current["identities"].extend(item["identities"])
+        current["raw_variants"].extend(item.get("variants") or ())
+        if item["name"].casefold() != target_name.casefold():
+            current["raw_aliases"].append(item["name"])
+            item_cf = item["name"].casefold()
+            item_tokens = [token for token in _COMPOUND_TOKEN_SPLIT_RE.split(item_cf) if token]
+            is_variant_name = (
+                any(token in _VARIANT_SUBPREFIX_TOKENS for token in item_tokens)
+                or item_cf.startswith(f"{target_name.casefold()}_")
+            )
+            if is_variant_name:
+                current["raw_variants"].append(item["name"])
+
+    unified = []
+    for current in unified_map.values():
+        sorted_indexes = sorted(i for i in current["entry_indexes"] if 0 <= i < len(entries))
+        aliases = _verbatim_aliases_for_entries(current["raw_aliases"], sorted_indexes, entries)
+        unified.append({
+            "name": current["name"],
+            "aliases": aliases,
+            "identity": _join_identities(current["identities"]),
+            "variants": _normalize_roster_variants(current["raw_variants"]),
+            "entry_indexes": sorted_indexes,
+            "anchors": [f"C{i + 1:03d}" for i in sorted_indexes],
+        })
+    return unified
+
+
+def _slice_shared_lore_entry(formatted_text: str, target_characters, anchor: str) -> str:
+    if len(formatted_text) <= 6000:
+        return formatted_text
+    marker = "Content:\n"
+    marker_pos = formatted_text.find(marker)
+    if marker_pos == -1:
+        return formatted_text
+    prefix = formatted_text[:marker_pos + len(marker)]
+    content_body = formatted_text[marker_pos + len(marker):]
+    matches = list(_MARKDOWN_SUBHEADING_RE.finditer(content_body))
+    if len(matches) < 8:
+        return formatted_text
+    preamble = content_body[:matches[0].start()]
+    sections = []
+    for i, match in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(content_body)
+        heading = match.group(1).strip()
+        sections.append((heading.casefold(), _compact_match_key(heading), content_body[match.start():end].strip()))
+
+    citing_targets = [target for target in target_characters if anchor in target["anchors"]]
+    if not citing_targets:
+        return formatted_text
+
+    matched_indices = set()
+    for target in citing_targets:
+        tokens = []
+        for raw_token in (target["name"], target["name"].replace("_", " "), *(target.get("aliases") or ())):
+            token = str(raw_token or "").strip()
+            if len(token) < 2:
+                continue
+            tokens.append((token.casefold(), _compact_match_key(token)))
+        target_matched = False
+        for sec_idx, (heading_cf, heading_compact, _body) in enumerate(sections):
+            for tok_cf, tok_compact in tokens:
+                if tok_cf in heading_cf or (len(tok_compact) >= 2 and tok_compact in heading_compact):
+                    matched_indices.add(sec_idx)
+                    target_matched = True
+        if not target_matched:
+            return formatted_text
+
+    return f"{prefix}{preamble}" + "\n\n".join(sections[i][2] for i in sorted(matched_indices))
+
+
+def _prune_shared_roster_entries(unified_roster, entries) -> None:
+    owner_count: dict[int, int] = {}
+    for target in unified_roster:
+        for index in target["entry_indexes"]:
+            if 0 <= index < len(entries):
+                owner_count[index] = owner_count.get(index, 0) + 1
+
+    def is_broad_shared(index: int) -> bool:
+        count = owner_count.get(index, 0)
+        if count >= 5:
+            return True
+        if count < 2:
+            return False
+        entry = entries[index]
+        title = str(entry.get("title") or "")
+        content = str(entry.get("content") or "")
+        if _IMAGE_GUIDANCE_PRIORITY_RE.search(f"{title}\n{content[:2000]}"):
+            return True
+        if entry.get("constant") is True and len(content) >= 8000:
+            return True
+        return False
+
+    for target in unified_roster:
+        valid_indexes = [index for index in target["entry_indexes"] if 0 <= index < len(entries)]
+        target["evidence_indexes"] = list(valid_indexes)
+        specific = [index for index in valid_indexes if not is_broad_shared(index)]
+        shared = [index for index in valid_indexes if is_broad_shared(index)]
+        if specific:
+            kept = specific
+        else:
+            smaller = [index for index in shared if len(str(entries[index].get("content") or "")) <= 25000]
+            if smaller:
+                kept = smaller
+            else:
+                kept = sorted(shared, key=lambda index: len(str(entries[index].get("content") or "")))[:2]
+        target["entry_indexes"] = kept
+        target["anchors"] = [f"C{index + 1:03d}" for index in kept]
+
+
+def _lore_card_batches(
+    unified_roster,
+    entries,
+    batch_chars,
+    *,
+    max_cards_per_batch=LORE_NPC_MAX_CARDS_PER_BATCH,
+    profile_budget: int | None = None,
+    profile_counts: dict[str, int] | None = None,
+):
+    formatted_entries = {f"C{i + 1:03d}": format_character_lore([entry]) for i, entry in enumerate(entries)}
+    anchor_owner_count = {}
+    for target in unified_roster:
+        for anchor in target["anchors"]:
+            anchor_owner_count[anchor] = anchor_owner_count.get(anchor, 0) + 1
+    char_limit = max(batch_chars, 20000)
+
+    def build_entries_for_targets(targets):
+        anchors = sorted({anchor for target in targets for anchor in target["anchors"]}, key=lambda a: int(a[1:]))
+        result = []
+        for anchor in anchors:
+            full = formatted_entries[anchor]
+            text = _slice_shared_lore_entry(full, targets, anchor) if anchor_owner_count.get(anchor, 0) > 1 else full
+            result.append({"anchor": anchor, "text": text})
+        return result
+
+    def serialized_size(entry_parts):
+        return sum(len(json.dumps(part, ensure_ascii=False)) for part in entry_parts)
+
+    def target_profile_estimate(target) -> int:
+        if not profile_counts:
+            return 1
+        return max(1, int(profile_counts.get(target["name"].casefold(), 1)))
+
+    groups: list[dict] = []
+    for target in unified_roster:
+        target_anchors = set(target["anchors"])
+        target_profiles = target_profile_estimate(target)
+        open_candidates = [
+            batch for batch in groups
+            if len(batch["targets"]) < max_cards_per_batch
+            and (profile_budget is None or batch["profile_count"] + target_profiles <= profile_budget)
+        ]
+        open_candidates.sort(
+            key=lambda batch: (len(batch["anchors"] & target_anchors), -batch["size"]),
+            reverse=True,
+        )
+        placed = False
+        for batch in open_candidates:
+            candidate_targets = [*batch["targets"], target]
+            size = serialized_size(build_entries_for_targets(candidate_targets))
+            if size <= char_limit:
+                batch["targets"].append(target)
+                batch["anchors"].update(target_anchors)
+                batch["size"] = size
+                batch["profile_count"] += target_profiles
+                placed = True
+                break
+        if not placed:
+            initial_size = serialized_size(build_entries_for_targets([target]))
+            groups.append({
+                "targets": [target],
+                "anchors": set(target_anchors),
+                "size": initial_size,
+                "profile_count": target_profiles,
+            })
+    built_batches = [
+        {"targets": batch["targets"], "entries": build_entries_for_targets(batch["targets"])}
+        for batch in groups
+    ]
+    if len(built_batches) <= 1:
+        return built_batches
+
+    entry_batch_freq: dict[tuple[str, str], int] = {}
+    for batch in built_batches:
+        for key in {(part["anchor"], part["text"]) for part in batch["entries"]}:
+            entry_batch_freq[key] = entry_batch_freq.get(key, 0) + 1
+
+    if not any(freq > 1 for freq in entry_batch_freq.values()):
+        return built_batches
+
+    grouped_indices: dict[tuple[tuple[str, str], ...], list[int]] = {}
+    for idx, batch in enumerate(built_batches):
+        batch["entries"].sort(
+            key=lambda part: (
+                0 if entry_batch_freq[(part["anchor"], part["text"])] > 1 else 1,
+                -entry_batch_freq[(part["anchor"], part["text"])],
+                -len(part["text"]),
+                int(part["anchor"][1:]),
+            )
+        )
+        shared_prefix = tuple(
+            (part["anchor"], part["text"])
+            for part in batch["entries"]
+            if entry_batch_freq[(part["anchor"], part["text"])] > 1
+        )
+        grouped_indices.setdefault(shared_prefix, []).append(idx)
+
+    shared_groups = [
+        indices for prefix, indices in grouped_indices.items()
+        if prefix and len(indices) > 1
+    ]
+    shared_groups.sort(key=lambda indices: (-len(indices), indices[0]))
+    placed_indices: set[int] = set()
+    ordered_batches: list[dict] = []
+    for indices in shared_groups:
+        for idx in indices:
+            ordered_batches.append(built_batches[idx])
+            placed_indices.add(idx)
+    for idx, batch in enumerate(built_batches):
+        if idx not in placed_indices:
+            ordered_batches.append(batch)
+    return ordered_batches
+
+
+def _select_image_guidance(raw_notes, max_chars=12000) -> str:
+    if not isinstance(raw_notes, list):
+        return ""
+    priority = []
+    other = []
+    seen = set()
+    for raw in raw_notes:
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        if _IMAGE_GUIDANCE_PRIORITY_RE.search(text):
+            priority.append(text)
+        else:
+            other.append(text)
+    if not priority and not other:
+        return ""
+    return "\n\n---\n\n".join([*priority, *other])[:max_chars]
+
+
+def _extract_character_guidance_excerpt(
+    guidance: str,
+    target: dict,
+    asset_summary: dict,
+    *,
+    max_chars: int = 1600,
+) -> str:
+    text = str(guidance or "").strip()
+    if not text:
+        return ""
+    search_terms: list[str] = []
+    seen_terms: set[str] = set()
+
+    def _add_term(raw: str) -> None:
+        cleaned = str(raw or "").strip().casefold()
+        if not cleaned or cleaned in seen_terms:
+            return
+        if cleaned.isascii() and len(cleaned) < 3:
+            return
+        if not cleaned.isascii() and len(cleaned) < 2:
+            return
+        seen_terms.add(cleaned)
+        search_terms.append(cleaned)
+
+    _add_term(target.get("name", ""))
+    _add_term(str(target.get("name") or "").replace("_", " "))
+    for alias in target.get("aliases") or ():
+        _add_term(alias)
+    for group in (asset_summary or {}).get("state_groups") or ():
+        label = str(group.get("label") or "")
+        key = str(group.get("key") or "")
+        _add_term(label)
+        _add_term(label.replace("_", " "))
+        _add_term(key)
+        _add_term(key.replace("_", " "))
+
+    if not search_terms:
+        return ""
+
+    matched_lines: list[str] = []
+    last_heading = ""
+    included_heading = ""
+    total_len = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            last_heading = line
+            continue
+        folded = line.casefold()
+        if not any(term in folded for term in search_terms):
+            continue
+        if last_heading and last_heading != included_heading:
+            heading_len = len(last_heading) + (1 if matched_lines else 0)
+            if total_len + heading_len <= max_chars:
+                matched_lines.append(last_heading)
+                total_len += heading_len
+                included_heading = last_heading
+        line_len = len(line) + (1 if matched_lines else 0)
+        if total_len + line_len > max_chars:
+            break
+        matched_lines.append(line)
+        total_len += line_len
+    return "\n".join(matched_lines)
+
+
+def _parse_guidance_lines(text: str) -> list[tuple[str, str]]:
+    items: list[tuple[str, str]] = []
+    heading = ""
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            heading = line
+            continue
+        items.append((heading, line))
+    return items
+
+
+def _format_guidance_lines(
+    items: list[tuple[str, str]],
+    *,
+    max_chars: int | None = None,
+) -> tuple[str, set[tuple[str, str]]]:
+    lines: list[str] = []
+    included: set[tuple[str, str]] = set()
+    last_heading = ""
+    total_len = 0
+    for heading, line in items:
+        pending_lines: list[str] = []
+        if heading and heading != last_heading:
+            pending_lines.append(heading)
+        pending_lines.append(line)
+        added_text = "\n".join(pending_lines)
+        cost = len(added_text) + (1 if lines else 0)
+        if max_chars is not None and total_len + cost > max_chars:
+            break
+        lines.extend(pending_lines)
+        total_len += cost
+        last_heading = heading
+        included.add((heading, line))
+    return "\n".join(lines), included
+
+
+def _split_shared_asset_guidance(
+    guidance_by_cf: dict[str, str],
+    ordered_cfs: list[str],
+    *,
+    max_shared_chars: int = 8000,
+) -> tuple[str, dict[str, str]]:
+    if len(ordered_cfs) < 2:
+        return "", {cf: guidance_by_cf[cf] for cf in ordered_cfs if guidance_by_cf.get(cf)}
+    item_counts: dict[tuple[str, str], int] = {}
+    item_order: list[tuple[str, str]] = []
+    parsed_by_cf: dict[str, list[tuple[str, str]]] = {}
+    for cf in ordered_cfs:
+        text = guidance_by_cf.get(cf)
+        if not text:
+            continue
+        parsed = _parse_guidance_lines(text)
+        parsed_by_cf[cf] = parsed
+        for item in dict.fromkeys(parsed):
+            if item not in item_counts:
+                item_order.append(item)
+            item_counts[item] = item_counts.get(item, 0) + 1
+    shared_candidates = [item for item in item_order if item_counts[item] >= 2]
+    if not shared_candidates:
+        return "", {cf: guidance_by_cf[cf] for cf in ordered_cfs if guidance_by_cf.get(cf)}
+    shared_text, included_shared = _format_guidance_lines(shared_candidates, max_chars=max_shared_chars)
+    target_guidance_by_cf: dict[str, str] = {}
+    for cf in ordered_cfs:
+        parsed = parsed_by_cf.get(cf)
+        if not parsed:
+            continue
+        remaining = [item for item in parsed if item not in included_shared]
+        if remaining:
+            rebuilt, _ = _format_guidance_lines(remaining)
+            if rebuilt:
+                target_guidance_by_cf[cf] = rebuilt
+    return shared_text, target_guidance_by_cf
+
+
+def _parse_script_rule_blocks(text: str) -> list[tuple[str, str]]:
+    items: list[tuple[str, str]] = []
+    section = ""
+    current_block: list[str] = []
+    for raw_line in str(text or "").splitlines():
+        stripped = raw_line.strip()
+        if stripped in ("[Asset Regex Rules]", "[Related Lua Rules]"):
+            if current_block:
+                block = "\n".join(current_block).strip()
+                if block:
+                    items.append((section, block))
+                current_block = []
+            section = stripped
+            continue
+        if raw_line.startswith("- ["):
+            if current_block:
+                block = "\n".join(current_block).strip()
+                if block:
+                    items.append((section, block))
+            current_block = [raw_line]
+        elif current_block:
+            current_block.append(raw_line)
+        elif stripped:
+            current_block = [raw_line]
+    if current_block:
+        block = "\n".join(current_block).strip()
+        if block:
+            items.append((section, block))
+    return items
+
+
+def _format_script_rule_blocks(
+    items: list[tuple[str, str]],
+    *,
+    max_chars: int | None = None,
+) -> tuple[str, set[tuple[str, str]]]:
+    by_section: dict[str, list[str]] = {}
+    section_order: list[str] = []
+    included: set[tuple[str, str]] = set()
+
+    def _render(sec_map: dict[str, list[str]], order: list[str]) -> str:
+        sections: list[str] = []
+        for sec in order:
+            joiner = "\n" if sec == "[Asset Regex Rules]" else "\n\n"
+            body = joiner.join(sec_map[sec])
+            sections.append(f"{sec}\n{body}" if sec else body)
+        return "\n\n".join(sections)
+
+    for section, block in items:
+        candidate_order = section_order if section in by_section else [*section_order, section]
+        candidate_map = {sec: list(blks) for sec, blks in by_section.items()}
+        candidate_map.setdefault(section, []).append(block)
+        rendered = _render(candidate_map, candidate_order)
+        if max_chars is not None and len(rendered) > max_chars:
+            break
+        by_section = candidate_map
+        section_order = candidate_order
+        included.add((section, block))
+    return _render(by_section, section_order), included
+
+
+def _split_shared_asset_script_rules(
+    script_rules_by_cf: dict[str, str],
+    ordered_cfs: list[str],
+    *,
+    max_shared_chars: int = 8000,
+) -> tuple[str, dict[str, str]]:
+    if len(ordered_cfs) < 2:
+        return "", {cf: script_rules_by_cf[cf] for cf in ordered_cfs if script_rules_by_cf.get(cf)}
+    item_counts: dict[tuple[str, str], int] = {}
+    item_order: list[tuple[str, str]] = []
+    parsed_by_cf: dict[str, list[tuple[str, str]]] = {}
+    for cf in ordered_cfs:
+        text = script_rules_by_cf.get(cf)
+        if not text:
+            continue
+        parsed = _parse_script_rule_blocks(text)
+        parsed_by_cf[cf] = parsed
+        for item in dict.fromkeys(parsed):
+            if item not in item_counts:
+                item_order.append(item)
+            item_counts[item] = item_counts.get(item, 0) + 1
+    shared_candidates = [item for item in item_order if item_counts[item] >= 2]
+    if not shared_candidates:
+        return "", {cf: script_rules_by_cf[cf] for cf in ordered_cfs if script_rules_by_cf.get(cf)}
+    shared_text, included_shared = _format_script_rule_blocks(shared_candidates, max_chars=max_shared_chars)
+    target_script_rules_by_cf: dict[str, str] = {}
+    for cf in ordered_cfs:
+        parsed = parsed_by_cf.get(cf)
+        if not parsed:
+            continue
+        remaining = [item for item in parsed if item not in included_shared]
+        if remaining:
+            rebuilt, _ = _format_script_rule_blocks(remaining)
+            if rebuilt:
+                target_script_rules_by_cf[cf] = rebuilt
+    return shared_text, target_script_rules_by_cf
+
+
+def _parse_lore_profile_structure(raw, anchors, *, secondary_bot, allowed_gender_tags):
+    from modes.bot_profile_split import normalize_image_hint_key
+    from modes.illustration_npc import parse_candidate
+    from modes.llm_prompt_edit import parse_llm_json, salvage_json_array_objects
+    from modes.visual_profiles import MAX_VISUAL_CARDS
+
+    issues = []
+    result = parse_llm_json(raw, repair_closing_brackets=True)
+    if result is None:
+        rows, skipped = salvage_json_array_objects(raw, ("characters", "candidates", "npc_candidates"))
+        if not rows:
+            raise ValueError("LLM 응답을 JSON으로 읽을 수 없습니다.")
+        if skipped:
+            issues.append(f"JSON 구문이 손상된 인물 항목 {skipped}개를 건너뛰고 {len(rows)}개를 복구했습니다.")
+    else:
+        rows = result
+        if isinstance(result, dict):
+            rows = next((result[key] for key in ("characters", "candidates", "npc_candidates") if key in result), None)
+        if not isinstance(rows, list):
+            raise ValueError("LLM 응답에서 인물 목록(characters)을 읽을 수 없습니다.")
+
+    allowed_by_cf = {str(tag).casefold(): str(tag) for tag in allowed_gender_tags}
+    candidates = []
+    for index, row in enumerate(rows, 1):
+        name = row.get("name") if isinstance(row, dict) else None
+        try:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("인물 이름이 없습니다.")
+            storage_name = "_".join(name.split())
+            aliases = row.get("aliases", [])
+            if isinstance(aliases, str):
+                aliases = [aliases]
+            elif not isinstance(aliases, list):
+                aliases = []
+            if storage_name != name.strip():
+                aliases = [*aliases, name.strip()]
+            references = row.get("anchors")
+            if type(references) is int:
+                references = [references]
+            description = row.get("description")
+            raw_profiles = row.get("profiles") if isinstance(row.get("profiles"), list) else []
+            if (description is None or not str(description).strip()) and raw_profiles and isinstance(raw_profiles[0], dict):
+                description = raw_profiles[0].get("visual_context") or raw_profiles[0].get("selection_guide")
+            if not isinstance(description, str) or not description.strip():
+                raise ValueError("인물 설명이 없습니다.")
+            candidate = parse_candidate(
+                {**row, "name": storage_name, "aliases": aliases, "description": description, "anchors": references},
+                anchors,
+                repair=True,
+            )
+            profile_sources = [item for item in raw_profiles if isinstance(item, dict)] or [row]
+            row_gender_raw = str(row.get("gender_tag") or "").strip()
+            default_gender = allowed_by_cf.get(row_gender_raw.casefold(), "1girl")
+            row_name_tag = str(row.get("name_tag") or "").strip()
+            row_source_work = str(row.get("source_work") or "").strip()
+
+            profiles = []
+            for p_idx, profile_row in enumerate(profile_sources[:MAX_VISUAL_CARDS], 1):
+                raw_label = str(profile_row.get("label") or profile_row.get("name") or "").strip()
+                label = raw_label[:80] or f"카드 {p_idx}"
+                selection_guide = str(
+                    profile_row.get("selection_guide")
+                    or profile_row.get("description")
+                    or (candidate["description"] if p_idx == 1 else label)
+                ).strip()[:4000]
+                # Image-backed profiles get visual_context from their actual representative image later, not pre-image lore guesses.
+                visual_context = ""
+                raw_p_aliases = profile_row.get("aliases", [])
+                if isinstance(raw_p_aliases, str):
+                    raw_p_aliases = [raw_p_aliases]
+                elif not isinstance(raw_p_aliases, list):
+                    raw_p_aliases = []
+                p_aliases = list(dict.fromkeys(
+                    item.strip()[:160] for item in raw_p_aliases if isinstance(item, str) and item.strip()
+                ))[:32]
+                raw_hints = profile_row.get("image_match_hints", [])
+                if isinstance(raw_hints, str):
+                    raw_hints = raw_hints.split(",")
+                elif not isinstance(raw_hints, list):
+                    raw_hints = []
+                hints = []
+                seen_hints = set()
+                for raw_hint in raw_hints:
+                    if not isinstance(raw_hint, str):
+                        continue
+                    normalized_hint = normalize_image_hint_key(raw_hint)[:120].strip()
+                    if normalized_hint and normalized_hint not in seen_hints:
+                        seen_hints.add(normalized_hint)
+                        hints.append(normalized_hint)
+                        if len(hints) >= 32:
+                            break
+                raw_gender = str(profile_row.get("gender_tag") or "").strip()
+                gender_tag = allowed_by_cf.get(raw_gender.casefold(), default_gender)
+                card = {
+                    "gender_tag": gender_tag,
+                    "visual_context": visual_context,
+                    "appearance": [],
+                    "default_outfit": [],
+                    "face_tags": [],
+                    "eye_tags": [],
+                }
+                if secondary_bot:
+                    p_name_tag = str(profile_row.get("name_tag") if "name_tag" in profile_row else (row_name_tag if p_idx == 1 else "") or "").strip()
+                    card["name_tag"] = p_name_tag
+                    p_source_work = str(profile_row.get("source_work") if "source_work" in profile_row else (row_source_work if p_idx == 1 else "") or "").strip()
+                    if p_source_work:
+                        card["source_work"] = p_source_work
+                profile_item = {
+                    "id": f"card_{p_idx}",
+                    "label": label,
+                    "selection_guide": selection_guide,
+                    "aliases": p_aliases,
+                    "card": card,
+                }
+                if hints:
+                    profile_item["image_match_hints"] = hints
+                profiles.append(profile_item)
+
+            candidate["card"] = deepcopy(profiles[0]["card"])
+            candidate["profiles"] = profiles
+            candidates.append(candidate)
+        except ValueError as exc:
+            label = name.strip() if isinstance(name, str) and name.strip() else f"{index}번째 후보"
+            issues.append(f"{label} · {exc}")
+    return candidates, issues
+
+
+def _expand_character_image_groups(
+    stage3_groups: list[dict],
+    filenames: list[str],
+    candidates_by_cf: dict[str, dict],
+    asset_summaries_by_cf: dict[str, dict],
+) -> list[dict]:
+    from modes.bot_auto_batch import image_stem
+    from modes.bot_profile_split import best_hint_owner, normalize_image_hint_key
+
+    expanded: list[dict] = []
+    stage3_reason_by_cf: dict[str, str] = {}
+    stage3_groups_by_cf: dict[str, list[dict]] = {}
+    for group in stage3_groups:
+        char_name = group.get("character")
+        if not char_name:
+            expanded.append({
+                "group": group["group"],
+                "count": group["count"],
+                "samples": list(group.get("samples") or []),
+                "indexes": list(group.get("indexes") or []),
+                "character": None,
+                "profile_index": None,
+                "reason": str(group.get("reason") or ""),
+            })
+            continue
+        cf = str(char_name).casefold()
+        stage3_groups_by_cf.setdefault(cf, []).append(group)
+        if cf not in stage3_reason_by_cf and group.get("reason"):
+            stage3_reason_by_cf[cf] = str(group.get("reason") or "")
+
+    for cf, original_groups in stage3_groups_by_cf.items():
+        candidate = candidates_by_cf.get(cf)
+        summary = asset_summaries_by_cf.get(cf)
+        if summary and summary.get("groups"):
+            canonical_name = candidate["name"] if candidate else None
+            profiles = (candidate.get("profiles") or []) if candidate else []
+            hint_entries: list[tuple[str, str]] = []
+            if len(profiles) > 1:
+                for idx, profile in enumerate(profiles):
+                    for raw_hint in profile.get("image_match_hints") or ():
+                        norm_hint = normalize_image_hint_key(raw_hint)
+                        if norm_hint:
+                            hint_entries.append((norm_hint, str(idx)))
+            base_reason = (
+                stage3_reason_by_cf.get(cf, "")
+                if canonical_name
+                else "프로필 구성 응답 누락"
+            )
+            for sub in summary["groups"]:
+                profile_index: int | None = None
+                if canonical_name and len(profiles) > 1 and hint_entries:
+                    owner = best_hint_owner(sub.get("key") or "", hint_entries)
+                    if not owner:
+                        owner = best_hint_owner(sub.get("label") or "", hint_entries)
+                    if not owner and sub.get("samples"):
+                        owner = best_hint_owner(image_stem(sub["samples"][0]), hint_entries)
+                    profile_index = int(owner) if owner.isdigit() else None
+                reason = base_reason or ("반복 감정 에셋 묶음" if sub.get("is_parallel_state") else "로어북 인물 매칭")
+                expanded.append({
+                    "key": sub["key"],
+                    "group": sub["label"],
+                    "count": sub["count"],
+                    "samples": list(sub.get("samples") or []),
+                    "indexes": list(sub.get("indexes") or []),
+                    "character": canonical_name,
+                    "profile_index": profile_index,
+                    "reason": reason,
+                })
+        else:
+            canonical_name = candidate["name"] if candidate else None
+            for group in original_groups:
+                expanded.append({
+                    "group": group["group"],
+                    "count": group["count"],
+                    "samples": list(group.get("samples") or []),
+                    "indexes": list(group.get("indexes") or []),
+                    "character": canonical_name,
+                    "profile_index": None,
+                    "reason": str(group.get("reason") or "") if canonical_name else "프로필 구성 응답 누락",
+                })
+
+    expanded.sort(key=lambda item: item["indexes"][0] if item["indexes"] else 0)
+    seen_indexes: list[int] = []
+    result: list[dict] = []
+    for group_id, item in enumerate(expanded, start=1):
+        seen_indexes.extend(item["indexes"])
+        result.append({"id": group_id, **item})
+
+    expected_count = len(filenames)
+    if len(seen_indexes) != expected_count or len(set(seen_indexes)) != expected_count:
+        raise RuntimeError(
+            f"이미지 묶음 확장 후 파일 인덱스가 일치하지 않습니다. expected={expected_count}, got={len(seen_indexes)}, unique={len(set(seen_indexes))}"
+        )
+    return result
+
+
+async def generate_lore_npc_cards(
+    entries,
+    bot,
+    *,
+    batch_chars=20000,
+    toggles=None,
+    workshop="illustration",
+    filenames=None,
+    global_notes=None,
+    asset_scripts=None,
+):
+    from modes.archive_asset_scripts import (
+        extract_asset_script_evidence,
+        extract_script_suffix_candidates,
+        normalize_asset_scripts_payload,
+    )
+    from modes.bot_profile_split import fill_empty_profile_aliases, summarize_parallel_asset_sets
     from modes.illustration_npc import NPC_GENDER_TAGS
     from modes.illustration_prompt_builders import (
-        SECONDARY_BOT_CROSSOVER_GENRE,
-        SECONDARY_BOT_GENRE,
-        is_crossover_secondary_genre,
-        is_secondary_bot_genre,
-        npc_card_instructions,
+        npc_generation_instruction_block,
+        npc_world_context_block,
         parse_crossover_works,
+        prompt_join,
+        resolve_bot_secondary_settings,
     )
     from modes.lighbd_service import call_logged_llm_task
     from modes.llm_service import ManualCancelledText, create_llm_execution_context
+    from modes.visual_profiles import MAX_VISUAL_CARDS
+
+    clean_filenames: list[str] = []
+    if filenames is not None:
+        if not isinstance(filenames, list) or len(filenames) > 50000:
+            raise ValueError("분류할 이미지 목록은 50,000장 이하이어야 합니다.")
+        if any(not isinstance(name, str) or not name.strip() or len(name) > 1024 for name in filenames):
+            raise ValueError("이미지 파일명 형식을 확인하세요.")
+        clean_filenames = list(filenames)
 
     entries = normalize_character_lore(entries)
     if not entries:
         raise ValueError("분석할 로어북이 없습니다.")
-    batches = _lore_npc_batches(entries, batch_chars)
+    scan_batches = _lore_npc_batches(entries, batch_chars)
     prompt_dir = Path(__file__).resolve().parents[1] / "prompts"
-    prompt = (prompt_dir / "lore_npc_generation.txt").read_text(encoding="utf-8")
+    scan_prompt = (prompt_dir / "lore_npc_roster_scan.txt").read_text(encoding="utf-8")
+    reconcile_prompt = (prompt_dir / "lore_npc_reconcile.txt").read_text(encoding="utf-8")
+    card_prompt = (prompt_dir / "lore_npc_generation.txt").read_text(encoding="utf-8")
+    profile_structure_prompt = (prompt_dir / "lore_profile_structure.txt").read_text(encoding="utf-8")
+
     effective_toggles = dict(toggles or {})
     if not str(effective_toggles.get("npc_generation_instruction") or "").strip():
         effective_toggles["npc_generation_instruction"] = str(
             (bot or {}).get("npc_generation_instruction") or ""
         ).strip()
-    genre = str(effective_toggles.get("genre") or "").strip()
-    secondary_bot = is_secondary_bot_genre(genre)
-    crossover = is_crossover_secondary_genre(genre)
-    if genre == SECONDARY_BOT_GENRE:
-        prompt += "\n" + (prompt_dir / "lore_npc_generation_secondary.txt").read_text(encoding="utf-8")
-    elif genre == SECONDARY_BOT_CROSSOVER_GENRE:
-        prompt += "\n" + (prompt_dir / "lore_npc_generation_secondary_crossover.txt").read_text(encoding="utf-8")
-    instructions = _strip_npc_output_schema(npc_card_instructions(load_prompt_files(workshop), effective_toggles))
-    roster = {character["name"]: list(dict.fromkeys(
+    resolved_secondary = resolve_bot_secondary_settings(bot)
+    secondary_bot = resolved_secondary["bot_type"] == "secondary"
+    crossover = secondary_bot and (
+        resolved_secondary["secondary_mode"] == "crossover"
+        or not resolved_secondary["secondary_work_title"]
+    )
+    secondary_prompt = ""
+    if secondary_bot:
+        effective_toggles.update(
+            resolved_secondary,
+            _secondary_orchestration_active=True,
+        )
+        secondary_prompt = (
+            prompt_dir / (
+                "lore_npc_generation_secondary_crossover.txt"
+                if crossover else "lore_npc_generation_secondary.txt"
+            )
+        ).read_text(encoding="utf-8")
+    else:
+        effective_toggles.update(
+            bot_type="original",
+            genre=resolved_secondary["genre"],
+            _secondary_orchestration_active=False,
+        )
+    moss = effective_toggles.get("illustration_model_family") == "moss"
+    if moss:
+        model_target_block = (
+            "Target image model: MOSS. The NPC representative is one standalone subject rendered from a "
+            "single summary caption with no bounding boxes, regions, or regional layout metadata. Write "
+            "concise English visual text (tags or short visual phrases separated by commas) so each field "
+            "reads cleanly on its own; never output bbox, x/y/width/height, region, layout, camera, crop, "
+            "framing, lighting, or expression fields."
+        )
+    else:
+        model_target_block = (
+            "Target image model: ANIMA. Write concise English Danbooru-style image tags separated by commas "
+            "for appearance, default_outfit, face_tags, and eye_tags; keep transient actions, camera, "
+            "framing, lighting, and expressions out of these reusable fields."
+        )
+    world_context = npc_world_context_block(effective_toggles)
+    bot_npc_instruction = npc_generation_instruction_block(effective_toggles.get("npc_generation_instruction", ""))
+    scan_system_prompt = prompt_join("\n\n", filter(None, [scan_prompt, world_context]))
+    reconcile_system_prompt = prompt_join("\n\n", filter(None, [reconcile_prompt, world_context]))
+    secondary_profile_note = (
+        "For this lightweight profile-structure response, place name_tag"
+        + (" and source_work" if crossover else "")
+        + " inside each object in profiles (evaluated independently per profile) instead of extra_profiles."
+        if secondary_bot
+        else ""
+    )
+    profile_system_prompt = prompt_join("\n\n", filter(None, [
+        profile_structure_prompt,
+        world_context,
+        secondary_prompt,
+        secondary_profile_note,
+    ]))
+    card_system_prompt = prompt_join("\n\n", filter(None, [
+        card_prompt,
+        model_target_block,
+        bot_npc_instruction,
+        world_context,
+        secondary_prompt,
+    ]))
+
+    existing_roster = {character["name"]: list(dict.fromkeys(
         alias for card in character.get("visual_cards", []) for alias in card.get("aliases", [])
     )) for character in bot.get("characters", [])}
-    candidates = {}
+    existing_by_cf = {name.casefold(): name for name in existing_roster}
+    scan_roster = {
+        name: {"aliases": aliases[:10], "identity": ""}
+        for name, aliases in existing_roster.items()
+    }
+    scan_roster_keys_cf = {name.casefold() for name in scan_roster}
+    raw_roster_map = {}
+    scan_results: dict[int, dict] = {}
     warnings = []
-    cancelled = False
 
-    for number, batch in enumerate(batches, 1):
+    # Stage 1: sequential lightweight roster discovery so each batch sees prior characters.
+    async def run_scan_batch(number, batch) -> bool:
         anchors = {part["anchor"] for part in batch}
-        batch_candidates = []
+        mentions = []
         issues = []
-        batch_text = "\n".join(part["text"] for part in batch).casefold()
-        previous_cards = {
-            item["name"]: {
-                key: ", ".join(value) if isinstance(value, list) else value
-                for key, value in item["card"].items()
-            }
-            for item in candidates.values()
-            if any(name.replace("_", " ").casefold() in batch_text
-                   for name in [item["name"], *item["aliases"]])
-        }
         messages = [
-            {"role": "system", "content": f"{instructions}\n\n{prompt}"},
-            {"role": "user", "content": json.dumps({"gender_values": NPC_GENDER_TAGS, "roster": roster,
-                "previous_cards": previous_cards, "entries": batch}, ensure_ascii=False)},
+            {"role": "system", "content": scan_system_prompt},
+            {"role": "user", "content": json.dumps({"roster": scan_roster, "entries": batch}, ensure_ascii=False)},
         ]
         retry_messages = list(messages)
 
         def validate(raw):
             try:
-                parsed, row_issues = _parse_lore_npc_candidates(raw, anchors, secondary_bot=secondary_bot)
+                parsed, row_issues = _parse_lore_roster_mentions(raw, anchors)
             except (ValueError, TypeError) as exc:
                 parsed, row_issues = [], [str(exc)]
-            batch_candidates[:] = parsed
+            mentions[:] = parsed
             issues[:] = row_issues
             if parsed or not issues:
                 return True, ""
             retry_messages[:] = [*messages, {"role": "user", "content":
                 "Return one minified single-line JSON object with a characters array. For each character include "
-                "a romanized name, a concise grounded description, exact supplied anchors, a valid gender_tag, "
-                "and comma-separated visual tag strings."}]
+                "name (reusing exact roster names when matching), verbatim aliases array, brief English identity, "
+                "and exact supplied anchors."}]
             return False, issues[0]
 
-        context = create_llm_execution_context("lore_npc_generation",
-            call_name=f"로어북 기반 NPC 생성 · {number}/{len(batches)}묶음", json_mode=True,
-            metadata={"bot_name": bot["name"], "batch": number, "batch_count": len(batches),
-                      "batch_chars": batch_chars, "entry_count": len(anchors)})
+        context = create_llm_execution_context(
+            LORE_NPC_GENERATION_TASK,
+            call_name=f"로어북 기반 인물 식별 · {number}/{len(scan_batches)}묶음",
+            json_mode=True,
+            metadata={"stage": "roster_scan", "bot_name": bot["name"], "batch": number,
+                      "batch_count": len(scan_batches), "batch_chars": batch_chars, "entry_count": len(anchors)},
+        )
         usage = {}
+        batch_cancelled = False
         try:
             result = await call_logged_llm_task(context, messages, result_validator=validate,
                                                 retry_messages=retry_messages, metadata_sink=usage)
-            cancelled = isinstance(result.raw_response, ManualCancelledText)
-            if not result.accepted and not cancelled:
+            batch_cancelled = isinstance(result.raw_response, ManualCancelledText)
+            if not result.accepted and not batch_cancelled:
                 reason = result.reason or str(result.exception or "응답이 비어 있습니다.")
                 if reason not in issues:
                     issues.append(reason)
-            elif result.accepted and not cancelled:
+            elif result.accepted and not batch_cancelled:
                 finish_reason = str(usage.get("finish_reason") or "").strip().upper()
                 if finish_reason in {"MAX_TOKENS", "LENGTH"}:
-                    issues.append("출력 토큰 한도에 도달해 일부 인물이 생략되었을 수 있습니다.")
-                for diagnostic in usage.get("response_diagnostics") or ():
-                    if isinstance(diagnostic, str) and diagnostic.startswith("JSON 인물 응답 불완전/파싱 실패"):
-                        issues.append(diagnostic)
+                    issues.append("출력 토큰 한도에 도달해 일부 인물이 누락되었을 수 있습니다.")
         except asyncio.CancelledError:
-            cancelled = True
+            batch_cancelled = True
         except Exception as exc:
             issues.append(str(exc) or type(exc).__name__)
-        issues = list(dict.fromkeys(issues))
-        if issues:
-            first = entries[int(batch[0]["anchor"][1:]) - 1]
-            warnings.append({"batch": number, "source": first["source"], "title": first["title"], "issues": issues})
-        for candidate in batch_candidates:
-            name = candidate["name"]
-            current = candidates.setdefault(name.casefold(), {
-                "name": name, "aliases": [], "descriptions": [], "entry_indexes": [],
-            })
-            previous_card = current.get("card") if isinstance(current.get("card"), dict) else {}
-            merged_card = dict(candidate["card"])
-            if secondary_bot:
-                if not str(merged_card.get("name_tag") or "").strip() and str(previous_card.get("name_tag") or "").strip():
-                    merged_card["name_tag"] = previous_card["name_tag"]
-                if not str(merged_card.get("source_work") or "").strip() and str(previous_card.get("source_work") or "").strip():
-                    merged_card["source_work"] = previous_card["source_work"]
-            current["card"] = merged_card
-            indexes = [int(anchor[1:]) - 1 for anchor in candidate["anchors"]]
-            for index in indexes:
-                entry = entries[index]
-                evidence = "\n".join([entry["title"], *entry["keys"], *entry["secondary_keys"], entry["content"]]).casefold()
-                for alias in candidate["aliases"]:
-                    if alias.casefold() in evidence and alias not in current["aliases"]:
-                        current["aliases"].append(alias)
-                if index not in current["entry_indexes"]:
-                    current["entry_indexes"].append(index)
-            if candidate["description"] not in current["descriptions"]:
-                current["descriptions"].append(candidate["description"])
-            roster[current["name"]] = list(dict.fromkeys([*roster.get(current["name"], []), *current["aliases"]]))
-        if cancelled:
-            break
-    for candidate in candidates.values():
-        candidate["description"] = "\n".join(candidate.pop("descriptions"))
+        if not batch_cancelled:
+            scan_results[number] = {"batch": batch, "mentions": list(mentions), "issues": list(dict.fromkeys(issues))}
+            new_keys_in_batch: list[str] = []
+            seen_new_keys: set[str] = set()
+            for mention in mentions:
+                _merge_raw_roster_item(raw_roster_map, number, mention, entries, existing_by_cf)
+                key = mention["name"].casefold()
+                if key not in scan_roster_keys_cf and key not in seen_new_keys:
+                    seen_new_keys.add(key)
+                    new_keys_in_batch.append(key)
+            for key in new_keys_in_batch:
+                item = raw_roster_map[key]
+                scan_roster_keys_cf.add(key)
+                scan_roster[item["name"]] = {
+                    "aliases": list(dict.fromkeys(item["aliases"]))[:10],
+                    "identity": _join_identities(item["identities"], limit=140),
+                    **({"variants": item["variants"][:10]} if item["variants"] else {}),
+                }
+        return batch_cancelled
+
+    scan_cancelled = await _run_lore_batches(scan_batches, 1, run_scan_batch)
+    for number in sorted(scan_results):
+        record = scan_results[number]
+        if record["issues"]:
+            first = entries[int(record["batch"][0]["anchor"][1:]) - 1]
+            warnings.append({"batch": number, "source": first["source"], "title": first["title"], "issues": record["issues"]})
+    if scan_cancelled:
+        return {"candidates": [], "warnings": warnings, "cancelled": True,
+                "batch_count": len(scan_batches), "processed_batches": len(scan_results)}
+    raw_roster = list(raw_roster_map.values())
+    if not raw_roster:
+        return {"candidates": [], "warnings": warnings, "cancelled": False,
+                "batch_count": len(scan_batches), "processed_batches": len(scan_results)}
+
+    # Stage 2: lightweight global LLM reconciliation safety net.
+    merges = []
+    if (len(scan_batches) > 1 and len(raw_roster) >= 2) or (existing_roster and raw_roster):
+        valid_ids = set(range(1, len(raw_roster) + 1))
+        reconcile_payload = {
+            "existing_roster": existing_roster,
+            "candidates": [
+                {
+                    "id": idx,
+                    "name": item["name"],
+                    "aliases": item["aliases"][:16],
+                    "identity": _join_identities(item["identities"], limit=240),
+                    **({"variants": item["variants"][:10]} if item.get("variants") else {}),
+                    "anchors": [f"C{i + 1:03d}" for i in item["entry_indexes"]],
+                    "batches": sorted(item["source_batches"]),
+                }
+                for idx, item in enumerate(raw_roster, 1)
+            ],
+        }
+        reconcile_messages = [
+            {"role": "system", "content": reconcile_system_prompt},
+            {"role": "user", "content": json.dumps(reconcile_payload, ensure_ascii=False)},
+        ]
+        reconcile_retry = list(reconcile_messages)
+        reconcile_issues = []
+        parsed_merges = []
+
+        def validate_reconcile(raw):
+            try:
+                found_merges, row_issues = _parse_lore_roster_reconciliation(raw, valid_ids, existing_roster)
+            except (ValueError, TypeError) as exc:
+                found_merges, row_issues = [], [str(exc)]
+                reconcile_retry[:] = [*reconcile_messages, {"role": "user", "content":
+                    'Return one minified single-line JSON object with a merges array of {"canonical":"name","ids":[1,2]} '
+                    'entries, or {"merges":[]} when no merges or renames are needed.'}]
+                return False, row_issues[0]
+            parsed_merges[:] = found_merges
+            reconcile_issues[:] = row_issues
+            return True, ""
+
+        reconcile_context = create_llm_execution_context(
+            LORE_NPC_GENERATION_TASK,
+            call_name="로어북 기반 인물 통합",
+            json_mode=True,
+            metadata={"stage": "roster_reconcile", "bot_name": bot["name"],
+                      "candidate_count": len(raw_roster), "scan_batch_count": len(scan_batches)},
+        )
+        reconcile_cancelled = False
+        try:
+            reconcile_result = await call_logged_llm_task(
+                reconcile_context, reconcile_messages, result_validator=validate_reconcile,
+                retry_messages=reconcile_retry,
+            )
+            reconcile_cancelled = isinstance(reconcile_result.raw_response, ManualCancelledText)
+            if not reconcile_result.accepted and not reconcile_cancelled:
+                reason = reconcile_result.reason or str(reconcile_result.exception or "응답이 비어 있습니다.")
+                reconcile_issues.append(f"인물 중복 통합 단계를 완료하지 못해 추출된 이름 그대로 카드를 생성했습니다. ({reason})")
+            elif reconcile_result.accepted and not reconcile_cancelled:
+                merges = list(parsed_merges)
+        except asyncio.CancelledError:
+            reconcile_cancelled = True
+        except Exception as exc:
+            reconcile_issues.append(f"인물 중복 통합 단계를 완료하지 못해 추출된 이름 그대로 카드를 생성했습니다. ({exc or type(exc).__name__})")
+        if reconcile_issues:
+            warnings.append({"batch": 0, "source": "인물 통합", "title": "로어북 인물 통합", "issues": list(dict.fromkeys(reconcile_issues))})
+        if reconcile_cancelled:
+            return {"candidates": [], "warnings": warnings, "cancelled": True,
+                    "batch_count": len(scan_batches), "processed_batches": len(scan_results)}
+
+    unified_roster = _apply_roster_reconciliation(raw_roster, merges, entries, existing_roster)
+    _prune_shared_roster_entries(unified_roster, entries)
+
+    max_concurrency = _lore_task_max_concurrency(LORE_NPC_GENERATION_TASK)
+    stage3_groups: list[dict] = []
+    asset_summaries_by_cf: dict[str, dict] = {}
+    guidance_by_cf: dict[str, str] = {}
+    script_rules_by_cf: dict[str, str] = {}
+    image_backed_roster: list[dict] = []
+    imageless_roster: list[dict] = unified_roster
+    normalized_scripts = normalize_asset_scripts_payload(asset_scripts)
+    script_suffix_hints = extract_script_suffix_candidates(normalized_scripts) if normalized_scripts else []
+
+    # Stage 3 (when archive filenames are provided): character-only image attribution first.
+    if clean_filenames:
+        classify_payload = {
+            "characters": [
+                {
+                    "name": target["name"],
+                    "aliases": target["aliases"],
+                    "description": target["identity"],
+                }
+                for target in unified_roster
+            ],
+            "filenames": clean_filenames,
+            "global_notes": global_notes if isinstance(global_notes, list) else [],
+        }
+        if normalized_scripts:
+            classify_payload["asset_scripts"] = normalized_scripts
+        classified = await classify_lore_images(
+            classify_payload,
+            bot,
+            include_profiles=False,
+        )
+        warnings.extend(classified.get("warnings") or [])
+        if classified.get("cancelled"):
+            return {
+                "candidates": [],
+                "image_groups": [],
+                "warnings": warnings,
+                "cancelled": True,
+                "batch_count": len(scan_batches),
+                "processed_batches": len(scan_results),
+            }
+        stage3_groups = list(classified.get("groups") or [])
+        char_files_by_cf: dict[str, tuple[list[int], list[str]]] = {}
+        for group in stage3_groups:
+            char_name = group.get("character")
+            if not char_name:
+                continue
+            cf = str(char_name).casefold()
+            indexes, names = char_files_by_cf.setdefault(cf, ([], []))
+            for file_index in group.get("indexes") or ():
+                if 0 <= file_index < len(clean_filenames):
+                    indexes.append(file_index)
+                    names.append(clean_filenames[file_index])
+
+        guidance_text = _select_image_guidance(global_notes if isinstance(global_notes, list) else [], max_chars=24000)
+        image_backed_roster = []
+        imageless_roster = []
+        for target in unified_roster:
+            cf = target["name"].casefold()
+            assigned = char_files_by_cf.get(cf)
+            if assigned and assigned[0]:
+                file_indexes, char_filenames = assigned
+                summary = summarize_parallel_asset_sets(
+                    char_filenames,
+                    file_indexes=file_indexes,
+                    max_groups=0,
+                    max_samples=40,
+                    extra_suffixes=script_suffix_hints,
+                )
+                asset_summaries_by_cf[cf] = summary
+                guidance_excerpt = _extract_character_guidance_excerpt(guidance_text, target, summary)
+                if guidance_excerpt:
+                    guidance_by_cf[cf] = guidance_excerpt
+                if normalized_scripts:
+                    script_excerpt = extract_asset_script_evidence(
+                        normalized_scripts,
+                        character_name=target["name"],
+                        aliases=target["aliases"],
+                        asset_summary=summary,
+                        sample_filenames=char_filenames[:40],
+                    )
+                    if script_excerpt:
+                        script_rules_by_cf[cf] = script_excerpt
+                image_backed_roster.append(target)
+            else:
+                imageless_roster.append(target)
+
+    final_by_key = {}
+    cancelled = False
+
+    # Stage 4A: lightweight asset-aware profile structure for image-backed characters.
+    profile_batches: list[dict] = []
+    profile_results: dict[int, dict] = {}
+    if image_backed_roster:
+        ordered_image_cfs = [target["name"].casefold() for target in image_backed_roster]
+        shared_asset_guidance, target_guidance_by_cf = _split_shared_asset_guidance(
+            guidance_by_cf, ordered_image_cfs,
+        )
+        shared_asset_script_rules, target_script_rules_by_cf = _split_shared_asset_script_rules(
+            script_rules_by_cf, ordered_image_cfs,
+        )
+        profile_counts_est = {
+            target["name"].casefold(): max(1, len((asset_summaries_by_cf.get(target["name"].casefold()) or {}).get("state_groups") or []))
+            for target in image_backed_roster
+        }
+        profile_batches = _lore_card_batches(
+            image_backed_roster,
+            entries,
+            batch_chars,
+            max_cards_per_batch=LORE_PROFILE_MAX_CHARS_PER_BATCH,
+            profile_budget=LORE_PROFILE_MAX_ESTIMATED_PROFILES_PER_BATCH,
+            profile_counts=profile_counts_est,
+        )
+
+        async def run_profile_batch(number, batch) -> bool:
+            anchors = {part["anchor"] for part in batch["entries"]}
+            batch_candidates = []
+            issues = []
+            target_payloads = []
+            for target in batch["targets"]:
+                cf = target["name"].casefold()
+                summary = asset_summaries_by_cf.get(cf) or {}
+                recurring_sets = []
+                for g in (summary.get("state_groups") or [])[:MAX_VISUAL_CARDS]:
+                    entry_item = {
+                        "key": g["key"],
+                        "label": g["label"],
+                        "count": g["count"],
+                        "emotion_count": g["emotion_count"],
+                        "samples": g["samples"][:3],
+                    }
+                    axis_kind = str(g.get("axis_kind") or "")
+                    if axis_kind and axis_kind != "prefix":
+                        entry_item["axis_kind"] = axis_kind
+                    if g.get("variant_token") or g.get("is_numeric_variant"):
+                        entry_item["variant_token"] = str(g.get("variant_token") or "")
+                    if g.get("parent_key"):
+                        entry_item["parent_key"] = str(g.get("parent_key"))
+                    if g.get("is_numeric_variant"):
+                        entry_item["is_numeric_variant"] = True
+                    recurring_sets.append(entry_item)
+                asset_sets_payload = {
+                    "recurring_emotion_sets": recurring_sets,
+                    "other_groups": [
+                        {
+                            "key": g["key"],
+                            "label": g["label"],
+                            "count": g["count"],
+                            "samples": g["samples"][:3],
+                        }
+                        for g in (summary.get("other_groups") or [])[:20]
+                    ],
+                }
+                if summary.get("naming_axes"):
+                    asset_sets_payload["naming_axes"] = list(summary["naming_axes"])
+                item_payload = {
+                    "name": target["name"],
+                    "aliases": target["aliases"],
+                    "anchors": target["anchors"],
+                    "identity": target["identity"],
+                    "asset_sets": asset_sets_payload,
+                }
+                if target_guidance_by_cf.get(cf):
+                    item_payload["asset_guidance"] = target_guidance_by_cf[cf]
+                if target_script_rules_by_cf.get(cf):
+                    item_payload["asset_script_rules"] = target_script_rules_by_cf[cf]
+                target_payloads.append(item_payload)
+
+            user_payload = {"gender_values": NPC_GENDER_TAGS}
+            if shared_asset_guidance:
+                user_payload["shared_asset_guidance"] = shared_asset_guidance
+            if shared_asset_script_rules:
+                user_payload["shared_asset_script_rules"] = shared_asset_script_rules
+            user_payload["entries"] = batch["entries"]
+            user_payload["target_characters"] = target_payloads
+            messages = [
+                {"role": "system", "content": profile_system_prompt},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            ]
+            retry_messages = list(messages)
+
+            def validate(raw):
+                try:
+                    parsed, row_issues = _parse_lore_profile_structure(
+                        raw,
+                        anchors,
+                        secondary_bot=secondary_bot,
+                        allowed_gender_tags=NPC_GENDER_TAGS,
+                    )
+                except (ValueError, TypeError) as exc:
+                    parsed, row_issues = [], [str(exc)]
+                batch_candidates[:] = parsed
+                issues[:] = row_issues
+                if parsed or not issues:
+                    return True, ""
+                retry_messages[:] = [*messages, {"role": "user", "content":
+                    "Return one minified single-line JSON object with a characters array containing exactly one row "
+                    "per target in target_characters (copying name verbatim), with description, anchors, aliases, "
+                    "and profiles (label, selection_guide, aliases, image_match_hints, gender_tag). "
+                    "Do not output Danbooru tag lists."}]
+                return False, issues[0]
+
+            context = create_llm_execution_context(
+                LORE_NPC_GENERATION_TASK,
+                call_name=f"로어북 기반 프로필 구성 · {number}/{len(profile_batches)}묶음",
+                json_mode=True,
+                metadata={"stage": "profile_structure", "bot_name": bot["name"], "batch": number,
+                          "batch_count": len(profile_batches), "character_count": len(batch["targets"]),
+                          "entry_count": len(batch["entries"])},
+            )
+            usage = {}
+            batch_cancelled = False
+            try:
+                result = await call_logged_llm_task(context, messages, result_validator=validate,
+                                                    retry_messages=retry_messages, metadata_sink=usage)
+                batch_cancelled = isinstance(result.raw_response, ManualCancelledText)
+                if not result.accepted and not batch_cancelled:
+                    reason = result.reason or str(result.exception or "응답이 비어 있습니다.")
+                    if reason not in issues:
+                        issues.append(reason)
+                elif result.accepted and not batch_cancelled:
+                    finish_reason = str(usage.get("finish_reason") or "").strip().upper()
+                    if finish_reason in {"MAX_TOKENS", "LENGTH"}:
+                        issues.append("출력 토큰 한도에 도달해 일부 인물이 생략되었을 수 있습니다.")
+            except asyncio.CancelledError:
+                batch_cancelled = True
+            except Exception as exc:
+                issues.append(str(exc) or type(exc).__name__)
+            if not batch_cancelled:
+                profile_results[number] = {
+                    "batch": batch,
+                    "candidates": list(batch_candidates),
+                    "issues": list(dict.fromkeys(issues)),
+                }
+            return batch_cancelled
+
+        cancelled = await _run_lore_batches(
+            profile_batches, max_concurrency, run_profile_batch, warmup_first=True
+        )
+        for number in sorted(profile_results):
+            record = profile_results[number]
+            targets = record["batch"]["targets"]
+            target_by_cf = {target["name"].casefold(): target for target in targets}
+            norm_counts = {}
+            for target in targets:
+                norm = _normalize_target_key(target["name"])
+                norm_counts[norm] = target if norm not in norm_counts else None
+            matched_targets = set()
+            batch_issues = list(record["issues"])
+            for candidate in record["candidates"]:
+                target = target_by_cf.get(candidate["name"].casefold())
+                if target is None:
+                    target = norm_counts.get(_normalize_target_key(candidate["name"]))
+                if target is None:
+                    continue
+                target_key = target["name"].casefold()
+                if target_key in matched_targets:
+                    continue
+                matched_targets.add(target_key)
+                returned_indexes = [int(anchor[1:]) - 1 for anchor in candidate["anchors"]]
+                merged_indexes = sorted({i for i in (*target["entry_indexes"], *returned_indexes) if 0 <= i < len(entries)})
+                alias_evidence_indexes = sorted({
+                    i for i in (*(target.get("evidence_indexes") or target["entry_indexes"]), *returned_indexes)
+                    if 0 <= i < len(entries)
+                })
+                extra_evidence = guidance_by_cf.get(target_key, "")
+                profiles = []
+                merged_aliases = _verbatim_aliases_for_entries(
+                    [*target["aliases"], *candidate["aliases"]],
+                    alias_evidence_indexes,
+                    entries,
+                    extra_evidence_text=extra_evidence,
+                )
+                seen_aliases = {alias.casefold() for alias in merged_aliases}
+                for p_idx, raw_profile in enumerate(candidate.get("profiles") or (), 1):
+                    if len(profiles) >= MAX_VISUAL_CARDS:
+                        break
+                    p_aliases = _verbatim_aliases_for_entries(
+                        raw_profile.get("aliases"),
+                        alias_evidence_indexes,
+                        entries,
+                        extra_evidence_text=extra_evidence,
+                    )
+                    for alias in p_aliases:
+                        folded = alias.casefold()
+                        if folded not in seen_aliases:
+                            seen_aliases.add(folded)
+                            merged_aliases.append(alias)
+                    profile_obj = {
+                        "id": f"card_{p_idx}",
+                        "label": raw_profile["label"],
+                        "selection_guide": raw_profile["selection_guide"],
+                        "aliases": p_aliases,
+                        "card": raw_profile["card"],
+                    }
+                    if raw_profile.get("image_match_hints"):
+                        profile_obj["image_match_hints"] = list(raw_profile["image_match_hints"])
+                    profiles.append(profile_obj)
+                if not profiles:
+                    batch_issues.append(f"{target['name']} · 프로필 구성이 비어 있습니다.")
+                    continue
+                fill_empty_profile_aliases(profiles, merged_aliases)
+                final_by_key[target_key] = {
+                    "name": target["name"],
+                    "aliases": merged_aliases,
+                    "description": candidate["description"],
+                    "entry_indexes": merged_indexes,
+                    "card": profiles[0]["card"],
+                    "profiles": profiles,
+                }
+            for target in targets:
+                if target["name"].casefold() not in matched_targets:
+                    batch_issues.append(f"{target['name']} · 프로필 구성 응답에서 누락되었습니다.")
+            if batch_issues:
+                first_entry = entries[int(record["batch"]["entries"][0]["anchor"][1:]) - 1]
+                warnings.append({"batch": number, "source": first_entry["source"], "title": first_entry["title"],
+                                 "issues": list(dict.fromkeys(batch_issues))})
+
+    # Stage 4B: parallel fixed-target full Danbooru card generation for imageless NPCs.
+    card_batches: list[dict] = []
+    card_results: dict[int, dict] = {}
+    if not cancelled and imageless_roster:
+        card_batches = _lore_card_batches(imageless_roster, entries, batch_chars)
+
+        async def run_card_batch(number, batch) -> bool:
+            anchors = {part["anchor"] for part in batch["entries"]}
+            batch_candidates = []
+            issues = []
+            user_payload = {
+                "gender_values": NPC_GENDER_TAGS,
+                "entries": batch["entries"],
+                "target_characters": [
+                    {
+                        "name": target["name"],
+                        "aliases": target["aliases"],
+                        "anchors": target["anchors"],
+                        "identity": target["identity"],
+                        **({"variants": target["variants"]} if target.get("variants") else {}),
+                    }
+                    for target in batch["targets"]
+                ],
+            }
+            messages = [
+                {"role": "system", "content": card_system_prompt},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            ]
+            retry_messages = list(messages)
+
+            def validate(raw):
+                try:
+                    parsed, row_issues = _parse_lore_npc_candidates(raw, anchors, secondary_bot=secondary_bot)
+                except (ValueError, TypeError) as exc:
+                    parsed, row_issues = [], [str(exc)]
+                batch_candidates[:] = parsed
+                issues[:] = row_issues
+                if parsed or not issues:
+                    return True, ""
+                retry_messages[:] = [*messages, {"role": "user", "content":
+                    "Return one minified single-line JSON object with a characters array containing exactly one card "
+                    "for each target in target_characters (copying name verbatim), with concise grounded description, "
+                    "exact supplied anchors, valid gender_tag, and comma-separated visual tag strings."}]
+                return False, issues[0]
+
+            context = create_llm_execution_context(
+                LORE_NPC_GENERATION_TASK,
+                call_name=f"로어북 기반 NPC 생성 · {number}/{len(card_batches)}묶음",
+                json_mode=True,
+                metadata={"stage": "card_generation", "bot_name": bot["name"], "batch": number,
+                          "batch_count": len(card_batches), "character_count": len(batch["targets"]),
+                          "entry_count": len(batch["entries"])},
+            )
+            usage = {}
+            batch_cancelled = False
+            try:
+                result = await call_logged_llm_task(context, messages, result_validator=validate,
+                                                    retry_messages=retry_messages, metadata_sink=usage)
+                batch_cancelled = isinstance(result.raw_response, ManualCancelledText)
+                if not result.accepted and not batch_cancelled:
+                    reason = result.reason or str(result.exception or "응답이 비어 있습니다.")
+                    if reason not in issues:
+                        issues.append(reason)
+                elif result.accepted and not batch_cancelled:
+                    finish_reason = str(usage.get("finish_reason") or "").strip().upper()
+                    if finish_reason in {"MAX_TOKENS", "LENGTH"}:
+                        issues.append("출력 토큰 한도에 도달해 일부 인물이 생략되었을 수 있습니다.")
+                    for diagnostic in usage.get("response_diagnostics") or ():
+                        if isinstance(diagnostic, str) and diagnostic.startswith("JSON 인물 응답 불완전/파싱 실패"):
+                            issues.append(diagnostic)
+            except asyncio.CancelledError:
+                batch_cancelled = True
+            except Exception as exc:
+                issues.append(str(exc) or type(exc).__name__)
+            if not batch_cancelled:
+                card_results[number] = {
+                    "batch": batch,
+                    "candidates": list(batch_candidates),
+                    "issues": list(dict.fromkeys(issues)),
+                }
+            return batch_cancelled
+
+        cancelled = await _run_lore_batches(
+            card_batches, max_concurrency, run_card_batch, warmup_first=True
+        )
+        for number in sorted(card_results):
+            record = card_results[number]
+            targets = record["batch"]["targets"]
+            target_by_cf = {target["name"].casefold(): target for target in targets}
+            norm_counts = {}
+            for target in targets:
+                norm = _normalize_target_key(target["name"])
+                norm_counts[norm] = target if norm not in norm_counts else None
+            matched_targets = set()
+            batch_issues = list(record["issues"])
+            for candidate in record["candidates"]:
+                target = target_by_cf.get(candidate["name"].casefold())
+                if target is None:
+                    target = norm_counts.get(_normalize_target_key(candidate["name"]))
+                if target is None:
+                    continue
+                target_key = target["name"].casefold()
+                if target_key in matched_targets:
+                    continue
+                matched_targets.add(target_key)
+                returned_indexes = [int(anchor[1:]) - 1 for anchor in candidate["anchors"]]
+                merged_indexes = sorted({i for i in (*target["entry_indexes"], *returned_indexes) if 0 <= i < len(entries)})
+                alias_evidence_indexes = sorted({
+                    i for i in (*(target.get("evidence_indexes") or target["entry_indexes"]), *returned_indexes)
+                    if 0 <= i < len(entries)
+                })
+                primary_aliases = _verbatim_aliases_for_entries(
+                    [*target["aliases"], *candidate["aliases"]], alias_evidence_indexes, entries,
+                )
+                profiles = [{
+                    "id": "card_1",
+                    "label": "카드 1",
+                    "selection_guide": candidate["description"],
+                    "aliases": list(primary_aliases),
+                    "card": candidate["card"],
+                }]
+                merged_aliases = list(primary_aliases)
+                seen_aliases = {alias.casefold() for alias in merged_aliases}
+                for extra in candidate.get("extra_profiles") or ():
+                    if len(profiles) >= MAX_VISUAL_CARDS:
+                        break
+                    profile_aliases = _verbatim_aliases_for_entries(
+                        extra.get("aliases"), alias_evidence_indexes, entries,
+                    )
+                    for alias in profile_aliases:
+                        folded = alias.casefold()
+                        if folded not in seen_aliases:
+                            seen_aliases.add(folded)
+                            merged_aliases.append(alias)
+                    profiles.append({
+                        "id": f"card_{len(profiles) + 1}",
+                        "label": extra["label"],
+                        "selection_guide": extra["selection_guide"],
+                        "aliases": profile_aliases,
+                        "card": extra["card"],
+                    })
+                fill_empty_profile_aliases(profiles, merged_aliases)
+                final_by_key[target_key] = {
+                    "name": target["name"],
+                    "aliases": merged_aliases,
+                    "description": candidate["description"],
+                    "entry_indexes": merged_indexes,
+                    "card": candidate["card"],
+                    "profiles": profiles,
+                }
+            for target in targets:
+                if target["name"].casefold() not in matched_targets:
+                    batch_issues.append(f"{target['name']} · 외형 카드 응답에서 누락되었습니다.")
+            if batch_issues:
+                first_entry = entries[int(record["batch"]["entries"][0]["anchor"][1:]) - 1]
+                warnings.append({"batch": number, "source": first_entry["source"], "title": first_entry["title"],
+                                 "issues": list(dict.fromkeys(batch_issues))})
+
+    candidates = {}
+    for target in unified_roster:
+        key = target["name"].casefold()
+        if key in final_by_key:
+            candidates[key] = final_by_key[key]
+
     if secondary_bot and candidates:
         from modes.bot_name_tags import load_dictionary, lookup_soft_name_tag_candidates
 
         work_hints = (
-            parse_crossover_works((toggles or {}).get("genre_crossover_works", ""))
+            parse_crossover_works(resolved_secondary["secondary_crossover_works"])
             if crossover
-            else ([str((toggles or {}).get("genre_work_title") or "").strip()]
-                  if str((toggles or {}).get("genre_work_title") or "").strip() else [])
+            else ([resolved_secondary["secondary_work_title"]]
+                  if resolved_secondary["secondary_work_title"] else [])
         )
         def _lookup_all():
             _, dictionary_entries = load_dictionary()
-            return {
-                key: lookup_soft_name_tag_candidates(
-                    dictionary_entries,
-                    name=item["name"],
-                    aliases=item.get("aliases") or (),
-                    proposed_tag=(item.get("card") or {}).get("name_tag", ""),
-                    source_work=(item.get("card") or {}).get("source_work", ""),
-                    work_hints=work_hints,
-                )
-                for key, item in candidates.items()
-            }
+            results = {}
+            for key, item in candidates.items():
+                base_work = (item.get("card") or {}).get("source_work", "")
+                profile_matches = []
+                for idx, profile in enumerate(item.get("profiles") or ()):
+                    profile_card = profile.get("card") or {}
+                    profile_aliases = (
+                        item.get("aliases") or ()
+                        if idx == 0
+                        else [*profile.get("aliases", ()), *(item.get("aliases") or ())]
+                    )
+                    profile_matches.append(lookup_soft_name_tag_candidates(
+                        dictionary_entries,
+                        name=item["name"] if idx == 0 else profile["label"],
+                        aliases=profile_aliases,
+                        proposed_tag=profile_card.get("name_tag", ""),
+                        source_work=profile_card.get("source_work", "") or base_work,
+                        work_hints=work_hints,
+                    ))
+                results[key] = profile_matches
+            return results
 
         try:
             matches = await asyncio.to_thread(_lookup_all)
         except (OSError, ValueError) as exc:
             print(f"[CHARACTER_LORE] 단부루 이름 태그 사전을 읽지 못했습니다: {exc}")
             matches = {}
-        for key, match in matches.items():
-            candidates[key]["name_tag_match"] = match
-    return {"candidates": list(candidates.values()), "warnings": warnings, "cancelled": cancelled,
-            "batch_count": len(batches), "processed_batches": number - int(cancelled)}
+        for key, profile_matches in matches.items():
+            profiles = candidates[key].get("profiles") or ()
+            for profile, match in zip(profiles, profile_matches):
+                profile["name_tag_match"] = match
+            if profile_matches:
+                candidates[key]["name_tag_match"] = profile_matches[0]
+    response_payload = {
+        "candidates": list(candidates.values()),
+        "warnings": warnings,
+        "cancelled": cancelled,
+        "batch_count": len(profile_batches) + len(card_batches),
+        "processed_batches": len(profile_results) + len(card_results),
+    }
+    if clean_filenames:
+        response_payload["image_groups"] = _expand_character_image_groups(
+            stage3_groups,
+            clean_filenames,
+            candidates,
+            asset_summaries_by_cf,
+        )
+    return response_payload
 
 
 def _unique_character_hint_tokens(characters):
@@ -584,9 +2348,71 @@ def _finalize_image_groups(buckets):
     return groups
 
 
-def group_lore_image_filenames(filenames, character_hints=None):
+def _collect_compound_image_prefixes(characters) -> set[tuple[str, ...]]:
+    prefixes: set[tuple[str, ...]] = set()
+    for character in characters or ():
+        sources = [character.get("name"), *(character.get("aliases") or ())]
+        for profile in character.get("profiles") or ():
+            if isinstance(profile, dict):
+                sources.extend(profile.get("aliases") or ())
+        for source in sources:
+            if not isinstance(source, str):
+                continue
+            cleaned = source.strip().casefold()
+            for splitter in (_COMPOUND_TOKEN_SPLIT_RE, _SPACE_DOT_UNDERSCORE_SPLIT_RE):
+                tokens = [token for token in splitter.split(cleaned) if token]
+                if 2 <= len(tokens) <= 4 and not tokens[0].isdigit() and tokens[0] not in _GENERIC_IMAGE_PREFIXES:
+                    prefixes.add(tuple(tokens))
+    return prefixes
+
+
+def _split_variant_subprefixes(key_cf, entries, sep, compound_prefixes):
+    if key_cf in _GENERIC_IMAGE_PREFIXES or key_cf.isdigit():
+        return None
+    carved = {}
+    base_entries = []
+    for entry in entries:
+        _index, _filename, _key, _rest, sample_parts = entry
+        tokens_cf = [part.casefold() for part in sample_parts]
+        matched_prefix = None
+        max_len = min(4, len(tokens_cf))
+        for length in range(max_len, 1, -1):
+            prefix = tuple(tokens_cf[:length])
+            if not (len(tokens_cf) > length or prefix in compound_prefixes):
+                continue
+            if prefix in compound_prefixes or (
+                length in (2, 3) and all(token in _VARIANT_SUBPREFIX_TOKENS for token in prefix[1:length])
+            ):
+                matched_prefix = prefix
+                break
+        if matched_prefix is not None:
+            carved.setdefault(matched_prefix, []).append(entry)
+        else:
+            base_entries.append(entry)
+    if not carved:
+        return None
+    joiner = sep if sep in (".", "_", "-") else "_"
+    split_buckets = []
+    if base_entries:
+        split_buckets.append((
+            base_entries[0][2],
+            [(idx, fn, parts) for idx, fn, _key, _rest, parts in base_entries],
+        ))
+    for prefix, sub_entries in carved.items():
+        prefix_len = len(prefix)
+        label = joiner.join(sub_entries[0][4][:prefix_len])
+        items = [
+            (idx, fn, parts[prefix_len - 1:] if len(parts) > prefix_len else parts)
+            for idx, fn, _key, _rest, parts in sub_entries
+        ]
+        split_buckets.append((label, items))
+    return split_buckets
+
+
+def group_lore_image_filenames(filenames, character_hints=None, compound_prefixes=None, *, split_variants=True):
     """Adaptively cluster archive filenames using data-driven delimiter/slot scoring."""
     character_hints = character_hints or {}
+    compound_prefixes = compound_prefixes or set()
     remaining = []
     for index, filename in enumerate(filenames):
         stem = _IMAGE_EXT_RE.sub("", str(filename or "")).strip() or str(filename or "")
@@ -620,13 +2446,19 @@ def group_lore_image_filenames(filenames, character_hints=None):
         for key_cf, entries in meaningful.items():
             for entry in entries:
                 consumed.add(entry[0])
-            split = (
-                _split_generic_or_multi_char_bucket(key_cf, entries, param, character_hints)
-                if kind == "delim" and slot == "first"
-                else None
-            )
+            split = None
+            if kind == "delim" and slot == "first":
+                split = _split_generic_or_multi_char_bucket(key_cf, entries, param, character_hints)
+                if split is None and split_variants:
+                    split = _split_variant_subprefixes(key_cf, entries, param, compound_prefixes)
             if split is not None:
-                final_buckets.extend(split)
+                for sub_label, sub_items in split:
+                    sub_cf = sub_label.casefold()
+                    if sub_cf in established_keys:
+                        final_buckets[established_keys[sub_cf]][1].extend(sub_items)
+                    else:
+                        established_keys[sub_cf] = len(final_buckets)
+                        final_buckets.append((sub_label, sub_items))
             else:
                 label = entries[0][2]
                 items = [(idx, fn, parts) for idx, fn, _key, _rest, parts in entries]
@@ -660,137 +2492,7 @@ def group_lore_image_filenames(filenames, character_hints=None):
     return _finalize_image_groups(final_buckets)
 
 
-def _apply_safe_grouping_rule(value, rule):
-    if not isinstance(rule, dict):
-        return value
-    action = str(rule.get("action") or "").strip().lower()
-    if action == "strip_ext":
-        return _IMAGE_EXT_RE.sub("", value)
-    if action == "split_by":
-        separator = str(rule.get("separator") or "")
-        if not separator:
-            return value
-        parts = [part for part in value.split(separator) if part]
-        if not parts:
-            return ""
-        take = str(rule.get("take", 0)).strip()
-        if ":" in take:
-            start_s, end_s = [part.strip() for part in take.split(":", 1)]
-            start = max(0, int(start_s) - 1) if start_s.isdigit() else 0
-            end = min(len(parts), int(end_s)) if end_s.isdigit() else len(parts)
-            return separator.join(parts[start:end])
-        try:
-            idx = int(take)
-        except ValueError:
-            return value
-        resolved = idx if idx >= 0 else len(parts) + idx
-        return parts[resolved] if 0 <= resolved < len(parts) else ""
-    if action == "extract_between":
-        left = str(rule.get("left") or "")
-        right = str(rule.get("right") or "")
-        if not left or not right:
-            return value
-        start = value.find(left)
-        if start == -1:
-            return ""
-        end = value.find(right, start + len(left))
-        return value[start + len(left):end] if end != -1 else ""
-    if action == "strip_prefix":
-        prefix = str(rule.get("value") or rule.get("pattern") or "")
-        return value[len(prefix):] if prefix and value.startswith(prefix) else value
-    if action == "strip_suffix":
-        suffix = str(rule.get("value") or rule.get("pattern") or "")
-        return value[:-len(suffix)] if suffix and value.endswith(suffix) else value
-    if action == "replace":
-        src = str(rule.get("from") or "")
-        dst = str(rule.get("to") or "")
-        return value.replace(src, dst) if src else value
-    if action == "strip_trailing_digits":
-        return _TRAILING_DIGITS_RE.sub(r"\1", value).rstrip("_- .")
-    if action == "strip":
-        return value.strip()
-    return value
-
-
-def _apply_grouping_pipelines(indexed_filenames, pipelines):
-    """Apply validated literal pipelines to [(index, filename), ...] -> list of (label, items)."""
-    buckets = {}
-    for index, filename in indexed_filenames:
-        stem = _IMAGE_EXT_RE.sub("", filename).strip() or filename
-        extracted = ""
-        for pipeline in pipelines:
-            if not isinstance(pipeline, dict):
-                continue
-            rules = pipeline.get("rules")
-            if not isinstance(rules, list) or not rules:
-                continue
-            mc = str(pipeline.get("match_contains") or "")
-            mp = str(pipeline.get("match_prefix") or "")
-            ms = str(pipeline.get("match_suffix") or "")
-            if (mc and mc not in filename) or (mp and not filename.startswith(mp)) or (ms and not filename.endswith(ms)):
-                continue
-            current = filename
-            for rule in rules[:12]:
-                current = _apply_safe_grouping_rule(current, rule)
-            current = current.strip()
-            if current:
-                extracted = current
-                break
-        key_display = extracted or stem
-        key_cf = key_display.casefold()
-        parts = [token for token in _HINT_SPLIT_RE.split(stem) if token] or [stem]
-        buckets.setdefault(key_cf, [key_display, []])[1].append((index, filename, parts))
-    return [(label if len(items) > 1 else items[0][1], items) for label, items in buckets.values()]
-
-
-async def _discover_lore_image_grouping_rules(target_items, characters, guidance, bot):
-    """Fallback 1-call LLM sample analysis when data-driven clustering still leaves many groups."""
-    from modes.lighbd_service import call_logged_llm_task
-    from modes.llm_prompt_edit import parse_llm_json
-    from modes.llm_service import ManualCancelledText, create_llm_execution_context
-
-    step = max(1, len(target_items) // 80)
-    samples = [filename for _index, filename in target_items[::step][:80]]
-    prompt = (Path(__file__).resolve().parents[1] / "prompts" / "lore_image_grouping.txt").read_text(encoding="utf-8")
-    payload = {
-        "sample_filenames": samples,
-        "characters": [{"name": c["name"], "aliases": c.get("aliases", [])[:8]} for c in characters[:150]],
-    }
-    if guidance:
-        payload["image_guidance"] = guidance
-    messages = [
-        {"role": "system", "content": prompt},
-        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-    ]
-    retry_messages = list(messages)
-    parsed_pipelines = []
-
-    def validate(raw):
-        parsed = parse_llm_json(raw, repair_closing_brackets=True)
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("pipelines"), list):
-            return False, "Return one JSON object with a pipelines array."
-        valid = [p for p in parsed["pipelines"][:4] if isinstance(p, dict) and isinstance(p.get("rules"), list) and p["rules"]]
-        parsed_pipelines[:] = valid
-        return True, ""
-
-    context = create_llm_execution_context(
-        LORE_NPC_GENERATION_TASK,
-        call_name="로어북 기반 이미지 규칙 추론",
-        json_mode=True,
-        metadata={"bot_name": bot["name"], "sample_count": len(samples), "target_file_count": len(target_items)},
-    )
-    try:
-        result = await call_logged_llm_task(context, messages, result_validator=validate, retry_messages=retry_messages)
-        if isinstance(result.raw_response, ManualCancelledText):
-            return None, True
-        return (parsed_pipelines if result.accepted else []), False
-    except asyncio.CancelledError:
-        return None, True
-    except Exception:
-        return [], False
-
-
-def _parse_lore_image_classification(raw, expected_ids, valid_characters):
+def _parse_lore_image_classification(raw, expected_ids, valid_characters, profile_counts=None):
     from modes.llm_prompt_edit import parse_llm_json, salvage_json_array_objects
 
     issues = []
@@ -809,6 +2511,7 @@ def _parse_lore_image_classification(raw, expected_ids, valid_characters):
             raise ValueError("LLM 응답에서 이미지 분류 목록(groups)을 읽을 수 없습니다.")
 
     assigned = {}
+    counts = profile_counts or {}
     for index, row in enumerate(rows, start=1):
         if not isinstance(row, dict):
             issues.append(f"{index}번째 항목 형식이 잘못되었습니다.")
@@ -819,18 +2522,30 @@ def _parse_lore_image_classification(raw, expected_ids, valid_characters):
         raw_char = row.get("character")
         reason = str(row.get("reason") or "").strip()[:300]
         if raw_char is None or (isinstance(raw_char, str) and raw_char.strip().casefold() in {"", "null", "none", "unmatched"}):
-            assigned[group_id] = {"character": None, "reason": reason}
+            assigned[group_id] = {"character": None, "profile_index": None, "reason": reason}
             continue
         if not isinstance(raw_char, str):
             issues.append(f"묶음 {group_id} · 캐릭터 이름 형식이 올바르지 않습니다.")
-            assigned[group_id] = {"character": None, "reason": reason}
+            assigned[group_id] = {"character": None, "profile_index": None, "reason": reason}
             continue
         canonical = valid_characters.get(raw_char.strip().casefold())
         if canonical is None:
             issues.append(f"묶음 {group_id} · 목록에 없는 캐릭터({raw_char.strip()})를 제외했습니다.")
-            assigned[group_id] = {"character": None, "reason": reason}
+            assigned[group_id] = {"character": None, "profile_index": None, "reason": reason}
             continue
-        assigned[group_id] = {"character": canonical, "reason": reason}
+        raw_profile_index = row.get("profile_index")
+        profile_count = int(counts.get(canonical) or 0)
+        profile_index = (
+            raw_profile_index
+            if (
+                isinstance(raw_profile_index, int)
+                and not isinstance(raw_profile_index, bool)
+                and profile_count > 1
+                and 0 <= raw_profile_index < profile_count
+            )
+            else None
+        )
+        assigned[group_id] = {"character": canonical, "profile_index": profile_index, "reason": reason}
 
     missing = sorted(expected_ids - assigned.keys())
     if missing and not assigned:
@@ -840,7 +2555,7 @@ def _parse_lore_image_classification(raw, expected_ids, valid_characters):
     return assigned, issues
 
 
-async def classify_lore_images(body, bot):
+async def classify_lore_images(body, bot, *, include_profiles=True):
     """Map archive image filename clusters onto lorebook-extracted characters."""
     from modes.lighbd_service import call_logged_llm_task
     from modes.llm_service import ManualCancelledText, create_llm_execution_context
@@ -850,6 +2565,7 @@ async def classify_lore_images(body, bot):
         raise ValueError("이미지를 분류할 로어북 인물 목록(1~500명)이 필요합니다.")
     characters = []
     valid_characters = {}
+    profile_counts = {}
     for entry in raw_characters:
         if not isinstance(entry, dict):
             raise ValueError("인물 항목 형식이 올바르지 않습니다.")
@@ -865,8 +2581,35 @@ async def classify_lore_images(body, bot):
             str(alias).strip()[:160] for alias in aliases if isinstance(alias, str) and alias.strip()
         ))[:16]
         description = str(entry.get("description") or "").strip()[:300]
+        source_work = str(entry.get("source_work") or "").strip()[:160]
+        raw_profiles = entry.get("profiles") if include_profiles else None
+        clean_profiles = []
+        if isinstance(raw_profiles, list):
+            for profile in raw_profiles[:20]:
+                if not isinstance(profile, dict):
+                    continue
+                label = str(profile.get("label") or "").strip()[:80]
+                p_aliases_raw = profile.get("aliases") or []
+                if not isinstance(p_aliases_raw, list):
+                    p_aliases_raw = []
+                p_aliases = list(dict.fromkeys(
+                    str(alias).strip()[:160] for alias in p_aliases_raw if isinstance(alias, str) and alias.strip()
+                ))[:12]
+                if label or p_aliases:
+                    profile_item = {"index": len(clean_profiles), "label": label, "aliases": p_aliases}
+                    if len(raw_profiles) > 1:
+                        selection_guide = str(profile.get("selection_guide") or "").strip()[:200]
+                        if selection_guide:
+                            profile_item["selection_guide"] = selection_guide
+                    clean_profiles.append(profile_item)
         valid_characters[name.casefold()] = name
-        characters.append({"name": name, "aliases": clean_aliases, "description": description})
+        profile_counts[name] = len(clean_profiles)
+        character_item = {"name": name, "aliases": clean_aliases, "description": description}
+        if source_work:
+            character_item["source_work"] = source_work
+        if clean_profiles:
+            character_item["profiles"] = clean_profiles
+        characters.append(character_item)
 
     filenames = body.get("filenames")
     if not isinstance(filenames, list) or len(filenames) > 50000:
@@ -876,44 +2619,22 @@ async def classify_lore_images(body, bot):
     if not filenames:
         return {"groups": [], "warnings": [], "cancelled": False, "batch_count": 0, "processed_batches": 0}
 
-    raw_notes = body.get("global_notes") or []
-    if not isinstance(raw_notes, list):
-        raw_notes = []
-    guidance = "\n\n---\n\n".join(
-        str(note).strip() for note in raw_notes if isinstance(note, str) and note.strip()
-    )[:6000]
+    guidance = _select_image_guidance(body.get("global_notes") or [], max_chars=12000)
+    raw_asset_scripts = body.get("asset_scripts")
+    if raw_asset_scripts:
+        from modes.archive_asset_scripts import extract_bot_asset_script_summary
+
+        script_summary = extract_bot_asset_script_summary(
+            raw_asset_scripts,
+            characters=characters,
+            filenames=filenames,
+        )
+        if script_summary:
+            guidance = "\n\n---\n\n".join(filter(None, [guidance, script_summary]))[:16000]
 
     hints = _unique_character_hint_tokens(characters)
-    groups = group_lore_image_filenames(filenames, hints)
-
-    small_groups = [group for group in groups if group["count"] <= 2]
-    needs_fallback = (
-        len(filenames) > 300
-        and (len(small_groups) > 120 or len(groups) > max(180, len(characters) * 3))
-    )
-    if needs_fallback:
-        keep_large = len(small_groups) > 120 and (len(groups) - len(small_groups)) <= 120
-        preserved_groups = [group for group in groups if group["count"] > 2] if keep_large else []
-        target_groups = small_groups if keep_large else groups
-        target_items = [(index, filenames[index]) for group in target_groups for index in group["indexes"]]
-        pipelines, fallback_cancelled = await _discover_lore_image_grouping_rules(target_items, characters, guidance, bot)
-        if fallback_cancelled:
-            return {
-                "groups": [{**group, "character": None, "reason": ""} for group in groups],
-                "warnings": [], "cancelled": True, "batch_count": 0, "processed_batches": 0,
-            }
-        if pipelines:
-            candidate_buckets = _apply_grouping_pipelines(target_items, pipelines)
-            max_bucket_size = max((len(items) for _label, items in candidate_buckets), default=0)
-            over_collapsed = len(characters) >= 3 and (
-                len(candidate_buckets) < 2 or max_bucket_size > len(target_items) * 0.85
-            )
-            if not over_collapsed and len(candidate_buckets) < len(target_groups) * 0.7:
-                preserved_buckets = [
-                    (group["group"], [(idx, filenames[idx], [filenames[idx]]) for idx in group["indexes"]])
-                    for group in preserved_groups
-                ]
-                groups = _finalize_image_groups([*preserved_buckets, *candidate_buckets])
+    compound_prefixes = _collect_compound_image_prefixes(characters) if include_profiles else set()
+    groups = group_lore_image_filenames(filenames, hints, compound_prefixes, split_variants=include_profiles)
 
     batches = [[]]
     batch_size = 0
@@ -934,16 +2655,17 @@ async def classify_lore_images(body, bot):
     prompt = (Path(__file__).resolve().parents[1] / "prompts" / "lore_image_classification.txt").read_text(encoding="utf-8")
     assignments = {}
     warnings = []
-    cancelled = False
-    number = 0
+    results_by_number: dict[int, dict] = {}
+    max_concurrency = _lore_task_max_concurrency(LORE_NPC_GENERATION_TASK)
 
-    for number, batch in enumerate(batches, start=1):
+    async def run_batch(number, batch) -> bool:
         expected_ids = {item["id"] for item in batch}
         batch_assigned = {}
         issues = []
-        user_payload = {"characters": characters, "groups": batch}
+        user_payload = {"characters": characters}
         if guidance:
             user_payload["image_guidance"] = guidance
+        user_payload["groups"] = batch
         messages = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
@@ -952,7 +2674,7 @@ async def classify_lore_images(body, bot):
 
         def validate(raw):
             try:
-                parsed, row_issues = _parse_lore_image_classification(raw, expected_ids, valid_characters)
+                parsed, row_issues = _parse_lore_image_classification(raw, expected_ids, valid_characters, profile_counts=profile_counts)
             except (ValueError, TypeError) as exc:
                 parsed, row_issues = {}, [str(exc)]
             batch_assigned.clear()
@@ -972,36 +2694,46 @@ async def classify_lore_images(body, bot):
             metadata={"bot_name": bot["name"], "batch": number, "batch_count": len(batches),
                       "group_count": len(batch), "character_count": len(characters)},
         )
+        batch_cancelled = False
         try:
             result = await call_logged_llm_task(context, messages, result_validator=validate, retry_messages=retry_messages)
-            cancelled = isinstance(result.raw_response, ManualCancelledText)
-            if not result.accepted and not cancelled:
+            batch_cancelled = isinstance(result.raw_response, ManualCancelledText)
+            if not result.accepted and not batch_cancelled:
                 reason = result.reason or str(result.exception or "응답이 비어 있습니다.")
                 if reason not in issues:
                     issues.append(reason)
         except asyncio.CancelledError:
-            cancelled = True
+            batch_cancelled = True
         except Exception as exc:
             issues.append(str(exc) or type(exc).__name__)
 
-        issues = list(dict.fromkeys(issues))
-        if issues:
+        if not batch_cancelled:
+            results_by_number[number] = {
+                "batch": batch,
+                "assigned": batch_assigned,
+                "issues": list(dict.fromkeys(issues)),
+            }
+        return batch_cancelled
+
+    cancelled = await _run_lore_batches(batches, max_concurrency, run_batch, warmup_first=True)
+    for number in sorted(results_by_number):
+        record = results_by_number[number]
+        if record["issues"]:
             warnings.append({
                 "batch": number,
                 "source": "이미지 분류",
-                "title": batch[0]["group"],
-                "issues": issues,
+                "title": record["batch"][0]["group"],
+                "issues": record["issues"],
             })
-        assignments.update(batch_assigned)
-        if cancelled:
-            break
+        assignments.update(record["assigned"])
 
     classified_groups = []
     for group in groups:
-        decision = assignments.get(group["id"], {"character": None, "reason": ""})
+        decision = assignments.get(group["id"], {"character": None, "profile_index": None, "reason": ""})
         classified_groups.append({
             **group,
             "character": decision["character"],
+            "profile_index": decision.get("profile_index"),
             "reason": decision["reason"],
         })
     return {
@@ -1009,7 +2741,7 @@ async def classify_lore_images(body, bot):
         "warnings": warnings,
         "cancelled": cancelled,
         "batch_count": len(batches),
-        "processed_batches": number - int(cancelled),
+        "processed_batches": len(results_by_number),
     }
 
 

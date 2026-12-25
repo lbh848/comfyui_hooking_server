@@ -198,6 +198,7 @@ class InternalLoraRuntime:
                            "/api/asset_mode/export",
                            "/api/bg-asset/export",
                        )) or path in {"/api/bot_mode/character_cards/suggest_metadata",
+                                               "/api/bot_mode/character_cards/suggest_profile_split",
                                                "/api/bot_mode/auto_batch", "/api/bot_lora/allocate",
                                                "/api/bot_mode/character_lore_auto_link",
                                                "/api/bot_mode/lore_npcs/analyze", "/api/bot_mode/lore_npcs/create",
@@ -271,6 +272,17 @@ class InternalLoraRuntime:
             self.log_path.unlink(missing_ok=True)
         except PermissionError:
             pass  # A log viewer must not prevent server shutdown.
+
+    async def import_model_preset(self, prefix: str, body: dict) -> dict:
+        """Save a transferred preset through the worker's own preset route."""
+        await self.start()
+        assert self.session is not None
+        async with self.session.post(self.url + f"/api/{prefix}/presets", json=body,
+                                     headers={"X-Internal-Lora": self.token}) as response:
+            result = await response.json()
+            if response.status >= 400:
+                raise ValueError(result.get("error") or "프리셋을 저장하지 못했습니다.")
+            return result
 
     async def llm_streams(self, stream_id: str = "", action: str = "", *, monitor: bool = False) -> dict:
         # Monitoring must not start a worker or restart one with stale stream IDs.

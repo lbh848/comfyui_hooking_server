@@ -23,7 +23,7 @@ from PIL import Image, ImageOps, PngImagePlugin
 from json_store import JsonFileCache, write_json_atomic
 from modes.bot_mode import BOT_GENDER_TAGS, POKEMON_GENDER_TAG, normalize_bot_gender_tag
 from modes.visual_profiles import (
-    cards_to_character_profiles, normalize_tag_entries, store_visual_cards,
+    MAX_VISUAL_CARDS, cards_to_character_profiles, normalize_tag_entries, store_visual_cards,
     sync_primary_cards_to_portable_data, tag_values,
 )
 
@@ -32,6 +32,11 @@ NPC_LIFETIME_STATE_FILENAME = ".npc_lifetimes.json"
 NPC_GENDER_TAGS = BOT_GENDER_TAGS
 NPC_FACE_DETECTOR_FILENAMES = ("face_yolov8n.pt", "face_yolov8m.pt")
 NPC_FACE_DETECT_CONF = 0.25
+NPC_CARD_ARRAY_KEYS = ("characters", "candidates", "npc_candidates", "npcs", "cards")
+_NPC_CARD_WRAPPER_KEYS = ("npc", "result", "data", "output", "response")
+_NPC_CARD_FIELD_MARKERS = frozenset({
+    "gender_tag", "appearance", "default_outfit", "face_tags", "eye_tags", "visual_context",
+})
 _bot_locks: dict[str, asyncio.Lock] = {}
 _face_detector_lock = threading.RLock()
 _face_detector_cache: tuple[tuple[str, int, int], object] | None = None
@@ -217,9 +222,9 @@ def character_image_descriptor(root: dict, *, emotion_tags=None, npc: bool = Tru
 
     ``emotion_tags`` carries the emotion workshop's starred outfit-representative
     expression so a new NPC representative is not rendered in a free pose.
-    Regular characters get a name tag only from the card's image name tag
-    (secondary-bot setting); NPCs fall back to their name because they may be
-    existing characters the image model knows.
+    A name tag is prepended alongside appearance only when ``use_image_name_tag``
+    is explicitly enabled with a non-empty ``image_name_tag``; raw storage names
+    are never injected into representative prompts.
     """
     card = root["visual_cards"][0]
     gender_tag = normalize_bot_gender_tag(card.get("gender_tag")) or card["gender_tag"]
@@ -232,8 +237,7 @@ def character_image_descriptor(root: dict, *, emotion_tags=None, npc: bool = Tru
     from modes.illust_prompt_builder import IllustPromptBuilder
 
     appearance = tag_values(card["appearance"])
-    name = (str(card.get("image_name_tag") or "").strip() if card.get("use_image_name_tag") else "") or (
-        root["name"] if npc else "")
+    name = str(card.get("image_name_tag") or "").strip() if card.get("use_image_name_tag") is True else ""
     if name and all(tag.casefold() != name.casefold() for tag in appearance):
         appearance.insert(0, name)
     tags = [
@@ -530,7 +534,11 @@ def parse_candidate(entry, segments, *, repair=False) -> dict:
     if not description:
         raise ValueError(f"NPC candidate requires source identity: {name}")
     aliases = _parse_candidate_aliases(entry, name, repair=repair)
-    return {"name": name, "description": description, "anchors": anchors, "aliases": aliases}
+    result = {"name": name, "description": description, "anchors": anchors, "aliases": aliases}
+    source_work = str(entry.get("source_work") or "").strip()
+    if source_work:
+        result["source_work"] = source_work
+    return result
 
 
 def parse_candidates(
@@ -590,24 +598,192 @@ def _find_name_tag_candidates(candidates, work_title="", *, work_hints=()):
     except (OSError, ValueError) as exc:
         print(f"[ILLUST_CONTEXT:NPC] 단부루 이름 태그 사전을 읽지 못했습니다: {exc}")
         return {}
-    return {
-        candidate["name"]: find_candidates(
-            entries, [candidate["name"], *candidate["aliases"]], work_title, hints=work_hints,
+    results = {}
+    for candidate in candidates:
+        source_work = str(candidate.get("source_work") or "").strip()
+        hints = tuple(dict.fromkeys(
+            h for h in (source_work, *(work_hints or ())) if str(h or "").strip()
+        ))
+        results[candidate["name"]] = find_candidates(
+            entries,
+            [candidate["name"], *(candidate.get("aliases") or ())],
+            work_title,
+            hints=hints,
         )
-        for candidate in candidates
+    return results
+
+
+def _normalize_candidate_lookup_key(name: str) -> str:
+    return re.sub(r"[\s_]+", "_", name).strip("_").casefold()
+
+
+def _build_candidate_name_lookup(expected: dict[str, dict]) -> dict[str, str | None]:
+    lookup: dict[str, str | None] = {}
+    for canonical in expected:
+        keys = {canonical.casefold(), _normalize_candidate_lookup_key(canonical)}
+        for key in keys:
+            if not key:
+                continue
+            if key in lookup and lookup[key] != canonical:
+                lookup[key] = None
+            else:
+                lookup[key] = canonical
+    return lookup
+
+
+def _resolve_expected_card_name(
+    raw_name,
+    expected: dict[str, dict],
+    expected_lookup: dict[str, str | None],
+) -> str | None:
+    if isinstance(raw_name, str) and raw_name.strip():
+        cleaned = raw_name.strip()
+        if cleaned in expected:
+            return cleaned
+        for key in (cleaned.casefold(), _normalize_candidate_lookup_key(cleaned)):
+            resolved = expected_lookup.get(key)
+            if resolved:
+                return resolved
+        return None
+    if raw_name in (None, "") and len(expected) == 1:
+        return next(iter(expected))
+    return None
+
+
+def _flatten_card_entry(entry: dict) -> dict:
+    nested = entry.get("card")
+    if isinstance(nested, dict):
+        return {**nested, **{k: v for k, v in entry.items() if k != "card"}}
+    return entry
+
+
+def _looks_like_card_dict(value: object) -> bool:
+    return isinstance(value, dict) and any(key in value for key in _NPC_CARD_FIELD_MARKERS)
+
+
+def normalize_cards_payload(value, candidates=None, *, _depth: int = 0) -> dict | None:
+    """Normalize common LLM NPC card response shapes into ``{"characters": [...]}``."""
+    if _depth > 3:
+        return None
+    if isinstance(value, list):
+        return {"characters": list(value)}
+    if not isinstance(value, dict) or not value:
+        return None
+
+    expected = {
+        candidate["name"]: candidate
+        for candidate in (candidates or ())
+        if isinstance(candidate, dict) and isinstance(candidate.get("name"), str) and candidate["name"]
     }
+    expected_lookup = _build_candidate_name_lookup(expected) if expected else {}
+
+    for key in NPC_CARD_ARRAY_KEYS:
+        if key in value:
+            child = value[key]
+            if isinstance(child, list):
+                return {"characters": list(child)}
+            if isinstance(child, dict):
+                nested = normalize_cards_payload(child, candidates, _depth=_depth + 1)
+                if nested is not None:
+                    return nested
+
+    if "character" in value:
+        child = value["character"]
+        if isinstance(child, list):
+            return {"characters": list(child)}
+        if isinstance(child, dict):
+            nested = normalize_cards_payload(child, candidates, _depth=_depth + 1)
+            if nested is not None:
+                return nested
+
+    for wrapper_key in _NPC_CARD_WRAPPER_KEYS:
+        if wrapper_key in value and isinstance(value[wrapper_key], (dict, list)):
+            nested = normalize_cards_payload(value[wrapper_key], candidates, _depth=_depth + 1)
+            if nested is not None:
+                return nested
+
+    flat = _flatten_card_entry(value)
+    if _looks_like_card_dict(flat):
+        raw_name = flat.get("name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            return {"characters": [dict(flat)]}
+        if len(expected) == 1:
+            return {"characters": [{"name": next(iter(expected)), **flat}]}
+
+    mapped_entries = []
+    for key, child in value.items():
+        if not isinstance(key, str) or not isinstance(child, dict):
+            continue
+        inner = _flatten_card_entry(child)
+        if not _looks_like_card_dict(inner):
+            continue
+        inner_name = inner.get("name")
+        entry_name = (
+            _resolve_expected_card_name(inner_name, expected, expected_lookup)
+            or _resolve_expected_card_name(key, expected, expected_lookup)
+            or (inner_name.strip() if isinstance(inner_name, str) and inner_name.strip() else key)
+        )
+        mapped_entries.append({**inner, "name": entry_name})
+    if mapped_entries:
+        return {"characters": mapped_entries}
+
+    return None
+
+
+def decode_cards_payload(raw_text, candidates=None) -> dict | None:
+    """Decode raw LLM output into a normalized ``{"characters": [...]}`` payload."""
+    if isinstance(raw_text, (dict, list)):
+        return normalize_cards_payload(raw_text, candidates)
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return None
+
+    from modes import illustration_context_pipeline as pipeline
+    from modes.llm_prompt_edit import parse_llm_json, salvage_json_array_objects
+
+    def _unwrap_and_normalize(parsed) -> dict | None:
+        current = parsed
+        if isinstance(current, str) and current.strip().startswith(("{", "[")):
+            try:
+                current = json.loads(current)
+            except json.JSONDecodeError:
+                return None
+        return normalize_cards_payload(current, candidates)
+
+    parsed = pipeline._json_object_from_text(raw_text, array_key="characters")
+    normalized = _unwrap_and_normalize(parsed)
+    if normalized is not None:
+        return normalized
+
+    parsed = parse_llm_json(raw_text, repair_closing_brackets=True)
+    normalized = _unwrap_and_normalize(parsed)
+    if normalized is not None:
+        return normalized
+
+    rows, skipped = salvage_json_array_objects(raw_text, NPC_CARD_ARRAY_KEYS)
+    if rows:
+        print(
+            f"[ILLUST_CONTEXT:NPC] 손상된 JSON 응답에서 카드 항목 {len(rows)}개 복구"
+            + (f" (건너뜀 {skipped}개)" if skipped else "")
+        )
+        return {"characters": rows}
+    return None
 
 
 def parse_cards(value, candidates, *, salvage=False, name_tag_candidates=None) -> list[dict]:
-    if not isinstance(value, dict) or not isinstance(value.get("characters"), list):
+    normalized = normalize_cards_payload(value, candidates)
+    if normalized is None:
         raise ValueError("NPC generation requires a characters array")
     expected = {candidate["name"]: candidate for candidate in candidates}
+    expected_lookup = _build_candidate_name_lookup(expected)
     result = {}
-    for entry in value["characters"]:
+    for raw_entry in normalized["characters"]:
         try:
-            if not isinstance(entry, dict) or entry.get("name") not in expected:
+            if not isinstance(raw_entry, dict):
                 raise ValueError("NPC generation returned an unrequested character")
-            name = entry["name"]
+            entry = _flatten_card_entry(raw_entry)
+            name = _resolve_expected_card_name(entry.get("name"), expected, expected_lookup)
+            if name is None:
+                raise ValueError("NPC generation returned an unrequested character")
             gender_tag = normalize_bot_gender_tag(entry.get("gender_tag"))
             if name in result or gender_tag is None:
                 raise ValueError(f"NPC gender must be one of {NPC_GENDER_TAGS}: {name}")
@@ -625,7 +801,6 @@ def parse_cards(value, candidates, *, salvage=False, name_tag_candidates=None) -
                 match = next((item for item in name_tag_candidates.get(name, []) if item["id"] == name_tag_id), None)
                 if match:
                     card.update(image_name_tag=match["tag"], use_image_name_tag=True)
-                    card["appearance"] = normalize_tag_entries([match["tag"], *card["appearance"]])
             root = {"name": name}
             store_visual_cards(root, [card])
         except (ValueError, TypeError) as exc:
@@ -645,6 +820,40 @@ def parse_cards(value, candidates, *, salvage=False, name_tag_candidates=None) -
 def _lore_npc_root(candidate, fields, *, secondary_bot=False):
     if not isinstance(fields, dict):
         raise ValueError(f"{candidate['name']}의 외형 카드가 없습니다.")
+    raw_profiles = fields.get("profiles")
+    if isinstance(raw_profiles, list) and raw_profiles:
+        cards = []
+        for idx, profile in enumerate(raw_profiles[:MAX_VISUAL_CARDS]):
+            if not isinstance(profile, dict):
+                raise ValueError(f"{candidate['name']}의 프로필 형식이 올바르지 않습니다.")
+            profile_fields = profile.get("card") if isinstance(profile.get("card"), dict) else profile
+            selection_guide = str(
+                profile.get("selection_guide") or (candidate["description"] if idx == 0 else "")
+            ).strip()
+            profile_aliases = (
+                profile.get("aliases")
+                if isinstance(profile.get("aliases"), list)
+                else (candidate.get("aliases") if idx == 0 else [])
+            )
+            profile_candidate = {
+                **candidate,
+                "description": selection_guide or candidate["description"],
+                "aliases": profile_aliases,
+            }
+            parsed_root, = parse_cards({"characters": [{**profile_fields, "name": candidate["name"]}]}, [profile_candidate])
+            card = parsed_root["visual_cards"][0]
+            if not card["appearance"]:
+                raise ValueError(f"{candidate['name']}의 외모 태그가 없습니다.")
+            card["id"] = f"card_{idx + 1}"
+            card["label"] = str(profile.get("label") or "").strip() or f"카드 {idx + 1}"
+            card["selection_guide"] = selection_guide
+            name_tag = str(profile_fields.get("name_tag") or "").strip()
+            if secondary_bot and name_tag:
+                card.update(image_name_tag=name_tag, use_image_name_tag=True)
+            cards.append(card)
+        root = {"name": candidate["name"]}
+        store_visual_cards(root, cards)
+        return root
     root, = parse_cards({"characters": [{**fields, "name": candidate["name"]}]}, [candidate])
     card = root["visual_cards"][0]
     if not card["appearance"]:
@@ -652,9 +861,6 @@ def _lore_npc_root(candidate, fields, *, secondary_bot=False):
     name_tag = str(fields.get("name_tag") or "").strip()
     if secondary_bot and name_tag:
         card.update(image_name_tag=name_tag, use_image_name_tag=True)
-        existing_tags = tag_values(card["appearance"])
-        if all(tag.casefold() != name_tag.casefold() for tag in existing_tags):
-            card["appearance"] = normalize_tag_entries([name_tag, *card["appearance"]])
         store_visual_cards(root, [card])
     return root
 
@@ -811,39 +1017,69 @@ async def generate_cards(*, manager, bot_name, candidates, prompts, past_text,
         output = ""
         created = []
         roots = []
-        genre = str((toggles or {}).get("genre") or "").strip()
-        secondary_bot = builders.is_secondary_bot_genre(genre)
-        crossover = builders.is_crossover_secondary_genre(genre)
+        resolved_secondary = builders.resolve_bot_secondary_settings(toggles or {})
+        secondary_bot = (
+            pipeline.is_secondary_output_mode((toggles or {}).get("illustration_output_mode"))
+            or (toggles or {}).get("_secondary_orchestration_active") is True
+            or (prepared_cards is not None and resolved_secondary["bot_type"] == "secondary")
+        )
         if pending and prepared_cards is not None:
             roots = [_lore_npc_root(candidate, prepared_cards.get(candidate["name"]), secondary_bot=secondary_bot)
                      for candidate in pending]
         elif pending:
             name_tag_candidates = None
+            vision_images: list[tuple[str, str, str]] = []
             if secondary_bot:
-                if crossover:
-                    name_tag_candidates = await asyncio.to_thread(
-                        _find_name_tag_candidates,
-                        pending,
-                        "",
-                        work_hints=builders.parse_crossover_works((toggles or {}).get("genre_crossover_works", "")),
-                    )
-                else:
-                    name_tag_candidates = await asyncio.to_thread(
-                        _find_name_tag_candidates, pending, (toggles or {}).get("genre_work_title", ""))
+                from modes import secondary_reference_images
+                secondary_prep = await secondary_reference_images.prepare_secondary_npc_references(
+                    pending,
+                    toggles=toggles,
+                    narrative_context=segmented,
+                    fetch_images=True,
+                    record_flow=True,
+                    flow_advance_frontier=True,
+                )
+                name_tag_candidates = secondary_prep["name_tag_candidates"]
+                vision_images = secondary_prep["vision_images"]
             messages = builders.npc_generation_messages(prompts, pending, past_text, segmented, toggles,
                                                         name_tag_candidates=name_tag_candidates)
+            normalized_messages = pipeline._normalize_messages(messages)
+            retry_messages = list(normalized_messages)
+
+            def _parse_npc_response(response_text):
+                payload = decode_cards_payload(response_text, pending)
+                if payload is None:
+                    if not str(response_text or "").strip():
+                        raise ValueError("NPC generation returned an empty response")
+                    print(f"[ILLUST_CONTEXT:NPC] 카드 응답 파싱 실패: raw={str(response_text)[:300]!r}")
+                    raise ValueError("NPC generation response could not be parsed into a characters array")
+                return parse_cards(payload, pending, salvage=True, name_tag_candidates=name_tag_candidates)
+
             def validate(response):
                 try:
-                    parse_cards(pipeline._json_object_from_text(response), pending, salvage=True,
-                                name_tag_candidates=name_tag_candidates)
+                    _parse_npc_response(response)
                     return True, ""
                 except (ValueError, TypeError) as exc:
+                    retry_messages[:] = [
+                        *normalized_messages,
+                        {
+                            "role": "user",
+                            "content": (
+                                "Return ONLY one valid raw JSON object with a top-level \"characters\" array "
+                                "containing one entry for each requested candidate name copied verbatim. "
+                                "Each entry must include a valid gender_tag from the supplied dropdown values "
+                                "and concise visual tag fields (appearance, default_outfit, face_tags, eye_tags, "
+                                "visual_context). No markdown fences or commentary."
+                            ),
+                        },
+                    ]
                     return False, str(exc)
+
             output = await pipeline._call_pipeline_llm(
-                "NPC 생성 노드", pipeline._normalize_messages(messages), stream_notify,
-                result_validator=validate, json_mode=True)
-            roots = parse_cards(pipeline._json_object_from_text(output), pending, salvage=True,
-                                name_tag_candidates=name_tag_candidates)
+                "NPC 생성 노드", normalized_messages, stream_notify,
+                result_validator=validate, json_mode=True, retry_messages=retry_messages,
+                **({"images": vision_images} if vision_images else {}))
+            roots = _parse_npc_response(output)
         def _collect_profiles(lookup: dict[str, dict]) -> list[dict]:
             collected = []
             seen_profiles: set[str] = set()
@@ -904,7 +1140,7 @@ async def generate_cards(*, manager, bot_name, candidates, prompts, past_text,
                     storage.write_json_atomic(directory / f"{Path(filename).stem}_prompt.json",
                                               {"prompt": prompt, "negative": "", "source": "character_auto"})
                     card["rep_images"] = [filename]
-                    store_visual_cards(root, [card])
+                    store_visual_cards(root, [card, *root["visual_cards"][1:]])
                     root.update(npc_generated=True, npc_idle_calls=0,
                                 npc_face_source="representative_mask_tracking")
                     if lore_by_character and root["name"] in lore_by_character:

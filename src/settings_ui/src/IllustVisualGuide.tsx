@@ -7,8 +7,8 @@ import { enc, useIllustrationAction, type IllustrationData } from "./illustratio
 import { useBotApi, useBotResource } from "./BotApiScope";
 import { useWorkSession } from "./illustrationWorkSession";
 
-export function IllustVisualGuide({ botName, instructionLength, instructionDirty, canGenerate, readOnly, beforeGenerate, onApplied, onBusyChange, onDirtyChange }: {
-  botName: string; instructionLength: number; instructionDirty: boolean; canGenerate: boolean; readOnly: boolean;
+export function IllustVisualGuide({ botName, instructionLength, instructionDirty, canGenerate, readOnly, refreshRevision = 0, beforeGenerate, onApplied, onBusyChange, onDirtyChange }: {
+  botName: string; instructionLength: number; instructionDirty: boolean; canGenerate: boolean; readOnly: boolean; refreshRevision?: number;
   beforeGenerate: () => Promise<void>; onApplied: () => void; onBusyChange: (busy: boolean) => void; onDirtyChange: (dirty: boolean) => void;
 }) {
   const api = useBotApi();
@@ -70,6 +70,9 @@ export function IllustVisualGuide({ botName, instructionLength, instructionDirty
     }));
   }, [resource.data, botName, analyzeImages]);
   useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
+  useEffect(() => {
+    if (refreshRevision > 0) resource.reload();
+  }, [refreshRevision]);
   useEffect(() => { onDirtyChange(targets.some(target => target.suggestion)); }, [targets, onDirtyChange]);
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
   useEffect(() => () => { controller.current?.abort(); onBusyChange(false); }, [onBusyChange]);
@@ -81,7 +84,7 @@ export function IllustVisualGuide({ botName, instructionLength, instructionDirty
     let missing = 0;
     let finished = false;
     function receive(itemId: string, detail: IllustrationData) {
-      if (finished || detail.request_id !== requestId || detail.bot_name !== botName) return;
+      if (finished || detail.phase === "visual_profile_split" || detail.request_id !== requestId || detail.bot_name !== botName) return;
       const nextRevision = Number(detail.revision || 0);
       if (nextRevision < revision) return;
       setItemId(itemId); setProgress(detail);
@@ -94,14 +97,14 @@ export function IllustVisualGuide({ botName, instructionLength, instructionDirty
     }
     const onProgress = (event: Event) => {
       const value = (event as CustomEvent<IllustrationData>).detail;
-      if (value.item_type === "visual_profile_guide") receive(value.item_id, value.detail || {});
+      if (value.item_type === "visual_profile_guide" && value.detail?.phase !== "visual_profile_split") receive(value.item_id, value.detail || {});
     };
     const onStatus = (event: Event) => {
       receiveStatus((event as CustomEvent<IllustrationData>).detail);
     };
     function receiveStatus(value: IllustrationData) {
       if (finished || polling.signal.aborted) return;
-      const item = (value.items || []).find((item: IllustrationData) => item.type === "visual_profile_guide" && item.params?.request_id === requestId && item.params?.bot_name === botName);
+      const item = (value.items || []).find((item: IllustrationData) => item.type === "visual_profile_guide" && item.params?.phase !== "visual_profile_split" && item.params?.request_id === requestId && item.params?.bot_name === botName);
       if (!item) return false;
       missing = 0;
       // A matching job means the submission reached the queue; drop the
@@ -226,7 +229,7 @@ export function IllustVisualGuide({ botName, instructionLength, instructionDirty
         </select></label>
         <label className="field">자연어 선택 기준<textarea rows={5} maxLength={4000} value={target.suggestion.selection_guide} onChange={event => edit(target, { selection_guide: event.target.value })} /></label>
         <p className="field-help">판단 근거 · {target.suggestion.evidence || "근거 설명 없음"}</p>
-        {target.suggestion.visual_context_status === "ok" ? <label className="field">대표 이미지 외형 참고<textarea rows={4} maxLength={1200} value={target.suggestion.visual_context} onChange={event => edit(target, { visual_context: event.target.value })} /></label> : target.suggestion.visual_context_status === "skipped" ? <p className="field-help">이미지 분석 사용 안 함 · 기존 외형 참고 유지</p> : target.suggestion.visual_context_status ? <p className="field-error">대표 이미지 외형 분석 실패 · {target.suggestion.visual_context_error || "대표 이미지를 확인하세요."}</p> : generating && analyzeImages && targetIds.includes(target.identity) && <p className="field-help">선택 기준 작성 완료 · 대표 이미지 외형 분석 대기 중</p>}
+        {target.suggestion.visual_context_status === "ok" ? <label className="field">대표 이미지 외형 참고<textarea rows={4} maxLength={1200} value={target.suggestion.visual_context} onChange={event => edit(target, { visual_context: event.target.value })} /></label> : target.suggestion.visual_context_status === "skipped" ? <p className="field-help">이미지 분석 사용 안 함 · 기존 외형 참고 유지</p> : target.suggestion.visual_context_status === "missing" ? <p className="field-help">대표 이미지 없음 · 대표 이미지 일괄 설정 후 이미지 분석으로 외형 참고를 작성할 수 있습니다.</p> : target.suggestion.visual_context_status ? <p className="field-error">대표 이미지 외형 분석 실패 · {target.suggestion.visual_context_error || "대표 이미지를 확인하세요."}</p> : generating && analyzeImages && targetIds.includes(target.identity) && <p className="field-help">선택 기준 작성 완료 · 대표 이미지 외형 분석 대기 중</p>}
       </fieldset> : <div className="illust-visual-guide-empty">{generating && targetIds.includes(target.identity)
         ? appearancePhase ? "완료된 선택 기준을 불러오는 중…" : "선택 기준 분석 대기·진행 중…"
         : "선택 후 LLM 생성을 실행하세요."}</div>}

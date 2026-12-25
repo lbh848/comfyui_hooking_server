@@ -4,32 +4,11 @@ import {
   maxMetadataSize, maxTotalSize, readArchiveSlice, type ImportedGlobalNote,
 } from "./charxImages";
 import { readCharacterLore, type CharacterLoreEntry } from "./characterLore";
+import { extractModuleAssetScripts, rpackDecodeMap, type ImportedAssetScriptSource } from "./archiveAssetScripts";
 
 const risumBufferSize = 4 * 1024 * 1024;
 const risumMetadataBufferSize = 256 * 1024;
 const yieldIntervalMs = 16;
-
-// RisuAI's legacy RISUM format uses byte substitution, with one record per asset.
-// Format: https://github.com/kwaroran/RisuAI/blob/main/src/ts/process/modules.ts
-// Table: https://github.com/kwaroran/RisuAI/blob/main/src/ts/rpack/rpack_map.bin (decode half)
-const rpackDecodeMap = new Uint8Array([
-  44,247,132,139,201,101,251,182,159,174,179,3,45,1,105,116,
-  31,228,163,236,238,92,52,33,147,74,15,106,226,98,2,158,
-  34,156,253,60,252,113,199,198,173,89,103,5,112,109,138,68,
-  18,250,36,134,95,175,209,122,71,206,254,80,99,221,81,6,
-  111,24,224,82,168,9,157,86,115,76,184,83,108,195,160,14,
-  25,207,62,13,126,7,50,104,70,234,72,249,153,46,171,164,
-  73,32,94,85,53,56,12,188,211,177,88,22,121,40,10,26,
-  225,242,205,196,57,219,162,186,96,114,118,125,149,239,127,200,
-  192,222,55,148,191,181,20,129,146,37,69,172,231,245,102,167,
-  43,54,90,193,19,227,75,58,232,141,131,27,124,39,176,154,
-  66,235,135,170,220,84,142,120,38,210,87,41,212,183,248,47,
-  143,137,117,240,65,119,194,30,255,216,21,17,229,4,151,23,
-  243,49,208,155,0,215,202,180,79,42,59,217,178,107,218,93,
-  161,63,48,97,189,145,61,78,230,223,190,77,130,140,29,35,
-  16,152,100,244,133,51,123,144,67,187,169,136,241,214,165,28,
-  246,204,110,185,91,11,150,237,213,233,197,203,8,166,128,64,
-]);
 
 class RisumReader {
   position = 0;
@@ -128,7 +107,7 @@ async function decodeRpack(
 }
 
 async function collectRisumImages(archive: File, signal: AbortSignal,
-  onProgress?: (message: string) => void, metadataOnly = false): Promise<{ files: BotBatchFile[]; skipped: number; loreEntries: CharacterLoreEntry[]; globalNotes: ImportedGlobalNote[]; cardNames: string[] }> {
+  onProgress?: (message: string) => void, metadataOnly = false): Promise<{ files: BotBatchFile[]; skipped: number; loreEntries: CharacterLoreEntry[]; globalNotes: ImportedGlobalNote[]; assetScripts: ImportedAssetScriptSource[]; cardNames: string[] }> {
   try {
     signal.throwIfAborted();
     if (archive.size > maxTotalSize) throw new Error(`RISUM 파일은 ${maxArchiveSizeGb}GB 이하로 선택하세요.`);
@@ -145,7 +124,9 @@ async function collectRisumImages(archive: File, signal: AbortSignal,
     const assets = document.module.assets ?? [];
     const moduleName = typeof document.module.name === "string" ? document.module.name.trim() : "";
     const cardNames = moduleName ? [moduleName] : [];
-    if (metadataOnly) return { files: [], skipped: 0, loreEntries: readCharacterLore(document.module.lorebook, archive.name), globalNotes: [], cardNames };
+    const moduleScripts = extractModuleAssetScripts(document.module, archive.name);
+    const assetScripts = moduleScripts ? [moduleScripts] : [];
+    if (metadataOnly) return { files: [], skipped: 0, loreEntries: readCharacterLore(document.module.lorebook, archive.name), globalNotes: [], assetScripts, cardNames };
     const files: BotBatchFile[] = [];
     const yieldState = { lastYield: performance.now() };
     let skipped = 0;
@@ -178,7 +159,7 @@ async function collectRisumImages(archive: File, signal: AbortSignal,
         path: `${archive.name}/${filename}` });
     }
     if (index !== assets.length || reader.position !== archive.size) throw new Error("RISUM 이미지 에셋 목록과 데이터가 일치하지 않습니다.");
-    return { files, skipped, loreEntries: readCharacterLore(document.module.lorebook, archive.name), globalNotes: [], cardNames };
+    return { files, skipped, loreEntries: readCharacterLore(document.module.lorebook, archive.name), globalNotes: [], assetScripts, cardNames };
   } catch (error) {
     signal.throwIfAborted();
     throw new Error(`${archive.name}: ${error instanceof Error ? error.message : String(error)}`);
@@ -186,10 +167,11 @@ async function collectRisumImages(archive: File, signal: AbortSignal,
 }
 
 export async function collectBotModuleImages(botFiles: readonly File[], moduleFiles: readonly File[], signal: AbortSignal,
-  onProgress?: (message: string) => void, metadataOnly = false): Promise<{ files: BotBatchFile[]; skipped: number; loreEntries: CharacterLoreEntry[]; globalNotes: ImportedGlobalNote[]; botNames: string[]; moduleNames: string[] }> {
+  onProgress?: (message: string) => void, metadataOnly = false): Promise<{ files: BotBatchFile[]; skipped: number; loreEntries: CharacterLoreEntry[]; globalNotes: ImportedGlobalNote[]; assetScripts: ImportedAssetScriptSource[]; botNames: string[]; moduleNames: string[] }> {
   const files: BotBatchFile[] = [];
   const loreEntries: CharacterLoreEntry[] = [];
   const globalNotes: ImportedGlobalNote[] = [];
+  const assetScripts: ImportedAssetScriptSource[] = [];
   const botNames: string[] = [];
   const moduleNames: string[] = [];
   let skipped = 0;
@@ -212,9 +194,10 @@ export async function collectBotModuleImages(botFiles: readonly File[], moduleFi
       skipped += selected.skipped;
       loreEntries.push(...selected.loreEntries.map(entry => ({ ...entry, source: `${role}/${entry.source}` })));
       globalNotes.push(...selected.globalNotes.map(note => ({ ...note, source: `${role}/${note.source}` })));
+      assetScripts.push(...selected.assetScripts.map(item => ({ ...item, source: `${role}/${item.source}` })));
       if (role === "봇") botNames.push(...selected.cardNames);
       else moduleNames.push(...selected.cardNames);
     }
   }
-  return { files, skipped, loreEntries, globalNotes, botNames, moduleNames };
+  return { files, skipped, loreEntries, globalNotes, assetScripts, botNames, moduleNames };
 }

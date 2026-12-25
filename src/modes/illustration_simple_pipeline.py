@@ -20,11 +20,16 @@ from illustration_image_sizes import (
     default_llm_image_size,
     is_llm_image_size_enabled,
 )
+from manga_page_vocabulary import (
+    CONTOUR_SHAPE_PREFIXES, PAGE_BOUNDARIES, PANEL_CAMERA_DISTANCE, PANEL_FRAME_CONTOUR, PANEL_SHAPE,
+    PANEL_SLANT_DIRECTION, normalize_choice,
+)
 from modes import illustration_context_pipeline as pipeline
 from modes import illustration_npc
 from modes import illustration_prompt_builders as prompt_builders
 from modes import illustration_scene_pipeline as scene_pipeline
 from modes.illustration_prompt_assembly import PromptText, prompt_join, prompt_sub, variable
+from modes.moss_prompt_builder import clamp_centered_bbox
 from modes.moss_prompt_contract import is_moss_natural_detail, select_detail_prompt_key
 from modes.visual_profiles import resolve_visual_base
 
@@ -59,6 +64,8 @@ _OUTFIT_OUTPUT_SECTION_RE = re.compile(
     r"(?ms)^OUTPUT[ \t]*\r?\n"
     r".*?(?=^[A-Z][A-Z &/\u2014_-]*[ \t]*$|\Z)"
 )
+_COMPLETED_JSON_INTEGER_RE = re.compile(r"(\d+)\s*[,}]")
+_RECENT_PAGE_LAYOUT_LIMIT = 4
 _NPC_RETURN_HEADER_RE = re.compile(
     r"(?m)^Return one JSON object[^\r\n]*$"
 )
@@ -309,12 +316,16 @@ def normalize_simple_cut_payload(raw_cut: dict, default_index: int = 0) -> dict:
                 aliases = list(dict.fromkeys(
                     str(a).strip() for a in (raw_label, safe_name, *aliases) if str(a or "").strip()
                 ))
-                new_npcs.append({
+                new_npc_entry = {
                     "name": safe_name,
                     "raw_name": raw_label or safe_name,
                     "aliases": aliases,
                     "description": _collapse_ws(entry.get("description") or "") or f"Story character {raw_label or safe_name}",
-                })
+                }
+                source_work = _collapse_ws(entry.get("source_work") or "")
+                if source_work:
+                    new_npc_entry["source_work"] = source_work
+                new_npcs.append(new_npc_entry)
             elif isinstance(entry, str) and entry.strip():
                 for parsed_npc in parse_simple_cut_marker(f"«new_npcs={entry}»")["new_npcs"]:
                     new_npcs.append(parsed_npc)
@@ -379,6 +390,7 @@ def build_simple_roster(
     mode = str(output_mode or "illustration").strip().lower()
     enabled = pipeline.is_simple_output_mode(mode)
     manga = pipeline.is_manga_output_mode(mode)
+    secondary = pipeline.is_secondary_output_mode(mode)
     merged = pipeline.merged_toggles(toggles or {})
     bot_name = str((bot or {}).get("name") or "").strip()
 
@@ -480,7 +492,7 @@ def build_simple_roster(
     if manga:
         beat_guidance = (
             "Placement: DO NOT place markers on a rigid equal-interval timer. Place each «soya_cut» immediately after "
-            "a standout story beat that merits a 2-5 panel manga page — defining action and consequence, emotional turn, "
+            "a standout story beat that merits a 2-3 panel manga page (up to 4 when needed) — defining action and consequence, emotional turn, "
             "reveal, clash, physical contact, or loaded dialogue exchange — skipping flat exposition or filler transitions."
         )
     else:
@@ -504,7 +516,7 @@ def build_simple_roster(
         )
 
     mode_slot_lines = [
-        f"Mode: {'manga page (2-5 panels per cut)' if manga else 'single illustration per cut'}",
+        f"Mode: {'manga page (2-3 panels per cut, up to 4 when needed)' if manga else 'single illustration per cut'}",
         count_line,
         pacing_line,
         f"Max depicted characters per cut: {char_limit}.",
@@ -515,9 +527,20 @@ def build_simple_roster(
     if direction_pref:
         mode_slot_lines.append(f"Priority visual direction: {direction_pref}.")
     mode_slot_lines.append(
-        "New unregistered NPC tagging: enabled — whenever a depicted named or individually identifiable character is "
-        "not in the Registered Character Roster above, list them in «new_npcs=Name(brief role and visible traits)» "
-        "on their first appearance (not only in «chars=...»)."
+        (
+            "New unregistered NPC tagging: enabled — whenever a depicted named or individually identifiable character is "
+            "not in the Registered Character Roster above, list them in «new_npcs=Name(brief role and visible traits)» "
+            "on their first appearance (not only in «chars=...»). Write every new NPC Name in English letters only "
+            "(A-Z, a-z, 0-9, underscore; never Korean or any other script): romanize a personal name (e.g. Park_Cheol_gyu) "
+            "or use a short English role label for an unnamed character (e.g. Dead_Hunter), keep the original-script name "
+            "inside the parentheses, and use the exact same English Name in «chars=...»."
+            + (
+                " If a new NPC comes from an existing fictional work, always include the canonical/English "
+                "work title inside the parentheses even if the work title is not written verbatim in the story "
+                "(e.g. Yumi(유미, Senran Kagura, Gessen shinobi))."
+                if secondary else ""
+            )
+        )
         if npc_auto
         else "New unregistered NPC tagging: disabled — leave new_npcs empty."
     )
@@ -602,7 +625,7 @@ def normalize_outfit_patch(raw_patch: object) -> dict[str, dict[str, str]] | Non
         for field, val in stray_fields.items():
             if val and not target.get(field):
                 target[field] = val
-    if raw_patch and not normalized:
+    elif stray_fields and not normalized:
         return None
     return normalized
 
@@ -716,12 +739,16 @@ def build_simple_cuts_from_character_resolve(
                 for a in (*(cand.get("aliases") or ()), cand_name)
                 if str(a or "").strip()
             ))
-            new_npcs.append({
+            new_npc_entry = {
                 "name": cand_name,
                 "raw_name": cand_name,
                 "aliases": aliases or [cand_name],
                 "description": _collapse_ws(cand.get("description") or "") or f"Story character {cand_name}",
-            })
+            }
+            source_work = _collapse_ws(cand.get("source_work") or "")
+            if source_work:
+                new_npc_entry["source_work"] = source_work
+            new_npcs.append(new_npc_entry)
 
         moment = _collapse_ws(scene.get("scene_brief") or "")
         cuts.append({
@@ -907,6 +934,7 @@ def fold_batch_outfit_patches(
     valid_names: list[str] | set[str],
     visual_profiles: dict | None = None,
     profile_ids_by_cut: dict[int, dict[str, str]] | None = None,
+    initial_profile_ids: dict[str, str] | None = None,
 ) -> tuple[dict[int, dict[str, dict[str, str]]], dict[int, dict[str, dict[str, str]]], dict[str, dict[str, str]]]:
     """Fold per-cut outfit patches chronologically across ``cuts``."""
     ordered = sorted(
@@ -914,6 +942,11 @@ def fold_batch_outfit_patches(
         key=lambda c: int(c.get("cut_index", c.get("slot", 0))),
     )
     running = deepcopy(previous_state) if isinstance(previous_state, dict) else {}
+    running_pids = {
+        str(k).strip(): str(v).strip()
+        for k, v in (initial_profile_ids or {}).items()
+        if str(k or "").strip() and str(v or "").strip()
+    }
     clean_patches: dict[int, dict[str, dict[str, str]]] = {}
     merged_by_cut: dict[int, dict[str, dict[str, str]]] = {}
     src = patches_by_cut if isinstance(patches_by_cut, dict) else {}
@@ -922,30 +955,41 @@ def fold_batch_outfit_patches(
         slot = int(cut.get("slot", cidx))
         raw_patch = src.get(cidx)
         norm_patch = normalize_outfit_patch(raw_patch) if isinstance(raw_patch, dict) and raw_patch else {}
-        if norm_patch:
-            clean_patches[cidx] = norm_patch
+        filtered_patch: dict[str, dict[str, str]] = {}
+        for raw_name, fields in (norm_patch or {}).items():
+            canonical = scene_pipeline.resolve_canonical_tracked_name(
+                raw_name,
+                valid_names=valid_names,
+                visual_profiles=visual_profiles,
+                existing_names=running.keys(),
+            )
+            if canonical is not None:
+                filtered_patch[canonical] = dict(fields)
+        if filtered_patch:
+            clean_patches[cidx] = filtered_patch
+        cut_pids = (profile_ids_by_cut or {}).get(cidx) or {}
         running = merge_outfit_state(
             running,
-            norm_patch or {},
+            filtered_patch,
             valid_names=valid_names,
             visual_profiles=visual_profiles,
             slot=slot,
-            profile_ids_by_name=(profile_ids_by_cut or {}).get(cidx),
+            profile_ids_by_name=cut_pids,
+            prev_profile_ids=running_pids,
         )
+        for char_name, pid in cut_pids.items():
+            cleaned_char = str(char_name or "").strip()
+            cleaned_pid = str(pid or "").strip()
+            if cleaned_char and cleaned_pid:
+                running_pids[cleaned_char] = cleaned_pid
         merged_by_cut[cidx] = deepcopy(running)
     return clean_patches, merged_by_cut, running
 
 
-def extract_closed_json_zone(streamed_text: str, target_key: str) -> dict | None:
-    """Detect when a top-level ``"target_key": {...}`` object has closed in streaming JSON."""
-    text = str(streamed_text or "")
-    if not text or not target_key:
-        return None
-    root_start = text.find("{")
-    if root_start == -1:
-        return None
+def _find_json_value_start(text: str, object_start: int, target_key: str) -> int | None:
+    """Return where ``target_key``'s value starts among the direct keys of a possibly unclosed object."""
     decoder = json.JSONDecoder()
-    pos = pipeline._skip_json_ws(text, root_start + 1)
+    pos = pipeline._skip_json_ws(text, object_start + 1)
     length = len(text)
     while pos < length:
         if text[pos] == "}":
@@ -965,17 +1009,7 @@ def extract_closed_json_zone(streamed_text: str, target_key: str) -> dict | None
         if pos >= length:
             return None
         if key == target_key:
-            if text[pos] != "{":
-                return None
-            brace_end = pipeline._scan_balanced_json_container(text, pos)
-            if brace_end is None:
-                return None
-            fragment = text[pos:brace_end]
-            try:
-                parsed = json.loads(pipeline._strip_json_trailing_commas(fragment))
-            except Exception:
-                return None
-            return parsed if isinstance(parsed, dict) else None
+            return pos
         if text[pos] in "{[":
             val_end = pipeline._scan_balanced_json_container(text, pos)
             if val_end is None:
@@ -994,6 +1028,37 @@ def extract_closed_json_zone(streamed_text: str, target_key: str) -> dict | None
             continue
         return None
     return None
+
+
+def extract_closed_json_zone(
+    streamed_text: str,
+    target_key: str,
+    *,
+    allow_array: bool = False,
+) -> dict | list | None:
+    """Detect when a top-level ``"target_key": {...}`` (or ``[...]``) has closed in streaming JSON."""
+    text = str(streamed_text or "")
+    if not text or not target_key:
+        return None
+    root_start = text.find("{")
+    if root_start == -1:
+        return None
+    pos = _find_json_value_start(text, root_start, target_key)
+    if pos is None:
+        return None
+    allowed_openers = ("{", "[") if allow_array else ("{",)
+    if text[pos] not in allowed_openers:
+        return None
+    container_end = pipeline._scan_balanced_json_container(text, pos)
+    if container_end is None:
+        return None
+    fragment = text[pos:container_end]
+    try:
+        parsed = json.loads(pipeline._strip_json_trailing_commas(fragment))
+    except Exception:
+        return None
+    expected_types = (dict, list) if allow_array else dict
+    return parsed if isinstance(parsed, expected_types) else None
 
 
 def extract_closed_outfit_zone(
@@ -1020,9 +1085,46 @@ def extract_closed_outfit_zone(
     return normalize_outfit_patch(parsed)
 
 
-def extract_closed_npc_zone(streamed_text: str) -> dict | None:
-    """Detect when Zone 2 (``"npc": {...}``) has closed in the streaming LLM response."""
-    return extract_closed_json_zone(streamed_text, "npc")
+def extract_closed_npc_zone(streamed_text: str) -> dict | list | None:
+    """Detect when Zone 2 (``"npc": {...}`` or ``[...]``) has closed in the streaming LLM response."""
+    return extract_closed_json_zone(streamed_text, "npc", allow_array=True)
+
+
+def extract_streamed_manga_composition_id(streamed_text: str) -> int | None:
+    """Read a single cut's completed integer ``summary`` before its scene object has closed.
+
+    Only a direct key of root ``"scene"`` (or the first ``"scenes"`` item) counts, and the number
+    must already be followed by its delimiter so a half-streamed ID is never returned.
+    """
+    text = str(streamed_text or "")
+    root_start = text.find("{")
+    if root_start == -1:
+        return None
+    scene_start = _find_json_value_start(text, root_start, "scene")
+    if scene_start is None:
+        scene_start = _find_json_value_start(text, root_start, "scenes")
+        if scene_start is None or text[scene_start] != "[":
+            return None
+        scene_start = pipeline._skip_json_ws(text, scene_start + 1)
+    if scene_start >= len(text) or text[scene_start] != "{":
+        return None
+    summary_start = _find_json_value_start(text, scene_start, "summary")
+    if summary_start is None:
+        return None
+    match = _COMPLETED_JSON_INTEGER_RE.match(text, summary_start)
+    return int(match.group(1)) if match else None
+
+
+# Catalog IDs whose page is one full-canvas scene with insets; the other allowed IDs divide the page.
+_LAYERED_COMPOSITION_IDS = frozenset((*range(123, 127), *range(135, 138), *range(139, 145), 147, 148, *range(151, 155)))
+_DIVIDED_COMPOSITION_IDS = frozenset((*range(1, 29), 145, 146)) - {4, 18}
+
+
+def _manga_composition_family(composition_id: int | None) -> str:
+    """Return the page family a catalog ID stands for, or "" for an unknown ID."""
+    if composition_id in _LAYERED_COMPOSITION_IDS:
+        return "layered"
+    return "divided" if composition_id in _DIVIDED_COMPOSITION_IDS else ""
 
 
 def extract_initial_outfit_state(
@@ -1030,7 +1132,7 @@ def extract_initial_outfit_state(
     history_plan: dict | None,
     visual_profiles: dict | None,
 ) -> dict[str, dict[str, str]]:
-    """Load each character's latest saved outfit/hair state from ``illustration_chat_history``."""
+    """Load each character's active saved outfit/hair overrides from ``illustration_chat_history``."""
     prior = scene_pipeline.previous_statuses(names, history_plan)
     negatives = scene_pipeline.prior_status_negatives(names, history_plan, visual_profiles)
     prior = scene_pipeline.sanitize_prior_statuses(prior, negatives)
@@ -1049,8 +1151,9 @@ def extract_initial_outfit_state(
                     for field in ("outfit", "hair"):
                         if isinstance(parsed.get(field), str):
                             state[field] = parsed[field].strip()
-        if state:
-            resolved[name] = state
+        cleaned = scene_pipeline.clean_tracked_override_state(state)
+        if cleaned:
+            resolved[name] = cleaned
     return resolved
 
 
@@ -1163,6 +1266,9 @@ def resolve_character_names_for_cut(
             "description": str(entry.get("description") or f"Story character {raw_label or cand_name}").strip(),
             "anchors": [anchor],
         }
+        source_work = str(entry.get("source_work") or "").strip()
+        if source_work:
+            candidate["source_work"] = source_work
         new_npc_candidates.append(candidate)
         explicit_new_by_key[folded] = cand_name
         for alias in all_aliases:
@@ -1245,46 +1351,64 @@ def merge_outfit_state(
     visual_profiles: dict | None = None,
     slot: int = 0,
     profile_ids_by_name: dict[str, str] | None = None,
+    prev_profile_ids: dict[str, str] | None = None,
 ) -> dict[str, dict[str, str]]:
-    """Merge Zone 1 outfit/hair updates onto previous cut state, cleaning conflicts & exclusions."""
+    """Merge override-only Zone 1 outfit/hair updates, handling resets, defaults, and typo rejection."""
     from modes.tag_classifier import resolve_outfit_coverage_conflicts
 
     merged = deepcopy(previous_state) if isinstance(previous_state, dict) else {}
+    if prev_profile_ids and profile_ids_by_name:
+        merged = scene_pipeline.apply_profile_switch_reset(
+            merged, prev_profile_ids, profile_ids_by_name,
+        )
     normalized_patch = normalize_outfit_patch(outfit_patch)
     if not normalized_patch:
         return merged
 
-    canonical_by_folded: dict[str, str] = {}
-    for name in (*merged.keys(), *(valid_names or ()), *((visual_profiles or {}).keys())):
-        cleaned = str(name or "").strip()
-        if cleaned:
-            canonical_by_folded.setdefault(cleaned.casefold(), cleaned)
-
     for cleaned_name, raw_state in normalized_patch.items():
-        canonical = canonical_by_folded.get(cleaned_name.casefold(), cleaned_name)
+        canonical = scene_pipeline.resolve_canonical_tracked_name(
+            cleaned_name,
+            valid_names=valid_names,
+            visual_profiles=visual_profiles,
+            existing_names=merged.keys(),
+        )
+        if canonical is None:
+            print(
+                f"[ILLUST_SIMPLE:OUTFIT] 미등록/오타 캐릭터 복장 키 무시: "
+                f"raw={cleaned_name!r}, slot={slot}"
+            )
+            continue
         current = dict(merged.get(canonical) or {})
         for field in ("outfit", "hair"):
             if field not in raw_state:
                 continue
             text_val = raw_state[field].strip()
-            if field == "outfit" and text_val:
+            if not text_val:
+                current.pop(field, None)
+                continue
+            if field == "outfit":
                 text_val = resolve_outfit_coverage_conflicts(text_val)
             current[field] = text_val
 
-        # Apply character_negative exclusion from the character's default/active visual profile.
+        # Collapse exact default-outfit echoes and apply character_negative exclusions.
         char_profiles = pipeline._authority_values_for_name(visual_profiles or {}, canonical)
         if isinstance(char_profiles, dict):
             base = resolve_visual_base(
                 char_profiles,
                 _lookup_profile_id(profile_ids_by_name, canonical),
             )
+            if current.get("outfit") and scene_pipeline.outfit_matches_default_profile(current["outfit"], base):
+                current.pop("outfit", None)
             char_neg = str(((base or {}).get("render_overrides") or {}).get("character_negative") or "").strip()
             if char_neg:
                 current = scene_pipeline._strip_character_negative_from_state(
                     current, char_neg, character=canonical, slot=slot,
                 )
+        current = scene_pipeline.clean_tracked_override_state(current)
         if current:
             merged[canonical] = current
+        else:
+            merged.pop(canonical, None)
     return merged
 
 
@@ -1323,7 +1447,7 @@ def _adapt_scene_system_for_simple_cut(
             if multi_cut:
                 block = block.replace(
                     "(unique across all scenes and KEYVIS)",
-                    "(unique across all scenes in this batch and must not repeat any ID in ALREADY USED MANGA COMPOSITION IDS)",
+                    "(distinct in this batch and not in ALREADY USED MANGA COMPOSITION IDS, unless the catalog exception applies)",
                 )
                 block = block.replace(
                     "Return every requested page in the scenes array with no extra analysis fields and no prose outside the JSON.",
@@ -1332,7 +1456,7 @@ def _adapt_scene_system_for_simple_cut(
             else:
                 block = block.replace(
                     "(unique across all scenes and KEYVIS)",
-                    "(must not repeat any ID in ALREADY USED MANGA COMPOSITION IDS)",
+                    "(not in ALREADY USED MANGA COMPOSITION IDS, unless the catalog exception applies)",
                 )
                 block = block.replace(
                     "Return every requested page in the scenes array with no extra analysis fields and no prose outside the JSON.",
@@ -1435,64 +1559,31 @@ def _adapt_dialogue_system_for_simple(
 
 
 def _adapt_outfit_system_for_simple(prompt_text: str, *, multi_cut: bool = False) -> str:
-    """Strip CALL1's table/OUTPUT sections and adapt multi-anchor table wording for Simple Mode."""
+    """Strip CALL1's table/OUTPUT sections and adapt override-only wording for Simple Mode."""
     text = prompt_sub(_OUTFIT_OUTPUT_SECTION_RE, "", str(prompt_text or "")).strip()
     if multi_cut:
         text = text.replace(
-            "Fill the supplied character-by-time table sparsely with outfit and hairstyle image tags. "
-            "The server expands your checkpoints to the right; you do not output the table or repeat unchanged tags at every C anchor.",
-            "Track visible outfit and hairstyle image tags chronologically across the assigned cuts, starting from "
-            "PRIOR_OUTFIT_STATE and recording initial states plus changes at their assigned Cxxx anchors.",
+            "Track ONLY active deviations (overrides) from each character's selected Profile baseline in `outfit` and `hair` English image tags. "
+            "The server expands checkpoints rightward; never output the table, never restate unchanged fields, and never copy or paraphrase a character's `default_outfit` or baseline Profile hair into tracked state.",
+            "Track ONLY active deviations (overrides) from each character's selected Profile baseline chronologically across the assigned cuts, "
+            "starting from PRIOR_OUTFIT_STATE and emitting overrides or explicit `\"\"` clears at their assigned Cxxx anchors. "
+            "Never copy or paraphrase a character's `default_outfit` or baseline Profile hair into tracked state.",
         )
         text = text.replace(
-            "The source passages and empty table columns share the same Cxxx anchor IDs in chronological order. "
-            "Record the resulting persistent outfit/hair state at each C anchor boundary, after changes established in that passage. "
-            "Establish the complete state for every canonical character in the first supplied C anchor, including that passage's changes; "
-            "then emit only later changed aspects at their own C anchor. Track each person independently, even when absent from a later image. "
-            "Never move an actual later dressing, removal, or hair-change event into an earlier column.",
-            "The supplied source passages use Cxxx anchor IDs in chronological order. Record the resulting persistent "
-            "outfit/hair state at each assigned C anchor boundary, after changes established in that passage. Establish "
-            "the complete state for every character appearing in this batch at the first assigned C anchor, including "
-            "that passage's changes; then emit later changed aspects at their own assigned C anchor. Track each person "
-            "independently. Never move an actual later dressing, removal, or hair-change event into an earlier anchor.",
-        )
-        text = text.replace(
-            "Both fields are required for every person listed in CURRENT CANONICAL CHARACTERS at the first supplied C anchor—"
-            "never omit any canonical character from the first C anchor, even if they appear only in a later passage or have an empty `{}` baseline (such as a newly introduced NPC).",
-            "Supply both `outfit` and `hair` for every character appearing in this batch at the first assigned C anchor, "
-            "even if they appear only in a later cut of the batch or have an empty `{}` baseline (such as a newly introduced NPC).",
+            "Record active overrides or clears at each C anchor boundary. Include delayed descriptions of already-worn deviating attire at the anchor where that continuous outfit began (not split mid-scene).",
+            "Record active overrides or explicit `\"\"` clears at each assigned Cxxx anchor boundary. Never move an actual later change into an earlier anchor.",
         )
     else:
         text = text.replace(
-            "Fill the supplied character-by-time table sparsely with outfit and hairstyle image tags. "
-            "The server expands your checkpoints to the right; you do not output the table or repeat unchanged tags at every C anchor.",
-            "Track visible outfit and hairstyle image tags strictly for the assigned cut, starting from "
-            "PRIOR_OUTFIT_STATE and updating for changes established up through this cut's narrative.",
+            "Track ONLY active deviations (overrides) from each character's selected Profile baseline in `outfit` and `hair` English image tags. "
+            "The server expands checkpoints rightward; never output the table, never restate unchanged fields, and never copy or paraphrase a character's `default_outfit` or baseline Profile hair into tracked state.",
+            "Track ONLY active deviations (overrides) from each character's selected Profile baseline strictly for the assigned cut, "
+            "starting from PRIOR_OUTFIT_STATE and updating for overrides or explicit `\"\"` clears established up through this cut's narrative. "
+            "Never copy or paraphrase a character's `default_outfit` or baseline Profile hair into tracked state.",
         )
         text = text.replace(
-            "The source passages and empty table columns share the same Cxxx anchor IDs in chronological order. "
-            "Record the resulting persistent outfit/hair state at each C anchor boundary, after changes established in that passage. "
-            "Establish the complete state for every canonical character in the first supplied C anchor, including that passage's changes; "
-            "then emit only later changed aspects at their own C anchor. Track each person independently, even when absent from a later image. "
-            "Never move an actual later dressing, removal, or hair-change event into an earlier column.",
-            "Read the supplied source passages in chronological order up through the assigned cut anchor. Record the "
-            "resulting persistent outfit/hair state for every character appearing in this cut (and any character whose "
-            "outfit or hair changed in this cut), after changes established up through this cut. Track each person "
-            "independently. Never apply a later change backward.",
-        )
-        text = text.replace(
-            "Both fields are required for every person listed in CURRENT CANONICAL CHARACTERS at the first supplied C anchor—"
-            "never omit any canonical character from the first C anchor, even if they appear only in a later passage or have an empty `{}` baseline (such as a newly introduced NPC).",
-            "Supply both `outfit` and `hair` for every character appearing in this cut (and any character whose outfit or "
-            "hair changed in this cut), even if they have an empty `{}` baseline (such as a newly introduced NPC).",
-        )
-        text = text.replace(
-            " Afterward omit unchanged fields, people and entire C anchors.",
-            "",
-        )
-        text = text.replace(
-            " The server replaces that field and copies it rightward until its next explicit checkpoint; outfit and hair propagate independently.",
-            "",
+            "Record active overrides or clears at each C anchor boundary. Include delayed descriptions of already-worn deviating attire at the anchor where that continuous outfit began (not split mid-scene).",
+            "Record the resulting active overrides or explicit `\"\"` clears strictly for this cut's anchor after changes established up through this cut. Never apply a later change backward.",
         )
     return text.strip()
 
@@ -1572,8 +1663,15 @@ def _build_additional_active_profiles_block(
     visual_profiles: dict | None,
     extra_reference: str,
     profile_ids_by_name: dict[str, str] | None = None,
+    context_texts: list[str] | None = None,
 ) -> tuple[str | PromptText | None, dict[str, dict]]:
-    """Build a reference-only profile block for active/mentioned registered characters omitted from primary_names."""
+    """Build a reference-only profile block for active/mentioned registered characters omitted from primary_names.
+
+    When ``context_texts`` (the cut's own narrative delta) is supplied and non-empty,
+    stale characters from ``prior_outfit_state`` who are not mentioned in either
+    ``moment_texts`` or ``context_texts`` are omitted from the prompt block so
+    unrelated previous-turn characters do not bleed into the current cut's panels.
+    """
     primary_folded = {str(n or "").strip().casefold() for n in (primary_names or []) if str(n or "").strip()}
     known_by_folded = {
         str(n or "").strip().casefold(): str(n).strip()
@@ -1594,9 +1692,17 @@ def _build_additional_active_profiles_block(
         seen_extra.add(cf)
         extra_names.append(canonical)
 
-    for mentioned in _collect_mentioned_registered_names(moment_texts, registered_names, visual_profiles):
+    non_empty_context = [str(t or "").strip() for t in (context_texts or []) if str(t or "").strip()]
+    probe_texts = [*moment_texts, *non_empty_context]
+    mentioned_in_cut = _collect_mentioned_registered_names(probe_texts, registered_names, visual_profiles)
+    mentioned_folded = {str(n or "").strip().casefold() for n in mentioned_in_cut if str(n or "").strip()}
+    for mentioned in mentioned_in_cut:
         _add(mentioned)
     for tracked_name in (prior_outfit_state or {}).keys():
+        if non_empty_context:
+            canonical_tracked = known_by_folded.get(str(tracked_name or "").strip().casefold(), str(tracked_name or "").strip())
+            if canonical_tracked.casefold() not in mentioned_folded:
+                continue
         _add(tracked_name)
 
     if not extra_names:
@@ -1613,7 +1719,7 @@ def _build_additional_active_profiles_block(
     if not extra_profiles:
         return None, extra_bases
     block = (
-        "# ACTIVE CONTEXT CHARACTER PROFILES (IDENTITY & EXCLUSION REFERENCE ONLY; DO NOT ADD UNLESS DEPICTED)\n"
+        "# ACTIVE CONTEXT CHARACTER PROFILES (IDENTITY & EXCLUSION REFERENCE ONLY; DO NOT ADD TO PANELS UNLESS PART OF THIS CUT)\n"
         + variable(
             json.dumps(extra_profiles, ensure_ascii=False),
             "동반·활성 등장인물 참조 프로필",
@@ -1675,13 +1781,16 @@ def build_simple_outfit_messages(
         relevant_names, visual_profiles, extra_reference,
         profile_ids_by_name=profile_ids_by_name,
     )
-    outfit_system_clean = _adapt_outfit_system_for_simple(prompts.get("call1_enhance", ""), multi_cut=False)
+    outfit_system_clean = prompt_builders.outfit_system_prompt(
+        _adapt_outfit_system_for_simple(prompts.get("call1_enhance", ""), multi_cut=False))
     outfit_contract = (
         "SINGLE-CUT OUTFIT LOOP OUTPUT CONTRACT\n"
-        "Apply the outfit/hair rules above strictly for the target anchor listed in CUT METADATA, "
-        "using FULL CURRENT CONTEXT SEGMENTS up through that anchor for reference while starting from "
-        "PRIOR_OUTFIT_STATE and applying changes newly established in that target anchor. Do NOT wrap in a `Cxxx` key.\n"
-        'Return ONLY ONE raw JSON object: {"CharacterName": {"outfit": "...", "hair": "..."}} (or {}). No prose or fences.'
+        "Apply the override-only outfit/hair rules above strictly for the target anchor listed in CUT METADATA, "
+        "starting from PRIOR_OUTFIT_STATE (active overrides only; omitted = selected Profile default). "
+        "Emit ONLY active deviations that differ from the selected Profile baseline, or explicit `\"\"` to clear a prior "
+        "override back to the Profile default (never use `\"\"` for nudity; never copy `default_outfit` or literary prose "
+        "embellishments into tracked state). Omit unchanged characters/fields. Do NOT wrap in a `Cxxx` key.\n"
+        'Return ONLY ONE raw JSON object: {"CharacterName": {"outfit": "..."}} (or {} when all characters match their Profile defaults or are unchanged). No prose or fences.'
     )
     system_text = prompt_join(
         "\n\n",
@@ -1705,8 +1814,8 @@ def build_simple_outfit_messages(
         + variable(context_text or moment, "현재까지 원문 구간"),
         "# CHARACTER VISUAL BASELINES\n"
         + variable(json.dumps(baselines, ensure_ascii=False), "캐릭터 기본 외형·복장 프로필"),
-        "# PRIOR_OUTFIT_STATE (LOOP FEEDBACK)\n"
-        + variable(json.dumps(prior_outfit_state or {}, ensure_ascii=False), "이전 컷 복장·헤어 상태"),
+        "# PRIOR_OUTFIT_STATE (ACTIVE OVERRIDES ONLY; OMITTED = SELECTED PROFILE DEFAULT)\n"
+        + variable(json.dumps(prior_outfit_state or {}, ensure_ascii=False), "이전 컷 복장·헤어 오버라이드"),
         "# CUT METADATA\n"
         + variable(json.dumps({
             "cut_index": slot,
@@ -1715,7 +1824,7 @@ def build_simple_outfit_messages(
             "moment": moment,
         }, ensure_ascii=False), "현재 컷 메타데이터"),
         f'Return ONLY ONE valid JSON object for target anchor "{anchor}": '
-        '{"CharacterName": {"outfit": "...", "hair": "..."}} (or {}).',
+        '{"CharacterName": {"outfit": "..."}} (only active overrides or "" clears; {} when unchanged / at Profile defaults).',
     ]
     return pipeline._normalize_messages([
         {"role": "system", "content": system_text},
@@ -1731,6 +1840,7 @@ def parse_simple_outfit_response(
     visual_profiles: dict | None,
     slot: int = 0,
     profile_ids_by_name: dict[str, str] | None = None,
+    prev_profile_ids: dict[str, str] | None = None,
 ) -> tuple[dict, dict[str, dict[str, str]]]:
     """Parse lightweight SIMPLE-OUTFIT response and merge onto previous state."""
     raw = pipeline._json_object_from_text(response_text)
@@ -1751,6 +1861,7 @@ def parse_simple_outfit_response(
         visual_profiles=visual_profiles,
         slot=slot,
         profile_ids_by_name=profile_ids_by_name,
+        prev_profile_ids=prev_profile_ids,
     )
     return outfit_patch, merged
 
@@ -1815,23 +1926,26 @@ def build_simple_outfit_batch_messages(
         relevant_names, visual_profiles, extra_reference,
         profile_ids_by_name=merged_pids or None,
     )
-    outfit_system_clean = _adapt_outfit_system_for_simple(prompts.get("call1_enhance", ""), multi_cut=True)
+    outfit_system_clean = prompt_builders.outfit_system_prompt(
+        _adapt_outfit_system_for_simple(prompts.get("call1_enhance", ""), multi_cut=True))
     anchors_json = json.dumps(anchors, ensure_ascii=False)
     outfit_contract = (
         "MULTI-CUT OUTFIT LOOP OUTPUT CONTRACT\n"
-        "Track visible outfit and hair chronologically across ONLY the target cuts listed in CUTS METADATA (IN ORDER), "
-        "using FULL CURRENT CONTEXT SEGMENTS up through those anchors for narrative reference.\n"
-        "Start from PRIOR_OUTFIT_STATE (loop feedback from the previous batch or turn) and apply all outfit/hair "
-        "changes established across each target cut's narrative in order. If a target cut's narrative explicitly depicts garments "
-        "or hair contradicting PRIOR_OUTFIT_STATE—or transitions out of a temporary disguise, sleepwear, or bath state "
-        "to a new day or ordinary public/sect scene—update to what the narrative depicts (or the character's "
-        "profile baseline when silent after such a reset) rather than copying stale state; carry genuinely "
-        "unchanged fields forward verbatim. Never emit skin-tone or complexion tags in outfit or hair.\n"
+        "Track ONLY active outfit/hair overrides from each character's selected Profile baseline chronologically across "
+        "ONLY the target cuts listed in CUTS METADATA (IN ORDER), using FULL CURRENT CONTEXT SEGMENTS up through those anchors "
+        "for narrative reference.\n"
+        "Start from PRIOR_OUTFIT_STATE (active overrides only; omitted = selected Profile default). Emit an entry only when "
+        "a character wears attire/hairstyle genuinely deviating from their selected Profile baseline, changes an active override, "
+        "or clears a prior override back to the Profile default using `\"\"` (never use `\"\"` for nudity; emit positive coverage tags "
+        "like `nude`/`topless`/`bottomless`). Never copy or paraphrase `default_outfit` or literary prose embellishments into tracked state. "
+        "When a target cut transitions out of a temporary disguise, sleepwear, or bath state to a new day, routine scene, or a different "
+        "Profile card, emit a new override if deviating or `\"\"` to clear the stale override back to the Profile baseline. "
+        "Drop any drifted hair-color tag without physical cause under HAIR AND EYE COLOR AUTHORITY (emitting the corrected `hair` override "
+        "or `\"\"` if no other hair deviation remains). Never emit skin-tone or complexion tags in outfit or hair.\n"
         "Return ONLY ONE raw JSON object keyed by the assigned cut anchors from CUTS METADATA (IN ORDER), mapping each "
-        'character present or changing at that anchor to {"outfit": "comma-separated tags", "hair": "comma-separated tags"}.\n'
-        "Include every character appearing in this batch at the first assigned anchor; for later anchors, "
-        "include any character whose outfit or hair changed at that anchor (or repeat if helpful).\n"
-        "Return {} if no character appears or changes. No prose, no markdown fences, and no wrapper keys."
+        'character with a new override, changed override, or `""` clear at that anchor to {"outfit": "..."} / {"hair": "..."}.\n'
+        "Omit unchanged characters, fields, and anchors (do NOT emit every character at the first anchor when they match their Profile default). "
+        "Return {} if no character has an active override to establish, change, or clear. No prose, no markdown fences, and no wrapper keys."
     )
     system_text = prompt_join(
         "\n\n",
@@ -1856,12 +1970,12 @@ def build_simple_outfit_batch_messages(
         + variable(segmented, "현재까지 원문 구간"),
         "# CHARACTER VISUAL BASELINES\n"
         + variable(json.dumps(baselines, ensure_ascii=False), "캐릭터 기본 외형·복장 프로필"),
-        "# PRIOR_OUTFIT_STATE (LOOP FEEDBACK)\n"
-        + variable(json.dumps(prior_outfit_state or {}, ensure_ascii=False), "이전 배치 복장·헤어 상태"),
+        "# PRIOR_OUTFIT_STATE (ACTIVE OVERRIDES ONLY; OMITTED = SELECTED PROFILE DEFAULT)\n"
+        + variable(json.dumps(prior_outfit_state or {}, ensure_ascii=False), "이전 배치 복장·헤어 오버라이드"),
         "# CUTS METADATA (IN ORDER)\n"
         + variable(json.dumps(cuts_meta, ensure_ascii=False), "현재 배치 컷 메타데이터"),
         f'Return ONLY ONE valid JSON object keyed by anchors {anchors_json}: '
-        f'{{"{anchors[0]}": {{"CharacterName": {{"outfit": "...", "hair": "..."}}}}, ...}} (or {{}}).',
+        f'{{"{anchors[0]}": {{"CharacterName": {{"outfit": "..."}}}}}} (only active overrides or "" clears; {{}} when unchanged / at Profile defaults).',
     ]
     return pipeline._normalize_messages([
         {"role": "system", "content": system_text},
@@ -1877,6 +1991,7 @@ def parse_simple_outfit_batch_response(
     valid_names: list[str],
     visual_profiles: dict | None,
     profile_ids_by_cut: dict[int, dict[str, str]] | None = None,
+    initial_profile_ids: dict[str, str] | None = None,
 ) -> tuple[dict[int, dict[str, dict[str, str]]], dict[int, dict[str, dict[str, str]]], dict[str, dict[str, str]]]:
     """Parse single- or multi-cut SIMPLE-OUTFIT response and fold chronologically."""
     ordered = sorted(
@@ -1910,6 +2025,7 @@ def parse_simple_outfit_batch_response(
             valid_names=valid_names,
             visual_profiles=visual_profiles,
             profile_ids_by_cut=profile_ids_by_cut,
+            initial_profile_ids=initial_profile_ids,
         )
 
     raw = pipeline._json_object_from_text(response_text)
@@ -1933,6 +2049,7 @@ def parse_simple_outfit_batch_response(
         valid_names=valid_names,
         visual_profiles=visual_profiles,
         profile_ids_by_cut=profile_ids_by_cut,
+        initial_profile_ids=initial_profile_ids,
     )
 
 
@@ -1948,20 +2065,31 @@ def parse_npc_zone(
     prepared_npc_cards: dict[str, dict] = {}
     if not new_npc_candidates:
         return npc_roots, prepared_npc_cards
-    if isinstance(raw_npc, list):
-        raw_npc = {"characters": raw_npc}
-    if not isinstance(raw_npc, dict):
+    normalized_npc = illustration_npc.normalize_cards_payload(raw_npc, new_npc_candidates)
+    if normalized_npc is None:
         if require_non_empty:
-            raise ValueError("SIMPLE-CUT Zone 2 'npc' object가 누락되었습니다")
+            raise ValueError("SIMPLE-CUT Zone 2 'npc' object가 누락되었거나 형식이 올바르지 않습니다")
         return npc_roots, prepared_npc_cards
-    parsed_roots = illustration_npc.parse_cards(
-        raw_npc, new_npc_candidates, salvage=True, name_tag_candidates=name_tag_candidates,
-    )
-    raw_entries_by_name = {
-        str(entry.get("name") or "").strip(): entry
-        for entry in (raw_npc.get("characters") or [])
-        if isinstance(entry, dict) and str(entry.get("name") or "").strip()
-    }
+    try:
+        parsed_roots = illustration_npc.parse_cards(
+            normalized_npc, new_npc_candidates, salvage=True, name_tag_candidates=name_tag_candidates,
+        )
+    except ValueError:
+        if not require_non_empty:
+            return npc_roots, prepared_npc_cards
+        raise
+    expected = {candidate["name"]: candidate for candidate in new_npc_candidates}
+    expected_lookup = illustration_npc._build_candidate_name_lookup(expected)
+    raw_entries_by_name: dict[str, dict] = {}
+    for raw_entry in normalized_npc.get("characters") or []:
+        if not isinstance(raw_entry, dict):
+            continue
+        flattened = illustration_npc._flatten_card_entry(raw_entry)
+        resolved_name = illustration_npc._resolve_expected_card_name(
+            flattened.get("name"), expected, expected_lookup,
+        )
+        if resolved_name:
+            raw_entries_by_name[resolved_name] = {**flattened, "name": resolved_name}
     for root in parsed_roots:
         cname = root["name"]
         card = (root.get("visual_cards") or [{}])[0]
@@ -2028,7 +2156,9 @@ def _simple_scene_shape_spec(
         scene_json_shape = (
             f'{{"slot":"Cxxx",{summary_example}"image_size":{{"width":1152,"height":1728}},'
             '"page":{"hierarchy":"balanced|asymmetric|dominant_panel","flow":"linear|diagonal|layered","boundaries":"touching|overlapping|mixed","instruction":"...","caption":"..."},'
-            '"panels":[{"panelId":"P1","bbox":[y0,x0,y1,x1],"attachedTo":[],"shape":"wide|tall|regular|diagonal|irregular|borderless|inset",'
+            '"panels":[{"panelId":"P1","bbox":[y0,x0,y1,x1],"attachedTo":[],"shape":"wide|tall|regular|borderless|inset",'
+            f'"frame_contour":"{"|".join(PANEL_FRAME_CONTOUR)}",'
+            f'"slant_direction":"{"|".join(PANEL_SLANT_DIRECTION)}",'
             '"camera_distance":"...","camera_angle":"...","focus":"...","visibleNames":["..."],'
             f'"instruction":"...","actors":[{{"name":"...",{ref_example}"instruction":"..."}}],'
             '"dialogue":[{"speaker":"...","text":"...","balloon":"oval","tail":"down"}],'
@@ -2036,13 +2166,13 @@ def _simple_scene_shape_spec(
         )
         scene_shape_hint = (
             (
-                'an array of layered MOSS manga page objects using the exact SCENE OBJECT FIELDS above '
+                'an array of MOSS manga page objects using the exact SCENE OBJECT FIELDS above '
                 '(each with its assigned slot "Cxxx", '
                 if multi_cut
-                else 'one layered MOSS manga page object using the exact SCENE OBJECT FIELDS above '
+                else 'one MOSS manga page object using the exact SCENE OBJECT FIELDS above '
                 '(slot: the assigned anchor "Cxxx" from CUT MARKER METADATA, '
             )
-            + ("summary: unique integer composition ID, " if composition_hints and multi_cut else "summary: integer composition ID, " if composition_hints else "")
+            + ("summary: integer composition ID, " if composition_hints else "")
             + 'image_size: {"width": W, "height": H}, page, panels, cross_panel_actors)'
         )
         scene_extra_rules = (
@@ -2057,11 +2187,12 @@ def _simple_scene_shape_spec(
             'emit bbox on panels[] only (NO bbox on actors, cross_panel_actors, objects, or dialogue); '
             f'close "page": {{...}} with "}}" before "panels": [...] under {container_word}.'
             + (
-                ' Include a distinct unused integer "summary" composition ID per scene.'
+                ' Include an integer "summary" composition ID per scene, distinct and unused unless the catalog exception applies.'
                 if composition_hints and multi_cut
-                else ' Include an unused integer "summary" composition ID inside "scene".'
+                else ' Include an integer "summary" composition ID inside "scene", unused unless the catalog exception applies.'
                 if composition_hints else ""
             )
+            + ' In "audit", LAYOUT names the chosen and the rejected page family with a few-word scene reason for each.'
             + f' English for all instructions; {speak_language} ONLY for dialogue[].text.'
         )
     elif moss:
@@ -2291,6 +2422,7 @@ def _build_simple_shared_prompt_prefix(
     """
     output_mode = str(toggles.get("illustration_output_mode") or "illustration_simple").strip().lower()
     manga = pipeline.is_manga_output_mode(output_mode)
+    secondary = pipeline.is_secondary_output_mode(output_mode)
     moss = str(toggles.get("illustration_model_family") or "anima").strip().lower() == "moss"
     moss_manga = bool(manga and moss)
     natural = bool(moss and is_moss_natural_detail(toggles))
@@ -2306,6 +2438,7 @@ def _build_simple_shared_prompt_prefix(
     scene_toggles = {
         **toggles,
         "illustration_output_mode": "manga" if manga else "illustration",
+        "_secondary_orchestration_active": secondary,
         "key_visual": False,
         "keyvis_in_detail_enabled": False,
     }
@@ -2454,9 +2587,10 @@ def _build_simple_shared_prompt_prefix(
 
     audit_rule_text = (
         '"audit": one concise string (<=280 chars; discarded by the server) locking down PRE-OUTPUT SELF-CHECK '
-        "items 1–6 before drafting (single instant, per-panel left/right hands & held items matched 1-to-1, "
-        "non-collinear object angles/contact boundary, no literal metaphors/symbolic names, visible silhouette/"
-        "hair colors/exclusions, no duplicate props, and outfit-based ref).\n"
+        "items 1–6 before drafting (CORE(emotional focus) -> DIRECTING(vivid poses, body acting, camera angles) -> "
+        "LAYOUT(chosen page family: scene reason; not the other family: scene reason; for insets, what area is open and what is protected), "
+        "per-panel single instant & 1-to-1 panel/actor alignment, "
+        "non-collinear object angles/contact boundary, visible silhouette/hair/exclusions, no duplicate props, and outfit-based ref).\n"
         if moss_manga
         else '"audit": one concise string (<=220 chars; discarded by the server) locking down PRE-OUTPUT SELF-CHECK '
         "items 1–5 before drafting (single instant, each character's left/right hands & held items matched 1-to-1, "
@@ -2466,10 +2600,10 @@ def _build_simple_shared_prompt_prefix(
 
     if multi_cut:
         inline_outfit_rule = (
-            '1. "outfit": apply ZONE 1 rules chronologically across the assigned cuts in CUT MARKERS METADATA order, '
-            "starting from PRIOR_OUTFIT_STATE. Emit "
-            '{"Cxxx": {"CharacterName": {"outfit": "...", "hair": "..."}}, ...} '
-            "(all appearing batch characters at the first anchor, then changed entries at later anchors; {} if none).\n"
+            '1. "outfit": apply ZONE 1 override-only rules chronologically across the assigned cuts in CUT MARKERS METADATA order, '
+            "starting from PRIOR_OUTFIT_STATE (omitted = selected Profile default). Emit "
+            '{"Cxxx": {"CharacterName": {"outfit": "..."}}} ONLY for active deviations or explicit "" clears '
+            "(never copy Profile `default_outfit` or literary prose embellishments; {} if everyone matches their Profile default or is unchanged).\n"
         )
         if include_outfit_zone and npc_enabled:
             envelope_contract = (
@@ -2533,9 +2667,10 @@ def _build_simple_shared_prompt_prefix(
             )
     else:
         inline_outfit_rule = (
-            '1. "outfit": apply ZONE 1 rules for THIS cut\'s anchor (from CUT MARKER METADATA), '
-            "starting from PRIOR_OUTFIT_STATE. Emit "
-            '{"CharacterName": {"outfit": "...", "hair": "..."}} for each character appearing or changing in this cut (or {}).\n'
+            '1. "outfit": apply ZONE 1 override-only rules for THIS cut\'s anchor (from CUT MARKER METADATA), '
+            "starting from PRIOR_OUTFIT_STATE (omitted = selected Profile default). Emit "
+            '{"CharacterName": {"outfit": "..."}} ONLY for active deviations or explicit "" clears '
+            "(never copy Profile `default_outfit` or literary prose embellishments; {} if everyone matches their Profile default or is unchanged).\n"
         )
         if include_outfit_zone and npc_enabled:
             envelope_contract = (
@@ -2614,9 +2749,23 @@ def _build_simple_shared_prompt_prefix(
                 'CURRENT section, and return ONLY the raw JSON object {"audit":"...","keyvis":{...}}.'
             )
 
+    secondary_rules = (
+        "SECONDARY WORK CHARACTER TAG RULES\n"
+        "- For any depicted character with a confirmed Danbooru character name tag (from their registered card "
+        "or from supplied NAME TAG CANDIDATES), include BOTH the exact Danbooru character tag (preserving "
+        "`name (work)` format and escaping as supplied) AND concrete physical appearance tags together. "
+        "Do not omit appearance tags on the assumption that the image model already knows the character.\n"
+        "- For original, minor, or unidentified characters without a confirmed Danbooru name tag, write "
+        "physical appearance tags only and never insert a raw story name or card storage name as an image tag.\n"
+        "- When NAME TAG CANDIDATES are provided without NEW_NPC_CANDIDATES (NPC card creation disabled), "
+        "use them solely as inline scene drafting hints; do not emit an \"npc\" root object."
+        if secondary else ""
+    )
+
     scene_root_label = 'SCENE RULES (applies to root "scenes")\n\n' if multi_cut else 'SCENE RULES (applies to root "scene")\n\n'
     system_parts = [
         scene_root_label + scene_system_clean,
+        secondary_rules,
         'ZONE 1: OUTFIT AND HAIR RULES (applies to root "outfit")\n\n' + outfit_system_clean
         if outfit_system_clean else "",
         'NPC CARD RULES (applies to root "npc" when NEW_NPC_CANDIDATES is supplied)\n\n' + npc_system_clean
@@ -2630,6 +2779,7 @@ def _build_simple_shared_prompt_prefix(
 
     flags = {
         "manga": manga,
+        "secondary": secondary,
         "moss": moss,
         "moss_manga": moss_manga,
         "natural": natural,
@@ -2643,6 +2793,183 @@ def _build_simple_shared_prompt_prefix(
         "explicit_policy": explicit_policy,
     }
     return combined_system, scene_user_raw, flags
+
+
+def _page_area_words(bbox: list[int], width: int, height: int) -> tuple[str, str]:
+    """Return the vertical and horizontal area words of a centered ``[y0, x0, y1, x1]`` box."""
+    y0, x0, y1, x1 = bbox
+    center_y = (y0 + y1) / 2 / height
+    center_x = (x0 + x1) / 2 / width
+    vertical = "upper" if center_y < -1 / 6 else "lower" if center_y > 1 / 6 else ""
+    horizontal = "left" if center_x < -1 / 6 else "right" if center_x > 1 / 6 else ""
+    return vertical, horizontal
+
+
+def _describe_inset_areas(insets: list[tuple[list[int], str]], width: int, height: int) -> str:
+    """Describe ``(bbox, shot)`` insets, naming side-by-side bands and stacked columns as groups."""
+    def describe(inset: tuple[list[int], str]) -> str:
+        (y0, x0, y1, x1), shot = inset
+        return f"{round(100 * (x1 - x0) / width)}%w x {round(100 * (y1 - y0) / height)}%h {shot}"
+
+    remaining = list(insets)
+    areas: list[str] = []
+    # ``axis`` is the shared one: a band's members overlap vertically, a column's horizontally.
+    for group, axis, words in (("band", 0, ("upper", "lower")), ("column", 1, ("left", "right"))):
+        for word in words:
+            members = sorted(
+                (inset for inset in remaining if _page_area_words(inset[0], width, height)[axis] == word),
+                key=lambda inset: inset[0][1 - axis],
+            )
+            if len(members) < 2 or any(
+                min(first[axis + 2], second[axis + 2]) <= max(first[axis], second[axis])
+                for (first, _), (second, _) in zip(members, members[1:])
+            ):
+                continue
+            count = "pair" if len(members) == 2 else f"of {len(members)}"
+            areas.append(f"{word} {group} {count} (" + ", ".join(map(describe, members)) + ")")
+            remaining = [inset for inset in remaining if inset not in members]
+    for inset in remaining:
+        vertical, horizontal = _page_area_words(inset[0], width, height)
+        if vertical and horizontal:
+            area = f"{vertical}-{horizontal} corner"
+        elif vertical:
+            area = f"{vertical} center"
+        else:
+            area = f"{horizontal} side" if horizontal else "center"
+        areas.append(f"{area} {describe(inset)}")
+    return "; ".join(areas)
+
+
+def _drawn_page_contours(numbered_panels: list[tuple[int, dict]], boundaries, width: int, height: int,
+                         page_order: int) -> list[str]:
+    """Name the slants a divided page really draws, one entry per shared line or own frame edge."""
+    if normalize_choice(boundaries, PAGE_BOUNDARIES, "touching", "boundaries") == "touching":
+        lines = [
+            edge["line"] for edge in scene_pipeline._manga_shared_edges(
+                [panel for _, panel in numbered_panels], width, height, page_order)
+            if edge["line"]["requested_by"]
+        ]
+        slants = {min(line["panel_edges"]): line["slant_direction"] for line in lines}
+        return [f"P{numbered_panels[index][0]} {edge} edge {slant_direction}"
+                for (index, edge), slant_direction in slants.items()]
+    return [
+        f"P{number} {edge} edge {slant_direction}"
+        for number, panel in numbered_panels
+        if normalize_choice(panel.get("shape"), PANEL_SHAPE, "regular", "shape") in CONTOUR_SHAPE_PREFIXES
+        for edge, slant_direction in scene_pipeline._manga_own_slanted_edges(panel, page_order).items()
+    ]
+
+
+def _describe_manga_page_layout(manga_page_record: dict) -> str:
+    """Summarize one recorded page as a short line opening with its family.
+
+    An in-flight page carries only its composition ID.
+    """
+    composition_id = manga_page_record.get("manga_composition_id")
+    family = _manga_composition_family(composition_id)
+    parts = [f"ID {composition_id}"] if composition_id is not None else []
+    # ``comic_page`` keeps the model's raw plan, so every value read from it is type-checked here.
+    descriptor = manga_page_record.get("descriptor")
+    descriptor = descriptor if isinstance(descriptor, dict) else {}
+    comic_page = descriptor.get("comic_page")
+    comic_page = comic_page if isinstance(comic_page, dict) else {}
+    image_size = descriptor.get("moss_image_size")
+    image_size = image_size if isinstance(image_size, dict) else {}
+    width, height = image_size.get("width"), image_size.get("height")
+    has_canvas = isinstance(width, int) and isinstance(height, int) and min(width, height) >= 16
+    panels = comic_page.get("panels")
+    # A panel without a usable bbox is not drawn, so it is not described either.
+    placed_panels = [
+        (number, panel, bbox)
+        for number, panel in enumerate(panels if has_canvas and isinstance(panels, list) else [], start=1)
+        if isinstance(panel, dict)
+        and (bbox := clamp_centered_bbox(panel.get("bbox"), width, height)) is not None
+    ]
+    if placed_panels:
+        parts.append(f"{width}x{height}")
+        page = comic_page.get("page")
+        page = page if isinstance(page, dict) else {}
+        flow_layered = str(page.get("flow") or "").strip().lower() == "layered"
+        has_main_scene = False
+        insets: list[tuple[list[int], str]] = []
+        inset_shaped: list[tuple[list[int], str]] = []
+        for _number, panel, bbox in placed_panels:
+            shape = normalize_choice(panel.get("shape"), PANEL_SHAPE, "regular", "shape")
+            full_canvas = bbox[2] - bbox[0] >= 0.9 * height and bbox[3] - bbox[1] >= 0.9 * width
+            if not has_main_scene and full_canvas and (flow_layered or shape == "borderless"):
+                has_main_scene = True
+                continue
+            distance = normalize_choice(
+                panel.get("camera_distance"), PANEL_CAMERA_DISTANCE, "medium", "camera_distance",
+            )
+            insets.append((bbox, distance))
+            if shape == "inset":
+                inset_shaped.append((bbox, distance))
+        # Over a full-canvas main scene every other panel floats.
+        if not has_main_scene:
+            insets = inset_shaped if flow_layered else []
+        if insets:
+            family = "layered"
+            parts.append("insets: " + _describe_inset_areas(insets, width, height))
+        elif len(placed_panels) > 1:
+            family = "divided"
+            contours = _drawn_page_contours(
+                [(number, panel) for number, panel, _ in placed_panels], page.get("boundaries"), width, height,
+                int(comic_page.get("page_order") or 0))
+            parts.append(f"{len(placed_panels)} panels" + (f" ({', '.join(contours)})" if contours else ""))
+        else:
+            family = ""
+            parts.append("single panel")
+    if not parts:
+        return ""
+    return f"- {manga_page_record['anchor_segment']}: " + " | ".join([family, *parts] if family else parts)
+
+
+def build_manga_page_history_blocks(
+    manga_page_records: dict[int, dict] | None,
+    *,
+    toggles: dict,
+    cut_indices: list[int] | tuple[int, ...] = (),
+) -> list[str]:
+    """Build the used-ID and recent-layout tail blocks from the reply's per-cut page records.
+
+    ``cut_indices`` are the cuts being requested: their own records are ignored, and only
+    earlier cuts count as recent pages. Leave it empty for KEYVIS, which follows every cut.
+    """
+    if not manga_page_records or not pipeline.is_manga_output_mode(toggles.get("illustration_output_mode")):
+        return []
+    others = {
+        cut_index: record
+        for cut_index, record in sorted(manga_page_records.items())
+        if cut_index not in cut_indices
+    }
+    blocks: list[str] = []
+    used_ids = sorted({
+        int(record["manga_composition_id"])
+        for record in others.values()
+        if record.get("manga_composition_id") is not None
+    })
+    if toggles.get("manga_composition_hint_enabled") and used_ids:
+        blocks.append(
+            "# ALREADY USED MANGA COMPOSITION IDS IN THIS REPLY (DO NOT REUSE UNLESS THE CATALOG EXCEPTION APPLIES)\n"
+            + json.dumps(used_ids)
+        )
+    if str(toggles.get("illustration_model_family") or "anima").strip().lower() == "moss":
+        layouts = [
+            layout
+            for cut_index, record in others.items()
+            if not cut_indices or cut_index < min(cut_indices)
+            if (layout := _describe_manga_page_layout(record))
+        ][-_RECENT_PAGE_LAYOUT_LIMIT:]
+        if layouts:
+            blocks.append(
+                "# RECENT PAGE LAYOUTS IN THIS REPLY\n"
+                "Input for the Scene-Fit Layout Check: if the last two or more pages share one family, choose the "
+                "other family unless that would clearly damage this scene; otherwise only break ties with these lines. "
+                "No area is forbidden.\n"
+                + "\n".join(layouts)
+            )
+    return blocks
 
 
 def build_simple_cut_messages(
@@ -2661,7 +2988,7 @@ def build_simple_cut_messages(
     canvas_sizes: dict | None = None,
     provider: str = "comfy",
     name_tag_candidates: dict | None = None,
-    used_manga_composition_ids: list[int] | None = None,
+    manga_page_records: dict[int, dict] | None = None,
     include_outfit_zone: bool = False,
     segmented_override: str = "",
     session_registered_names: list[str] | None = None,
@@ -2743,7 +3070,6 @@ def build_simple_cut_messages(
         multi_cut=False,
         baseline_moss_reference_names=baseline_moss_reference_names,
     )
-    manga = flags["manga"]
     moss = flags["moss"]
     npc_enabled = flags["npc_enabled"]
     user_scene_reminder = flags["user_scene_reminder"]
@@ -2783,11 +3109,11 @@ def build_simple_cut_messages(
     # and per-cut dynamic blocks at the tail so prefix caches hit across cuts.
     scene_user_body = prompt_sub(_DETAIL_USER_TAIL_RE, "", scene_user_raw).strip()
     outfit_header = (
-        "# ZONE 1: PRIOR_OUTFIT_STATE (LOOP FEEDBACK FROM PREVIOUS CUT/TURN; SUPERSEDED BY CURRENT NARRATIVE)\n"
+        "# ZONE 1: PRIOR_OUTFIT_STATE (ACTIVE OVERRIDES ONLY; OMITTED = SELECTED PROFILE DEFAULT; SUPERSEDED BY CURRENT NARRATIVE, EXCEPT HAIR COLOR: FOLLOW HAIR AND EYE COLOR AUTHORITY)\n"
         if include_outfit_zone
-        else "# CONFIRMED_OUTFIT_STATE (CURRENT VISIBLE OUTFIT & HAIR)\n"
+        else "# CONFIRMED_OUTFIT_STATE (ACTIVE OVERRIDES ONLY; OMITTED = SELECTED PROFILE DEFAULT)\n"
     )
-    outfit_var_label = "이전 컷·턴 복장·헤어 기준 상태" if include_outfit_zone else "현재 확정 복장·헤어 상태"
+    outfit_var_label = "이전 컷·턴 복장·헤어 오버라이드" if include_outfit_zone else "현재 확정 복장·헤어 오버라이드"
     additional_profiles_block, extra_bases = _build_additional_active_profiles_block(
         primary_names=resolved_chars,
         prior_outfit_state=prior_outfit_state,
@@ -2796,6 +3122,7 @@ def build_simple_cut_messages(
         visual_profiles=visual_profiles,
         extra_reference=extra_reference,
         profile_ids_by_name=profile_ids_by_name,
+        context_texts=[str(cut.get("delta_text") or "")],
     )
     for extra_name, extra_base in extra_bases.items():
         bases_by_name.setdefault(extra_name, extra_base)
@@ -2831,11 +3158,16 @@ def build_simple_cut_messages(
                 "# NAME TAG CANDIDATES BY NPC\n"
                 + variable(json.dumps(name_tag_candidates, ensure_ascii=False), "NPC별 단부루 이름 태그 후보")
             )
-    if manga and toggles.get("manga_composition_hint_enabled") and used_manga_composition_ids:
+    elif name_tag_candidates:
         extra_user_blocks.append(
-            "# ALREADY USED MANGA COMPOSITION IDS IN THIS REPLY (DO NOT REUSE)\n"
-            + json.dumps(sorted(set(int(x) for x in used_manga_composition_ids)))
+            "# NAME TAG CANDIDATES BY CHARACTER (SCENE HINT ONLY)\n"
+            + variable(json.dumps(name_tag_candidates, ensure_ascii=False), "캐릭터별 단부루 이름 태그 후보")
         )
+    extra_user_blocks.extend(build_manga_page_history_blocks(
+        manga_page_records,
+        toggles=toggles,
+        cut_indices=[int(cut.get("cut_index", cut.get("slot", 0)))],
+    ))
 
     final_user = prompt_join(
         "\n\n",
@@ -2866,7 +3198,7 @@ def build_simple_cut_batch_messages(
     canvas_sizes: dict | None = None,
     provider: str = "comfy",
     name_tag_candidates: dict | None = None,
-    used_manga_composition_ids: list[int] | None = None,
+    manga_page_records: dict[int, dict] | None = None,
     include_outfit_zone: bool = False,
     segmented_override: str = "",
     session_registered_names: list[str] | None = None,
@@ -2910,7 +3242,7 @@ def build_simple_cut_batch_messages(
             canvas_sizes=canvas_sizes,
             provider=provider,
             name_tag_candidates=name_tag_candidates,
-            used_manga_composition_ids=used_manga_composition_ids,
+            manga_page_records=manga_page_records,
             include_outfit_zone=include_outfit_zone,
             segmented_override=segmented_override,
             session_registered_names=session_registered_names,
@@ -3014,7 +3346,6 @@ def build_simple_cut_batch_messages(
         multi_cut=True,
         baseline_moss_reference_names=baseline_moss_reference_names,
     )
-    manga = flags["manga"]
     moss = flags["moss"]
     npc_enabled = flags["npc_enabled"]
     user_scene_reminder = flags["user_scene_reminder"]
@@ -3055,20 +3386,25 @@ def build_simple_cut_batch_messages(
             f"{user_scene_reminder} No prose, no markdown fences, no <lb-xnai> wrapper."
             + nsfw_user_note
         )
+    if flags.get("moss_manga") and len(ordered) > 1:
+        return_tail += (
+            " Keep full visual directing, expressive acting, and roomy 2-3 panel scene-fit layouts "
+            "across every page through the final anchor—do not rush or shorten later pages."
+        )
     return_tail += _SIMPLE_SELF_CHECK_TAIL
 
     scene_user_body = prompt_sub(_DETAIL_USER_TAIL_RE, "", scene_user_raw).strip()
     if include_outfit_zone:
         outfit_block = (
-            "# ZONE 1: PRIOR_OUTFIT_STATE (LOOP FEEDBACK FROM PREVIOUS BATCH/TURN; SUPERSEDED BY CURRENT NARRATIVE)\n"
-            + variable(json.dumps(prior_outfit_state or {}, ensure_ascii=False), "이전 배치·턴 복장·헤어 기준 상태")
+            "# ZONE 1: PRIOR_OUTFIT_STATE (ACTIVE OVERRIDES ONLY; OMITTED = SELECTED PROFILE DEFAULT; SUPERSEDED BY CURRENT NARRATIVE, EXCEPT HAIR COLOR: FOLLOW HAIR AND EYE COLOR AUTHORITY)\n"
+            + variable(json.dumps(prior_outfit_state or {}, ensure_ascii=False), "이전 배치·턴 복장·헤어 오버라이드")
         )
     else:
         outfit_block = (
-            "# CONFIRMED_OUTFIT_STATE BY CUT (CURRENT VISIBLE OUTFIT & HAIR)\n"
+            "# CONFIRMED_OUTFIT_STATE BY CUT (ACTIVE OVERRIDES ONLY; OMITTED = SELECTED PROFILE DEFAULT)\n"
             + variable(
                 json.dumps(confirmed_outfit_summary or prior_outfit_state or {}, ensure_ascii=False),
-                "컷별 확정 복장·헤어 상태",
+                "컷별 확정 복장·헤어 오버라이드",
             )
         )
     additional_profiles_block, extra_bases = _build_additional_active_profiles_block(
@@ -3079,6 +3415,7 @@ def build_simple_cut_batch_messages(
         visual_profiles=visual_profiles,
         extra_reference=extra_reference,
         profile_ids_by_name=merged_batch_pids or None,
+        context_texts=[str(cut.get("delta_text") or "") for cut in ordered],
     )
     for cut_bases in visual_bases_by_cut.values():
         for extra_name, extra_base in extra_bases.items():
@@ -3109,11 +3446,16 @@ def build_simple_cut_batch_messages(
                 "# NAME TAG CANDIDATES BY NPC\n"
                 + variable(json.dumps(name_tag_candidates, ensure_ascii=False), "NPC별 단부루 이름 태그 후보")
             )
-    if manga and toggles.get("manga_composition_hint_enabled") and used_manga_composition_ids:
+    elif name_tag_candidates:
         extra_user_blocks.append(
-            "# ALREADY USED MANGA COMPOSITION IDS IN THIS REPLY (DO NOT REUSE)\n"
-            + json.dumps(sorted(set(int(x) for x in used_manga_composition_ids)))
+            "# NAME TAG CANDIDATES BY CHARACTER (SCENE HINT ONLY)\n"
+            + variable(json.dumps(name_tag_candidates, ensure_ascii=False), "캐릭터별 단부루 이름 태그 후보")
         )
+    extra_user_blocks.extend(build_manga_page_history_blocks(
+        manga_page_records,
+        toggles=toggles,
+        cut_indices=[int(cut.get("cut_index", cut.get("slot", 0))) for cut in ordered],
+    ))
 
     final_user = prompt_join(
         "\n\n",
@@ -3139,7 +3481,7 @@ def build_simple_keyvis_messages(
     lb_extra_system_prompt: str = "",
     canvas_sizes: dict | None = None,
     provider: str = "comfy",
-    used_manga_composition_ids: list[int] | None = None,
+    manga_page_records: dict[int, dict] | None = None,
     include_outfit_zone: bool = False,
     multi_cut: bool = False,
     session_registered_names: list[str] | None = None,
@@ -3212,8 +3554,8 @@ def build_simple_keyvis_messages(
         kv_output_block = (
             "# KEY VISUAL OUTPUT\n"
             "Include slot -1 in the scenes array: one representative MANGA PAGE summarizing the entire CURRENT section. "
-            "It uses the exact layered SCENE OBJECT FIELDS above; do not add a separate keyvis field. "
-            "Follow the KEY VISUAL-specific section coverage and five-panel preference above. "
+            "It uses the exact SCENE OBJECT FIELDS above; do not add a separate keyvis field. "
+            "Follow the KEY VISUAL-specific section coverage and panel-count guidance above. "
             "Choose image_size from these page_size_options (already scaled):\n"
             + variable(
                 json.dumps(
@@ -3224,7 +3566,7 @@ def build_simple_keyvis_messages(
             )
         )
         comp_note = (
-            ' Include "summary" as an unused integer composition ID (excluding ALREADY USED MANGA COMPOSITION IDS).'
+            ' Include "summary" as an integer composition ID not in ALREADY USED MANGA COMPOSITION IDS unless the catalog exception applies.'
             if composition_hints else ""
         )
         return_tail = (
@@ -3328,11 +3670,8 @@ def build_simple_keyvis_messages(
             + variable(json.dumps(prior_status, ensure_ascii=False), "이전 저장 복장")
         )
     tail_blocks.append(kv_output_block)
-    if moss_manga and composition_hints and used_manga_composition_ids:
-        tail_blocks.append(
-            "# ALREADY USED MANGA COMPOSITION IDS IN THIS REPLY (DO NOT REUSE)\n"
-            + json.dumps(sorted(set(int(x) for x in used_manga_composition_ids)))
-        )
+    if moss_manga:
+        tail_blocks.extend(build_manga_page_history_blocks(manga_page_records, toggles=toggles))
 
     final_user = prompt_join(
         "\n\n",
@@ -3683,6 +4022,7 @@ def parse_simple_cut_response(
     require_outfit_zone: bool = False,
     canvas_sizes: dict | None = None,
     profile_ids_by_name: dict[str, str] | None = None,
+    prev_profile_ids: dict[str, str] | None = None,
 ) -> dict:
     """Parse and validate the 3-zone JSON output using the existing NPC & DETAIL parsers."""
     raw = _decode_simple_cut_json_object(response_text, allow_partial=True)
@@ -3772,11 +4112,21 @@ def parse_simple_cut_response(
         raw_outfit,
         [{"cut_index": expected_slot, "slot": expected_slot, "anchor_segment": expected_anchor}],
     )
-    normalized_outfit_patch = (
+    raw_normalized_outfit_patch = (
         (batch_outfit.get(expected_slot) if isinstance(batch_outfit, dict) else None)
         or normalize_outfit_patch(raw_outfit)
         or {}
     )
+    normalized_outfit_patch: dict[str, dict[str, str]] = {}
+    for raw_name, fields in raw_normalized_outfit_patch.items():
+        canonical = scene_pipeline.resolve_canonical_tracked_name(
+            raw_name,
+            valid_names=valid_names,
+            visual_profiles=visual_profiles,
+            existing_names=(previous_outfit_state or {}).keys(),
+        )
+        if canonical is not None:
+            normalized_outfit_patch[canonical] = dict(fields)
     merged_outfit = merge_outfit_state(
         previous_outfit_state,
         normalized_outfit_patch,
@@ -3784,6 +4134,7 @@ def parse_simple_cut_response(
         visual_profiles=visual_profiles,
         slot=expected_slot,
         profile_ids_by_name=profile_ids_by_name,
+        prev_profile_ids=prev_profile_ids,
     )
     descriptor["call1_scene_state"] = {
         ch["name"]: {"state": deepcopy(merged_outfit.get(ch["name"]) or {})}
@@ -3820,6 +4171,7 @@ def parse_simple_cut_batch_response(
     streaming: bool = False,
     canvas_sizes: dict | None = None,
     profile_ids_by_cut: dict[int, dict[str, str]] | None = None,
+    initial_profile_ids: dict[str, str] | None = None,
 ) -> dict:
     """Parse single- or multi-cut SIMPLE-CUT JSON output, supporting partial streaming extraction."""
     ordered_cuts = sorted(
@@ -3828,6 +4180,8 @@ def parse_simple_cut_batch_response(
     )
     if not ordered_cuts or not base_scenes:
         raise ValueError("SIMPLE-CUT 배치에 대상 컷이 없습니다")
+    for cut, base in zip(ordered_cuts, base_scenes):
+        base["page_order"] = int(cut.get("cut_index", cut.get("slot", 0)))
 
     if len(ordered_cuts) == 1 and len(base_scenes) == 1 and not streaming:
         cidx = int(ordered_cuts[0].get("cut_index", ordered_cuts[0].get("slot", 0)))
@@ -3850,6 +4204,7 @@ def parse_simple_cut_batch_response(
             require_outfit_zone=require_outfit_zone,
             canvas_sizes=canvas_sizes,
             profile_ids_by_name=(profile_ids_by_cut or {}).get(cidx),
+            prev_profile_ids=initial_profile_ids,
         )
         comp_id = single.get("manga_composition_id")
         return {
@@ -3921,6 +4276,7 @@ def parse_simple_cut_batch_response(
             valid_names=valid_names,
             visual_profiles=visual_profiles,
             profile_ids_by_cut=profile_ids_by_cut,
+            initial_profile_ids=initial_profile_ids,
         )
     else:
         for cut in ordered_cuts:
@@ -4101,15 +4457,19 @@ def build_character_states_after_simple(
     updated_names: list[str] | set[str] | None = None,
     resolved_profile_ids: dict[str, str] | None = None,
     resolved_profile_states: dict[str, str] | None = None,
+    valid_names: list[str] | set[str] | None = None,
 ) -> dict:
     """Build ``character_states_after`` compatible with ``illustration_chat_history.finalize_history``.
 
     Only characters actually seen or updated in this turn receive a refreshed
     ``last_seen_message_id`` so absent characters age out normally when
-    ``illustration_chat_history._prune_character_states`` runs.
+    ``illustration_chat_history._prune_character_states`` runs. Empty override
+    states remove ``call1_status`` / ``call1_status_history`` so the character
+    cleanly falls back to their selected Profile default.
     """
     states_after = deepcopy((history_plan or {}).get("state_before") or {})
     current_msg_id = str((history_plan or {}).get("current_message_id") or "")
+    known_names = list(dict.fromkeys([*(valid_names or ()), *(used_names or ())]))
     final_by_folded = {
         str(name).strip().casefold(): state
         for name, state in (final_outfit_state or {}).items()
@@ -4117,12 +4477,12 @@ def build_character_states_after_simple(
     }
     canonical_by_folded = {
         str(name).strip().casefold(): str(name).strip()
-        for name in (*(used_names or ()), *(final_outfit_state or {}).keys())
+        for name in (*known_names, *(final_outfit_state or {}).keys())
         if str(name or "").strip()
     }
     touched_names: list[str] = []
     seen_touched: set[str] = set()
-    for raw_name in (*(used_names or ()), *(updated_names or ())):
+    for raw_name in (used_names or ()):
         cleaned = str(raw_name or "").strip()
         if not cleaned:
             continue
@@ -4131,6 +4491,21 @@ def build_character_states_after_simple(
             continue
         seen_touched.add(folded)
         touched_names.append(canonical_by_folded.get(folded, cleaned))
+    for raw_name in (updated_names or ()):
+        canonical = scene_pipeline.resolve_canonical_tracked_name(
+            raw_name,
+            valid_names=known_names or None,
+            visual_profiles=visual_profiles,
+            existing_names=states_after.keys(),
+        )
+        if canonical is None:
+            print(f"[ILLUST_SIMPLE:OUTFIT] 미등록/오타 캐릭터 히스토리 저장 제외: raw={raw_name!r}")
+            continue
+        folded = canonical.casefold()
+        if folded in seen_touched:
+            continue
+        seen_touched.add(folded)
+        touched_names.append(canonical_by_folded.get(folded, canonical))
     for name in touched_names:
         key = next(
             (
@@ -4142,11 +4517,14 @@ def build_character_states_after_simple(
         stored = states_after.setdefault(key, {})
         stored["canonical_name"] = name
         state = (final_outfit_state or {}).get(name) or final_by_folded.get(name.casefold())
-        if isinstance(state, dict) and any(isinstance(state.get(f), str) and state.get(f).strip() for f in ("outfit", "hair")):
-            compact = {f: state[f] for f in ("outfit", "hair") if isinstance(state.get(f), str)}
+        compact = scene_pipeline.clean_tracked_override_state(state)
+        if compact:
             serialized = json.dumps(compact, ensure_ascii=False)
             stored["call1_status"] = serialized
             stored["call1_status_history"] = [serialized]
+        else:
+            stored.pop("call1_status", None)
+            stored.pop("call1_status_history", None)
         if current_msg_id:
             stored["last_seen_message_id"] = current_msg_id
         char_profiles = pipeline._authority_values_for_name(visual_profiles or {}, name)
@@ -4200,16 +4578,20 @@ def build_simple_outfit_state_table(
         for name in (patches.get(slot) or {}).keys():
             _register(name)
 
-    def _clean_state(raw: object) -> dict[str, str]:
+    def _clean_state(raw: object, *, keep_empty: bool = False) -> dict[str, str]:
         if not isinstance(raw, dict):
             return {}
         out: dict[str, str] = {}
         for field in ("outfit", "hair"):
+            if field not in raw:
+                continue
             val = raw.get(field)
             if isinstance(val, list):
                 val = ", ".join(str(x).strip() for x in val if str(x or "").strip())
-            if isinstance(val, str) and val.strip():
-                out[field] = val.strip()
+            if isinstance(val, str):
+                stripped = val.strip()
+                if stripped or keep_empty:
+                    out[field] = stripped
         return out
 
     table_slots: list[str | int] = ["START", *ordered_slots]
@@ -4229,10 +4611,11 @@ def build_simple_outfit_state_table(
     prev_states = start_states
     for slot in ordered_slots:
         key = f"SLOT{slot}"
-        slot_merged = merged_map.get(slot) if isinstance(merged_map.get(slot), dict) else {}
+        has_slot_merged = slot in merged_map and isinstance(merged_map.get(slot), dict)
+        slot_merged = merged_map.get(slot) if has_slot_merged else {}
         slot_patch = patches.get(slot) if isinstance(patches.get(slot), dict) else {}
         patch_by_folded = {
-            str(k).strip().casefold(): _clean_state(v)
+            str(k).strip().casefold(): _clean_state(v, keep_empty=True)
             for k, v in slot_patch.items()
             if str(k or "").strip()
         }
@@ -4245,18 +4628,21 @@ def build_simple_outfit_state_table(
         row_changes: dict[str, dict[str, str]] = {}
         for name in char_order:
             folded = name.casefold()
-            cur = merged_by_folded.get(folded) or dict(prev_states.get(name) or {})
+            cur = merged_by_folded.get(folded, {}) if has_slot_merged else dict(prev_states.get(name) or {})
             row_states[name] = cur
             direct = patch_by_folded.get(folded) or {}
-            if direct:
-                prev_char = prev_states.get(name) or {}
-                changed_fields = {
-                    field: cur.get(field, val)
-                    for field, val in direct.items()
-                    if cur.get(field, val) and cur.get(field, val) != prev_char.get(field)
-                }
-                if changed_fields:
-                    row_changes[name] = changed_fields
+            prev_char = prev_states.get(name) or {}
+            changed_fields: dict[str, str] = {}
+            for field, val in direct.items():
+                if field in cur and cur[field] != prev_char.get(field):
+                    changed_fields[field] = cur[field]
+                elif not val and prev_char.get(field):
+                    changed_fields[field] = ""
+            for field, prev_val in prev_char.items():
+                if prev_val and field not in cur and field not in changed_fields:
+                    changed_fields[field] = ""
+            if changed_fields:
+                row_changes[name] = changed_fields
         states[key] = row_states
         changes[key] = row_changes
         prev_states = row_states

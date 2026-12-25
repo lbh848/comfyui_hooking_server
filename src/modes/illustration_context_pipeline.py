@@ -22,8 +22,6 @@ import json
 import math
 import os
 import re
-import shutil
-import threading
 import time
 import traceback
 import datetime
@@ -59,19 +57,15 @@ from modes.moss_prompt_contract import (
 
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROMPTS_DIR = os.path.join(data_root(BASE_DIR), "prompts", "lighbd")
+PROMPTS_DIR = lighbd_service.PROMPTS_DIR
 PROMPT_BACKUP_DIR = os.path.join(data_root(BASE_DIR), "backups", "prompt_files")
-# 감정 삽화(합성) 공방은 삽화 공방과 별도 지침 파일을 사용한다.
-PROMPTS_DIR_EMOTION = os.path.join(data_root(BASE_DIR), "prompts", "lighbd_emotion")
 PROMPT_BACKUP_DIR_EMOTION = os.path.join(
     data_root(BASE_DIR), "backups", "prompt_files_emotion"
 )
-# 감정 삽화 공방의 기본 지침. 감정 삽화 character-resolve는 장면 설명 대신
-# 캐릭터별 짧은 감정을 예측하므로 공용 지침과 다른 기본값을 쓴다.
+# 감정 삽화 공방의 전용 지침. 감정 삽화 character-resolve는 장면 설명 대신
+# 캐릭터별 짧은 감정을 예측하므로 공용 지침과 다르다. 여기에 없으면 공용 지침을 쓴다.
 EMOTION_PROMPT_DEFAULTS_DIR = os.path.join(BASE_DIR, "defaults", "emotion", "prompts")
 WORKSHOPS = ("illustration", "emotion")
-_prompt_seed_lock = threading.Lock()
-_emotion_prompt_upgrade_done = False
 SESSION_DIR = os.path.join(data_root(BASE_DIR), "logs", "illustration_context_sessions")
 WORKFLOW_BACKUP_DIR = os.path.join(data_root(BASE_DIR), "workflow_backup")
 # 감정 삽화 백업은 감정 전용 폴더에 저장되므로, 이름 기반 지연 복원은
@@ -176,16 +170,20 @@ EMOTION_ONLY_PROMPT_KEYS = frozenset({
 
 # 삽화 출력 모드. UI의 출력 모드 드롭박스 원천이며 원본 에셋 출력 여부는
 # 별도 original_asset_enabled 토글로 독립 제어한다.
-#   illustration         -> 일반 삽화(OUTFIT/CALL2/CALL3 + Comfy)
-#   illustration_simple  -> 일반 삽화(심플)
-#   manga                -> 만화 삽화
-#   manga_simple         -> 일반 만화(심플)
-#   composite            -> 배경 합성 모드 (감정 삽화 공방)
+#   illustration                  -> 일반 삽화(OUTFIT/CALL2/CALL3 + Comfy)
+#   illustration_simple           -> 일반 삽화(심플)
+#   illustration_secondary_simple -> 2차 삽화(심플 베이스)
+#   manga                         -> 만화 삽화
+#   manga_simple                  -> 일반 만화(심플)
+#   manga_secondary_simple        -> 2차 만화(심플 베이스)
+#   composite                     -> 배경 합성 모드 (감정 삽화 공방)
 ILLUSTRATION_OUTPUT_MODES = (
     "illustration",
     "illustration_simple",
+    "illustration_secondary_simple",
     "manga",
     "manga_simple",
+    "manga_secondary_simple",
     "composite",
 )
 _ILLUSTRATION_OUTPUT_MODE_SET = frozenset(ILLUSTRATION_OUTPUT_MODES)
@@ -196,8 +194,22 @@ _LEGACY_OUTPUT_MODE_MAP = {
     "manga_both": ("manga", True),
     "composite_both": ("composite", True),
 }
-SIMPLE_ILLUSTRATION_OUTPUT_MODES = frozenset({"illustration_simple", "manga_simple"})
-MANGA_ILLUSTRATION_OUTPUT_MODES = frozenset({"manga", "manga_both", "manga_simple"})
+SIMPLE_ILLUSTRATION_OUTPUT_MODES = frozenset({
+    "illustration_simple",
+    "illustration_secondary_simple",
+    "manga_simple",
+    "manga_secondary_simple",
+})
+MANGA_ILLUSTRATION_OUTPUT_MODES = frozenset({
+    "manga",
+    "manga_both",
+    "manga_simple",
+    "manga_secondary_simple",
+})
+SECONDARY_ILLUSTRATION_OUTPUT_MODES = frozenset({
+    "illustration_secondary_simple",
+    "manga_secondary_simple",
+})
 DEFAULT_ILLUSTRATION_OUTPUT_MODE = "illustration"
 SIMPLE_LLM_CALL_MODES = ("single", "per_llm")
 DEFAULT_SIMPLE_LLM_CALL_MODE = "per_llm"
@@ -211,6 +223,10 @@ def is_simple_output_mode(mode: object) -> bool:
 
 def is_manga_output_mode(mode: object) -> bool:
     return str(mode or "").strip().lower() in MANGA_ILLUSTRATION_OUTPUT_MODES
+
+
+def is_secondary_output_mode(mode: object) -> bool:
+    return str(mode or "").strip().lower() in SECONDARY_ILLUSTRATION_OUTPUT_MODES
 
 
 def normalize_simple_llm_call_mode(value: object) -> str:
@@ -268,6 +284,11 @@ DEFAULT_TOGGLES = {
     "character_profile_prediction_mode": DEFAULT_CHARACTER_PROFILE_PREDICTION_MODE,
     "simple_llm_call_mode": DEFAULT_SIMPLE_LLM_CALL_MODE,
     "simple_cuts_per_llm": 1,
+    "bot_type": "original",
+    "secondary_mode": "single",
+    "secondary_work_title": "",
+    "secondary_crossover_works": "",
+    "secondary_crossover_background": "",
     "genre": "",
     "genre_work_title": "",
     "genre_crossover_background": "",
@@ -278,6 +299,8 @@ DEFAULT_TOGGLES = {
     "outfit_enabled": False,
     "time_place_enabled": False,
     "npc_generation_enabled": False,
+    "npc_secondary_reference_image_enabled": False,
+    "npc_secondary_reference_decision_enabled": False,
     # NPC 대표 이미지(Comfy 호출)를 이미지 생성 단계(STEP 6)까지 미룬다.
     # 감정 삽화 공방에서는 EMOTION-ASSET 이후에 해당한다. 외형 예측은 그대로 먼저 진행한다.
     "npc_generation_deferred": False,
@@ -660,7 +683,7 @@ def merged_toggles(value: dict | None, *, for_generation: bool = False) -> dict:
     # KEYVIS is optional, but always shares the first DETAIL request with full
     # background description. Ignore retired options in saved settings/API input.
     out.update(keyvis_in_detail_enabled=True, minimal_background_description=False)
-    for key in ("outfit_enabled", "time_place_enabled", "npc_generation_enabled", "npc_generation_deferred", "call2_plan_enabled", "call2_parallel_enabled",
+    for key in ("outfit_enabled", "time_place_enabled", "npc_generation_enabled", "npc_secondary_reference_image_enabled", "npc_secondary_reference_decision_enabled", "npc_generation_deferred", "call2_plan_enabled", "call2_parallel_enabled",
                 "call2_detail_parallel_enabled",
                 "single_char_mask_skip_enabled", "profile_context_translate",
                 "nsfw_asset_generation_enabled", "overthinking_prevention_enabled", "manga_composition_hint_enabled", "manga_disable_bubbles",
@@ -857,6 +880,29 @@ def merged_toggles(value: dict | None, *, for_generation: bool = False) -> dict:
             :illustration_original_assets.MAX_ORIGINAL_ASSET_INSTRUCTION_CHARS
         ]
     out["original_asset_instruction"] = instruction
+    if isinstance(value, dict):
+        resolved_secondary = prompt_builders.resolve_bot_secondary_settings(value)
+        for key in (
+            "bot_type",
+            "secondary_mode",
+            "secondary_work_title",
+            "secondary_crossover_works",
+            "secondary_crossover_background",
+        ):
+            if key not in value:
+                out[key] = resolved_secondary[key]
+        if str(out.get("genre") or "").strip() in (
+            prompt_builders.SECONDARY_BOT_GENRE,
+            prompt_builders.SECONDARY_BOT_CROSSOVER_GENRE,
+        ):
+            out["genre"] = resolved_secondary["genre"]
+    out["bot_type"] = "secondary" if str(out.get("bot_type") or "").strip().lower() == "secondary" else "original"
+    out["secondary_mode"] = (
+        "crossover" if str(out.get("secondary_mode") or "").strip().lower() == "crossover" else "single"
+    )
+    out["secondary_work_title"] = str(out.get("secondary_work_title") or "").strip()
+    out["secondary_crossover_works"] = str(out.get("secondary_crossover_works") or "").strip()
+    out["secondary_crossover_background"] = str(out.get("secondary_crossover_background") or "").strip()
     out["genre"] = str(out.get("genre") or "").strip()
     out["genre_work_title"] = str(out.get("genre_work_title") or "").strip()
     out["genre_crossover_background"] = str(out.get("genre_crossover_background") or "").strip()
@@ -922,8 +968,13 @@ def normalize_workshop(workshop: str | None) -> str:
     return "illustration"
 
 
-def prompts_dir_for(workshop: str | None = None) -> str:
-    return PROMPTS_DIR_EMOTION if normalize_workshop(workshop) == "emotion" else PROMPTS_DIR
+def prompt_path(filename: str, workshop: str | None = None) -> str:
+    """지침을 읽을 경로. 감정 삽화 공방은 전용 지침을 우선하고, 없으면 공용 지침을 쓴다."""
+    if normalize_workshop(workshop) == "emotion":
+        path = os.path.join(EMOTION_PROMPT_DEFAULTS_DIR, filename)
+        if os.path.isfile(path):
+            return path
+    return os.path.join(PROMPTS_DIR, filename)
 
 
 def prompt_files_for(workshop: str | None = None) -> dict[str, str]:
@@ -936,188 +987,11 @@ def prompt_files_for(workshop: str | None = None) -> dict[str, str]:
     }
 
 
-def _seed_shared_prompt_files() -> None:
-    """공용 지침 폴더에서 빠진 파일만 배포본으로 채운다.
-
-    새 단계가 PROMPT_FILES에 추가되면 기존 설치본에는 해당 파일이 없으므로
-    로드 시마다 실패 로그가 찍힌다. 사용자 편집본은 덮어쓰지 않고 누락분만
-    보충한다. 호출자가 _prompt_seed_lock을 보유한다.
-    """
-    os.makedirs(PROMPTS_DIR, exist_ok=True)
-    seeded = []
-    for filename in prompt_files_for("illustration").values():
-        target = os.path.join(PROMPTS_DIR, filename)
-        if os.path.isfile(target):
-            continue
-        source = os.path.join(BASE_DIR, "prompts", "lighbd", filename)
-        if not os.path.isfile(source):
-            continue
-        try:
-            shutil.copyfile(source, target)
-            seeded.append(filename)
-        except OSError as e:
-            print(
-                f"[ILLUST_CONTEXT] 공용 지침 초기화 실패: "
-                f"source={source}, error={type(e).__name__}: {e}"
-            )
-    if seeded:
-        print(f"[ILLUST_CONTEXT] 공용 지침 보충: {', '.join(seeded)}")
-
-
-def _emotion_prompt_default(filename: str) -> str:
-    """감정 삽화 기본 지침 파일 경로. 없으면 빈 문자열."""
-    path = os.path.join(EMOTION_PROMPT_DEFAULTS_DIR, filename)
-    return path if os.path.isfile(path) else ""
-
-
-def _prompt_source(filename: str) -> str:
-    """감정 삽화 지침을 채울 원본: 감정 전용 기본값 우선, 없으면 공용 지침."""
-    return _emotion_prompt_default(filename) or os.path.join(PROMPTS_DIR, filename)
-
-
-def _backup_emotion_prompt(target: str, filename: str, stamp: str, *, suffix: str = "") -> None:
-    if not os.path.isfile(target):
-        return
-    try:
-        backup = os.path.join(
-            PROMPT_BACKUP_DIR_EMOTION,
-            f"lighbd_emotion_{filename}.{stamp}{suffix}.bak",
-        )
-        shutil.copyfile(target, backup)
-    except OSError as e:
-        print(f"[ILLUST_CONTEXT] 감정 삽화 지침 백업 실패: {target}: {e}")
-
-
-def _seed_emotion_prompt_files() -> None:
-    """감정 삽화 지침 폴더에서 빠진 파일만 기본값으로 채운다.
-
-    기존 파일은 사용자 편집본일 수 있으므로 덮어쓰지 않는다. 새 단계가 추가될
-    때마다 기존 설치본에도 지침 파일이 자동으로 보충된다. 호출자가
-    _prompt_seed_lock을 보유한다.
-    """
-    os.makedirs(PROMPTS_DIR_EMOTION, exist_ok=True)
-    seeded = []
-    for filename in prompt_files_for("emotion").values():
-        target = os.path.join(PROMPTS_DIR_EMOTION, filename)
-        if os.path.isfile(target):
-            continue
-        source = _prompt_source(filename)
-        try:
-            if os.path.isfile(source):
-                shutil.copyfile(source, target)
-                seeded.append(filename)
-        except Exception as e:
-            print(
-                f"[ILLUST_CONTEXT] 감정 삽화 지침 초기화 실패: "
-                f"source={source}, error={type(e).__name__}: {e}"
-            )
-            traceback.print_exc()
-    if seeded:
-        print(
-            "[ILLUST_CONTEXT] 감정 삽화 전용 지침 보충: "
-            f"{', '.join(seeded)}"
-        )
-
-
-# 감정 삽화 PROFILE-RESOLVE가 프로필+복장을 함께 예측하던 시절의 기본 지침.
-# 새 timeline 스키마로 자동 이전할 때만 식별자로 사용한다.
-_LEGACY_EMOTION_PROFILE_MARKER = (
-    "Resolve one CURRENT character's visual profile and outfit for emotion-asset rendering."
-)
-
-
-def _migrate_legacy_emotion_profile_prompt(stamp: str) -> bool:
-    """legacy 복장 예측 profile.txt를 공용 timeline 지침으로 교체한다."""
-    target = os.path.join(PROMPTS_DIR_EMOTION, "profile.txt")
-    shared = os.path.join(PROMPTS_DIR, "profile.txt")
-    if not os.path.isfile(target) or not os.path.isfile(shared):
-        return False
-    try:
-        with open(target, "r", encoding="utf-8") as f:
-            current = f.read()
-        with open(shared, "r", encoding="utf-8") as f:
-            timeline_prompt = f.read()
-    except OSError as e:
-        print(f"[ILLUST_CONTEXT] 감정 삽화 profile 지침 확인 실패: {target}: {e}")
-        return False
-    if (
-        _LEGACY_EMOTION_PROFILE_MARKER not in current
-        # legacy 지침도 "Do not add `profile_timeline`" 문장으로 필드명을
-        # 언급하므로, 새 스키마의 실제 JSON 키(`"profile_timeline":`)가
-        # 있을 때만 사용자 편집본으로 본다.
-        or '"profile_timeline"' in current
-        or not timeline_prompt
-    ):
-        return False
-    try:
-        _backup_emotion_prompt(target, "profile.txt", stamp, suffix=".legacy")
-        with open(target, "w", encoding="utf-8", newline="\n") as f:
-            f.write(timeline_prompt)
-        return True
-    except OSError as e:
-        print(f"[ILLUST_CONTEXT] 감정 삽화 profile 지침 이전 실패: {target}: {e}")
-        return False
-
-
-def _upgrade_emotion_prompt_files() -> None:
-    """감정 삽화 지침을 새 단계 기본값으로 한 번 갱신한다.
-
-    공용 지침을 그대로 복사한 파일만 감정 전용 기본값으로 교체한다.
-    사용자가 편집한 지침은 덮어쓰지 않는다. 호출자가 _prompt_seed_lock을 보유한다.
-    """
-    global _emotion_prompt_upgrade_done
-    if _emotion_prompt_upgrade_done:
-        return
-    _emotion_prompt_upgrade_done = True
-    os.makedirs(PROMPT_BACKUP_DIR_EMOTION, exist_ok=True)
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    upgraded = []
-    for filename in ("character.txt", "scene_select.txt"):
-        template_path = _emotion_prompt_default(filename)
-        target = os.path.join(PROMPTS_DIR_EMOTION, filename)
-        shared = os.path.join(PROMPTS_DIR, filename)
-        if not template_path or not os.path.isfile(target) or not os.path.isfile(shared):
-            continue
-        try:
-            with open(target, "r", encoding="utf-8") as f:
-                current = f.read()
-            with open(shared, "r", encoding="utf-8") as f:
-                generic = f.read()
-            with open(template_path, "r", encoding="utf-8") as f:
-                template = f.read()
-        except OSError as e:
-            print(f"[ILLUST_CONTEXT] 감정 삽화 지침 확인 실패: {target}: {e}")
-            continue
-        if not template or current != generic:
-            continue
-        try:
-            _backup_emotion_prompt(target, filename, stamp)
-            with open(target, "w", encoding="utf-8", newline="\n") as f:
-                f.write(template)
-            upgraded.append(filename)
-        except OSError as e:
-            print(f"[ILLUST_CONTEXT] 감정 삽화 지침 갱신 실패: {target}: {e}")
-    if _migrate_legacy_emotion_profile_prompt(stamp):
-        upgraded.append("profile.txt(legacy→timeline)")
-    if upgraded:
-        print(
-            "[ILLUST_CONTEXT] 감정 삽화 전용 지침으로 갱신: "
-            f"{', '.join(upgraded)}"
-        )
-
-
 def load_prompt_files(workshop: str | None = None) -> dict:
-    """지침 파일을 읽는다. 감정 삽화 공방은 자체 폴더를 사용한다."""
-    normalized = normalize_workshop(workshop)
-    with _prompt_seed_lock:
-        _seed_shared_prompt_files()
-        if normalized == "emotion":
-            _seed_emotion_prompt_files()
-            _upgrade_emotion_prompt_files()
-    directory = prompts_dir_for(normalized)
+    """지침 파일을 읽는다."""
     result = {}
-    for key, filename in prompt_files_for(normalized).items():
-        path = os.path.join(directory, filename)
+    for key, filename in prompt_files_for(workshop).items():
+        path = prompt_path(filename, workshop)
         try:
             with open(path, "r", encoding="utf-8") as f:
                 result[key] = f.read()
@@ -1130,22 +1004,21 @@ def load_prompt_files(workshop: str | None = None) -> dict:
 
 def save_prompt_files(values: dict, workshop: str | None = None) -> list[str]:
     """UI 편집본 저장. 기존 텍스트는 배포 가능한 backups/에 먼저 백업한다."""
-    normalized = normalize_workshop(workshop)
-    directory = prompts_dir_for(normalized)
-    backup_dir = (
-        PROMPT_BACKUP_DIR_EMOTION if normalized == "emotion" else PROMPT_BACKUP_DIR
-    )
-    with _prompt_seed_lock:
-        _seed_shared_prompt_files()
-        if normalized == "emotion":
-            _seed_emotion_prompt_files()
+    emotion = normalize_workshop(workshop) == "emotion"
+    directory = EMOTION_PROMPT_DEFAULTS_DIR if emotion else PROMPTS_DIR
+    backup_dir = PROMPT_BACKUP_DIR_EMOTION if emotion else PROMPT_BACKUP_DIR
+    current = load_prompt_files(workshop) if emotion else {}
     os.makedirs(directory, exist_ok=True)
     os.makedirs(backup_dir, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    prefix = "lighbd_emotion" if normalized == "emotion" else "lighbd"
+    prefix = "lighbd_emotion" if emotion else "lighbd"
     saved = []
-    for key, filename in prompt_files_for(normalized).items():
+    for key, filename in prompt_files_for(workshop).items():
         if key not in values:
+            continue
+        if values[key] == current.get(key):
+            # 바뀌지 않은 공용 지침을 감정 삽화 전용 파일로 만들지 않는다.
+            saved.append(key)
             continue
         path = os.path.join(directory, filename)
         try:
@@ -7988,6 +7861,8 @@ async def _call_pipeline_llm(
     parent_execution_id: str = "",
     history_ids_sink: list[str] | None = None,
     force_slot: str | None = None,
+    retry_messages: list[dict] | None = None,
+    images: list | None = None,
 ) -> str:
     """삽화 파이프라인 LLM 호출. 단계별 외부 LLM 분기 task_key를 경유한다.
 
@@ -8039,6 +7914,14 @@ async def _call_pipeline_llm(
         _cut_match = re.match(r"^(\d+)", _cut_tail)
         if _cut_match:
             computed_layout_order = max(0, int(_cut_match.group(1)) - 1)
+    vision_image_labels = (
+        [str(img[2]) for img in images if isinstance(img, (tuple, list)) and len(img) >= 3]
+        if images else []
+    )
+    vision_meta = (
+        {"vision_image_count": len(images), "vision_image_labels": vision_image_labels}
+        if images else {}
+    )
     illustration_flow.llm_metadata(
         execution_id=execution_id,
         task_key=task_key,
@@ -8047,6 +7930,7 @@ async def _call_pipeline_llm(
         service=service,
         layout_group=(queue_subtask_group[0] if queue_subtask_group else task_key),
         layout_order=computed_layout_order,
+        **vision_meta,
     )
     history_record = {
         "ts": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -8075,6 +7959,7 @@ async def _call_pipeline_llm(
         "max_output_tokens": llm_service.slot_max_output_tokens(
             llm_service.routing_primary_slot(task_key)
         ),
+        **vision_meta,
     }
     history_logged = False
     terminal_notified = False
@@ -8147,8 +8032,9 @@ async def _call_pipeline_llm(
         etype = str(event.get("type") or "")
         if etype == "attempt_start":
             provider_metadata.clear()
-            history_record["input"] = deepcopy(messages)
-            history_record["input_variables"] = input_variables(messages)
+            active_messages = retry_messages if retry_messages is not None else messages
+            history_record["input"] = deepcopy(active_messages)
+            history_record["input_variables"] = input_variables(active_messages)
         recorded_event = dict(event)
         if etype in {"attempt_success", "attempt_failure", "execution_complete"}:
             recorded_event.update(_provider_details())
@@ -8245,17 +8131,46 @@ async def _call_pipeline_llm(
             "parent_execution_id": parent_execution_id,
         })
         base64_response_mode_token = None
+        if retry_messages is not None:
+            call_kwargs["retry_messages"] = retry_messages
         if call_name.startswith(("CALL2-DETAIL", "DETAIL-MANGA", "DETAIL-COMPOSITE", "DETAIL-MOSS")):
             # The validator retains healthy scenes and narrows this list before
             # the next routed attempt. Other callers keep immutable requests.
-            call_kwargs["retry_messages"] = messages
+            if retry_messages is None:
+                call_kwargs["retry_messages"] = messages
             base64_response_mode_token = (
                 llm_service._gemini_base64_response_mode_ctx.set(
                     llm_service.GEMINI_BASE64_RESPONSE_ILLUSTRATION_SCENES
                 )
             )
         try:
-            result = await llm_service.callLLMTask(task_key, messages, **call_kwargs)
+            if images:
+                try:
+                    result = await llm_service.callLLMVisionTask(
+                        task_key, messages, images=images, **call_kwargs
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as vision_exc:
+                    print(
+                        f"[ILLUST_CONTEXT:{call_name}] 비전 참고 이미지 호출 실패 → 텍스트 전용으로 폴백: "
+                        f"{type(vision_exc).__name__}: {vision_exc}"
+                    )
+                    provider_metadata.clear()
+                    result = await llm_service.callLLMTask(task_key, messages, **call_kwargs)
+                else:
+                    if (
+                        (not result or str(result).startswith("[LLM 실패]"))
+                        and not provider_metadata.get("completion_tokens")
+                    ):
+                        print(
+                            f"[ILLUST_CONTEXT:{call_name}] 비전 참고 이미지 호출 실패 → 텍스트 전용으로 폴백: "
+                            f"{str(result)[:240]}"
+                        )
+                        provider_metadata.clear()
+                        result = await llm_service.callLLMTask(task_key, messages, **call_kwargs)
+            else:
+                result = await llm_service.callLLMTask(task_key, messages, **call_kwargs)
         finally:
             if base64_response_mode_token is not None:
                 llm_service._gemini_base64_response_mode_ctx.reset(
@@ -10352,6 +10267,7 @@ async def _run_resolution_stage(
     emotion: bool = False,
     background_context: dict | None = None,
     pre_resolved_characters: list[str] | None = None,
+    secondary_bot: bool = False,
 ) -> tuple[str, dict]:
     """Run one separated CHARACTER or PROFILE resolution stage.
 
@@ -10419,7 +10335,8 @@ async def _run_resolution_stage(
         draw_point_anchors=[key for key, value in current_segments.items() if value.get("draw_point")],
         emotion=emotion, background_context=background_context,
         registered_aliases=registered_aliases if not profile_inference_enabled else None,
-        pre_resolved_characters=pre_resolved_characters if decision_split else None))
+        pre_resolved_characters=pre_resolved_characters if decision_split else None,
+        secondary_bot=secondary_bot))
 
     def validate_shape(result):
         raw = _json_object_from_text(result)
@@ -10638,6 +10555,7 @@ async def _run_character_resolution(
         emotion=emotion,
         background_context=background_context,
         pre_resolved_characters=pre_resolved_characters,
+        secondary_bot=prompt_builders.is_secondary_orchestration_active(toggles),
     )
     if selection_messages is None:
         return raw_output, parsed
@@ -11486,167 +11404,178 @@ async def resolve_profiles_before_generation(
     previous_state = (history_plan or {}).get("state_before") or {}
     decision_mode = is_decision_model_prediction_mode(toggles)
     profile_output = ""
+    fallback_to_llm = False
     if decision_mode:
         # Decision-model mode: predict registered characters and their multi-profile
         # timelines consecutively with shared KV-cache prefix, then call downstream LLM
         # only for generative tasks selection mode cannot do (npc_candidates & scene_plan).
-        if progress:
-            await progress(1, "character_resolve", "판단 모델 · CURRENT 등장인물 예측")
-        decision_char = await run_stage(
-            _run_decision_character_resolution,
-            segmented_current=segmented_current,
-            candidate_names=candidate_names,
-            visual_profiles=visual_profiles,
-            stream_notify=stream_notify,
-            history_ids_sink=history_ids_sink,
-        )
-        confirmed_registered_names = list(decision_char.get("selected_names") or [])
-        decision_base_state = str(decision_char.get("base_state") or "")
-        decision_registered_profiles = _selected_visual_profiles(
-            visual_profiles,
-            confirmed_registered_names,
-            multiple_only=False,
-        )
-        profile_stage_names = [
-            name
-            for name in confirmed_registered_names
-            if len((decision_registered_profiles.get(name) or {}).get("profiles") or []) > 1
-        ]
-        profile_result = _empty_profile_result()
-        resolved_profile_folded: set[str] = set()
-        if profile_stage_names:
-            profile_resolution_inputs = _selected_visual_profiles(
-                decision_registered_profiles,
-                profile_stage_names,
-                multiple_only=True,
-            )
-            if toggles["profile_context_translate"]:
-                if progress:
-                    await progress(2, "profile_context_translation", "프로필 영어 컨텍스트 준비")
-                translated_profiles, _translation_summary = (
-                    await run_stage(
-                        prepare_profile_context_translations,
-                        profile_resolution_inputs,
-                        cache_namespace=profile_translation_namespace,
-                        stream_notify=stream_notify,
-                        history_ids_sink=history_ids_sink,
-                    )
-                )
-                await run_stage(_record_profile_context_cache_summary, _translation_summary)
-            else:
-                translated_profiles = profile_resolution_inputs
+        try:
             if progress:
-                await progress(2.5, "profile_resolve", "판단 모델 · 다중 프로필 연속 예측")
-            profile_output, profile_result = await run_stage(
-                _run_decision_profile_resolution,
+                await progress(1, "character_resolve", "판단 모델 · CURRENT 등장인물 예측")
+            decision_char = await run_stage(
+                _run_decision_character_resolution,
                 segmented_current=segmented_current,
-                candidate_names=profile_stage_names,
-                previous_state=previous_state,
-                visual_profiles=translated_profiles,
-                anchors=list(current_segments),
-                base_state=decision_base_state,
-                stream_notify=stream_notify,
-                history_ids_sink=history_ids_sink,
-            )
-            resolved_profile_folded = {name.casefold() for name in profile_stage_names}
-        else:
-            print(
-                "[ILLUST_DECISION:PROFILE] 등장 캐릭터 중 다중 프로필 대상이 없어 "
-                f"프로필 판단 모델 호출 건너뜀: characters={confirmed_registered_names}"
-            )
-
-        if selection is not None:
-            if progress:
-                await progress(3, "character_resolve", "후단 LLM · 미등록 인물·장면 선택")
-            character_output, character_result = await run_stage(
-                _run_character_resolution,
-                character_system=prompts.get("character_resolve", ""),
-                segmented_current=segmented_current,
-                current_context=current_context,
-                current_segments=current_segments,
                 candidate_names=candidate_names,
                 visual_profiles=visual_profiles,
                 stream_notify=stream_notify,
                 history_ids_sink=history_ids_sink,
-                selection_messages=selection,
-                toggles=toggles,
-                emotion=emotion,
-                background_context=background_context if emotion else None,
-                pre_resolved_characters=confirmed_registered_names,
             )
-        else:
-            character_output = str(decision_char.get("raw_output") or "")
-            character_result = deepcopy(decision_char.get("parsed") or _empty_profile_result())
-
-        character_result = _mark_current_characters_with_tracked_history(
-            character_result,
-            previous_state,
-            visual_profiles,
-        )
-        current_names = [
-            str(item.get("name") or "").strip()
-            for item in character_result.get("characters") or []
-            if isinstance(item, dict) and str(item.get("name") or "").strip()
-        ]
-        current_profiles = _selected_visual_profiles(
-            visual_profiles,
-            current_names,
-            multiple_only=False,
-        )
-        # If alias remapping from npc_candidates discovered an additional registered
-        # multi-profile character missed by Call 1, resolve its profile on the same base_state.
-        extra_multi_names = [
-            name
-            for name in current_names
-            if name.casefold() not in resolved_profile_folded
-            and len((current_profiles.get(name) or {}).get("profiles") or []) > 1
-        ]
-        if extra_multi_names:
-            extra_inputs = _selected_visual_profiles(
-                current_profiles,
-                extra_multi_names,
-                multiple_only=True,
+            confirmed_registered_names = list(decision_char.get("selected_names") or [])
+            decision_base_state = str(decision_char.get("base_state") or "")
+            decision_registered_profiles = _selected_visual_profiles(
+                visual_profiles,
+                confirmed_registered_names,
+                multiple_only=False,
             )
-            if toggles["profile_context_translate"]:
-                extra_inputs, _extra_summary = await run_stage(
-                    prepare_profile_context_translations,
-                    extra_inputs,
-                    cache_namespace=profile_translation_namespace,
+            profile_stage_names = [
+                name
+                for name in confirmed_registered_names
+                if len((decision_registered_profiles.get(name) or {}).get("profiles") or []) > 1
+            ]
+            profile_result = _empty_profile_result()
+            resolved_profile_folded: set[str] = set()
+            if profile_stage_names:
+                profile_resolution_inputs = _selected_visual_profiles(
+                    decision_registered_profiles,
+                    profile_stage_names,
+                    multiple_only=True,
+                )
+                if toggles["profile_context_translate"]:
+                    if progress:
+                        await progress(2, "profile_context_translation", "프로필 영어 컨텍스트 준비")
+                    translated_profiles, _translation_summary = (
+                        await run_stage(
+                            prepare_profile_context_translations,
+                            profile_resolution_inputs,
+                            cache_namespace=profile_translation_namespace,
+                            stream_notify=stream_notify,
+                            history_ids_sink=history_ids_sink,
+                        )
+                    )
+                    await run_stage(_record_profile_context_cache_summary, _translation_summary)
+                else:
+                    translated_profiles = profile_resolution_inputs
+                if progress:
+                    await progress(2.5, "profile_resolve", "판단 모델 · 다중 프로필 연속 예측")
+                profile_output, profile_result = await run_stage(
+                    _run_decision_profile_resolution,
+                    segmented_current=segmented_current,
+                    candidate_names=profile_stage_names,
+                    previous_state=previous_state,
+                    visual_profiles=translated_profiles,
+                    anchors=list(current_segments),
+                    base_state=decision_base_state,
                     stream_notify=stream_notify,
                     history_ids_sink=history_ids_sink,
                 )
-                await run_stage(_record_profile_context_cache_summary, _extra_summary)
-            extra_output, extra_profile_result = await run_stage(
-                _run_decision_profile_resolution,
-                segmented_current=segmented_current,
-                candidate_names=extra_multi_names,
-                previous_state=previous_state,
-                visual_profiles=extra_inputs,
-                anchors=list(current_segments),
-                base_state=decision_base_state,
-                stream_notify=stream_notify,
-                history_ids_sink=history_ids_sink,
-            )
-            if profile_result.get("characters"):
-                profile_result = _combine_profile_resolution_results(
-                    profile_result,
-                    extra_profile_result,
-                    current_profiles,
-                    list(current_segments),
+                resolved_profile_folded = {name.casefold() for name in profile_stage_names}
+            else:
+                print(
+                    "[ILLUST_DECISION:PROFILE] 등장 캐릭터 중 다중 프로필 대상이 없어 "
+                    f"프로필 판단 모델 호출 건너뜀: characters={confirmed_registered_names}"
+                )
+
+            if selection is not None:
+                if progress:
+                    await progress(3, "character_resolve", "후단 LLM · 미등록 인물·장면 선택")
+                character_output, character_result = await run_stage(
+                    _run_character_resolution,
+                    character_system=prompts.get("character_resolve", ""),
+                    segmented_current=segmented_current,
+                    current_context=current_context,
+                    current_segments=current_segments,
+                    candidate_names=candidate_names,
+                    visual_profiles=visual_profiles,
+                    stream_notify=stream_notify,
+                    history_ids_sink=history_ids_sink,
+                    selection_messages=selection,
+                    toggles=toggles,
+                    emotion=emotion,
+                    background_context=background_context if emotion else None,
+                    pre_resolved_characters=confirmed_registered_names,
                 )
             else:
-                profile_result = extra_profile_result
-                profile_output = extra_output
+                character_output = str(decision_char.get("raw_output") or "")
+                character_result = deepcopy(decision_char.get("parsed") or _empty_profile_result())
 
-        if profile_result.get("characters"):
-            base_result = _merge_character_and_profile_stage_results(
+            character_result = _mark_current_characters_with_tracked_history(
                 character_result,
-                profile_result,
-                current_profiles,
+                previous_state,
+                visual_profiles,
             )
-        else:
-            base_result = character_result
-    else:
+            current_names = [
+                str(item.get("name") or "").strip()
+                for item in character_result.get("characters") or []
+                if isinstance(item, dict) and str(item.get("name") or "").strip()
+            ]
+            current_profiles = _selected_visual_profiles(
+                visual_profiles,
+                current_names,
+                multiple_only=False,
+            )
+            # If alias remapping from npc_candidates discovered an additional registered
+            # multi-profile character missed by Call 1, resolve its profile on the same base_state.
+            extra_multi_names = [
+                name
+                for name in current_names
+                if name.casefold() not in resolved_profile_folded
+                and len((current_profiles.get(name) or {}).get("profiles") or []) > 1
+            ]
+            if extra_multi_names:
+                extra_inputs = _selected_visual_profiles(
+                    current_profiles,
+                    extra_multi_names,
+                    multiple_only=True,
+                )
+                if toggles["profile_context_translate"]:
+                    extra_inputs, _extra_summary = await run_stage(
+                        prepare_profile_context_translations,
+                        extra_inputs,
+                        cache_namespace=profile_translation_namespace,
+                        stream_notify=stream_notify,
+                        history_ids_sink=history_ids_sink,
+                    )
+                    await run_stage(_record_profile_context_cache_summary, _extra_summary)
+                extra_output, extra_profile_result = await run_stage(
+                    _run_decision_profile_resolution,
+                    segmented_current=segmented_current,
+                    candidate_names=extra_multi_names,
+                    previous_state=previous_state,
+                    visual_profiles=extra_inputs,
+                    anchors=list(current_segments),
+                    base_state=decision_base_state,
+                    stream_notify=stream_notify,
+                    history_ids_sink=history_ids_sink,
+                )
+                if profile_result.get("characters"):
+                    profile_result = _combine_profile_resolution_results(
+                        profile_result,
+                        extra_profile_result,
+                        current_profiles,
+                        list(current_segments),
+                    )
+                else:
+                    profile_result = extra_profile_result
+                    profile_output = extra_output
+
+            if profile_result.get("characters"):
+                base_result = _merge_character_and_profile_stage_results(
+                    character_result,
+                    profile_result,
+                    current_profiles,
+                )
+            else:
+                base_result = character_result
+        except llm_service.SystemOneError as exc:
+            if not exc.is_token_limit_error:
+                raise
+            print(
+                "[ILLUST_DECISION] 판단 모델 토큰 한도 초과로 기존 LLM 예측 경로로 폴백합니다: "
+                f"{exc}"
+            )
+            profile_output = ""
+            fallback_to_llm = True
+    if (not decision_mode) or fallback_to_llm:
         character_output, character_result = await run_stage(_run_character_resolution,
             character_system=prompts.get("character_resolve", ""),
             segmented_current=segmented_current,

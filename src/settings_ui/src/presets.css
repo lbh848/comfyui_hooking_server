@@ -79,7 +79,18 @@
 .presets-page button:focus-visible, .presets-page summary:focus-visible { outline: 2px solid var(--rose); outline-offset: 3px; }
 .presets-page .panel-header { flex-wrap: wrap; gap: 12px; }
 .presets-page textarea { resize: vertical; }
+.preset-group-picker { display: grid; gap: 10px; }
+.preset-visibility-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }
+.preset-visibility-controls > .field { min-width: 170px; }
+.preset-batch-group { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.preset-batch-group select { min-height: 32px; max-width: 160px; }
+.preset-group-modal { display: grid; gap: 14px; }
+.preset-group-create { display: flex; gap: 8px; flex-wrap: wrap; }
+.preset-group-create input { flex: 1 1 200px; min-width: 0; }
+.preset-group-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; max-height: 320px; overflow-y: auto; }
+.preset-group-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
+.preset-group-row input { flex: 1 1 160px; min-width: 0; }
 @media (max-width: 1100px) { .preset-layout { grid-template-columns: minmax(0, 1fr); } .preset-library-list, .preset-import-items { max-height: 320px; } }
 @media (max-width: 1200px) { .preset-visibility-columns { grid-template-columns: minmax(0, 1fr); } .preset-visibility-list { max-height: 420px; } .preset-visibility-description { min-height: 0; } }
-@media (max-width: 600px) { .preset-visibility-intro .search-field { flex-basis: 100%; } .preset-selection-toolbar .preset-actions { flex-basis: 100%; justify-content: flex-start; margin-left: 24px; } .preset-visibility-row-actions { margin-left: 28px; } }
+@media (max-width: 600px) { .preset-visibility-controls { width: 100%; } .preset-visibility-controls > .field, .preset-visibility-intro .search-field { flex: 1 1 100%; } .preset-selection-toolbar .preset-actions { flex-basis: 100%; justify-content: flex-start; margin-left: 24px; } .preset-visibility-row-actions { margin-left: 28px; } }
 @media (max-width: 600px) { .preset-panel-body { padding: 14px; } .preset-comparison { grid-template-columns: minmax(0, 1fr); } .preset-fragment { grid-template-columns: auto minmax(0, 1fr); } .preset-fragment > div { grid-column: 2; } .preset-tabs > button { flex: 1 1 140px; } .preset-toolbar > .preset-tabs { width: 100%; } .preset-categories button { padding: 7px 9px; } }

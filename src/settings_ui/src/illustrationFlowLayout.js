@@ -7,7 +7,8 @@ export function layoutNodes(nodes, kind) {
         || nodes.filter(n => n.kind === 'request' && n.task_key === 'illustration').length > 1
     );
     const hasMask = nodes.some(n => nodePreviewKind(n) === 'mask');
-    const hasRef = nodes.some(n => n.kind === 'reference');
+    const hasRef = nodes.some(n => n.kind === 'reference' && n.layout_group !== 'secondary_reference_image');
+    const hasSimpleCut = nodes.some(n => n.layout_group === 'simple_cut' || String(n.call_name || n.label || '').startsWith('SIMPLE-CUT'));
     const maskDepth = isBatchRedraw ? 1 : 5;
     const refDepth = isBatchRedraw ? (hasMask ? 2 : 1) : 6;
     const imageDepth = isBatchRedraw
@@ -55,6 +56,7 @@ export function layoutNodes(nodes, kind) {
         ['ORIGINAL-ASSET-RECOVERY', 'original_asset_recovery', 5, 2],
         ['ORIGINAL-RECOVERY', 'original_asset_recovery', 5, 2],
         ['ORIGINAL-ASSET', 'original_asset', 5, 1],
+        ['2차 NPC 참고 원화', 'secondary_reference_image', hasSimpleCut ? 3 : 2, 2],
         ['레퍼런스 전처리', 'reference_preprocessing', refDepth, 0],
         ['SLOT', 'illustration_images', imageDepth, 0],
         ['이미지 생성', 'illustration_generation', imageDepth, 1],

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronRight, Clock3, Download, FolderOpen, MapPin, Mountain, RefreshCw, Star, Sun, Trash2, WandSparkles } from "lucide-react";
+import { Check, CheckSquare, ChevronRight, Clock3, Download, Eye, FolderOpen, MapPin, Mountain, RefreshCw, Star, Sun, Trash2, WandSparkles } from "lucide-react";
 import { Empty, Modal, Panel } from "./components";
 import {
   BgAssetPlaceFolders,
@@ -9,6 +9,7 @@ import {
   type BgAssetPlaceSummary,
 } from "./BgAssetGalleryGroups";
 import { formatNonRepresentativeResult, summarizeNonRepresentativeImages, type AssetGallerySortOrder } from "./AssetGalleryGroups";
+import { AssetImageBulkDeleteModal, AssetImageSelectionBar, formatBulkImageDeleteResult, useAssetImageSelection } from "./AssetImageBulkDelete";
 import { bgAssetMedia, bgAssetOutputLabels, bgAssetRequest, useBgAssetResource, type AssetRecord } from "./bgAsset";
 import { withAssetPostprocessMedia, type PostprocessPreviewBannerState } from "./assetPostprocess";
 import type { BgAssetGalleryCombination } from "./bgAssetGallerySelection";
@@ -199,24 +200,35 @@ export function BgAssetGallery({
     [place, placeSummaries],
   );
 
-  const visibleImages: AssetRecord[] = (images.data?.images || []).filter((item: AssetRecord) => item.filename.includes(imageSearch));
-  const representative: AssetRecord | undefined = images.data?.images?.find((image: AssetRecord) => image.is_representative);
+  const allImages: AssetRecord[] = useMemo(() => images.data?.images || [], [images.data?.images]);
+  const visibleImages: AssetRecord[] = useMemo(() => {
+    const filtered = allImages.filter((item: AssetRecord) => item.filename.includes(imageSearch));
+    filtered.sort((left, right) => {
+      const byName = left.filename.localeCompare(right.filename, "ko", { numeric: true });
+      if (sortOrder === "name-asc") return byName;
+      if (sortOrder === "name-desc") return -byName;
+      const byTime = (imageTime(left)?.date.getTime() || 0) - (imageTime(right)?.date.getTime() || 0);
+      return sortOrder === "newest" ? -byTime || -byName : byTime || byName;
+    });
+    return filtered;
+  }, [allImages, imageSearch, sortOrder]);
+  const imageSelection = useAssetImageSelection({
+    enabled: !onPick && !!theme && !!place && !!atmosphere,
+    folderKey: JSON.stringify([theme, place, atmosphere]),
+    imagesLoaded: images.data !== null,
+    allImages,
+    visibleImages,
+  });
+  const representative: AssetRecord | undefined = allImages.find((image: AssetRecord) => image.is_representative);
   const nonRepSummary = useMemo(
     () => (theme
       ? summarizeNonRepresentativeImages(
-        place && atmosphere ? (images.data?.images || []) : place ? placeItems : (gallery.data?.gallery || []),
+        place && atmosphere ? allImages : place ? placeItems : (gallery.data?.gallery || []),
         place && atmosphere ? "images" : "folders",
       )
       : { deletableCount: 0, folderCount: 0, skippedNoRepCount: 0, hasRepresentative: false }),
-    [theme, place, atmosphere, images.data?.images, placeItems, gallery.data?.gallery],
+    [theme, place, atmosphere, allImages, placeItems, gallery.data?.gallery],
   );
-  visibleImages.sort((left, right) => {
-    const byName = left.filename.localeCompare(right.filename, "ko", { numeric: true });
-    if (sortOrder === "name-asc") return byName;
-    if (sortOrder === "name-desc") return -byName;
-    const byTime = (imageTime(left)?.date.getTime() || 0) - (imageTime(right)?.date.getTime() || 0);
-    return sortOrder === "newest" ? -byTime || -byName : byTime || byName;
-  });
   const showPostprocess = !onPick && !!postprocess?.active && postprocessPreview;
   const activePostprocessRevision = showPostprocess ? (postprocess?.revision || "1") : "";
   const imageUrl = (image: AssetRecord) => withAssetPostprocessMedia(
@@ -360,7 +372,10 @@ export function BgAssetGallery({
     imageWriting.current = true; setBusy(true); setError("");
     try {
       await bgAssetRequest(path, { ...target, filename: image.filename });
-      if (path === "delete_image") { setPreview(null); setDeleting(null); }
+      if (path === "delete_image") {
+        setPreview(null); setDeleting(null);
+        imageSelection.removeFilenames([image.filename]);
+      }
       const updated = await bgAssetRequest(`themes/${encodeURIComponent(target.theme)}/places/${encodeURIComponent(target.place)}/atmospheres/${encodeURIComponent(target.atmosphere)}/images`);
       images.setData(updated);
       setPreview(current => current ? updated.images?.find((item: AssetRecord) => item.filename === current.filename) || current : null);
@@ -386,6 +401,7 @@ export function BgAssetGallery({
         atmosphere: targetAtmosphere,
       });
       setCleanupOpen(false);
+      imageSelection.exitSelecting();
       setPreview(current => (current && !current.is_representative ? null : current));
       setMessage(formatNonRepresentativeResult(result, !!(targetPlace && targetAtmosphere)));
       const [updatedGallery, updatedThemes, updatedImages] = await Promise.all([
@@ -402,6 +418,46 @@ export function BgAssetGallery({
     finally { imageWriting.current = false; setBusy(false); }
   }
 
+  async function deleteSelectedImages() {
+    if (!theme || !place || !atmosphere || busy || imageWriting.current || onPick) return;
+    const targetFilenames = imageSelection.selectedFilenames;
+    if (!targetFilenames.length) return;
+    const targetTheme = theme;
+    const targetPlace = place;
+    const targetAtmosphere = atmosphere;
+    imageWriting.current = true; setBusy(true); setError(""); setMessage("");
+    try {
+      const result = await bgAssetRequest("delete_image", {
+        theme: targetTheme,
+        place: targetPlace,
+        atmosphere: targetAtmosphere,
+        filenames: targetFilenames,
+      });
+      const deletedNames: string[] = Array.isArray(result.deleted_filenames) ? result.deleted_filenames : targetFilenames;
+      const failedItems: AssetRecord[] = Array.isArray(result.failed) ? result.failed : [];
+      const deletedSet = new Set(deletedNames);
+      imageSelection.setConfirmOpen(false);
+      imageSelection.removeFilenames(deletedNames);
+      setPreview(current => (current && deletedSet.has(current.filename) ? null : current));
+      setMessage(formatBulkImageDeleteResult(result));
+      if (failedItems.length > 0) {
+        setError(`${failedItems.length}장은 삭제하지 못했습니다.`);
+      }
+      const [updatedImages, updatedGallery, updatedThemes] = await Promise.all([
+        bgAssetRequest(`themes/${encodeURIComponent(targetTheme)}/places/${encodeURIComponent(targetPlace)}/atmospheres/${encodeURIComponent(targetAtmosphere)}/images`),
+        bgAssetRequest(`themes/${encodeURIComponent(targetTheme)}/gallery`),
+        bgAssetRequest("themes"),
+      ]);
+      images.setData(updatedImages);
+      gallery.setData(updatedGallery);
+      themes.setData(updatedThemes);
+      if (!updatedImages.images?.length || !failedItems.length) {
+        imageSelection.exitSelecting();
+      }
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { imageWriting.current = false; setBusy(false); }
+  }
+
   const activeScrollArea = atmosphere
     ? imageScrollArea
     : place
@@ -411,7 +467,7 @@ export function BgAssetGallery({
         : themeScrollArea;
 
   useAssetGalleryKeyboard({
-    enabled: keyboardEnabled && !onPick && !deletingFolder && !cleanupOpen,
+    enabled: keyboardEnabled && !onPick && !deletingFolder && !cleanupOpen && !imageSelection.confirmOpen,
     busy,
     level: JSON.stringify([theme, place, atmosphere]),
     area: activeScrollArea,
@@ -419,16 +475,32 @@ export function BgAssetGallery({
     deleteActions,
     previewKey: preview?.filename || null,
     deleting: !!deleting,
-    onBack: atmosphere
-      ? () => { void browse(theme, place); }
-      : place
-        ? () => { void browse(theme); }
-        : theme
-          ? () => { void browse(""); }
-          : null,
+    onBack: imageSelection.selecting
+      ? () => imageSelection.exitSelecting()
+      : atmosphere
+        ? () => { void browse(theme, place); }
+        : place
+          ? () => { void browse(theme); }
+          : theme
+            ? () => { void browse(""); }
+            : null,
     onClosePreview: () => setPreview(null), onCloseDelete: () => setDeleting(null),
     onPreview: key => { const image = visibleImages.find(item => item.filename === key); if (image) setPreview(image); },
-    onDelete: key => { const image = place && atmosphere && images.data?.images?.find((item: AssetRecord) => item.filename === key); if (image) requestDelete(image); },
+    onDelete: key => {
+      if (preview) {
+        const image = place && atmosphere && images.data?.images?.find((item: AssetRecord) => item.filename === key);
+        if (image) requestDelete(image);
+        return;
+      }
+      if (imageSelection.selecting) {
+        if (imageSelection.selectedFilenames.length > 0) {
+          setError(""); setMessage(""); imageSelection.setConfirmOpen(true);
+        }
+        return;
+      }
+      const image = place && atmosphere && images.data?.images?.find((item: AssetRecord) => item.filename === key);
+      if (image) requestDelete(image);
+    },
     onRepresentative: key => {
       const image = place && atmosphere && images.data?.images?.find((item: AssetRecord) => item.filename === key);
       if (image) void action("set_representative", image);
@@ -461,6 +533,14 @@ export function BgAssetGallery({
   return <>
     {controls && <section className="panel asset-generation-toolbar" aria-label="배경 생성 도구">{controls}{navigation}</section>}
     <Panel className={`asset-gallery-panel${internalScroll ? " asset-gallery-scroll-panel" : ""}${scrollable ? " asset-gallery-bounded" : ""}${className ? ` ${className}` : ""}`} title={onPick ? "배경 갤러리" : "생성된 배경 에셋"} aside={<div className="asset-gallery-header-actions">
+      {!onPick && theme && place && atmosphere && <button
+        type="button"
+        className="button secondary asset-gallery-select-toggle"
+        aria-pressed={imageSelection.selecting}
+        disabled={busy || (!imageSelection.selecting && !allImages.length)}
+        title={imageSelection.selecting ? "다중 선택 모드를 종료합니다." : "삭제할 이미지를 여러 장 선택합니다."}
+        onClick={() => { setError(""); setMessage(""); imageSelection.toggleSelecting(); }}
+      ><CheckSquare size={14} aria-hidden="true" />{imageSelection.selecting ? "선택 종료" : "다중 선택"}</button>}
       {!onPick && theme && <button
         type="button"
         className="button secondary asset-gallery-cleanup-button"
@@ -507,18 +587,41 @@ export function BgAssetGallery({
         {!gallery.data && !gallery.error && <p role="status">배경 에셋을 불러오는 중…</p>}
         {gallery.data && !placeItems.length && <Empty title="배경 에셋이 없습니다">이 장소에 생성된 시간대 이미지가 없습니다.</Empty>}
       </div>}
+      {!onPick && theme && place && atmosphere && imageSelection.selecting && <AssetImageSelectionBar
+        totalCount={allImages.length}
+        visibleCount={visibleImages.length}
+        selectedCount={imageSelection.selectedFilenames.length}
+        nonRepCount={imageSelection.visibleNonRepFilenames.length}
+        filtered={!!imageSearch.trim()}
+        allVisibleSelected={imageSelection.allVisibleSelected}
+        allNonRepSelected={imageSelection.allNonRepSelected}
+        busy={busy}
+        onSelectNonRep={imageSelection.selectNonRepresentative}
+        onSelectAll={imageSelection.selectAllVisible}
+        onClear={imageSelection.clearSelection}
+        onDelete={() => { setError(""); setMessage(""); imageSelection.setConfirmOpen(true); }}
+        onExit={imageSelection.exitSelecting}
+      />}
       {theme && place && atmosphere && <div className="asset-gallery-body" data-keyboard-enabled={keyboardEnabled || undefined} ref={imageScrollArea} tabIndex={internalScroll ? 0 : undefined} role={internalScroll ? "region" : undefined} aria-label={internalScroll ? "생성된 배경 에셋 목록" : undefined}>
         {feedback}
-        <div className="asset-gallery-grid asset-gallery-images">{visibleImages.map((image: AssetRecord) => <div className={`asset-image-card${image.is_representative ? " is-representative" : ""}`} key={image.filename}>
-          <button type="button" className="asset-image" data-asset-gallery-item={image.filename} disabled={busy} onClick={() => void openImage(image)}>
-            <div className="asset-image-preview"><img loading="lazy" src={imageUrl(image)} alt={image.filename} />{image.is_representative && representativeBadge}</div>
+        <div className="asset-gallery-grid asset-gallery-images">{visibleImages.map((image: AssetRecord) => {
+          const isSelected = imageSelection.selecting && imageSelection.selectedFilenameSet.has(image.filename);
+          return <div className={`asset-image-card${image.is_representative ? " is-representative" : ""}${imageSelection.selecting ? " is-selecting" : ""}${isSelected ? " is-delete-selected" : ""}`} key={image.filename}>
+          <button type="button" className="asset-image" data-asset-gallery-item={image.filename} aria-pressed={imageSelection.selecting ? isSelected : undefined} disabled={busy} onMouseDown={imageSelection.selecting ? event => { if (event.shiftKey) event.preventDefault(); } : undefined} onClick={event => { if (imageSelection.selecting) imageSelection.toggleImage(image.filename, event.shiftKey); else void openImage(image); }}>
+            <div className="asset-image-preview"><img loading="lazy" src={imageUrl(image)} alt={image.filename} />{image.is_representative && representativeBadge}{imageSelection.selecting && <span className={`asset-image-select-badge${isSelected ? " is-selected" : ""}`} aria-hidden="true">{isSelected && <Check size={14} strokeWidth={3} />}</span>}</div>
             <span className="asset-image-caption"><span className="asset-image-filename" title={image.filename}>{image.filename}</span>{generationDuration(image) && <span className="asset-image-duration" title={durationHint}><Clock3 size={12} />{generationDuration(image)}</span>}</span>
           </button>
           {!onPick && <div className="asset-image-actions">
-            <button type="button" className="button secondary" disabled={busy} aria-pressed={!!image.is_representative} onClick={() => void action("set_representative", image)}><Star size={14} />{image.is_representative ? "대표 해제" : "대표 설정"}</button>
-            <button type="button" className="button danger" disabled={busy} aria-label={`${image.filename} 삭제`} onClick={() => requestDelete(image)}><Trash2 size={14} />삭제</button>
+            {imageSelection.selecting ? <>
+              <label className="asset-check asset-image-select-check" onMouseDown={imageSelection.onCheckboxLabelMouseDown}><input type="checkbox" disabled={busy} aria-label={`${image.filename} 삭제 선택`} checked={isSelected} onKeyDown={imageSelection.onCheckboxKeyDown} onChange={event => imageSelection.onCheckboxChange(image.filename, event)} /><span>선택</span></label>
+              <button type="button" className="button secondary asset-image-preview-button" disabled={busy} onClick={() => void openImage(image)}><Eye size={14} aria-hidden="true" />크게 보기</button>
+            </> : <>
+              <button type="button" className="button secondary" disabled={busy} aria-pressed={!!image.is_representative} onClick={() => void action("set_representative", image)}><Star size={14} />{image.is_representative ? "대표 해제" : "대표 설정"}</button>
+              <button type="button" className="button danger" disabled={busy} aria-label={`${image.filename} 삭제`} onClick={() => requestDelete(image)}><Trash2 size={14} />삭제</button>
+            </>}
           </div>}
-        </div>)}</div>
+        </div>;
+        })}</div>
         {!images.data && !images.error && <p role="status">배경 에셋을 불러오는 중…</p>}
         {images.data && !images.data.images?.length && <Empty title="배경 에셋이 없습니다">테마와 프리셋을 선택해 배경 이미지를 생성하세요.</Empty>}
       </div>}
@@ -586,6 +689,17 @@ export function BgAssetGallery({
         {error && <p className="settings-feedback error" role="alert">{error}</p>}
         <div className="modal-actions" ref={deleteActions}><button type="button" className="button secondary" autoFocus disabled={busy} onClick={() => setDeleting(null)}>취소</button><button type="button" className="button danger" disabled={busy} onClick={() => void action("delete_image", deleting.image, { theme: deleting.theme, place: deleting.place, atmosphere: deleting.atmosphere })}><Trash2 size={15} />{busy ? "삭제 중…" : "삭제"}</button></div>
       </Modal>}
+      {imageSelection.confirmOpen && theme && place && atmosphere && <AssetImageBulkDeleteModal
+        title="선택한 배경 에셋 삭제"
+        locationLabel={`${theme} / ${place} / ${atmosphere}`}
+        images={imageSelection.selectedImages}
+        allImagesCount={allImages.length}
+        busy={busy}
+        error={error}
+        imageUrl={imageUrl}
+        onClose={() => imageSelection.setConfirmOpen(false)}
+        onConfirm={() => void deleteSelectedImages()}
+      />}
       {cleanupOpen && theme && <Modal title="대표 외 이미지 일괄 삭제" className="asset-delete-modal" backgroundable={false} closeDisabled={busy} onClose={() => setCleanupOpen(false)}>
         <div className="asset-delete-target">
           {place && atmosphere && representative && <img src={imageUrl(representative)} alt="유지되는 대표 이미지" />}

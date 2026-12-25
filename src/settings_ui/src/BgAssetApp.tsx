@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, Check, ChevronDown, ChevronRight, ChevronUp, Download, Images, Layers, Menu, Mountain, Palette, RefreshCw, Settings2, Sparkles, WandSparkles, Workflow, X } from "lucide-react";
+import { BookOpen, Check, ChevronDown, ChevronRight, ChevronUp, Download, Images, Layers, LockKeyhole, Menu, Mountain, Palette, RefreshCw, Settings2, Sparkles, WandSparkles, Workflow, X } from "lucide-react";
 import { Modal } from "./components";
 import { BackgroundModals, ModalPage, useModalWorkspace } from "./ModalWorkspace";
 import { ProgramShutdown, WorkshopAccessPill, WorkshopSwitcher } from "./WorkshopControls";
@@ -64,7 +64,7 @@ const pages = [
   { id: "postprocess", label: "후처리", icon: WandSparkles, description: "원본 배경을 유지한 채 흐림 효과 등 후처리 효과를 실시간으로 확인하고 익스포트에 적용하세요." },
   { id: "style", label: "그림체 설정", icon: Palette, description: "배경 전용 그림체 프리셋을 선택·편집하거나 에셋 그림체에서 가져오세요." },
   { id: "theme", label: "배경 설정", icon: Mountain, description: "테마 아래 여러 장소를 만들고 각 장소마다 낮·노을·밤 등 시간대별 느낌을 편집하세요." },
-  { id: "workflow", label: "그림 모델 설정", icon: Workflow, description: "배경 에셋 전용 그림 모델·워크플로우·샘플링·공통 LoRA를 설정하세요." },
+  { id: "workflow", label: "그림 모델 설정", icon: Workflow, description: "배경 에셋 전용 그림 모델·워크플로우·샘플링·공통 LoRA·공통 아티스트 태그를 설정하세요." },
   ...workNavigation.items.map(item => ({ ...item, description: pageInfo[item.id].description })),
 ] as const;
 
@@ -113,6 +113,19 @@ function BgAssetAppContent() {
   const themeSettings = useBgAssetThemeSettings(draft, setDraft, tags);
   const themeMaker = useBgAssetThemeMaker(draft, themeSettings);
   const stylePresets = useBgAssetStylePresets(draft, setDraft, tags.data || {});
+  const duplicateBgStylePreset = async (name: string) => {
+    const ok = await stylePresets.mutate("create", name);
+    if (ok) setToast(`배경 그림체 프리셋을 사용자 그룹 ‘${name}’(으)로 복제했습니다.`);
+    return ok;
+  };
+  const duplicateBgThemePreset = async (name: string, source: string) => {
+    const ok = await themeSettings.duplicateTheme(name, source);
+    if (ok) {
+      setGalleryRefreshToken(token => token + 1);
+      setToast(`‘${source}’ 테마를 사용자 그룹 ‘${name}’(으)로 복제했습니다.`);
+    }
+    return ok;
+  };
 
   const changeStyleSlot = useCallback((patch: AssetRecord, isDefaults = false) => {
     setDraft(previous => ({
@@ -491,8 +504,8 @@ function BgAssetAppContent() {
           {["batch", "lore-theme", "style", "theme"].includes(info.id) ? <div className="asset-page-title-row"><h1>{info.label}</h1>{modelSummary}</div> : <h1>{info.label}</h1>}
           {info.id !== "generate" && <p>{info.description}</p>}
           {info.id === "generate" && <div className="asset-generation-summary" role="group" aria-label="배경 생성 설정">
-            <button type="button" className="button asset-generation-preset" title="그림체 설정" onClick={() => changePage("style")}><Palette size={14} /><span><small>배경 그림체</small><strong>{stylePresets.selected?.name || "선택 필요"}{stylePresets.dirty ? " · 수정됨" : ""}</strong></span></button>
-            <button type="button" className="button asset-generation-preset" title="배경 설정" onClick={() => changePage("theme")}><Mountain size={14} /><span><small>배경 설정</small><strong>{themeSettings.name ? [themeSettings.name, themeSettings.selectedPlace, themeSettings.selectedTime, activePlaceI2iLabel].filter(Boolean).join(" · ") : "선택 필요"}</strong></span></button>
+            <button type="button" className="button asset-generation-preset" title={stylePresets.locked ? `그림체 설정 · 배포 ‘${stylePresets.selected?.name}’ (읽기 전용)` : "그림체 설정"} onClick={() => changePage("style")}><Palette size={14} /><span><small>배경 그림체</small><strong>{stylePresets.selected?.name || "선택 필요"}{stylePresets.dirty ? " · 수정됨" : ""}</strong>{stylePresets.locked && <span className="asset-preset-lock-tag"><LockKeyhole size={11} aria-hidden="true" />읽기 전용</span>}</span></button>
+            <button type="button" className="button asset-generation-preset" title={themeSettings.locked ? `배경 설정 · 배포 ‘${themeSettings.name}’ (읽기 전용)` : "배경 설정"} onClick={() => changePage("theme")}><Mountain size={14} /><span><small>배경 설정</small><strong>{themeSettings.name ? [themeSettings.name, themeSettings.selectedPlace, themeSettings.selectedTime, activePlaceI2iLabel].filter(Boolean).join(" · ") : "선택 필요"}</strong>{themeSettings.locked && <span className="asset-preset-lock-tag"><LockKeyhole size={11} aria-hidden="true" />읽기 전용</span>}</span></button>
             {modelSummary}
             <div className="asset-generation-resolution" role="group" aria-label="이미지 해상도">
               <span>이미지 해상도</span>
@@ -583,6 +596,15 @@ function BgAssetAppContent() {
             disabled={busy || targetBusy || modelSelection.disabled}
             styleDisabled={stylePresets.busy}
             styleLocked={stylePresets.locked}
+            styleName={stylePresets.selected?.name || ""}
+            styleScope={stylePresets.selected?.scope}
+            styleUnlocked={stylePresets.unlocked}
+            styleError={stylePresets.error}
+            existingStyleNames={stylePresets.presets.map(preset => preset.name)}
+            onStyleScopeAction={stylePresets.scopeAction}
+            onDuplicateStyle={duplicateBgStylePreset}
+            onDuplicateTheme={duplicateBgThemePreset}
+            onNavigate={changePage}
           /></div></>} /></div>
           {autoRepScope && <AssetAutoRepresentativeModal
             scope={autoRepScope}
@@ -612,6 +634,7 @@ function BgAssetAppContent() {
             generationError={error}
             makerVisible={styleMakerOpen && info.id === "style"}
             onWorkQueue={() => changePage("work-queue")}
+            onDuplicateStyle={duplicateBgStylePreset}
           />
         </ModalPage>
 

@@ -1280,13 +1280,9 @@ def _serialize_tracked_side(
     if is_json:
         outfit_str = ", ".join(item["tag"] for item in outfit_tags)
         hair_str = ", ".join(item["tag"] for item in hair_tags)
-        serialized = json.dumps({"outfit": outfit_str, "hair": hair_str}, ensure_ascii=False)
-        has_any = bool(
-            outfit_str
-            or hair_str
-            or (isinstance(original, dict) and (original.get("call1_status") or original.get("call1_status_history")))
-        )
-        if has_any:
+        payload = {k: v for k, v in (("outfit", outfit_str), ("hair", hair_str)) if v}
+        if payload:
+            serialized = json.dumps(payload, ensure_ascii=False)
             base["call1_status"] = serialized
             base["call1_status_history"] = [serialized]
         else:
@@ -2747,10 +2743,17 @@ def _execute_skill(
         sys_text = ""
         if preset_scope == "local" and preset_name in local_presets:
             sys_text = str(local_presets.get(preset_name) or "")
+        from modes.illustration_prompt_builders import resolve_bot_secondary_settings
+        secondary = resolve_bot_secondary_settings(bot)
         return {
             "bot_name": bot_name,
-            "genre": bot.get("genre") or "",
-            "genre_work_title": bot.get("genre_work_title") or "",
+            "bot_type": secondary["bot_type"],
+            "secondary_mode": secondary["secondary_mode"],
+            "secondary_work_title": secondary["secondary_work_title"],
+            "secondary_crossover_works": secondary["secondary_crossover_works"],
+            "secondary_crossover_background": secondary["secondary_crossover_background"],
+            "genre": secondary["genre"],
+            "genre_work_title": secondary["secondary_work_title"],
             "system_prompt_preset": preset_name,
             "system_prompt_scope": preset_scope,
             "system_prompt_text": sys_text[:4000],
@@ -4380,7 +4383,7 @@ TAGGING DOMAIN RULES:
 - Prefer granular add/remove patches over full replacement unless the user asks for a full rewrite, so untouched user tags are preserved.
 
 RESPONSE PROTOCOL (CRITICAL):
-You MUST respond with EXACTLY ONE valid JSON object (no surrounding prose outside JSON).
+You MUST respond with EXACTLY ONE valid JSON object (no surrounding prose outside JSON; escape newlines as \\n inside JSON string values).
 
 Option A — Call one or more skills first to inspect data before answering:
 {
@@ -4536,6 +4539,13 @@ def _looks_like_helper_json(raw_text: str) -> bool:
     return cleaned.startswith("{") and bool(re.search(r'"action"\s*:|"calls"\s*:|"operations"\s*:', cleaned))
 
 
+_HELPER_RESPONSE_TOP_LEVEL_KEYS = frozenset({"action", "calls", "message", "response", "operations"})
+
+
+def _is_helper_response_dict(obj: Any) -> bool:
+    return isinstance(obj, dict) and any(key in obj for key in _HELPER_RESPONSE_TOP_LEVEL_KEYS)
+
+
 def _parse_helper_json(raw_text: str) -> dict | None:
     """Parse a helper step JSON object, tolerating fences and stray trailing brackets."""
     from modes.llm_prompt_edit import parse_llm_json
@@ -4544,16 +4554,16 @@ def _parse_helper_json(raw_text: str) -> dict | None:
     if not text:
         return None
     parsed = parse_llm_json(text, repair_closing_brackets=True)
-    if isinstance(parsed, dict):
+    if _is_helper_response_dict(parsed):
         return parsed
     # Strip markdown code fences if present, then try raw_decode from the first '{'.
     cleaned = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```\s*$", "", cleaned).strip()
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(strict=False)
     for match in re.finditer(r"\{", cleaned):
         try:
             obj, _end = decoder.raw_decode(cleaned, match.start())
-            if isinstance(obj, dict):
+            if _is_helper_response_dict(obj):
                 return obj
         except json.JSONDecodeError:
             continue
@@ -4991,7 +5001,7 @@ class BotHelperManager:
                         messages.append({"role": "assistant", "content": raw_text})
                         messages.append({
                             "role": "user",
-                            "content": "SYSTEM NOTICE: Your previous JSON response had a syntax error and could not be parsed. Re-emit the exact intended response as strictly valid JSON with properly quoted keys and strings.",
+                            "content": "SYSTEM NOTICE: Your previous JSON response had a syntax error and could not be parsed. Re-emit the exact intended response as strictly valid JSON with properly quoted keys and strings, escaping quotes (\\\") and newlines (\\n) inside string values.",
                         })
                         continue
                     # Graceful plain-text fallback

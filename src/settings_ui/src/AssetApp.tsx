@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, Download, Eye, Images, Layers, ListChecks, ListPlus, LoaderCircle, Menu, Palette, Play, Plus, RefreshCw, Settings2, SlidersHorizontal, Sparkles, SquareDashedMousePointer, Trash2, Upload, UserRound, Users, WandSparkles, Workflow, X } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, Download, Eye, Images, Layers, ListChecks, ListPlus, LoaderCircle, LockKeyhole, Menu, Palette, Play, Plus, RefreshCw, Settings2, SlidersHorizontal, Sparkles, SquareDashedMousePointer, Trash2, Upload, UserRound, Users, WandSparkles, Workflow, X } from "lucide-react";
 import { Badge, Empty, Modal, Panel, Toggle } from "./components";
 import { BackgroundModals, ModalPage, useModalWorkspace } from "./ModalWorkspace";
 import { ProgramShutdown, WorkshopAccessPill, WorkshopSwitcher } from "./WorkshopControls";
@@ -36,6 +36,7 @@ import { AssetAutoRepresentativeModal, type AutoRepresentativeScope } from "./As
 import { AssetGenerationLoraReferenceModal, isAssetReferenceActive } from "./AssetGenerationLoraReferenceModal";
 import { AssetExport } from "./AssetExport";
 import { AssetPostprocessPage } from "./AssetPostprocessPage";
+import { AssetEmotionPresetStudio } from "./AssetEmotionPresetStudio";
 import { useWorkspacePostprocess, type AssetPostprocessSettings } from "./assetPostprocess";
 import { AssetGenerationControls, type AssetGenerationControlsProps } from "./AssetGenerationControls";
 import { AssetGenerationTags } from "./AssetGenerationTags";
@@ -54,7 +55,8 @@ const pages = [
   { id: "postprocess", label: "후처리", icon: WandSparkles, description: "원본 에셋을 유지한 채 캐릭터 테두리 등 후처리 효과를 실시간으로 확인하고 익스포트에 적용하세요." },
   { id: "style", label: "그림체 설정", icon: Palette, description: "그림체 프리셋을 선택하고 편집하세요." },
   { id: "character", label: "캐릭터 설정", icon: UserRound, description: "캐릭터를 선택하고 편집하세요." },
-  { id: "workflow", label: "그림 모델 설정", icon: Workflow, description: "에셋 생성에 사용할 그림 모델·워크플로우·샘플링·공통 LoRA를 설정하세요." },
+  { id: "workflow", label: "그림 모델 설정", icon: Workflow, description: "에셋 생성에 사용할 그림 모델·워크플로우·샘플링·공통 LoRA·공통 아티스트 태그를 설정하세요." },
+  { id: "emotion-preset-studio", label: "AI 감정 제작소", icon: Sparkles, description: "원본 이미지를 참조하거나 말로 요청해 표정·구도 전용 프리셋 세트를 만들고, AI 검수와 비교로 다듬어 저장하세요." },
   ...workNavigation.items.map(item => ({ ...item, description: pageInfo[item.id].description })),
 ] as const;
 
@@ -165,6 +167,19 @@ function AssetAppContent() {
   const characterSettings = useAssetCharacterSettings(draft, setDraft, tags);
   const characterMaker = useAssetCharacterMaker(draft, characterSettings);
   const stylePresets = useAssetStylePresets(draft, setDraft, tags.data || {});
+  const duplicateCharacterPreset = async (name: string, source: string) => {
+    const ok = await characterSettings.duplicateCharacter(name, source);
+    if (ok) {
+      setGalleryRefreshToken(token => token + 1);
+      setToast(`‘${source}’ 캐릭터를 사용자 그룹 ‘${name}’(으)로 복제했습니다.`);
+    }
+    return ok;
+  };
+  const duplicateStylePreset = async (name: string) => {
+    const ok = await stylePresets.mutate("create", name);
+    if (ok) setToast(`그림체 프리셋을 사용자 그룹 ‘${name}’(으)로 복제했습니다.`);
+    return ok;
+  };
   const changeSlot = (patch: AssetRecord) => characterSettings.changeSettings(patch);
   const changeDefaults = (patch: AssetRecord) => characterSettings.changeSettings(patch, true);
   async function browseGallery(character: string, combination: AssetGalleryCombination | null) {
@@ -592,14 +607,14 @@ function AssetAppContent() {
       ? "그림체 프리셋을 불러오지 못했습니다. 그림체 설정에서 다시 불러오세요." : "그림체 프리셋을 불러오는 중입니다."
     : missingBatchCharacters.length > 0 ? `순차 실행 목록에서 삭제된 캐릭터(${missingBatchCharacters.join(", ")})를 제외하거나 변경하세요.`
     : missingChainStyle >= 0 ? `슬롯 ${missingChainStyle + 1}: 그림체 불러오기를 선택하세요. 일괄 설정으로 전체 슬롯에 적용할 수도 있습니다.` : "";
-  const presetActive = info.id === "style" || info.id === "character" || info.id === "postprocess";
+  const presetActive = info.id === "style" || info.id === "character" || info.id === "postprocess" || info.id === "emotion-preset-studio";
   const feedbackError = error || tags.error || modelSelection.resource.error || stylePresets.resource.error || storageError;
   return <div className={`app-shell asset-shell ${visible ? "sidebar-expanded" : "sidebar-collapsed"}${info.id === "generate" ? " asset-generation-active" : ""}${presetActive ? " asset-preset-active" : ""}${info.id === "export" ? " asset-export-active" : ""}${modals.some(item => item.backgrounded) ? " has-background-modals" : ""}`}>
     <a className="skip-link" href="#asset-main" onClick={event => { event.preventDefault(); document.getElementById("asset-main")?.focus(); }}>본문으로 이동</a>
     <header className="topbar"><div className="app-heading"><button className="icon-button sidebar-toggle" aria-label={visible ? "사이드바 접기" : "사이드바 펼치기"} aria-controls="asset-sidebar" aria-expanded={visible} onClick={() => mobile ? setMenu(value => !value) : setCollapsed(value => !value)}><Menu size={20} /></button><WorkshopSwitcher current="asset" onOpen={() => setMenu(false)} /><div className="breadcrumb"><span>에셋</span><ChevronRight size={13} /><strong>{info.label}</strong></div></div><div className="topbar-actions"><WorkshopAccessPill /><ProgramShutdown onOpen={() => setMenu(false)} /></div></header>
     {mobile && menu && <div className="sidebar-backdrop" aria-hidden="true" />}
     <aside id="asset-sidebar" className="sidebar" inert={!visible}><nav aria-label="에셋 메뉴">
-      {[{ label: "에셋", ids: ["generate", "export"] }, { label: "자동화", ids: ["batch", "postprocess"] }, { label: "프리셋 설정", ids: ["style", "character", "workflow"] }].map(group => <details className="nav-group" open key={group.label}>
+      {[{ label: "에셋", ids: ["generate", "export"] }, { label: "자동화", ids: ["batch", "postprocess"] }, { label: "프리셋 설정", ids: ["style", "character", "workflow"] }, { label: "추가 기능", ids: ["emotion-preset-studio"] }].map(group => <details className="nav-group" open key={group.label}>
         <summary>{group.label}<ChevronRight size={13} /></summary><div className="nav-group-items">{pages.filter(page => group.ids.includes(page.id)).map(({ id, label, icon: Icon }) => <a key={id} href={`#${id}`} className={`nav-item ${info.id === id ? "active" : ""}`} aria-current={info.id === id ? "page" : undefined} onClick={event => { if (event.ctrlKey || event.metaKey || event.shiftKey) return; event.preventDefault(); changePage(id); }}><Icon size={18} /><span>{label}</span>{id === "batch" && <small>{inactiveChainCount > 0 ? `${activeChains.length}/${chains.length}` : chains.length}</small>}{id === "postprocess" && postprocess.active && <small>ON</small>}</a>)}</div>
       </details>)}
       <details className="nav-group" open><summary>{workNavigation.group}<ChevronRight size={13} /></summary><div className="nav-group-items">{workNavigation.items.map(({ id, label, icon: Icon }) => <a key={id} href={`#${id}`} className={`nav-item ${info.id === id ? "active" : ""}`} aria-current={info.id === id ? "page" : undefined} onClick={event => { if (event.ctrlKey || event.metaKey || event.shiftKey) return; event.preventDefault(); changePage(id); }}><Icon size={18} /><span>{label}</span>{(id === "work-queue" || id === "llm-logs") && <WorkActivityCount page={id} />}</a>)}</div></details>
@@ -609,11 +624,11 @@ function AssetAppContent() {
       <div className="page-heading">
         <div className="asset-page-title">
           {info.id !== "generate" && <p className="eyebrow">에셋 <span>✧</span></p>}
-          {["batch", "style", "character"].includes(info.id) ? <div className="asset-page-title-row"><h1>{info.label}</h1>{modelSummary}</div> : <h1>{info.label}</h1>}
+          {["batch", "style", "character", "emotion-preset-studio"].includes(info.id) ? <div className="asset-page-title-row"><h1>{info.label}</h1>{modelSummary}</div> : <h1>{info.label}</h1>}
           {info.id !== "generate" && <p>{info.description}</p>}
           {info.id === "generate" && <div className="asset-generation-summary" role="group" aria-label="에셋 생성 설정">
-            <button type="button" className="button asset-generation-preset" title="그림체 설정" onClick={() => changePage("style")}><Palette size={14} /><span><small>그림체</small><strong>{stylePresets.selected?.name || "선택 필요"}{stylePresets.dirty ? " · 수정됨" : ""}</strong></span></button>
-            <button type="button" className="button asset-generation-preset" title="캐릭터 설정" onClick={() => changePage("character")}><UserRound size={14} /><span><small>캐릭터</small><strong>{draft.slot.character || "선택 필요"}</strong></span></button>
+            <button type="button" className="button asset-generation-preset" title={stylePresets.locked ? `그림체 설정 · 배포 ‘${stylePresets.selected?.name}’ (읽기 전용)` : "그림체 설정"} onClick={() => changePage("style")}><Palette size={14} /><span><small>그림체</small><strong>{stylePresets.selected?.name || "선택 필요"}{stylePresets.dirty ? " · 수정됨" : ""}</strong>{stylePresets.locked && <span className="asset-preset-lock-tag"><LockKeyhole size={11} aria-hidden="true" />읽기 전용</span>}</span></button>
+            <button type="button" className="button asset-generation-preset" title={characterSettings.locked ? `캐릭터 설정 · 배포 ‘${draft.slot.character}’ (읽기 전용)` : "캐릭터 설정"} onClick={() => changePage("character")}><UserRound size={14} /><span><small>캐릭터</small><strong>{draft.slot.character || "선택 필요"}</strong>{characterSettings.locked && <span className="asset-preset-lock-tag"><LockKeyhole size={11} aria-hidden="true" />읽기 전용</span>}</span></button>
             {modelSummary}
             <div className="asset-generation-resolution" role="group" aria-label="이미지 해상도">
               <span>이미지 해상도</span>
@@ -699,7 +714,20 @@ function AssetAppContent() {
             </>}
             disabled={busy || characterMaker.busy || makerTargetBusy || modelSelection.disabled}
             styleDisabled={stylePresets.busy} characterDisabled={characterSettings.scopeBusy}
-            styleLocked={stylePresets.locked} characterLocked={characterSettings.locked} /></div></>} /></div>
+            styleLocked={stylePresets.locked} characterLocked={characterSettings.locked}
+            styleName={stylePresets.selected?.name || ""}
+            styleScope={stylePresets.selected?.scope}
+            styleUnlocked={stylePresets.unlocked}
+            styleError={stylePresets.error}
+            existingStyleNames={stylePresets.presets.map(preset => preset.name)}
+            onStyleScopeAction={stylePresets.scopeAction}
+            onDuplicateStyle={duplicateStylePreset}
+            characterScope={characterSettings.scope}
+            characterUnlocked={characterSettings.unlocked}
+            characterError={characterSettings.error}
+            onCharacterScopeAction={characterSettings.scopeAction}
+            onDuplicateCharacter={duplicateCharacterPreset}
+            onNavigate={changePage} /></div></>} /></div>
           {dialog === "lora-reference" && !!galleryLocation.character && <AssetGenerationLoraReferenceModal
             {...formProps}
             slot={draft.slot}
@@ -707,8 +735,12 @@ function AssetAppContent() {
             disabled={busy || characterMaker.busy || makerTargetBusy || modelSelection.disabled}
             characterDisabled={characterSettings.scopeBusy}
             characterLocked={characterSettings.locked}
+            characterScope={characterSettings.scope}
+            characterUnlocked={characterSettings.unlocked}
             characterStatus={characterSettings.status}
             characterError={characterSettings.error}
+            onCharacterScopeAction={characterSettings.scopeAction}
+            onDuplicateCharacter={duplicateCharacterPreset}
             onNavigate={target => { setDialog(null); changePage(target); }}
             onClose={() => setDialog(null)}
           />}
@@ -727,7 +759,9 @@ function AssetAppContent() {
             generationError={error} makerVisible={makers[section] && info.id === section} onWorkQueue={() => changePage("work-queue")}
             onCharacterUpload={section === "character" ? files => void run(() => uploadCharacterImages(files), true) : undefined}
             uploadFocus={section === "character" ? activeCharacterUploadFocus : null}
-            onUploadFocusConsumed={section === "character" ? consumeCharacterUploadFocus : undefined} />
+            onUploadFocusConsumed={section === "character" ? consumeCharacterUploadFocus : undefined}
+            onDuplicateCharacter={section === "character" ? duplicateCharacterPreset : undefined}
+            onDuplicateStyle={section === "style" ? duplicateStylePreset : undefined} />
         </ModalPage>)}
         <ModalPage page="batch" pageTitle="에셋 일괄 생성" active={info.id === "batch"} onNavigate={changePage}>
           {batchBlockedReason && <p className="field-help" role="status">{batchBlockedReason}</p>}
@@ -950,6 +984,20 @@ function AssetAppContent() {
         </ModalPage>
       </>}
       <ModalPage page="postprocess" pageTitle="후처리" active={info.id === "postprocess"} onNavigate={changePage} keepMounted><AssetPostprocessPage workspace="asset" active={active && info.id === "postprocess"} initialEntity={draft.slot.character || ""} postprocess={postprocess} /></ModalPage>
+      <ModalPage page="emotion-preset-studio" pageTitle="AI 감정 제작소" active={info.id === "emotion-preset-studio"} onNavigate={changePage} keepMounted>
+        <AssetEmotionPresetStudio
+          active={active && info.id === "emotion-preset-studio"}
+          tags={tags.data || {}}
+          initialCharacter={draft.slot.character || ""}
+          initialStylePresetId={draft.slot.asset_style_preset_id || ""}
+          stylePresets={stylePresets.presets}
+          activeModelFamily={activeGenerationCapabilities.moss ? "moss" : "anima"}
+          onNotify={setToast}
+          onReloadTags={tags.reload}
+          onReloadChains={presets.reload}
+          onOpenQueue={() => changePage("work-queue")}
+        />
+      </ModalPage>
       <ModalPage page="workflow" pageTitle="그림 모델 설정" active={info.id === "workflow"} onNavigate={changePage} keepMounted><IllustModelPresets /></ModalPage>
       <ModalPage page="export" pageTitle="에셋 익스포트" active={info.id === "export"} onNavigate={changePage} keepMounted><AssetExport active={active && info.id === "export"} initialCharacter={draft.slot.character || ""} notify={setToast} postprocess={postprocessBanner} onOpenPostprocess={() => changePage("postprocess")} /></ModalPage>
       <ModalPage page="work-queue" pageTitle="작업 큐" active={info.id === "work-queue"} onNavigate={changePage}><WorkQueuePage notify={setToast} /></ModalPage>

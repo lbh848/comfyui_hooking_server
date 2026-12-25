@@ -15,13 +15,15 @@ When ``character_profile_prediction_mode == "decision_model"``:
 
 from __future__ import annotations
 
+from collections import deque
 import datetime
 import json
+import math
 import time
 import traceback
 import uuid
 from copy import deepcopy
-from typing import Any
+from typing import Any, Callable
 
 import illustration_flow
 from modes import lighbd_service, llm_service
@@ -31,6 +33,12 @@ from modes.visual_profiles import build_natural_profile_catalog, profile_by_id
 
 SYSTEMONE_MAX_QUESTIONS = 64
 SYSTEMONE_MAX_CHOICES = 26
+SYSTEMONE_DEFAULT_MAX_TOKENS = 65536
+SYSTEMONE_SAFE_REQUEST_RATIO = 0.88
+SYSTEMONE_SAFE_STATE_RATIO = 0.72
+SYSTEMONE_MIN_QUESTION_BUDGET = 4096
+SYSTEMONE_BASE_OVERHEAD_TOKENS = 512
+SYSTEMONE_PER_QUESTION_OVERHEAD_TOKENS = 36
 
 DECISION_CHARACTER_CALL_NAME = "DECISION-CHARACTER"
 DECISION_PROFILE_CALL_NAME = "DECISION-PROFILE"
@@ -40,6 +48,7 @@ CHARACTER_PRESENT_THRESHOLD = 0.5
 PROFILE_CHANGE_THRESHOLD = 0.5
 
 _CRITERIA_MAX_CHARS = 360
+_IDENTITY_SUMMARY_MAX_CHARS = 240
 
 
 def _decision_slot_metadata() -> dict[str, str]:
@@ -88,6 +97,133 @@ def _format_registered_alias_lines(
     return "\n".join(lines)
 
 
+def _estimate_systemone_text_tokens(text: str) -> int:
+    """Return a conservative UTF-8/CJK-aware token estimate for System One budgeting."""
+    if not text:
+        return 0
+    return (len(str(text).encode("utf-8")) + 2) // 3
+
+
+def _estimate_question_tokens(qkey: str, qspec: dict) -> int:
+    serialized = json.dumps({qkey: qspec}, ensure_ascii=False, separators=(",", ":"))
+    return _estimate_systemone_text_tokens(serialized) + SYSTEMONE_PER_QUESTION_OVERHEAD_TOKENS
+
+
+def _estimate_questions_tokens(questions: dict[str, dict]) -> int:
+    return sum(_estimate_question_tokens(k, v) for k, v in questions.items())
+
+
+def _safe_request_token_budget(max_tokens: int = SYSTEMONE_DEFAULT_MAX_TOKENS) -> int:
+    limit = max(2048, int(max_tokens or SYSTEMONE_DEFAULT_MAX_TOKENS))
+    return max(2048, int(limit * SYSTEMONE_SAFE_REQUEST_RATIO))
+
+
+def _safe_state_token_budget(max_tokens: int = SYSTEMONE_DEFAULT_MAX_TOKENS) -> int:
+    limit = max(2048, int(max_tokens or SYSTEMONE_DEFAULT_MAX_TOKENS))
+    req_budget = _safe_request_token_budget(limit)
+    return max(
+        1024,
+        min(
+            int(limit * SYSTEMONE_SAFE_STATE_RATIO),
+            req_budget - SYSTEMONE_MIN_QUESTION_BUDGET,
+        ),
+    )
+
+
+def _extract_character_identity_entries(
+    selected_profiles: dict[str, dict],
+    selected_names: list[str],
+    registered_aliases: dict[str, list[str]] | None,
+) -> list[dict[str, Any]]:
+    """Collect deduplicated canonical names, non-canonical aliases, and card identity descriptions."""
+    entries: list[dict[str, Any]] = []
+    for raw_name in selected_names:
+        name = str(raw_name or "").strip()
+        if not name:
+            continue
+        aliases: list[str] = []
+        seen_aliases: set[str] = {name.casefold()}
+        if registered_aliases:
+            for raw_alias in registered_aliases.get(name) or ():
+                alias = str(raw_alias or "").strip()
+                folded = alias.casefold()
+                if alias and folded not in seen_aliases:
+                    seen_aliases.add(folded)
+                    aliases.append(alias)
+
+        descriptions: list[str] = []
+        seen_descriptions: set[str] = set()
+        profile_group = selected_profiles.get(name) if isinstance(selected_profiles, dict) else None
+        for profile in (profile_group.get("profiles") or []) if isinstance(profile_group, dict) else []:
+            if not isinstance(profile, dict):
+                continue
+            raw_desc = (
+                profile.get("visual_context_english")
+                or profile.get("visual_context")
+                or ""
+            )
+            cleaned_desc = " ".join(str(raw_desc).split()).strip()
+            folded_desc = cleaned_desc.casefold()
+            if cleaned_desc and folded_desc not in seen_descriptions:
+                seen_descriptions.add(folded_desc)
+                descriptions.append(cleaned_desc)
+
+        entries.append({
+            "name": name,
+            "aliases": aliases,
+            "descriptions": descriptions,
+        })
+    return entries
+
+
+def _format_compact_character_directory(
+    entries: list[dict[str, Any]],
+    *,
+    include_descriptions: bool = True,
+    desc_max_chars: int = _IDENTITY_SUMMARY_MAX_CHARS,
+) -> str:
+    """Format a compact, deduplicated identity lookup directory without repeating headers or aliases."""
+    if not entries:
+        return ""
+    if include_descriptions:
+        subtitle = (
+            "Canonical roster with known aliases and card-authored identity references "
+            "(identity lookup only; does not establish CURRENT participation, story chronology, "
+            "wardrobe, action, or active profile):"
+        )
+    else:
+        subtitle = (
+            "Canonical roster with known aliases "
+            "(identity lookup only; does not establish CURRENT participation):"
+        )
+    lines = ["# REGISTERED CHARACTER IDENTITY DIRECTORY", subtitle]
+    for entry in entries:
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        aliases = [str(a).strip() for a in (entry.get("aliases") or ()) if str(a).strip()]
+        alias_part = f" ({', '.join(aliases)})" if aliases else ""
+        desc_part = ""
+        if include_descriptions:
+            descriptions = [
+                str(d).strip() for d in (entry.get("descriptions") or ()) if str(d).strip()
+            ]
+            if len(descriptions) == 1:
+                summary = _truncate_criteria_text(descriptions[0], limit=desc_max_chars)
+                desc_part = f": {summary}"
+            elif len(descriptions) > 1:
+                selected_descs = descriptions[:3]
+                per_limit = max(60, (desc_max_chars - 6) // len(selected_descs))
+                joined = " | ".join(
+                    _truncate_criteria_text(desc, limit=per_limit)
+                    for desc in selected_descs
+                )
+                summary = _truncate_criteria_text(joined, limit=desc_max_chars)
+                desc_part = f": {summary}"
+        lines.append(f"- {name}{alias_part}{desc_part}")
+    return "\n".join(lines)
+
+
 def build_decision_base_state(
     *,
     segmented_current: str,
@@ -95,6 +231,8 @@ def build_decision_base_state(
     registered_aliases: dict[str, list[str]] | None = None,
     card_identity_context: str = "",
     persona_context: str = "",
+    character_directory: str = "",
+    current_first: bool = False,
 ) -> str:
     """Build the shared static prefix state reused across sequential decision calls.
 
@@ -106,25 +244,35 @@ def build_decision_base_state(
     if str(persona_context or "").strip():
         sections.append(str(persona_context).strip())
 
-    names = [str(name or "").strip() for name in (selected_names or []) if str(name or "").strip()]
-    if names:
-        roster_lines = [
-            "# COMPLETE REGISTERED CHARACTER ROSTER",
-            json.dumps(names, ensure_ascii=False),
-        ]
-        alias_lines = _format_registered_alias_lines(names, registered_aliases)
-        if alias_lines:
-            roster_lines.append("Registered canonical name to known aliases:")
-            roster_lines.append(alias_lines)
-        sections.append("\n".join(roster_lines))
+    roster_sections: list[str] = []
+    if str(character_directory or "").strip():
+        roster_sections.append(str(character_directory).strip())
+    else:
+        names = [str(name or "").strip() for name in (selected_names or []) if str(name or "").strip()]
+        if names:
+            roster_lines = [
+                "# COMPLETE REGISTERED CHARACTER ROSTER",
+                json.dumps(names, ensure_ascii=False),
+            ]
+            alias_lines = _format_registered_alias_lines(names, registered_aliases)
+            if alias_lines:
+                roster_lines.append("Registered canonical name to known aliases:")
+                roster_lines.append(alias_lines)
+            roster_sections.append("\n".join(roster_lines))
 
-    if str(card_identity_context or "").strip():
-        sections.append(str(card_identity_context).strip())
+        if str(card_identity_context or "").strip():
+            roster_sections.append(str(card_identity_context).strip())
 
-    sections.append(
+    current_section = (
         "# FULL CURRENT CONTEXT SEGMENTS\n"
         + str(segmented_current or "").strip()
     )
+    if current_first:
+        sections.append(current_section)
+        sections.extend(roster_sections)
+    else:
+        sections.extend(roster_sections)
+        sections.append(current_section)
     return "\n\n".join(sections)
 
 
@@ -285,6 +433,41 @@ def _chunk_questions(questions: dict[str, dict], chunk_size: int = SYSTEMONE_MAX
         return []
     limit = max(1, min(SYSTEMONE_MAX_QUESTIONS, int(chunk_size)))
     return [dict(items[i:i + limit]) for i in range(0, len(items), limit)]
+
+
+def _chunk_questions_for_budget(
+    state: str,
+    questions: dict[str, dict],
+    *,
+    max_questions: int = SYSTEMONE_MAX_QUESTIONS,
+    token_budget: int | None = None,
+) -> list[dict[str, dict]]:
+    """Pack questions sequentially into chunks respecting both count and token budget."""
+    if not questions:
+        return []
+    limit = max(1, min(SYSTEMONE_MAX_QUESTIONS, int(max_questions)))
+    effective_budget = (
+        int(token_budget)
+        if token_budget is not None
+        else _safe_request_token_budget()
+    )
+    state_tokens = _estimate_systemone_text_tokens(state) + SYSTEMONE_BASE_OVERHEAD_TOKENS
+    available = max(0, effective_budget - state_tokens)
+
+    chunks: list[dict[str, dict]] = []
+    cur: dict[str, dict] = {}
+    cur_tokens = 0
+    for qkey, qspec in questions.items():
+        q_tokens = _estimate_question_tokens(qkey, qspec)
+        if cur and (len(cur) >= limit or cur_tokens + q_tokens > available):
+            chunks.append(cur)
+            cur = {}
+            cur_tokens = 0
+        cur[qkey] = qspec
+        cur_tokens += q_tokens
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 
 def _parse_noul_answer(answer: Any, *, threshold: float = CHARACTER_PRESENT_THRESHOLD) -> tuple[bool, float]:
@@ -449,6 +632,10 @@ async def _invoke_decision_flow_call(
     stream_notify=None,
     history_ids_sink: list[str] | None = None,
     result_out: dict[str, Any] | None = None,
+    batch_calls: list[tuple[str, dict[str, dict]]] | None = None,
+    rebuild_batches_for_limit: Callable[
+        [int, dict[str, dict]], list[tuple[str, dict[str, dict]]] | None
+    ] | None = None,
 ) -> str:
     """Execute one System One decision stage with flow tracking and history logging."""
     from modes import illustration_context_pipeline as pipeline
@@ -528,23 +715,145 @@ async def _invoke_decision_flow_call(
         "llm_slot": meta["slot"],
     })
 
-    chunks = _chunk_questions(questions, SYSTEMONE_MAX_QUESTIONS)
+    work_queue: deque[tuple[str, dict[str, dict]]] = deque()
+    current_max_tokens = SYSTEMONE_DEFAULT_MAX_TOKENS
+    current_chunk_cap = SYSTEMONE_MAX_QUESTIONS
+    rebuilt_limits: set[int] = set()
+    total_chunks_sent = 0
     merged_answers: dict[str, Any] = {}
     total_input_tokens = 0
     total_output_tokens = 0
     last_model = meta["model"]
 
+    def _enqueue_batches(
+        batches: list[tuple[str, dict[str, dict]]],
+        *,
+        max_q: int,
+        limit_tokens: int,
+        prepend: bool = False,
+    ) -> None:
+        token_budget = _safe_request_token_budget(limit_tokens)
+        packed: list[tuple[str, dict[str, dict]]] = []
+        for b_state, b_q in batches:
+            for sub in _chunk_questions_for_budget(
+                b_state,
+                b_q,
+                max_questions=max_q,
+                token_budget=token_budget,
+            ):
+                packed.append((b_state, sub))
+        if prepend:
+            for item in reversed(packed):
+                work_queue.appendleft(item)
+        else:
+            work_queue.extend(packed)
+
+    initial_batches = batch_calls if batch_calls is not None else [(state, questions)]
+    _enqueue_batches(
+        initial_batches,
+        max_q=current_chunk_cap,
+        limit_tokens=current_max_tokens,
+    )
+
     try:
-        for chunk in chunks:
+        while work_queue:
             illustration_flow.raise_if_cancel_requested()
-            response = await llm_service.callSystemOne(
-                state,
-                chunk,
-                slot=llm_service.LLM_DECISION_SLOT,
-                log_history=True,
-                task_key=task_key,
-                call_name=call_name,
-            )
+            chunk_state, raw_chunk = work_queue.popleft()
+            chunk = {
+                k: v for k, v in raw_chunk.items() if k not in merged_answers
+            }
+            if not chunk:
+                continue
+            try:
+                response = await llm_service.callSystemOne(
+                    chunk_state,
+                    chunk,
+                    slot=llm_service.LLM_DECISION_SLOT,
+                    log_history=True,
+                    task_key=task_key,
+                    call_name=call_name,
+                )
+            except llm_service.SystemOneError as exc:
+                if not exc.is_token_limit_error:
+                    raise
+                effective_limit = (
+                    min(current_max_tokens, exc.max_tokens)
+                    if (exc.max_tokens and exc.max_tokens > 0)
+                    else current_max_tokens
+                )
+                current_max_tokens = effective_limit
+                est_chunk_q = _estimate_questions_tokens(chunk)
+                state_too_large = bool(
+                    exc.required_tokens is not None
+                    and exc.max_tokens is not None
+                    and (exc.required_tokens - int(est_chunk_q * 1.35)) >= exc.max_tokens
+                )
+                if len(chunk) > 1 and not state_too_large:
+                    if (
+                        exc.required_tokens is not None
+                        and exc.max_tokens is not None
+                        and est_chunk_q > 0
+                    ):
+                        excess = max(1, exc.required_tokens - exc.max_tokens)
+                        per_q = max(1.0, est_chunk_q / len(chunk))
+                        drop_count = math.ceil(
+                            (excess + max(1024, int(exc.max_tokens * 0.05))) / per_q
+                        )
+                        new_cap = max(1, min(len(chunk) // 2, len(chunk) - drop_count))
+                    else:
+                        new_cap = max(1, len(chunk) // 2)
+                    current_chunk_cap = min(current_chunk_cap, new_cap)
+                    print(
+                        f"[ILLUST_DECISION] System One 토큰 한도 초과({exc}) -> "
+                        f"질문 청크 축소 재시도: {len(chunk)} -> {new_cap}"
+                    )
+                    old_remaining = list(work_queue)
+                    work_queue.clear()
+                    if old_remaining:
+                        _enqueue_batches(
+                            old_remaining,
+                            max_q=current_chunk_cap,
+                            limit_tokens=effective_limit,
+                        )
+                    for sub in reversed(_chunk_questions(chunk, new_cap)):
+                        work_queue.appendleft((chunk_state, sub))
+                    continue
+
+                if (
+                    rebuild_batches_for_limit is not None
+                    and effective_limit not in rebuilt_limits
+                ):
+                    remaining_questions: dict[str, dict] = {}
+                    for qk, qv in chunk.items():
+                        if qk not in merged_answers:
+                            remaining_questions[qk] = qv
+                    for _, pending_q in work_queue:
+                        for qk, qv in pending_q.items():
+                            if qk not in merged_answers and qk not in remaining_questions:
+                                remaining_questions[qk] = qv
+                    rebuilt_limits.add(effective_limit)
+                    rebuilt = rebuild_batches_for_limit(effective_limit, remaining_questions)
+                    if rebuilt and any(
+                        len(bs) < len(chunk_state) or len(bq) < len(chunk)
+                        for bs, bq in rebuilt
+                    ):
+                        if any(len(bs) < len(chunk_state) for bs, _ in rebuilt):
+                            current_chunk_cap = SYSTEMONE_MAX_QUESTIONS
+                        work_queue.clear()
+                        _enqueue_batches(
+                            rebuilt,
+                            max_q=current_chunk_cap,
+                            limit_tokens=effective_limit,
+                        )
+                        print(
+                            f"[ILLUST_DECISION] System One 토큰 한도 초과({exc}) -> "
+                            f"경량/분할 상태로 재구성 후 재시도 "
+                            f"(limit={effective_limit}, batches={len(work_queue)})"
+                        )
+                        continue
+                raise
+
+            total_chunks_sent += 1
             if isinstance(response.get("answers"), dict):
                 merged_answers.update(response["answers"])
             usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
@@ -565,7 +874,7 @@ async def _invoke_decision_flow_call(
                 "input_tokens": total_input_tokens,
                 "output_tokens": total_output_tokens,
             },
-            "chunks": len(chunks),
+            "chunks": total_chunks_sent,
         }
         if isinstance(result_out, dict):
             result_out["result"] = merged_result
@@ -669,16 +978,16 @@ async def predict_registered_characters_with_decision_model(
     selected_roster = list(selected_profiles)
     registered_aliases = registered_aliases_from_profiles(selected_profiles)
     persona_context = pipeline._persona_identity_context(selected_profiles, selected_roster)
-    card_identity_context = pipeline._character_card_identity_context(selected_profiles, selected_roster)
-
-    base_state = build_decision_base_state(
-        segmented_current=segmented_current,
-        selected_names=selected_roster,
-        registered_aliases=registered_aliases,
-        card_identity_context=card_identity_context,
-        persona_context=persona_context,
+    identity_entries = _extract_character_identity_entries(
+        selected_profiles,
+        selected_roster,
+        registered_aliases,
     )
     if not selected_roster:
+        base_state = build_decision_base_state(
+            segmented_current=segmented_current,
+            persona_context=persona_context,
+        )
         print("[ILLUST_DECISION:CHARACTER] 등록 캐릭터가 없어 판단 모델 호출 건너뜀")
         return {
             "base_state": base_state,
@@ -688,24 +997,33 @@ async def predict_registered_characters_with_decision_model(
             "parsed": pipeline._empty_profile_result(),
         }
 
+    entry_by_name = {entry["name"]: entry for entry in identity_entries}
     questions: dict[str, dict] = {}
     key_to_name: dict[str, str] = {}
+    entry_by_qkey: dict[str, dict[str, Any]] = {}
     for index, name in enumerate(selected_roster):
         qkey = f"char_{index}"
         key_to_name[qkey] = name
-        aliases = [
-            str(alias).strip()
-            for alias in (registered_aliases.get(name) or ())
-            if str(alias or "").strip() and str(alias).strip().casefold() != name.casefold()
-        ]
+        entry = entry_by_name.get(name)
+        if entry is not None:
+            entry_by_qkey[qkey] = entry
+        aliases = (
+            list(entry.get("aliases") or ())
+            if entry is not None
+            else [
+                str(alias).strip()
+                for alias in (registered_aliases.get(name) or ())
+                if str(alias or "").strip() and str(alias).strip().casefold() != name.casefold()
+            ]
+        )
         alias_hint = (
-            f" (known aliases: {', '.join(aliases)})"
+            f" (aliases: {', '.join(aliases)})"
             if aliases
             else ""
         )
         is_persona = bool((selected_profiles.get(name) or {}).get("is_persona") is True)
         persona_hint = (
-            " This character is the configured user persona; first-person self-reference written from the user/player perspective counts as participation."
+            " Configured user persona: first-person user/player self-reference counts as participation."
             if is_persona
             else ""
         )
@@ -713,23 +1031,131 @@ async def predict_registered_characters_with_decision_model(
             "type": "noul",
             "instructions": (
                 f"Does registered character '{name}'{alias_hint} actively participate in FULL CURRENT CONTEXT SEGMENTS "
-                "(physically present, acting, speaking, addressed in scene, or visually depicted)? "
-                "Resolve aliases, titles, pronouns, and delayed identity reveals semantically from CURRENT only. "
-                "Do not mark true if the character is only mentioned in memory, conversation, rumor, or absent from the scene, "
-                "or if an unregistered person merely shares a similar role or trait."
+                "(physically present, acting, speaking, addressed, or visually depicted)? "
+                "Resolve aliases, titles, pronouns, and delayed identity reveals from CURRENT only; "
+                "false if only mentioned in memory/dialogue/rumor, absent, or a different unregistered person."
                 + persona_hint
             ),
             "criteria": {
-                "true": (
-                    f"'{name}' is established in CURRENT as physically present, acting, speaking, directly addressed, "
-                    "or visually depicted in at least one CURRENT segment."
-                ),
-                "false": (
-                    f"'{name}' does not participate in CURRENT (absent, only mentioned in passing/memory/dialogue, "
-                    "or confused with a different unregistered person)."
-                ),
+                "true": f"'{name}' actively participates in at least one CURRENT segment.",
+                "false": f"'{name}' does not participate in CURRENT (absent, only mentioned, or a different person).",
             },
         }
+
+    current_only_base_state = build_decision_base_state(
+        segmented_current=segmented_current,
+        persona_context=persona_context,
+    )
+
+    def _build_scoped_batches(
+        target_limit: int,
+        target_questions: dict[str, dict],
+    ) -> list[tuple[str, dict[str, dict]]]:
+        req_budget = _safe_request_token_budget(target_limit)
+        prefix_tokens = (
+            _estimate_systemone_text_tokens(current_only_base_state)
+            + SYSTEMONE_BASE_OVERHEAD_TOKENS
+        )
+        include_desc = (req_budget - prefix_tokens) >= 12000
+        batches: list[tuple[str, dict[str, dict]]] = []
+        cur_entries: list[dict[str, Any]] = []
+        cur_questions: dict[str, dict] = {}
+        cur_q_tokens = 0
+        for qkey, qspec in target_questions.items():
+            entry = entry_by_qkey.get(qkey)
+            q_tokens = _estimate_question_tokens(qkey, qspec)
+            if cur_questions:
+                cand_entries = (
+                    [*cur_entries, entry] if entry is not None else cur_entries
+                )
+                cand_dir = _format_compact_character_directory(
+                    cand_entries,
+                    include_descriptions=include_desc,
+                )
+                cand_dir_tokens = _estimate_systemone_text_tokens(cand_dir)
+                if (
+                    len(cur_questions) >= SYSTEMONE_MAX_QUESTIONS
+                    or prefix_tokens + cand_dir_tokens + cur_q_tokens + q_tokens > req_budget
+                ):
+                    batch_dir = _format_compact_character_directory(
+                        cur_entries,
+                        include_descriptions=include_desc,
+                    )
+                    batch_state = build_decision_base_state(
+                        segmented_current=segmented_current,
+                        persona_context=persona_context,
+                        character_directory=batch_dir,
+                        current_first=True,
+                    )
+                    batches.append((batch_state, cur_questions))
+                    cur_entries = []
+                    cur_questions = {}
+                    cur_q_tokens = 0
+            if entry is not None:
+                cur_entries.append(entry)
+            cur_questions[qkey] = qspec
+            cur_q_tokens += q_tokens
+        if cur_questions:
+            batch_dir = _format_compact_character_directory(
+                cur_entries,
+                include_descriptions=include_desc,
+            )
+            batch_state = build_decision_base_state(
+                segmented_current=segmented_current,
+                persona_context=persona_context,
+                character_directory=batch_dir,
+                current_first=True,
+            )
+            batches.append((batch_state, cur_questions))
+        return batches
+
+    state_budget = _safe_state_token_budget(SYSTEMONE_DEFAULT_MAX_TOKENS)
+    full_dir = _format_compact_character_directory(
+        identity_entries,
+        include_descriptions=True,
+    )
+    full_state = build_decision_base_state(
+        segmented_current=segmented_current,
+        persona_context=persona_context,
+        character_directory=full_dir,
+    )
+    batch_calls: list[tuple[str, dict[str, dict]]] | None = None
+    if _estimate_systemone_text_tokens(full_state) <= state_budget:
+        base_state = full_state
+    else:
+        alias_dir = _format_compact_character_directory(
+            identity_entries,
+            include_descriptions=False,
+        )
+        alias_state = build_decision_base_state(
+            segmented_current=segmented_current,
+            persona_context=persona_context,
+            character_directory=alias_dir,
+        )
+        if _estimate_systemone_text_tokens(alias_state) <= state_budget:
+            base_state = alias_state
+            print(
+                "[ILLUST_DECISION:CHARACTER] 전체 디렉터리 토큰 예산 초과 -> "
+                f"별칭 전용 경량 디렉터리로 전환 (roster={len(selected_roster)})"
+            )
+        else:
+            base_state = current_only_base_state
+            batch_calls = _build_scoped_batches(SYSTEMONE_DEFAULT_MAX_TOKENS, questions)
+            print(
+                "[ILLUST_DECISION:CHARACTER] 디렉터리 토큰 예산 초과 -> "
+                f"현재 문맥 우선 분할 배치로 전환 (roster={len(selected_roster)}, batches={len(batch_calls)})"
+            )
+
+    active_base_state = [base_state]
+
+    def _rebuild_character_batches(
+        limit_tokens: int,
+        remaining_questions: dict[str, dict],
+    ) -> list[tuple[str, dict[str, dict]]] | None:
+        if not remaining_questions:
+            return None
+        active_base_state[0] = current_only_base_state
+        return _build_scoped_batches(limit_tokens, remaining_questions)
 
     result_box: dict[str, Any] = {}
     raw_output = await _invoke_decision_flow_call(
@@ -743,6 +1169,8 @@ async def predict_registered_characters_with_decision_model(
         stream_notify=stream_notify,
         history_ids_sink=history_ids_sink,
         result_out=result_box,
+        batch_calls=batch_calls,
+        rebuild_batches_for_limit=_rebuild_character_batches,
     )
     answers = (result_box.get("result") or {}).get("answers") or {}
 
@@ -767,7 +1195,7 @@ async def predict_registered_characters_with_decision_model(
         f"scores={{{', '.join(f'{k}: {v:.2f}' for k, v in probabilities.items())}}}"
     )
     return {
-        "base_state": base_state,
+        "base_state": active_base_state[0],
         "selected_names": confirmed_names,
         "probabilities": probabilities,
         "raw_output": raw_output,
@@ -858,6 +1286,40 @@ async def predict_profiles_with_decision_model(
             tracked_state=tracked_state,
             catalog=catalog,
         )
+
+    minimal_profile_state_cache: list[str] = []
+
+    def _minimal_profile_state() -> str:
+        if not minimal_profile_state_cache:
+            minimal_persona = pipeline._persona_identity_context(selected_profiles, target_names)
+            minimal_base = build_decision_base_state(
+                segmented_current=segmented_current,
+                selected_names=None,
+                persona_context=minimal_persona,
+            )
+            minimal_profile_state_cache.append(
+                build_decision_profile_state(
+                    base_state=minimal_base,
+                    tracked_state=tracked_state,
+                    catalog=build_natural_profile_catalog(selected_profiles),
+                )
+            )
+        return minimal_profile_state_cache[0]
+
+    if _estimate_systemone_text_tokens(profile_state) > _safe_state_token_budget(SYSTEMONE_DEFAULT_MAX_TOKENS):
+        minimal_state = _minimal_profile_state()
+        if _estimate_systemone_text_tokens(minimal_state) < _estimate_systemone_text_tokens(profile_state):
+            print("[ILLUST_DECISION:PROFILE] 상태 토큰 예산 초과로 경량 프로필 상태로 전환")
+            profile_state = minimal_state
+
+    def _rebuild_profile_batches(
+        limit_tokens: int,
+        remaining_questions: dict[str, dict],
+    ) -> list[tuple[str, dict[str, dict]]] | None:
+        minimal_state = _minimal_profile_state()
+        if len(minimal_state) < len(profile_state) and remaining_questions:
+            return [(minimal_state, remaining_questions)]
+        return None
 
     is_simple_batched = (static_prefix is not None) or (prebuilt_state is not None)
     per_char_meta: dict[str, dict[str, Any]] = {}
@@ -1010,6 +1472,7 @@ async def predict_profiles_with_decision_model(
         stream_notify=stream_notify,
         history_ids_sink=history_ids_sink,
         result_out=stage1_box,
+        rebuild_batches_for_limit=_rebuild_profile_batches,
     )
     stage1_answers = (stage1_box.get("result") or {}).get("answers") or {}
 
@@ -1094,6 +1557,7 @@ async def predict_profiles_with_decision_model(
                 stream_notify=stream_notify,
                 history_ids_sink=history_ids_sink,
                 result_out=stage2_box,
+                rebuild_batches_for_limit=_rebuild_profile_batches,
             )
             timeline_answers = (stage2_box.get("result") or {}).get("answers") or {}
             for name in changing_names:
@@ -1145,6 +1609,7 @@ async def predict_profiles_with_decision_model(
                 stream_notify=stream_notify,
                 history_ids_sink=history_ids_sink,
                 result_out=coarse_box,
+                rebuild_batches_for_limit=_rebuild_profile_batches,
             )
             coarse_answers = (coarse_box.get("result") or {}).get("answers") or {}
 
@@ -1230,6 +1695,7 @@ async def predict_profiles_with_decision_model(
                     stream_notify=stream_notify,
                     history_ids_sink=history_ids_sink,
                     result_out=fine_box,
+                    rebuild_batches_for_limit=_rebuild_profile_batches,
                 )
                 fine_answers = (fine_box.get("result") or {}).get("answers") or {}
                 for fqkey, (name, fine_anchor, valid_pair, fallback_pid) in fine_qmeta.items():

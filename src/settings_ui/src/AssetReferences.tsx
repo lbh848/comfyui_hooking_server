@@ -127,8 +127,8 @@ export function AssetReferences({ slot, onChange, showOptions = true, batchPatch
           {deliveryOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         <label className="field">Strength · 레퍼런스 강도<input type="number" min="0" max="2" step="0.05" value={settings.snapref_strength} onChange={event => change({ snapref_strength: Number(event.target.value) })} /></label>
         <label className="field">Fidelity · 디테일 유지<input type="number" min="0" max="1" step="0.05" value={settings.snapref_fidelity} onChange={event => change({ snapref_fidelity: Number(event.target.value) })} /></label>
-        {!moss && <label className="field">Ref 모드<select value={assetBatchSelectValue(batchPatch, ["snapref_mode"], settings.snapref_mode)} onChange={event => change({ snapref_mode: event.target.value === assetBatchSkip ? undefined : event.target.value })}>
-          {batchPatch && <option value={assetBatchSkip}>적용 안 함</option>}<option value="char">캐릭터 외형</option><option value="cs">외형 + 화풍</option></select></label>}
+        <label className="field">참조 방식<select value={assetBatchSelectValue(batchPatch, ["snapref_mode"], settings.snapref_mode)} onChange={event => change({ snapref_mode: event.target.value === assetBatchSkip ? undefined : event.target.value })}>
+          {batchPatch && <option value={assetBatchSkip}>적용 안 함</option>}<option value="char">캐릭터 외형</option><option value="cs">외형 + 화풍</option></select></label>
         {moss
           ? <label className="field">레퍼런스 해상도 (MP)<input type="number" min={MOSS_REF_MIN_MEGAPIXELS} max={MOSS_REF_MAX_MEGAPIXELS} step="0.05" value={settings.moss_ref_megapixels} onChange={event => change({ moss_ref_megapixels: Number(event.target.value) })} /></label>
           : <label className="field">레퍼런스 해상도 (MP)<input type="number" min="0.1" max="4" step="0.05" value={settings.snapref_megapixels} onChange={event => change({ snapref_megapixels: Number(event.target.value) })} /></label>}

@@ -6,7 +6,7 @@ import {
   imagePdfDefaults, isDecisionService, isDecisionSlot, isRisuSlot,
   LLM_DECISION_DEFAULT_MODEL, LLM_DECISION_DEFAULT_URL,
   llmSp, llmSpProfile, llmSpReasoningSummary, llmSpWorkflow,
-  llmSlotLabel, risuModelModeLabel, services, serviceName, type LlmSlot, type LocalReasoningEffort,
+  llmSlotLabel, risuModelModeLabel, services, serviceName, type LlmSlot, type LocalReasoningEffort, type LocalVisionDevice,
 } from "./llm";
 import { httpUrl } from "./urls";
 import { LlmTestModal } from "./LlmTestModal";
@@ -125,11 +125,16 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
   const spProfile = llmSpProfile(slot.id);
   const spWorkflow = spProfile ? llmSpWorkflow(slot.local_workflow) : null;
   const spUsesEffort = spWorkflow?.reasoning_control === "effort";
+  const spSupportsVisionDevice = Boolean(spWorkflow?.supports_vision_device);
   const spThinkingMode: "off" | "on" = slot.local_thinking_mode === "on" ? "on" : "off";
   const spReasoningEffort: LocalReasoningEffort =
     slot.local_reasoning_effort === "low" || slot.local_reasoning_effort === "high" || slot.local_reasoning_effort === "xhigh"
       ? slot.local_reasoning_effort
       : "off";
+  const spVisionDevice: LocalVisionDevice =
+    slot.local_vision_device === "gpu" || slot.local_vision_device === "cpu"
+      ? slot.local_vision_device
+      : "auto";
   const risuSlot = isRisuSlot(slot.id);
   const decisionSlot = isDecisionSlot(slot.id);
   const decisionProviders = draft.llmProviders.filter((entry) => isDecisionService(entry.service));
@@ -342,6 +347,16 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
                 </select>
                 <span className="field-help">입력·추론·응답을 포함한 한도입니다. 크게 설정할수록 메모리를 더 사용합니다.</span>
               </label>
+              {spSupportsVisionDevice ? (
+                <label className="field">비전 처리
+                  <select value={spVisionDevice} onChange={(event) => edit({ local_vision_device: event.target.value as LocalVisionDevice })}>
+                    {llmSp.vision_devices.map((item) => (
+                      <option key={item.id} value={item.id}>{item.label}</option>
+                    ))}
+                  </select>
+                  <span className="field-help">GPU는 이미지를 1초 미만으로 처리하지만 VRAM 약 1.2~1.7GB를 사용합니다. CPU는 VRAM을 절약하고 대기열 선행 프리캐시를 사용합니다. 변경 시 다음 요청부터 적용됩니다.</span>
+                </label>
+              ) : null}
               {spWorkflow.supports_vram_headroom ? (
                 <NumberField key={`${slot.id}-${slot.vram_headroom_mib ?? llmSp.vram_headroom_mib}`} label="VRAM 여유 목표 (MiB)"
                   value={slot.vram_headroom_mib ?? llmSp.vram_headroom_mib} max={llmSp.vram_headroom_max_mib}

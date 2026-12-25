@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
 from comfy_installer.python_runtime import (
     ManagedPythonError,
@@ -36,6 +36,9 @@ from comfy_installer.runtime_state import load_runtime_receipt
 
 
 VALID_VRAM_MODES = {"auto", "highvram", "lowvram", "novram"}
+VALID_VRAM_MANAGEMENT_MODES = ("dynamic", "disabled", "workshop_beta")
+SOYA_VRAM_MANAGER_ENV_KEY = "SOYA_VRAM_MANAGER"
+COMFY_FREE_RESEND_SECONDS = 10.0
 COMFY_INSTANCE_IDS = (1, 2, 3)
 DEFAULT_COMFY_PORTS: dict[int, int] = {
     1: 28211,
@@ -78,6 +81,7 @@ DEFAULT_COMFY_LAUNCH_PROFILE: dict[str, Any] = {
     "listen_all": False,
     "fast": False,
     "disable_dynamic_vram": False,
+    "vram_management_mode": "dynamic",
     "vram_mode": "auto",
     "cuda_device": None,
     "extra_args": "",
@@ -227,6 +231,19 @@ def normalize_comfy_launch_profile(value: Any) -> dict[str, Any]:
         if not isinstance(value[key], bool):
             raise ComfyRuntimeValidationError(f"{key} 값은 true/false여야 합니다.")
         profile[key] = value[key]
+
+    if "vram_management_mode" in value:
+        mode = value["vram_management_mode"]
+        if not isinstance(mode, str) or mode not in VALID_VRAM_MANAGEMENT_MODES:
+            raise ComfyRuntimeValidationError(
+                "VRAM 관리 방식은 dynamic/disabled/workshop_beta 중 하나여야 합니다."
+            )
+        profile["vram_management_mode"] = mode
+        profile["disable_dynamic_vram"] = mode != "dynamic"
+    else:
+        profile["vram_management_mode"] = (
+            "disabled" if profile["disable_dynamic_vram"] else "dynamic"
+        )
 
     vram_mode = value.get("vram_mode", profile["vram_mode"])
     if vram_mode == "normalvram":
@@ -407,12 +424,23 @@ def comfy_launch_profile_extra_args(value: Any) -> tuple[str, ...]:
         arguments.extend(("--cuda-device", str(profile["cuda_device"])))
     if profile["vram_mode"] != "auto":
         arguments.append(f"--{profile['vram_mode']}")
-    if profile["disable_dynamic_vram"]:
+    if profile["vram_management_mode"] != "dynamic":
         arguments.append("--disable-dynamic-vram")
     if profile["fast"]:
         arguments.append("--fast")
     arguments.extend(parse_comfy_extra_args(profile["extra_args"]))
     return tuple(arguments)
+
+
+def comfy_launch_profile_env(
+    value: Any, *, cpu_only: bool = False
+) -> dict[str, str]:
+    """Return profile-specific environment variables for launching ComfyUI."""
+
+    profile = normalize_comfy_launch_profile(value)
+    if profile["vram_management_mode"] == "workshop_beta" and not cpu_only:
+        return {SOYA_VRAM_MANAGER_ENV_KEY: "workshop_beta"}
+    return {}
 
 
 @dataclass
@@ -825,6 +853,13 @@ class ComfyRuntimeManager:
 
             from console_encoding import utf8_subprocess_env
             env = comfy_launch_env(utf8_subprocess_env())
+            env.pop(SOYA_VRAM_MANAGER_ENV_KEY, None)
+            env.update(
+                comfy_launch_profile_env(
+                    normalized_profile,
+                    cpu_only=installed_cpu_runtime(self.comfy_root),
+                )
+            )
             env["PYTHONUNBUFFERED"] = "1"
             env["LORA_MANAGER_PORTABLE"] = "1"
             env["LORA_MANAGER_STANDALONE"] = "0"
@@ -1068,10 +1103,11 @@ async def request_comfy_memory_cleanup(
     *,
     instance_id: int,
     port: int,
+    host: str = "127.0.0.1",
 ) -> dict[str, Any]:
     """Request native cleanup and report WD14 cache release from the same API."""
 
-    url = f"http://127.0.0.1:{port}/free"
+    url = f"http://{host}:{port}/free"
     request_body = {"unload_models": True, "free_memory": True}
     released_tag_models = None
     print(
@@ -1125,6 +1161,87 @@ async def request_comfy_memory_cleanup(
             "실행 중인 작업이 있으면 완료 후 적용됩니다."
         ),
     }
+
+
+async def read_comfy_memory_status(
+    session: ClientSession, base_url: str
+) -> dict[str, Any] | None:
+    """Return live model and queue state, or None when it can't be read right now.
+
+    Raises ComfyRuntimeApiError when this ComfyUI doesn't serve the route.
+    """
+
+    try:
+        async with session.get(
+            f"{base_url}/soya/local_llm/status",
+            timeout=ClientTimeout(total=3, connect=2),
+        ) as response:
+            if response.status == 404:
+                raise ComfyRuntimeApiError(
+                    "ComfyUI에 메모리 상태 API가 없습니다. (HTTP 404)"
+                )
+            if response.status != 200:
+                return None
+            status = await response.json()
+    except (ClientError, TimeoutError, ValueError):
+        return None
+    return status if isinstance(status, dict) else None
+
+
+async def post_comfy_free(session: ClientSession, base_url: str) -> None:
+    """Set the /free flags that the prompt worker applies between prompts."""
+
+    async with session.post(
+        f"{base_url}/free",
+        json={"unload_models": True, "free_memory": True},
+        timeout=ClientTimeout(total=5, connect=2),
+    ) as response:
+        response.raise_for_status()
+
+
+async def wait_for_comfy_memory_cleanup(
+    session: ClientSession, base_url: str, *, timeout_seconds: float = 15.0
+) -> tuple[bool, dict[str, Any] | None]:
+    """Poll until a requested /free is applied; return (confirmed, last status)."""
+
+    last_status = None
+    requested_at = time.monotonic()
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            while True:
+                await asyncio.sleep(0.15)
+                status = await read_comfy_memory_status(session, base_url)
+                if status is None:
+                    continue
+                last_status = status
+                if (
+                    not status.get("free_flags_pending")
+                    and int(status.get("comfy_loaded_models") or 0) == 0
+                    and int(status.get("workshop_vram_live_states") or 0) == 0
+                ):
+                    return True, status
+                # A /free that arrives while the idle worker is still in its
+                # post-prompt GC doesn't wake it, so its flags stay pending.
+                # They also stay pending while a release runs, which only
+                # workshop_vram_busy shows, so the interval outlasts the rest.
+                if status.get("workshop_vram_busy"):
+                    requested_at = time.monotonic()
+                elif (
+                    status.get("free_flags_pending")
+                    and int(status.get("queue_running") or 0) == 0
+                    and int(status.get("queue_pending") or 0) == 0
+                    and time.monotonic() - requested_at >= COMFY_FREE_RESEND_SECONDS
+                ):
+                    requested_at = time.monotonic()
+                    try:
+                        await post_comfy_free(session, base_url)
+                    except (ClientError, TimeoutError) as exc:
+                        print(
+                            "[COMFY_RUNTIME] VRAM/RAM 정리 재요청 실패: "
+                            f"url={base_url}/free, error={type(exc).__name__}: {exc}"
+                        )
+    except TimeoutError:
+        return False, last_status
 
 
 def autostart_comfy_instances(

@@ -9,6 +9,7 @@ import time
 import traceback
 from typing import Any, Awaitable, Callable
 
+from llm_token_usage import usage_history_fields
 from modes import llm_prompt_edit, llm_service
 
 from .service import DanbooruRagError, get_danbooru_rag_service
@@ -407,6 +408,7 @@ class DanbooruKnowledgeAssistant:
                 "output": output if isinstance(output, str) else str(output),
                 "completion_tokens": int(usage.get("completion_tokens") or 0),
                 "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                **usage_history_fields(usage),
                 "elapsed": round(time.perf_counter() - started, 3),
                 "tps": float(usage.get("tps") or 0.0),
                 "status": status,

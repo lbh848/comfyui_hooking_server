@@ -22,6 +22,7 @@ export function AssetExportProgress({
   itemUnit,
   downloadUrl,
   onCancel,
+  actionLabel = "내보내기",
 }: {
   job: AssetExportJob | null;
   cancelling: boolean;
@@ -29,6 +30,7 @@ export function AssetExportProgress({
   itemUnit: string;
   downloadUrl: string;
   onCancel: () => void;
+  actionLabel?: string;
 }) {
   if (!job) return null;
 
@@ -40,13 +42,13 @@ export function AssetExportProgress({
     const currentText = [job.current_item, job.current_file].filter(Boolean).join(" · ");
     const actionText = actionLabels[job.current_action];
     const title = (cancelling || job.cancel_requested)
-      ? "ZIP 내보내기 취소 중…"
+      ? `ZIP ${actionLabel} 취소 중…`
       : job.phase === "finalizing"
         ? "ZIP 파일 마무리 중…"
         : "ZIP 파일 생성 중";
 
     return (
-      <section className="asset-export-progress-card" aria-label="ZIP 내보내기 진행 상태" aria-live="polite">
+      <section className="asset-export-progress-card" aria-label={`ZIP ${actionLabel} 진행 상태`} aria-live="polite">
         <div className="asset-export-progress-head">
           <div className="asset-export-progress-title">
             <strong>{title}</strong>
@@ -60,14 +62,14 @@ export function AssetExportProgress({
             onClick={onCancel}
           >
             <X size={14} aria-hidden="true" />
-            {cancelling || job.cancel_requested ? "취소 중…" : "내보내기 취소"}
+            {cancelling || job.cancel_requested ? "취소 중…" : `${actionLabel} 취소`}
           </button>
         </div>
 
         <div
           className="asset-export-progress-track"
           role="progressbar"
-          aria-label="ZIP 내보내기 진행률"
+          aria-label={`ZIP ${actionLabel} 진행률`}
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={percent}
@@ -101,7 +103,7 @@ export function AssetExportProgress({
 
   if (job.status === "completed" && downloadUrl) {
     return (
-      <section className="asset-export-progress-card is-completed" aria-label="ZIP 내보내기 완료" aria-live="polite">
+      <section className="asset-export-progress-card is-completed" aria-label={`ZIP ${actionLabel} 완료`} aria-live="polite">
         <div className="asset-export-progress-head">
           <div className="asset-export-progress-title">
             <Check size={16} aria-hidden="true" />

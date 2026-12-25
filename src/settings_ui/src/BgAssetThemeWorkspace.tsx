@@ -376,10 +376,10 @@ export function BgAssetThemeWorkspace({
           <button type="button" className="button primary" disabled={themeActionDisabled} onClick={() => { setDialogError(""); setDialog({ kind: "create-theme", name: "" }); }}>
             <Plus size={14} />테마 추가
           </button>
-          <button type="button" className="button secondary" disabled={themeActionDisabled || !themeName} onClick={() => {
+          <button type="button" className={`button ${themeSettings.locked ? "primary" : "secondary"}`} disabled={themeActionDisabled || !themeName} onClick={() => {
             setDialogError("");
             setDialog({ kind: "duplicate-theme", source: themeName, name: uniqueCopyName(themeName, Object.keys(tags.themes || {})) });
-          }}><Copy size={14} />복제</button>
+          }}><Copy size={14} />{themeSettings.locked ? "사용자로 복제" : "복제"}</button>
           <button type="button" className="button danger" disabled={themeActionDisabled || !themeName || themeSettings.locked} onClick={() => void deleteCurrentTheme()}>
             <Trash2 size={14} />삭제
           </button>

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, FolderOpen, ImagePlus, Trash2 } from "lucide-react";
 import { Empty, Modal, Toggle } from "./components";
 import { IllustrationFeedback } from "./IllustBackups";
@@ -57,11 +57,12 @@ export function normalizeStyleRef(value: IllustrationData | null | undefined): S
   };
 }
 
-export function IllustStyleRef({ value, readOnly, inventory, onChange }: {
+export function IllustStyleRef({ value, readOnly, inventory, onChange, onUploadingChange }: {
   value: IllustrationData | null | undefined;
   readOnly: boolean;
   inventory: Resources;
   onChange: (next: StyleRefSettings) => void;
+  onUploadingChange: (uploading: boolean) => void;
 }) {
   const scope = useModelSettingsScope();
   const request = useModelSettingsRequest();
@@ -72,6 +73,10 @@ export function IllustStyleRef({ value, readOnly, inventory, onChange }: {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [preview, setPreview] = useState<StyleRefImage | null>(null);
+  useEffect(() => {
+    onUploadingChange(uploading);
+    return () => onUploadingChange(false);
+  }, [uploading, onUploadingChange]);
 
   const settings = normalizeStyleRef(value);
   const remainingSlots = Math.max(0, MAX_STYLE_REF_IMAGES - settings.images.length);

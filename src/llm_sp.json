@@ -4,6 +4,7 @@
   "default_workflow": "gemma4_workflow_source_path",
   "default_thinking_mode": "off",
   "default_reasoning_effort": "off",
+  "default_vision_device": "auto",
   "workflow_name": "배포_공방_Gemma4_이미지분석",
   "workflow_filename": "배포_공방_Gemma4_이미지분석_V1_0.json",
   "workflow_binding": "gemma4_workflow_source_path",
@@ -31,6 +32,11 @@
     {"id": "high", "label": "high"},
     {"id": "xhigh", "label": "xhigh"}
   ],
+  "vision_devices": [
+    {"id": "auto", "label": "자동 (16GB 이상 GPU)"},
+    {"id": "gpu", "label": "GPU (빠른 분석 · VRAM 사용)"},
+    {"id": "cpu", "label": "CPU (VRAM 절약 · 선행 프리캐시)"}
+  ],
   "workflows": [
     {
       "id": "gemma4_workflow_source_path",
@@ -43,7 +49,8 @@
       "model_name": "Gemma 4 12B Uncensored",
       "quantization": "Q4_K_M",
       "default_context_size": 12288,
-      "supports_vram_headroom": true
+      "supports_vram_headroom": true,
+      "supports_vision_device": false
     },
     {
       "id": "qwen4_strata_workflow_source_path",
@@ -56,7 +63,8 @@
       "model_name": "Qwen4 35B-A3B Uncensored (Strata · MTP)",
       "quantization": "UD-IQ4_XS (4-bit) + PLE-IQ4_NL",
       "default_context_size": 32768,
-      "supports_vram_headroom": false
+      "supports_vram_headroom": false,
+      "supports_vision_device": true
     }
   ],
   "slots": [

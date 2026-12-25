@@ -1,8 +1,11 @@
 export type CbsPart = { text: string; syntax: boolean };
 
+const PRESERVED_CBS_TOKEN_RE = /^\{\{[ \t]*user[ \t]*\}\}$/i;
+
 export function analyzeCbsSyntax(text: string): { parts: CbsPart[]; content: string } {
   const parts: CbsPart[] = [];
   let cursor = 0;
+  let plainStart = 0;
   while (cursor < text.length) {
     const start = text.indexOf("{{", cursor);
     if (start < 0) break;
@@ -18,10 +21,16 @@ export function analyzeCbsSyntax(text: string): { parts: CbsPart[]; content: str
     // Preserve an unfinished expression rather than treating its trailing prose
     // as syntax. Only complete expressions are marked for removal.
     if (depth > 0) break;
-    if (start > cursor) parts.push({ text: text.slice(cursor, start), syntax: false });
-    parts.push({ text: text.slice(start, end), syntax: true });
+    const token = text.slice(start, end);
+    if (PRESERVED_CBS_TOKEN_RE.test(token)) {
+      cursor = end;
+      continue;
+    }
+    if (start > plainStart) parts.push({ text: text.slice(plainStart, start), syntax: false });
+    parts.push({ text: token, syntax: true });
     cursor = end;
+    plainStart = end;
   }
-  if (cursor < text.length) parts.push({ text: text.slice(cursor), syntax: false });
+  if (plainStart < text.length) parts.push({ text: text.slice(plainStart), syntax: false });
   return { parts, content: parts.filter(part => !part.syntax).map(part => part.text).join("") };
 }

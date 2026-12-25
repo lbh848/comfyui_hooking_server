@@ -13,6 +13,8 @@ LLM_SP_THINKING_MODES = tuple(item["id"] for item in LLM_SP["thinking_modes"])
 LLM_SP_DEFAULT_THINKING_MODE = LLM_SP["default_thinking_mode"]
 LLM_SP_REASONING_EFFORTS = tuple(item["id"] for item in LLM_SP["reasoning_efforts"])
 LLM_SP_DEFAULT_REASONING_EFFORT = LLM_SP["default_reasoning_effort"]
+LLM_SP_VISION_DEVICES = tuple(item["id"] for item in LLM_SP["vision_devices"])
+LLM_SP_DEFAULT_VISION_DEVICE = LLM_SP["default_vision_device"]
 RETIRED_LLM_SP_SLOTS = frozenset({"llm_sp2"})
 LLM_RISU_SLOT = "llm_risu"
 LLM_RISU_SERVICE = "risu_bridge"
@@ -49,6 +51,7 @@ SLOT_DEFAULTS = {
     "local_workflow": LLM_SP_DEFAULT_WORKFLOW,
     "local_thinking_mode": LLM_SP_DEFAULT_THINKING_MODE,
     "local_reasoning_effort": LLM_SP_DEFAULT_REASONING_EFFORT,
+    "local_vision_device": LLM_SP_DEFAULT_VISION_DEVICE,
     "stream": True, "vision_compress": False, "gemini_base64": False,
     "pdf_prompt": False, "pdf_prompt_format": "pdf", "max_tokens": 0,
     "pdf_image_media_resolution": "medium",
@@ -75,6 +78,7 @@ LLM_ROUTING_CATALOG = json.loads(Path(__file__).with_name("llm_routing_catalog.j
 RETIRED_LLM_ROUTING_TASKS = {
     "illustration_multi_char_mask", "illustration_visual_correction", "illustration_visual_selection",
     "illustration_original_asset_recovery",
+    "classify_face_tags", "refine_lb_extra",
 }
 # Derived stages share their owning stage's model and retry policy while keeping
 # distinct task keys for execution history, queue priority, and flow inspection.
@@ -82,6 +86,8 @@ DERIVED_LLM_ROUTING_TASKS = (
     ("illustration_multi_char_mask", "illustration_call2"),
     ("illustration_call2_keyvis", "illustration_call2"),
     ("illustration_original_asset_recovery", "illustration_original_asset"),
+    ("classify_face_tags", "tag_classify_refine"),
+    ("refine_lb_extra", "tag_classify_refine"),
 )
 
 
@@ -133,6 +139,12 @@ def validate_local_reasoning_effort(local_reasoning_effort: str) -> str:
     return local_reasoning_effort
 
 
+def validate_local_vision_device(local_vision_device: str) -> str:
+    if not isinstance(local_vision_device, str) or local_vision_device not in LLM_SP_VISION_DEVICES:
+        raise ValueError("공방-로컬 LLM의 비전 처리 장치를 선택하세요.")
+    return local_vision_device
+
+
 def local_workflow_spec(local_workflow: str | None = None) -> dict:
     key = local_workflow if isinstance(local_workflow, str) and local_workflow in LLM_SP_WORKFLOWS else LLM_SP_DEFAULT_WORKFLOW
     return LLM_SP_WORKFLOWS[key]
@@ -143,13 +155,15 @@ def fixed_sp_slot(slot_id: str = LLM_SP["id"], *, reasoning_budget_tokens: int |
                   vram_headroom_mib: int = LLM_SP["vram_headroom_mib"],
                   local_workflow: str = LLM_SP_DEFAULT_WORKFLOW,
                   local_thinking_mode: str = LLM_SP_DEFAULT_THINKING_MODE,
-                  local_reasoning_effort: str = LLM_SP_DEFAULT_REASONING_EFFORT) -> dict:
+                  local_reasoning_effort: str = LLM_SP_DEFAULT_REASONING_EFFORT,
+                  local_vision_device: str = LLM_SP_DEFAULT_VISION_DEVICE) -> dict:
     slot_id = normalize_sp_slot_id(slot_id)
     profile = LLM_SP_SLOTS[slot_id]
     workflow_id = validate_local_workflow(local_workflow)
     workflow = LLM_SP_WORKFLOWS[workflow_id]
     thinking_mode = validate_local_thinking_mode(local_thinking_mode)
     reasoning_effort = validate_local_reasoning_effort(local_reasoning_effort)
+    vision_device = validate_local_vision_device(local_vision_device)
     budget = profile["reasoning_budget_tokens"]
     if reasoning_budget_tokens not in (None, 0):
         if type(reasoning_budget_tokens) is not int or reasoning_budget_tokens not in LLM_SP["reasoning_budgets"]:
@@ -161,6 +175,7 @@ def fixed_sp_slot(slot_id: str = LLM_SP["id"], *, reasoning_budget_tokens: int |
             "local_workflow": workflow_id,
             "local_thinking_mode": thinking_mode,
             "local_reasoning_effort": reasoning_effort,
+            "local_vision_device": vision_device,
             "context_size": validate_context_size(context_size),
             "vram_headroom_mib": vram_headroom_mib,
             "reasoning_budget_tokens": budget,
@@ -245,6 +260,7 @@ def normalize_llm_slot(slot: dict) -> dict:
             local_workflow=slot.get("local_workflow", LLM_SP_DEFAULT_WORKFLOW),
             local_thinking_mode=slot.get("local_thinking_mode", LLM_SP_DEFAULT_THINKING_MODE),
             local_reasoning_effort=slot.get("local_reasoning_effort", LLM_SP_DEFAULT_REASONING_EFFORT),
+            local_vision_device=slot.get("local_vision_device", LLM_SP_DEFAULT_VISION_DEVICE),
         )
     if slot.get("id") in LLM_RISU_SLOTS:
         return fixed_risu_slot(
@@ -281,9 +297,40 @@ def _migrate_lore_npc_route(routing: dict) -> dict:
     return routing
 
 
+_TAG_CLASSIFY_REFINE_KEY = "tag_classify_refine"
+_TAG_CLASSIFY_REFINE_LEGACY_KEYS = ("classify_face_tags", "refine_lb_extra")
+_TAG_CLASSIFY_REFINE_DEFAULTS = next(
+    task["defaults"] for task in LLM_ROUTING_CATALOG["tasks"] if task["key"] == _TAG_CLASSIFY_REFINE_KEY
+)
+
+
+def _is_default_route(entry: dict, defaults: dict) -> bool:
+    return all(entry.get(field, default) == default for field, default in defaults.items())
+
+
+def _route_migration_priority(entry: dict, defaults: dict) -> tuple[int, int]:
+    has_primary = int(bool(str(entry.get("primary") or "").strip()))
+    customized = int(not _is_default_route(entry, defaults))
+    return (has_primary, customized)
+
+
+def migrate_tag_classify_refine_route(routing: dict) -> dict:
+    routing = dict(routing)
+    legacy_entries = [routing.pop(key, None) for key in _TAG_CLASSIFY_REFINE_LEGACY_KEYS]
+    if _TAG_CLASSIFY_REFINE_KEY not in routing:
+        candidates = [entry for entry in legacy_entries if isinstance(entry, dict)]
+        if candidates:
+            selected = max(
+                candidates,
+                key=lambda entry: _route_migration_priority(entry, _TAG_CLASSIFY_REFINE_DEFAULTS),
+            )
+            routing[_TAG_CLASSIFY_REFINE_KEY] = copy.deepcopy(selected)
+    return routing
+
+
 def _migrate_routing_targets(routing: dict) -> dict:
     migrated = {}
-    for key, entry in _migrate_lore_npc_route(routing).items():
+    for key, entry in migrate_tag_classify_refine_route(_migrate_lore_npc_route(routing)).items():
         if isinstance(entry, dict):
             updated = dict(entry)
             if updated.get("primary") in RETIRED_LLM_SP_SLOTS:
@@ -538,6 +585,8 @@ def migrate_document(value: dict, root: Path) -> dict:
                     slot = {**slot, "local_thinking_mode": LLM_SP_DEFAULT_THINKING_MODE}
                 if slot.get("local_reasoning_effort") not in LLM_SP_REASONING_EFFORTS:
                     slot = {**slot, "local_reasoning_effort": LLM_SP_DEFAULT_REASONING_EFFORT}
+                if slot.get("local_vision_device") not in LLM_SP_VISION_DEVICES:
+                    slot = {**slot, "local_vision_device": LLM_SP_DEFAULT_VISION_DEVICE}
                 if slot.get("local_workflow") not in LLM_SP_WORKFLOWS:
                     slot = {**slot, "local_workflow": LLM_SP_DEFAULT_WORKFLOW}
             kept_llms.append(normalize_llm_slot(slot))
@@ -557,6 +606,7 @@ def migrate_document(value: dict, root: Path) -> dict:
             slot.setdefault("local_workflow", LLM_SP_DEFAULT_WORKFLOW)
             slot.setdefault("local_thinking_mode", LLM_SP_DEFAULT_THINKING_MODE)
             slot.setdefault("local_reasoning_effort", LLM_SP_DEFAULT_REASONING_EFFORT)
+            slot.setdefault("local_vision_device", LLM_SP_DEFAULT_VISION_DEVICE)
             slot["reasoning_preset"] = migrate_reasoning_preset(
                 slot.get("reasoning_preset", "auto"), slot.get("model", ""),
                 providers.get(slot["providerId"], {}).get("service", ""))
@@ -629,6 +679,7 @@ def runtime_config(document: dict) -> dict:
             result[f"llm_local_workflow{suffix}"] = slot["local_workflow"]
             result[f"llm_local_thinking_mode{suffix}"] = slot["local_thinking_mode"]
             result[f"llm_local_reasoning_effort{suffix}"] = slot["local_reasoning_effort"]
+            result[f"llm_local_vision_device{suffix}"] = slot["local_vision_device"]
             result[f"llm_service{suffix}"] = LLM_SP["service"]
             result[f"llm_provider_id{suffix}"] = LLM_SP["service"]
         elif slot["id"] in LLM_RISU_SLOTS:

@@ -21,6 +21,7 @@ from llm_settings import (
     SLOT_PATTERN,
     risu_slot_display_model,
 )
+from llm_token_usage import usage_history_fields
 
 
 class TestImage(BaseModel):
@@ -202,10 +203,7 @@ class LlmTestService:
                         history.update(elapsed=elapsed, completion_tokens=tokens,
                                        prompt_tokens=usage.get("prompt_tokens"), ttft=usage.get("ttft"),
                                        tps=tokens / elapsed if tokens is not None and elapsed else None)
-                        history.update({key: usage[key] for key in (
-                            "cached_tokens", "reasoning_text", "reasoning_chars", "reasoning_tokens",
-                            "tokens_estimated", "reasoning_tokens_estimated",
-                        ) if key in usage})
+                        history.update(usage_history_fields(usage))
                         try:
                             self.history_writer(history)
                         except Exception as exc:

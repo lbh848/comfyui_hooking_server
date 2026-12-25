@@ -64,6 +64,18 @@ def public_download_url(value: object) -> str:
     return urlunsplit((url.scheme, url.netloc, url.path, query, ""))
 
 
+def model_download_url(metadata: dict, manifest_url: object = "") -> str:
+    """The stable download link recorded for an installed model, or an empty string."""
+    civitai = metadata.get("civitai") if isinstance(metadata.get("civitai"), dict) else {}
+    download_url = public_download_url(manifest_url)
+    if not download_url:
+        download_url = public_download_url(metadata.get("download_url") or metadata.get("downloadUrl") or civitai.get("downloadUrl"))
+    version_id = metadata.get("version_id") if metadata.get("source") == "civitai" else civitai.get("id")
+    if not download_url and str(version_id).isdecimal():
+        download_url = f"https://civitai.com/api/download/models/{version_id}"
+    return download_url or public_download_url(metadata.get("hf_url"))
+
+
 class ResourceDeleteBlockedError(RuntimeError):
     """The current install manifest does not permit deleting this file."""
 
@@ -119,6 +131,13 @@ class ResourceLibrary:
         root = self._read_root(model, links)
         return preview_path(model, root) if root else None
 
+    def manifest_models(self) -> dict[Path, dict]:
+        """Install-manifest entries by the resolved file they belong to."""
+        return {
+            (self.root.parent / model["relative_path"].replace("\\", "/")).resolve(): model
+            for model in load_install_manifest().models
+        }
+
     def scan(self) -> dict:
         result: dict[str, list] = {"models": [], "loras": []}
         previews: dict[str, tuple[Path, Path]] = {}
@@ -133,10 +152,7 @@ class ResourceLibrary:
         manifest_models: dict[Path, dict] = {}
         manifest_error = ""
         try:
-            manifest_models = {
-                (self.root.parent / model["relative_path"].replace("\\", "/")).resolve(): model
-                for model in load_install_manifest().models
-            }
+            manifest_models = self.manifest_models()
         except (ManifestError, OSError, RuntimeError):
             manifest_error = MANIFEST_UNAVAILABLE
         visited: set[Path] = set()
@@ -177,15 +193,7 @@ class ResourceLibrary:
                 identity = hashlib.sha256(relative.as_posix().encode("utf-8")).hexdigest()
                 link = self.links.match(path, links)
                 metadata = self._metadata(path, links)
-                civitai = metadata.get("civitai") if isinstance(metadata.get("civitai"), dict) else {}
-                download_url = public_download_url(manifest_models.get(path.resolve(), {}).get("url"))
-                if not download_url:
-                    download_url = public_download_url(metadata.get("download_url") or metadata.get("downloadUrl") or civitai.get("downloadUrl"))
-                version_id = metadata.get("version_id") if metadata.get("source") == "civitai" else civitai.get("id")
-                if not download_url and str(version_id).isdecimal():
-                    download_url = f"https://civitai.com/api/download/models/{version_id}"
-                if not download_url:
-                    download_url = public_download_url(metadata.get("hf_url"))
+                download_url = model_download_url(metadata, manifest_models.get(path.resolve(), {}).get("url"))
                 family = metadata.get("base_model") or "미확인"
                 words = metadata.get("trigger") or ""
                 preview = self.preview_path(path, links)

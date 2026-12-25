@@ -476,15 +476,25 @@ def register_bg_asset_runtime(server) -> None:
     async def delete_image(request: web.Request) -> web.Response:
         try:
             body = await request.json()
-            result = bg_mode.delete_image(
-                body.get("theme", ""),
-                body.get("place", ""),
-                body.get("atmosphere", ""),
-                body.get("filename", ""),
-            )
+            if not isinstance(body, dict):
+                return web.json_response({"success": False, "error": "요청 형식을 확인하세요."}, status=400, headers={"Cache-Control": "no-store"})
+            if "filenames" in body:
+                result = bg_mode.delete_images(
+                    body.get("theme", ""),
+                    body.get("place", ""),
+                    body.get("atmosphere", ""),
+                    body.get("filenames"),
+                )
+            else:
+                result = bg_mode.delete_image(
+                    body.get("theme", ""),
+                    body.get("place", ""),
+                    body.get("atmosphere", ""),
+                    body.get("filename", ""),
+                )
             return web.json_response(result, status=200 if result.get("success") else 400, headers={"Cache-Control": "no-store"})
         except (ValueError, TypeError, OSError) as exc:
-            return web.json_response({"success": False, "error": str(exc)}, status=400)
+            return web.json_response({"success": False, "error": str(exc)}, status=400, headers={"Cache-Control": "no-store"})
 
     async def delete_combination(request: web.Request) -> web.Response:
         try:

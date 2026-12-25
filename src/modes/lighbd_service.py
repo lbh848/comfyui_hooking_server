@@ -24,7 +24,7 @@ from copy import deepcopy
 import yaml
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROMPTS_DIR = os.path.join(data_root(BASE_DIR), "prompts", "lighbd")
+PROMPTS_DIR = os.path.join(BASE_DIR, "prompts", "lighbd")
 LOG_DIR = os.path.join(data_root(BASE_DIR), "logs")
 
 _PROMPTS_CACHE: dict | None = None

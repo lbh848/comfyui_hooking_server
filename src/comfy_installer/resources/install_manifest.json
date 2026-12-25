@@ -701,12 +701,12 @@
       "url": "https://huggingface.co/ChenkinLab/CKMoss-Image-RGBA/resolve/8a53ccca4f36ac090cedbd8422fb5aa44832ad2f/loras/moss_rgba_dit_lora.safetensors"
     },
     {
-      "id": "snapref-moss-v1-pre1",
+      "id": "snapref-moss-v4",
       "license": "Apache-2.0",
-      "relative_path": "models/loras/snapref_moss_v1_pre1.safetensors",
-      "sha256": "6cb398e06bdf58772c2632e1677078ae18ec94d4caaca69c6bc7895b65e7a1ad",
-      "size": 363411912,
-      "url": "https://huggingface.co/0ppxnhximxr/SnapRef-Moss-PRE1/resolve/0ab7cee434c3171cbd3378e60496f159d30610af/snapref_moss_v1_pre1.safetensors"
+      "relative_path": "models/loras/snapref_moss_v4.safetensors",
+      "sha256": "0246b96a35a138c0a989f8f4b0cc79a142fad9ba62fe57accea93444f209f33c",
+      "size": 2906824000,
+      "url": "https://huggingface.co/0ppxnhximxr/SnapRef-Moss-v4/resolve/6f274820fce56ba6ab8cf9bc03b631057bd6de9f/snapref_moss_v4.safetensors"
     },
     {
       "id": "isnetis-anime-seg",
@@ -1674,7 +1674,7 @@
           "moss-image-sft-8step-dmd-int8",
           "moss-image-sft-int8",
           "qwen35-9b-w4a8",
-          "snapref-moss-v1-pre1"
+          "snapref-moss-v4"
         ]
       },
       {
@@ -1691,7 +1691,7 @@
           "moss-i2i-swap-text-v4",
           "moss-image-sft-int8",
           "qwen35-9b-w4a8",
-          "snapref-moss-v1-pre1"
+          "snapref-moss-v4"
         ]
       },
       {
@@ -1707,7 +1707,7 @@
           "moss-i2i-swap-text-v4",
           "moss-image-sft-int8",
           "qwen35-9b-w4a8",
-          "snapref-moss-v1-pre1"
+          "snapref-moss-v4"
         ]
       },
       {
@@ -1724,7 +1724,7 @@
           "moss-rgba-dit-lora",
           "moss-rgba-vae",
           "qwen35-9b-w4a8",
-          "snapref-moss-v1-pre1"
+          "snapref-moss-v4"
         ]
       },
       {
@@ -1740,7 +1740,7 @@
           "moss-rgba-dit-lora",
           "moss-rgba-vae",
           "qwen35-9b-w4a8",
-          "snapref-moss-v1-pre1"
+          "snapref-moss-v4"
         ]
       },
       {
@@ -1756,7 +1756,7 @@
           "isnetis-anime-seg",
           "moss-image-sft-8step-dmd-int8",
           "qwen35-9b-w4a8",
-          "snapref-moss-v1-pre1"
+          "snapref-moss-v4"
         ]
       },
       {
@@ -1772,7 +1772,7 @@
           "moss-4step-akhaliq-v2",
           "moss-image-sft-int8",
           "qwen35-9b-w4a8",
-          "snapref-moss-v1-pre1"
+          "snapref-moss-v4"
         ]
       },
       {
@@ -1787,7 +1787,7 @@
           "isnetis-anime-seg",
           "moss-image-sft-int8",
           "qwen35-9b-w4a8",
-          "snapref-moss-v1-pre1"
+          "snapref-moss-v4"
         ]
       },
       {
@@ -1804,7 +1804,7 @@
           "moss-rgba-dit-lora",
           "moss-rgba-vae",
           "qwen35-9b-w4a8",
-          "snapref-moss-v1-pre1"
+          "snapref-moss-v4"
         ]
       },
       {
@@ -1820,7 +1820,7 @@
           "moss-rgba-dit-lora",
           "moss-rgba-vae",
           "qwen35-9b-w4a8",
-          "snapref-moss-v1-pre1"
+          "snapref-moss-v4"
         ]
       },
       {
@@ -1835,7 +1835,7 @@
           "isnetis-anime-seg",
           "moss-image-sft-int8",
           "qwen35-9b-w4a8",
-          "snapref-moss-v1-pre1"
+          "snapref-moss-v4"
         ]
       },
       {

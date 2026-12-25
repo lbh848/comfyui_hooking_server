@@ -65,7 +65,7 @@ const illustTabs: {
     id: "workflow",
     icon: Workflow,
     label: "그림 모델 설정",
-    description: "프리셋별로 그림 모델, 샘플링, 공통 LoRA를 설정하세요.",
+    description: "프리셋별로 그림 모델, 샘플링, 공통 LoRA, 공통 아티스트 태그를 설정하세요.",
   },
   {
     id: "bot",
@@ -336,7 +336,7 @@ function IllustrationAppContent() {
               : id === "memo" ? <MemoPage />
               : <LlmLogsPage notify={setToast} />}
           </ModalPage>)}
-          {addingBot && <AddIllustrationBot onClose={() => setAddingBot(false)} onAdded={name => { setAddedBot({ name }); bots.reload(); setAddingBot(false); }} />}
+          {addingBot && <AddIllustrationBot existingBotNames={bots.data?.bots || []} onClose={() => setAddingBot(false)} onAdded={name => { setAddedBot({ name }); bots.reload(); setAddingBot(false); }} />}
           <footer className="page-footer">
             <span>
               <span className="tiny-flower">✧</span> Make room for your

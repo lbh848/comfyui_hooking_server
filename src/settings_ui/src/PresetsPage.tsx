@@ -1,15 +1,31 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Copy, LockKeyhole, LockKeyholeOpen, RefreshCw, Search, Trash2 } from "lucide-react";
+import { Copy, FolderKanban, LockKeyhole, LockKeyholeOpen, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { Badge, Empty, Modal, Panel } from "./components";
 import { PresetImport } from "./PresetImport";
 import { PresetVisibility } from "./PresetVisibility";
 import { TagTextarea } from "./TagTextarea";
-import { presetCategories, presetCategoryFromSearch, visibilityCategories, presetEntries, presetKey, presetRequest, valueText, type PresetCatalog, type PresetEntry, type PresetValue } from "./presets";
+import {
+  PRESET_CUSTOM_GROUP_PREFIX,
+  PRESET_DEFAULT_LOCAL_FILTER,
+  listCustomPresetGroups,
+  matchesPresetScopeFilter,
+  presetCategories,
+  presetCategoryFromSearch,
+  presetEntries,
+  presetKey,
+  presetRequest,
+  valueText,
+  visibilityCategories,
+  type PresetCatalog,
+  type PresetEntry,
+  type PresetValue,
+} from "./presets";
 import type { LlmSlot } from "./llm";
 import "./presets.css";
 import { useUnsavedChanges } from "./unsavedChanges";
 import { useWorkshopScreen } from "./WorkshopNavigation";
 
+const NEW_GROUP_SENTINEL = "__new_group__";
 type View = "edit" | "hide" | "import";
 type TraceMatch = { character: string; outfit: string; expression: string; image_file: string; match_count: number; prompt_data: unknown };
 export function PresetsPage({ notify, llms, isSaved }: { notify: (message: string) => void; llms: LlmSlot[]; isSaved: boolean }) {
@@ -24,6 +40,11 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
   const [state, setState] = useState("all");
   const [selected, setSelected] = useState<PresetEntry | null>(null);
   const [targetScope, setTargetScope] = useState<PresetEntry["scope"]>("local");
+  const [targetGroup, setTargetGroup] = useState("");
+  const [creatingInlineGroup, setCreatingInlineGroup] = useState(false);
+  const [groupDialog, setGroupDialog] = useState(false);
+  const [newGroupName, setNewGroupName] = useState("");
+  const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
   const [builtinUnlockToken, setBuiltinUnlockToken] = useState("");
   const [unlockDialog, setUnlockDialog] = useState(false);
   const [deleteDialog, setDeleteDialog] = useState<{ entries: PresetEntry[]; revision: string } | null>(null);
@@ -36,21 +57,37 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
   const [trace, setTrace] = useState<TraceMatch[] | null>(null);
   const [tracing, setTracing] = useState(false);
   const entries = useMemo(() => catalog ? presetEntries(catalog) : [], [catalog]);
+  const customGroups = useMemo(() => listCustomPresetGroups(catalog), [catalog]);
   const categories: Record<string, string> = view === "hide" ? visibilityCategories : presetCategories;
   const candidates = useMemo(() => entries.filter(entry => entry.category === category), [entries, category]);
+  const groupCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const entry of candidates) {
+      if (entry.scope === "local" && entry.group) counts[entry.group] = (counts[entry.group] || 0) + 1;
+    }
+    return counts;
+  }, [candidates]);
+  const totalGroupCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const entry of entries) {
+      if (entry.scope === "local" && entry.group) counts[entry.group] = (counts[entry.group] || 0) + 1;
+    }
+    return counts;
+  }, [entries]);
   const visible = useMemo(() => candidates.filter(entry =>
-    (scope === "all" || entry.scope === scope) && (state === "all" || entry.state === state) &&
-    (!query || `${entry.name} ${valueText(entry.value)}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()))), [candidates, view, scope, state, query]);
+    matchesPresetScopeFilter(entry, scope) && (state === "all" || entry.state === state) &&
+    (!query || `${entry.name} ${entry.group} ${valueText(entry.value)}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()))), [candidates, scope, state, query]);
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const entry of entries) counts[entry.category] = (counts[entry.category] || 0) + 1;
     return counts;
-  }, [entries, view]);
-  const compareOptions = useMemo(() => candidates.map(entry => <option key={presetKey(entry)} value={presetKey(entry)}>{entry.name} · {entry.scope === "builtin" ? "배포자료" : "사용자"}{entry.state === "hidden" ? " · 숨김" : ""}</option>), [candidates]);
+  }, [entries]);
+  const compareOptions = useMemo(() => candidates.map(entry => <option key={presetKey(entry)} value={presetKey(entry)}>{entry.name} · {entry.scope === "builtin" ? "배포자료" : entry.group || "사용자"}{entry.state === "hidden" ? " · 숨김" : ""}</option>), [candidates]);
   const compare = useMemo(() => candidates.find(entry => presetKey(entry) === compareKey), [candidates, compareKey]);
   const locked = selected?.scope === "builtin" && !builtinUnlockToken;
   const selectedText = useMemo(() => selected ? valueText(selected.value) : "", [selected]);
-  const dirty = name !== (selected?.name || "") || text !== selectedText || targetScope !== (selected?.scope || "local");
+  const effectiveTargetGroup = targetScope === "local" ? targetGroup.trim() : "";
+  const dirty = name !== (selected?.name || "") || text !== selectedText || targetScope !== (selected?.scope || "local") || effectiveTargetGroup !== (selected?.group || "");
   const conflict = useMemo(() => candidates.find(entry => entry.scope === targetScope && entry.name === name.trim() && (!selected || presetKey(entry) !== presetKey(selected))), [candidates, targetScope, name, selected]);
   const replaceConflict = !!selected && selected.scope !== targetScope && conflict?.state === "active";
   const canReplaceConflict = replaceConflict && !!catalog?.capabilities?.replace_scope_conflicts;
@@ -77,7 +114,7 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
     if (current.category !== requestedCategory) {
       setCategory(requestedCategory);
       setSelected(null); setName(""); setText(""); setCompareKey(""); setChecked([]); setTrace(null);
-      setTargetScope("local"); setQuery("");
+      setTargetScope("local"); setTargetGroup(""); setCreatingInlineGroup(false); setQuery("");
     }
   }, [active, search, replaceSearch]);
   const wasActive = useRef(active);
@@ -102,6 +139,8 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
         setName(refreshed?.name || "");
         setText(refreshed ? valueText(refreshed.value) : "");
         setTargetScope(refreshed?.scope || "local");
+        setTargetGroup(refreshed?.group || "");
+        setCreatingInlineGroup(false);
         if (!refreshed) { setCompareKey(""); setTrace(null); }
       })
       .catch(err => { if (err.name !== "AbortError") setError((err as Error).message); })
@@ -128,17 +167,19 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
     if (!canLeave()) return;
     setSelected(entry); setName(entry?.name || ""); setText(entry ? valueText(entry.value) : "");
     setTargetScope(entry?.scope || "local");
+    setTargetGroup(entry?.group || "");
+    setCreatingInlineGroup(false);
     setCompareKey(entry ? presetKey(entry) : ""); setTrace(null);
   }, [canLeave]);
   function changeCategory(next: string) {
     if (!canLeave()) return;
     setCategory(next); setSelected(null); setName(""); setText(""); setCompareKey(""); setChecked([]); setTrace(null);
-    setTargetScope("local"); setQuery("");
+    setTargetScope("local"); setTargetGroup(""); setCreatingInlineGroup(false); setQuery("");
   }
   function changeView(next: View) {
     if (!canLeave()) return;
     setView(next); setSelected(null); setName(""); setText(""); setChecked([]); setTrace(null);
-    setTargetScope("local"); setQuery(""); setCompareKey("");
+    setTargetScope("local"); setTargetGroup(""); setCreatingInlineGroup(false); setQuery(""); setCompareKey("");
     if (!(category in presetCategories)) setCategory("appearances");
   }
   async function save() {
@@ -146,15 +187,74 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
     if (conflict && !canReplaceConflict) return;
     setBusy(true); setError("");
     try {
-      const result = await presetRequest<{ name: string; scope: PresetEntry["scope"] }>("save", { category, name, tags_text: text, scope: targetScope, original_scope: selected?.scope || targetScope, builtin_unlock_token: builtinUnlockToken, operation: selected ? "update" : "create", original_name: selected?.name || "", target_state: selected?.state || "active", replace_existing: canReplaceConflict }, catalog.revision);
+      const result = await presetRequest<{ name: string; scope: PresetEntry["scope"]; group?: string }>("save", { category, name, tags_text: text, scope: targetScope, group: effectiveTargetGroup, original_scope: selected?.scope || targetScope, builtin_unlock_token: builtinUnlockToken, operation: selected ? "update" : "create", original_name: selected?.name || "", target_state: selected?.state || "active", replace_existing: canReplaceConflict }, catalog.revision);
       const next = await presetRequest<PresetCatalog>(); setCatalog(next);
       const saved = presetEntries(next).find(entry => entry.scope === result.scope && entry.category === category && entry.name === result.name);
       setSelected(saved || null); setName(saved?.name || ""); setText(saved ? valueText(saved.value) : "");
       setTargetScope(saved?.scope || "local");
-      if (scope !== "all" && scope !== result.scope) setScope(result.scope);
+      setTargetGroup(saved?.group || "");
+      setCreatingInlineGroup(false);
+      if (scope !== "all" && (!saved || !matchesPresetScopeFilter(saved, scope))) {
+        setScope(result.scope === "builtin" ? "builtin" : (saved?.group ? `${PRESET_CUSTOM_GROUP_PREFIX}${saved.group}` : PRESET_DEFAULT_LOCAL_FILTER));
+      }
       setCompareKey(saved ? presetKey(saved) : ""); notify("프리셋을 저장했습니다.");
     } catch (err) { setError((err as Error).message); }
     finally { setBusy(false); }
+  }
+  async function mutateGroup(body: Record<string, unknown>, message: string): Promise<boolean> {
+    if (!catalog) return false;
+    setBusy(true); setError("");
+    try {
+      await presetRequest("group", body, catalog.revision);
+      const next = await presetRequest<PresetCatalog>();
+      setCatalog(next);
+      const selectedKey = selected ? presetKey(selected) : "";
+      if (selectedKey) {
+        const refreshed = presetEntries(next).find(entry => presetKey(entry) === selectedKey);
+        if (refreshed) {
+          setSelected(refreshed);
+          setTargetGroup(refreshed.group || "");
+        }
+      }
+      notify(message);
+      return true;
+    } catch (err) { setError((err as Error).message); return false; }
+    finally { setBusy(false); }
+  }
+  async function createGroupFromModal() {
+    const trimmed = newGroupName.trim();
+    if (!trimmed) return;
+    const ok = await mutateGroup({ operation: "create", name: trimmed }, `그룹 ‘${trimmed}’을(를) 추가했습니다.`);
+    if (ok) setNewGroupName("");
+  }
+  async function renameGroupFromModal(oldName: string) {
+    const nextName = (renameDrafts[oldName] ?? "").trim();
+    if (!nextName || nextName === oldName) return;
+    const ok = await mutateGroup({ operation: "rename", old_name: oldName, new_name: nextName }, `그룹 이름을 ‘${nextName}’(으)로 변경했습니다.`);
+    if (ok) {
+      setRenameDrafts(current => { const copy = { ...current }; delete copy[oldName]; return copy; });
+      if (scope === `${PRESET_CUSTOM_GROUP_PREFIX}${oldName}`) setScope(`${PRESET_CUSTOM_GROUP_PREFIX}${nextName}`);
+      if (targetGroup === oldName) setTargetGroup(nextName);
+    }
+  }
+  async function deleteGroupFromModal(groupName: string) {
+    const count = totalGroupCounts[groupName] || 0;
+    const note = count > 0 ? `소속 프리셋 ${count}개는 삭제되지 않고 비배포 (기본)으로 이동합니다.` : "";
+    if (!window.confirm(`그룹 ‘${groupName}’을(를) 삭제할까요?\n${note}`)) return;
+    const ok = await mutateGroup({ operation: "delete", name: groupName }, `그룹 ‘${groupName}’을(를) 삭제했습니다.`);
+    if (ok) {
+      if (scope === `${PRESET_CUSTOM_GROUP_PREFIX}${groupName}`) setScope("all");
+      if (targetGroup === groupName) setTargetGroup("");
+    }
+  }
+  async function assignGroupBatch(targets: PresetEntry[], group: string) {
+    const names = targets.filter(entry => entry.scope === "local").map(entry => entry.name);
+    if (!names.length) return;
+    const ok = await mutateGroup(
+      { operation: "assign", category, names, group },
+      group ? `${names.length}개를 ‘${group}’ 그룹으로 이동했습니다.` : `${names.length}개를 비배포 (기본)으로 이동했습니다.`,
+    );
+    if (ok) setChecked([]);
   }
   async function visibility(action: "hide" | "restore", targets: PresetEntry[]) {
     if (!catalog || targets.some(entry => entry.scope === "builtin" && !builtinUnlockToken)) return;
@@ -188,6 +288,8 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
     while (candidates.some(entry => entry.scope === "local" && entry.name === next)) next = `${selected.name} (복사 ${index++})`;
     setSelected(null); setName(next); setText(valueText(selected.value));
     setTargetScope("local");
+    setTargetGroup(selected.scope === "local" ? selected.group : "");
+    setCreatingInlineGroup(false);
   }
   async function unlockBuiltin() {
     setBusy(true); setError("");
@@ -231,7 +333,7 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
         const result = await presetRequest<{ revision: string }>("delete", { category: targets[0].category, items, scope, confirmed: true, builtin_unlock_token: builtinUnlockToken }, revision);
         revision = result.revision;
       }
-      setDeleteDialog(null); setSelected(null); setName(""); setText(""); setTargetScope("local"); setCompareKey(""); setTrace(null); setChecked([]);
+      setDeleteDialog(null); setSelected(null); setName(""); setText(""); setTargetScope("local"); setTargetGroup(""); setCreatingInlineGroup(false); setCompareKey(""); setTrace(null); setChecked([]);
       setCatalog(await presetRequest<PresetCatalog>());
       notify(`프리셋 ${targets.length}개를 삭제했습니다.`);
     } catch (err) { setError((err as Error).message); }
@@ -241,7 +343,8 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
     <div className="preset-toolbar">
       <div className="preset-tabs" aria-label="프리셋 관리 메뉴">{([ ["edit", "프리셋 편집"], ["hide", "숨김 관리"], ["import", "SD studio 프리셋 임포트"] ] as const).map(([id, label]) => <button type="button" className={`button ${view === id ? "primary" : "secondary"}`} aria-pressed={view === id} disabled={busy} key={id} onClick={() => changeView(id)}>{label}</button>)}</div>
       <div className="preset-actions">
-        <button className="button secondary" disabled={busy} onClick={() => { if (canLeave()) { setSelected(null); setName(""); setText(""); setTargetScope("local"); setChecked([]); setCompareKey(""); setTrace(null); void reload(); } }}><RefreshCw size={15} />새로고침</button>
+        <button className="button secondary" disabled={busy || !catalog} onClick={() => { setError(""); setRenameDrafts({}); setNewGroupName(""); setGroupDialog(true); }}><FolderKanban size={15} />그룹 관리</button>
+        <button className="button secondary" disabled={busy} onClick={() => { if (canLeave()) { setSelected(null); setName(""); setText(""); setTargetScope("local"); setTargetGroup(""); setCreatingInlineGroup(false); setChecked([]); setCompareKey(""); setTrace(null); void reload(); } }}><RefreshCw size={15} />새로고침</button>
         <button className={`button ${builtinUnlockToken ? "primary" : "secondary"}`} disabled={busy || !catalog} onClick={() => { if (builtinUnlockToken) void lockBuiltin(); else { setError(""); setUnlockDialog(true); } }}>{builtinUnlockToken ? <LockKeyhole size={15} /> : <LockKeyholeOpen size={15} />}{builtinUnlockToken ? "배포 잠그기" : "배포 풀기"}</button>
       </div>
     </div>
@@ -249,12 +352,20 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
     {!catalog ? <p role="status">{busy ? "프리셋을 불러오는 중…" : "새로고침으로 다시 불러오세요."}</p> : <>
       {(view === "edit" || view === "hide") && <>
         <div className="preset-categories" aria-label="프리셋 카테고리">{Object.entries(categories).map(([key, label]) => <button className={category === key ? "selected" : ""} aria-pressed={category === key} key={key} disabled={busy} onClick={() => changeCategory(key)}>{label}<span>{categoryCounts[key] || 0}</span></button>)}</div>
-        {view === "hide" ? <PresetVisibility entries={candidates} query={query} onQueryChange={next => { setQuery(next); setChecked([]); }} checked={checked} onCheckedChange={setChecked} busy={busy} builtinUnlocked={!!builtinUnlockToken} onVisibility={(action, targets) => void visibility(action, targets)} onDelete={confirmDelete} /> : <div className="preset-layout">
+        {view === "hide" ? <PresetVisibility entries={candidates} query={query} onQueryChange={next => { setQuery(next); setChecked([]); }} scopeFilter={scope} onScopeFilterChange={next => { setScope(next); setChecked([]); }} customGroups={customGroups} groupCounts={groupCounts} checked={checked} onCheckedChange={setChecked} busy={busy} builtinUnlocked={!!builtinUnlockToken} onVisibility={(action, targets) => void visibility(action, targets)} onDelete={confirmDelete} onAssignGroup={(targets, group) => void assignGroupBatch(targets, group)} /> : <div className="preset-layout">
           <Panel title="프리셋 라이브러리">
             <div className="preset-library-controls">
-              <label className="search-field"><Search size={16} /><input aria-label="프리셋 검색" placeholder="이름이나 값 검색" value={query} onChange={event => setQuery(event.target.value)} /></label>
+              <label className="search-field"><Search size={16} /><input aria-label="프리셋 검색" placeholder="이름·그룹·값 검색" value={query} onChange={event => setQuery(event.target.value)} /></label>
               <div className="preset-filters">
-                {view === "edit" && <label className="field">구분<select value={scope} onChange={event => setScope(event.target.value)}><option value="all">전체</option><option value="builtin">배포자료 ({builtinUnlockToken ? "편집가능" : "읽기전용"})</option><option value="local">비배포 (편집가능)</option></select></label>}
+                <label className="field">구분<select aria-label="프리셋 구분" value={scope} onChange={event => setScope(event.target.value)}>
+                  <option value="all">전체</option>
+                  <option value="builtin">배포자료 ({builtinUnlockToken ? "편집가능" : "읽기전용"})</option>
+                  <option value="local">비배포 (전체)</option>
+                  <option value={PRESET_DEFAULT_LOCAL_FILTER}>비배포 (기본)</option>
+                  {customGroups.length > 0 && <optgroup label="사용자 지정 그룹">
+                    {customGroups.map(groupName => <option key={groupName} value={`${PRESET_CUSTOM_GROUP_PREFIX}${groupName}`}>{groupName} ({groupCounts[groupName] || 0})</option>)}
+                  </optgroup>}
+                </select></label>
                 <label className="field">상태<select value={state} onChange={event => { setState(event.target.value); setChecked([]); }}><option value="all">전체</option><option value="active">활성</option><option value="hidden">숨김</option></select></label>
               </div>
             </div>
@@ -264,7 +375,29 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
             <Panel title={selected ? selected.name : "새 프리셋 만들기"} aside={selected && <button className="button secondary small" disabled={busy} onClick={clone}><Copy size={14} />복제</button>}>
               <div className="preset-panel-body">
                 {locked && <p className="preset-lock">배포자료 · 읽기전용. 복제로 사용자 프리셋을 만들어 편집하세요.</p>}
-                {builtinUnlockToken && <label className="field">프리셋 구분<select disabled={busy} value={targetScope} onChange={event => setTargetScope(event.target.value as PresetEntry["scope"])}><option value="builtin">배포</option><option value="local">비배포</option></select><small>{targetScope === "builtin" ? "업데이트 시 배포 파일 전체가 백업 없이 교체됩니다." : "비배포 프리셋은 업데이트 후에도 유지됩니다."}</small></label>}
+                {builtinUnlockToken && <label className="field">프리셋 구분<select disabled={busy} value={targetScope} onChange={event => { const nextScope = event.target.value as PresetEntry["scope"]; setTargetScope(nextScope); if (nextScope === "builtin") { setTargetGroup(""); setCreatingInlineGroup(false); } }}><option value="builtin">배포</option><option value="local">비배포</option></select><small>{targetScope === "builtin" ? "업데이트 시 배포 파일 전체가 백업 없이 교체됩니다." : "비배포 프리셋은 업데이트 후에도 유지됩니다."}</small></label>}
+                {targetScope === "local" && <div className="preset-group-picker">
+                  <label className="field">사용자 그룹
+                    <select
+                      disabled={busy}
+                      value={creatingInlineGroup ? NEW_GROUP_SENTINEL : targetGroup}
+                      onChange={event => {
+                        if (event.target.value === NEW_GROUP_SENTINEL) {
+                          setCreatingInlineGroup(true);
+                          setTargetGroup("");
+                        } else {
+                          setCreatingInlineGroup(false);
+                          setTargetGroup(event.target.value);
+                        }
+                      }}
+                    >
+                      <option value="">비배포 (기본)</option>
+                      {customGroups.map(groupName => <option key={groupName} value={groupName}>{groupName}</option>)}
+                      <option value={NEW_GROUP_SENTINEL}>+ 새 그룹 직접 입력</option>
+                    </select>
+                  </label>
+                  {creatingInlineGroup && <label className="field">새 그룹 이름<input autoFocus maxLength={60} placeholder="예: beyond despair" disabled={busy} value={targetGroup} onChange={event => setTargetGroup(event.target.value)} /></label>}
+                </div>}
                 <label className="field">프리셋 이름<input value={name} readOnly={locked} disabled={busy} onChange={event => setName(event.target.value)} /></label>
                 {conflict && <p className={canReplaceConflict ? "field-help" : "preset-error"}>{canReplaceConflict
                   ? `같은 이름의 ${conflict.scope === "builtin" ? "배포" : "비배포"} 프리셋을 현재 내용으로 덮어쓰고 이동합니다.`
@@ -272,7 +405,7 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
                   : `같은 이름의 ${conflict.scope === "builtin" ? "배포" : conflict.state === "hidden" ? "숨김 비배포" : "비배포"} 프리셋이 있습니다.`}</p>}
                 <TagTextarea key={`${category}:${selected ? presetKey(selected) : "new"}`} label={category === "natural_language_presets" ? "텍스트" : "태그"} value={text} onChange={setText} readOnly={locked} disabled={busy} enabled={category !== "natural_language_presets"} placeholder={category === "natural_language_presets" ? "텍스트를 입력하세요" : "쉼표로 구분한 태그를 입력하세요"} />
                 <PresetValuePreview value={value} />
-                <div className="preset-actions">{selected && <button className="button danger" disabled={busy || locked} title={locked ? "배포 풀기로 잠금을 해제한 후 삭제할 수 있습니다." : undefined} onClick={() => confirmDelete([selected])}><Trash2 size={15} />프리셋 삭제</button>}<button className="button secondary" disabled={busy || locked || !dirty} onClick={() => { setName(selected?.name || ""); setText(selected ? valueText(selected.value) : ""); setTargetScope(selected?.scope || "local"); }}>입력 초기화</button><button className="button primary" disabled={busy || locked || !name.trim() || !!conflict && !canReplaceConflict || !dirty || parsedText !== text} onClick={() => void save()}>{busy ? "저장 중…" : canReplaceConflict ? "덮어쓰고 이동" : selected ? "변경 사항 저장" : "새 프리셋 추가"}</button></div>
+                <div className="preset-actions">{selected && <button className="button danger" disabled={busy || locked} title={locked ? "배포 풀기로 잠금을 해제한 후 삭제할 수 있습니다." : undefined} onClick={() => confirmDelete([selected])}><Trash2 size={15} />프리셋 삭제</button>}<button className="button secondary" disabled={busy || locked || !dirty} onClick={() => { setName(selected?.name || ""); setText(selected ? valueText(selected.value) : ""); setTargetScope(selected?.scope || "local"); setTargetGroup(selected?.group || ""); setCreatingInlineGroup(false); }}>입력 초기화</button><button className="button primary" disabled={busy || locked || !name.trim() || !!conflict && !canReplaceConflict || !dirty || parsedText !== text} onClick={() => void save()}>{busy ? "저장 중…" : canReplaceConflict ? "덮어쓰고 이동" : selected ? "변경 사항 저장" : "새 프리셋 추가"}</button></div>
               </div>
             </Panel>
             <Panel title="기존 프리셋과 비교"><div className="preset-panel-body"><label className="field">비교 대상<select value={compareKey} onChange={event => { setCompareKey(event.target.value); setTrace(null); }}><option value="">선택하세요</option>{compareOptions}</select></label>
@@ -290,6 +423,29 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
       <p className="muted">배포 프리셋은 업데이트 시 파일 전체가 백업 없이 교체됩니다.</p>
       {error && <p className="preset-error" role="alert">{error}</p>}
       <div className="preset-actions"><button className="button secondary" disabled={busy} onClick={() => setUnlockDialog(false)}>취소</button><button className="button primary" disabled={busy} onClick={() => void unlockBuiltin()}>{busy ? "잠금 해제 중…" : "배포 풀기"}</button></div>
+    </Modal>}
+    {groupDialog && <Modal title="사용자 그룹 관리" onClose={() => setGroupDialog(false)} closeDisabled={busy} backgroundable={false}>
+      <div className="preset-group-modal">
+        <p className="muted">비배포 프리셋을 원하는 그룹 이름으로 묶어 관리할 수 있습니다. 그룹을 삭제해도 프리셋은 삭제되지 않고 비배포 (기본)으로 돌아갑니다.</p>
+        <form className="preset-group-create" onSubmit={event => { event.preventDefault(); void createGroupFromModal(); }}>
+          <input aria-label="새 사용자 그룹 이름" maxLength={60} placeholder="새 그룹 이름 (예: beyond despair)" disabled={busy} value={newGroupName} onChange={event => setNewGroupName(event.target.value)} />
+          <button type="submit" className="button primary" disabled={busy || !newGroupName.trim()}><Plus size={14} />그룹 추가</button>
+        </form>
+        {customGroups.length ? <ul className="preset-group-list">
+          {customGroups.map(groupName => {
+            const draftName = renameDrafts[groupName] ?? groupName;
+            const total = totalGroupCounts[groupName] || 0;
+            return <li className="preset-group-row" key={groupName}>
+              <input aria-label={`${groupName} 이름`} maxLength={60} disabled={busy} value={draftName} onChange={event => setRenameDrafts(current => ({ ...current, [groupName]: event.target.value }))} />
+              <Badge tone="neutral">{total}개</Badge>
+              <button type="button" className="button secondary small" disabled={busy || !draftName.trim() || draftName.trim() === groupName} onClick={() => void renameGroupFromModal(groupName)}>이름 변경</button>
+              <button type="button" className="button danger small" disabled={busy} onClick={() => void deleteGroupFromModal(groupName)}><Trash2 size={13} />삭제</button>
+            </li>;
+          })}
+        </ul> : <Empty title="등록된 사용자 그룹이 없습니다">위 입력창에서 그룹을 만들거나, 프리셋 편집·AI 감정 제작소에서 저장할 때 자동으로 만들어집니다.</Empty>}
+        {error && <p className="preset-error" role="alert">{error}</p>}
+        <div className="preset-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => setGroupDialog(false)}>닫기</button></div>
+      </div>
     </Modal>}
     {deleteDialog && <Modal title="프리셋 삭제" onClose={() => setDeleteDialog(null)} closeDisabled={busy} backgroundable={false}>
       <p>선택한 프리셋 <strong>{deleteDialog.entries.length}개</strong>를 삭제할까요?</p>
@@ -309,7 +465,7 @@ const PresetLibraryList = memo(function PresetLibraryList({ entries, selectedKey
   return <div className="preset-library-list">{entries.map(entry => {
     const key = presetKey(entry);
     return <button disabled={busy} key={key} className={`preset-entry ${selectedKey === key ? "selected" : ""}`} onClick={() => onOpen(entry)}>
-      <span><strong>{entry.name}</strong><Badge tone={entry.scope === "builtin" ? "lavender" : entry.state === "hidden" ? "neutral" : "green"}>{entry.scope === "builtin" ? "배포자료" : "사용자"}{entry.state === "hidden" ? " · 숨김" : ""}</Badge></span><small>{valueText(entry.value)}</small>
+      <span><strong>{entry.name}</strong><Badge tone={entry.scope === "builtin" ? "lavender" : entry.state === "hidden" ? "neutral" : "green"}>{entry.scope === "builtin" ? "배포자료" : "사용자"}{entry.state === "hidden" ? " · 숨김" : ""}</Badge>{entry.group && <Badge tone="rose">{entry.group}</Badge>}</span><small>{valueText(entry.value)}</small>
     </button>;
   })}{!entries.length && <Empty title="프리셋이 없습니다">카테고리와 검색 조건을 확인하거나 새 프리셋을 추가하세요.</Empty>}</div>;
 });

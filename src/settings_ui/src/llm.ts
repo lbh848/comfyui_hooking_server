@@ -16,6 +16,7 @@ export const llmSpWorkflow = (id?: string) =>
   ?? llmSp.workflows.find((wf) => wf.id === llmSp.default_workflow)
   ?? llmSp.workflows[0];
 export type LocalReasoningEffort = "off" | "low" | "high" | "xhigh";
+export type LocalVisionDevice = "auto" | "gpu" | "cpu";
 export const llmSpThinkingLabel = (mode?: string) =>
   llmSp.thinking_modes.find((item) => item.id === mode)?.label ?? llmSp.thinking_modes[0].label;
 export const llmSpEffortLabel = (effort?: string) =>
@@ -61,6 +62,7 @@ export interface LlmSlot {
   local_workflow: string;
   local_thinking_mode: "off" | "on";
   local_reasoning_effort: LocalReasoningEffort;
+  local_vision_device: LocalVisionDevice;
   stream: boolean;
   vision_compress: boolean;
   gemini_base64: boolean;
@@ -132,6 +134,7 @@ export const llms: LlmSlot[] = llmSlotIds.map((id) => ({
   local_workflow: llmSp.default_workflow,
   local_thinking_mode: llmSp.default_thinking_mode as "off" | "on",
   local_reasoning_effort: llmSp.default_reasoning_effort as LocalReasoningEffort,
+  local_vision_device: llmSp.default_vision_device as LocalVisionDevice,
   stream: !isDecisionSlot(id), vision_compress: isRisuSlot(id), gemini_base64: false, pdf_prompt: false,
   pdf_prompt_format: "pdf", ...imagePdfDefaults, max_tokens: llmSpProfile(id) ? 8196 : 0,
   stream_idle_timeout_seconds: llmSpProfile(id) ? 0 : isRisuSlot(id) ? 120 : 90,

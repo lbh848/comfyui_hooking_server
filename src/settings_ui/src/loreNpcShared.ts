@@ -23,6 +23,16 @@ export type LoreNpcCard = {
   source_work?: string;
 };
 
+export type LoreNpcProfile = {
+  id: string;
+  label: string;
+  selection_guide: string;
+  aliases: string[];
+  card: LoreNpcCard;
+  name_tag_match?: LoreNpcNameTagMatch;
+  image_match_hints?: string[];
+};
+
 export type LoreNpc = {
   name: string;
   aliases: string[];
@@ -30,7 +40,42 @@ export type LoreNpc = {
   entry_indexes: number[];
   card: LoreNpcCard;
   name_tag_match?: LoreNpcNameTagMatch;
+  profiles?: LoreNpcProfile[];
 };
+
+export function getLoreNpcProfiles(candidate: LoreNpc): LoreNpcProfile[] {
+  if (Array.isArray(candidate.profiles) && candidate.profiles.length > 0) {
+    return candidate.profiles;
+  }
+  return [{
+    id: "card_1",
+    label: "카드 1",
+    selection_guide: candidate.description || "",
+    aliases: candidate.aliases || [],
+    card: candidate.card,
+    name_tag_match: candidate.name_tag_match,
+  }];
+}
+
+export function updateLoreNpcProfileNameTag(
+  candidate: LoreNpc,
+  profileIndex: number,
+  nextTag: string,
+): LoreNpc {
+  const baseProfiles = getLoreNpcProfiles(candidate);
+  if (profileIndex < 0 || profileIndex >= baseProfiles.length) return candidate;
+  const nextProfiles = baseProfiles.map((profile, index) => index === profileIndex
+    ? { ...profile, card: { ...profile.card, name_tag: nextTag } }
+    : profile);
+  const nextCard = profileIndex === 0
+    ? { ...candidate.card, name_tag: nextTag }
+    : candidate.card;
+  return {
+    ...candidate,
+    card: nextCard,
+    profiles: Array.isArray(candidate.profiles) && candidate.profiles.length > 0 ? nextProfiles : undefined,
+  };
+}
 
 const WORK_QUALIFIER_RE = /\s*\\?\([^()]*\\?\)\s*$/;
 const NORMALIZE_TAG_RE = /[^\p{L}\p{N}]+/gu;
@@ -64,11 +109,13 @@ export function classifySoftNameTagStatus(
 
 export type LoreImageGroup = {
   id: number;
+  key?: string;
   group: string;
   count: number;
   samples: string[];
   indexes: number[];
   character: string | null;
+  profile_index?: number | null;
   reason: string;
 };
 
@@ -86,34 +133,44 @@ export type LoreOperation = {
 
 export const LORE_BATCH_CHAR_OPTIONS = [5000, 10000, 20000, 40000, 80000] as const;
 
-export function buildLoreVisualCardPayload(candidate: LoreNpc) {
-  const nameTag = (candidate.card.name_tag || "").trim();
-  const appearance = nameTag && !candidate.card.appearance.some(tag => tag.toLowerCase() === nameTag.toLowerCase())
-    ? [nameTag, ...candidate.card.appearance]
-    : candidate.card.appearance;
+export function buildLoreVisualCardPayload(
+  candidate: LoreNpc,
+  profileHintsByIndex?: Readonly<Record<number, string[]>>,
+) {
+  const profiles = getLoreNpcProfiles(candidate);
+  const defaultId = profiles[0]?.id || "card_1";
   return {
     character: candidate.name,
     data: {
       name: candidate.name,
-      default_visual_profile_id: "card_1",
-      profiles: [{
-        id: "card_1",
-        label: "카드 1",
-        selection_guide: candidate.description || "",
-        visual_context: candidate.card.visual_context || "",
-        aliases: candidate.aliases || [],
-        appearance,
-        default_outfit: candidate.card.default_outfit || [],
-        render_overrides: {
-          gender_tag: candidate.card.gender_tag || "1girl",
-          face_tags: (candidate.card.face_tags || []).join(", "),
-          eye_tags: (candidate.card.eye_tags || []).join(", "),
-          use_profile_embedding: false,
-          use_image_name_tag: Boolean(nameTag),
-          ...(nameTag ? { image_name_tag: nameTag } : {}),
-          rep_images: [],
-        },
-      }],
+      default_visual_profile_id: defaultId,
+      profiles: profiles.map((profile, index) => {
+        const nameTag = (profile.card.name_tag || "").trim();
+        const hints = [...new Set(
+          [...(profile.image_match_hints || []), ...(profileHintsByIndex?.[index] || [])]
+            .map(value => String(value || "").trim().slice(0, 120))
+            .filter(Boolean),
+        )].slice(0, 32);
+        return {
+          id: profile.id || `card_${index + 1}`,
+          label: profile.label || `카드 ${index + 1}`,
+          selection_guide: profile.selection_guide || (index === 0 ? candidate.description || "" : ""),
+          visual_context: profile.card.visual_context || "",
+          aliases: profile.aliases || (index === 0 ? candidate.aliases || [] : []),
+          appearance: profile.card.appearance,
+          default_outfit: profile.card.default_outfit || [],
+          ...(hints.length ? { image_match_hints: hints } : {}),
+          render_overrides: {
+            gender_tag: profile.card.gender_tag || "1girl",
+            face_tags: (profile.card.face_tags || []).join(", "),
+            eye_tags: (profile.card.eye_tags || []).join(", "),
+            use_profile_embedding: false,
+            use_image_name_tag: Boolean(nameTag),
+            ...(nameTag ? { image_name_tag: nameTag } : {}),
+            rep_images: [],
+          },
+        };
+      }),
     },
   };
 }
@@ -145,6 +202,7 @@ export function mergeLoreNpcCandidates(
       aliases: [...new Set([...old.aliases, ...candidate.aliases])],
       entry_indexes: [...new Set([...old.entry_indexes, ...candidate.entry_indexes])],
       name_tag_match: candidate.name_tag_match ?? old.name_tag_match,
+      profiles: candidate.profiles ?? old.profiles,
     } : candidate);
   }
   return [...merged.values()];

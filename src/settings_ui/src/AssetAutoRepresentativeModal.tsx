@@ -4,6 +4,7 @@ import { Badge, Empty, Modal } from "./components";
 import { assetMedia, assetRequest, type AssetRecord } from "./asset";
 import { bgAssetMedia, bgAssetRequest } from "./bgAsset";
 import { useUnsavedChanges } from "./unsavedChanges";
+import { AutoRepresentativeModeModal, type AutoRepresentativeSelectionMode } from "./AutoRepresentativeModeModal";
 import "../../frontend/static/bot_rep_batch.js";
 
 export type AutoRepresentativeScope =
@@ -28,6 +29,10 @@ type PlanState = {
   folders: PlannedFolder[];
   max_concurrency: number;
   llm_configured: boolean;
+  decision_configured: boolean;
+  decision_reason: string;
+  decision_model: string;
+  decision_max_concurrency: number;
 };
 
 type FolderResultState = {
@@ -110,6 +115,8 @@ export function AssetAutoRepresentativeModal({
   const [results, setResults] = useState<Record<string, FolderResultState>>({});
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [summaryMessage, setSummaryMessage] = useState("");
+  const [pendingTargets, setPendingTargets] = useState<PlannedFolder[] | null>(null);
+  const [activeSelectionMode, setActiveSelectionMode] = useState<AutoRepresentativeSelectionMode | null>(null);
   const stopRef = useRef(false);
   const dirtyUpdatedRef = useRef(false);
 
@@ -147,6 +154,8 @@ export function AssetAutoRepresentativeModal({
     setRunTargets([]);
     setResults({});
     setSummaryMessage("");
+    setPendingTargets(null);
+    setActiveSelectionMode(null);
     const payload = buildScopePayload(scope, scopeMode);
     void requestApi("plan", payload, controller.signal)
       .then((response: AssetRecord) => {
@@ -170,6 +179,10 @@ export function AssetAutoRepresentativeModal({
           folders,
           max_concurrency: Math.max(1, Number(response.max_concurrency) || 1),
           llm_configured: response.llm_configured !== false,
+          decision_configured: Boolean(response.decision_configured),
+          decision_reason: String(response.decision_reason || ""),
+          decision_model: String(response.decision_model || ""),
+          decision_max_concurrency: Math.max(1, Number(response.decision_max_concurrency) || 1),
         };
         setPlan(nextPlan);
         // When opening on a single folder that already has a representative, default to re-selecting it.
@@ -223,8 +236,10 @@ export function AssetAutoRepresentativeModal({
     [runTargets, results],
   );
 
-  async function executeBatch(batchTargets: PlannedFolder[]) {
+  async function executeBatch(batchTargets: PlannedFolder[], selectionMode: AutoRepresentativeSelectionMode) {
     if (!plan || !batchTargets.length || running) return;
+    const concurrency = selectionMode === "decision" ? plan.decision_max_concurrency : plan.max_concurrency;
+    setActiveSelectionMode(selectionMode);
     setRunning(true);
     setStopping(false);
     setFinished(false);
@@ -252,8 +267,8 @@ export function AssetAutoRepresentativeModal({
           }));
           try {
             const payload = isBg
-              ? { theme: scope.theme, place: folder.level2, atmosphere: folder.level3, skip_existing: skipExisting }
-              : { character: scope.character, outfit: folder.level2, expression: folder.level3, skip_existing: skipExisting };
+              ? { theme: scope.theme, place: folder.level2, atmosphere: folder.level3, skip_existing: skipExisting, selection_mode: selectionMode }
+              : { character: scope.character, outfit: folder.level2, expression: folder.level3, skip_existing: skipExisting, selection_mode: selectionMode };
             const response = await requestApi("select", payload);
             const status = response.status === "skipped" ? "skipped" : "selected";
             const filename = String(response.filename || "");
@@ -293,7 +308,7 @@ export function AssetAutoRepresentativeModal({
             setProgress({ done: doneCount, total: batchTargets.length });
           }
         }),
-        plan.max_concurrency,
+        concurrency,
       );
 
       if (stopRef.current) {
@@ -340,7 +355,8 @@ export function AssetAutoRepresentativeModal({
     onClose();
   }
 
-  const canStart = !loading && !running && !!plan && targets.length > 0 && (!needsLlm || plan.llm_configured);
+  const hasAnyModel = !!plan && (plan.llm_configured || plan.decision_configured);
+  const canStart = !loading && !running && !!plan && targets.length > 0 && (!needsLlm || hasAnyModel);
 
   return (
     <Modal
@@ -407,11 +423,14 @@ export function AssetAutoRepresentativeModal({
                   각 폴더에서 결함이 적은 가장 깔끔한 이미지를 자동으로 골라 대표 이미지로 즉시 저장합니다. 후보가 1장인 폴더는 LLM 호출 없이 바로 지정합니다.
                 </p>
                 <p className="field-help">
-                  모델 설정: LLM API 관리 → 외부 LLM 분기 → 에셋 관리 → 에셋·배경 자동 대표 설정
+                  Decision: LLM API 관리 → LLM 설정 → 판단 모델
                 </p>
-                {!plan.llm_configured && needsLlm && (
+                <p className="field-help">
+                  Legacy: LLM API 관리 → 외부 LLM 분기 → 에셋 관리 → 에셋·배경 자동 대표 설정
+                </p>
+                {!hasAnyModel && needsLlm && (
                   <p className="settings-feedback error" role="alert">
-                    사용할 비전 LLM이 지정되지 않았습니다. LLM API 관리 → 외부 LLM 분기 → 에셋 관리 → 에셋·배경 자동 대표 설정에서 모델을 먼저 선택하세요.
+                    사용할 Decision 모델과 Legacy 비전 LLM이 모두 지정되지 않았습니다. LLM API 관리 → LLM 설정 → 판단 모델 또는 외부 LLM 분기 → 에셋 관리 → 에셋·배경 자동 대표 설정에서 먼저 설정하세요.
                   </p>
                 )}
                 {targets.length === 0 && (
@@ -425,7 +444,7 @@ export function AssetAutoRepresentativeModal({
             {(running || finished) && (
               <section className="asset-auto-rep-progress" aria-live="polite">
                 <div className="asset-auto-rep-progress-row">
-                  <strong>{running ? (stopping ? "중단하는 중…" : "대표 이미지를 자동으로 설정하고 있습니다") : "자동 대표 설정 완료"}</strong>
+                  <strong>{running ? (stopping ? "중단하는 중…" : "대표 이미지를 자동으로 설정하고 있습니다") : "자동 대표 설정 완료"} {activeSelectionMode && <Badge tone={activeSelectionMode === "decision" ? "lavender" : "neutral"}>{activeSelectionMode === "decision" ? "Decision" : "Legacy"}</Badge>}</strong>
                   <span>{progress.done} / {progress.total}개</span>
                 </div>
                 <progress max={Math.max(progress.total, 1)} value={progress.done} aria-label="자동 대표 설정 진행률" />
@@ -480,7 +499,7 @@ export function AssetAutoRepresentativeModal({
         ) : finished ? (
           <>
             {failedTargets.length > 0 && (
-              <button type="button" className="button secondary" onClick={() => void executeBatch(failedTargets)}>
+              <button type="button" className="button secondary" onClick={() => setPendingTargets(failedTargets)}>
                 <RotateCw size={14} />실패 {failedTargets.length}개 다시 시도
               </button>
             )}
@@ -497,13 +516,31 @@ export function AssetAutoRepresentativeModal({
               type="button"
               className="button primary"
               disabled={!canStart}
-              onClick={() => void executeBatch(targets)}
+              onClick={() => setPendingTargets(targets)}
             >
               <Sparkles size={14} />자동 대표 설정 시작{targets.length > 0 ? ` (${targets.length}개)` : ""}
             </button>
           </>
         )}
       </div>
+      {pendingTargets && plan && (
+        <AutoRepresentativeModeModal
+          title="자동 대표 설정 방식 선택"
+          description={`선택한 ${pendingTargets.length}개 폴더의 대표 이미지를 어떤 모델로 선정할지 선택하세요.`}
+          needsModel={pendingTargets.some(folder => folder.image_count > 1)}
+          decisionConfigured={plan.decision_configured}
+          decisionModel={plan.decision_model}
+          decisionReason={plan.decision_reason}
+          legacyConfigured={plan.llm_configured}
+          legacySettingsPath="LLM API 관리 → 외부 LLM 분기 → 에셋 관리 → 에셋·배경 자동 대표 설정"
+          onCancel={() => setPendingTargets(null)}
+          onConfirm={mode => {
+            const nextTargets = pendingTargets;
+            setPendingTargets(null);
+            void executeBatch(nextTargets, mode);
+          }}
+        />
+      )}
     </Modal>
   );
 }

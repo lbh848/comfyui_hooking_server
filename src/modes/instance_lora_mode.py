@@ -25,7 +25,7 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 # ─── LLM 자동 LoRA 프롬프트 정제 (auto_lora_prompt) ─────────────
 
-AUTO_LORA_PROMPT_DIR = os.path.join(data_root(BASE_DIR), "prompts", "auto_lora_prompt")
+AUTO_LORA_PROMPT_DIR = os.path.join(BASE_DIR, "prompts", "auto_lora_prompt")
 AUTO_LORA_PROMPT_BUILTIN_FILE = os.path.join(AUTO_LORA_PROMPT_DIR, "system.txt")
 AUTO_LORA_PROMPT_CUSTOM_FILE = os.path.join(ASSET_DATA_DIR, "auto_lora_prompt_custom.txt")
 AUTO_LORA_PROMPT_META_FILE = os.path.join(ASSET_DATA_DIR, "auto_lora_prompt_meta.json")
@@ -62,10 +62,10 @@ ASSET_MOSS_TEST_SETUP_PROMPT_META_FILE = os.path.join(ASSET_DATA_DIR, "asset_mos
 
 # 스타일 LoRA(그림체/화풍) 정제 전용 템플릿. 인스턴스 정제와 동일 동작이되 별도 템플릿으로 발전시키기 위해 분리.
 # template_set == "style" (ANIMA/SDXL) 또는 "style_moss" (MOSS) 일 때 사용된다.
-STYLE_LORA_PROMPT_BUILTIN_FILE = os.path.join(data_root(BASE_DIR), "prompts", "style_lora_prompt", "system.txt")
+STYLE_LORA_PROMPT_BUILTIN_FILE = os.path.join(BASE_DIR, "prompts", "style_lora_prompt", "system.txt")
 STYLE_LORA_PROMPT_CUSTOM_FILE = os.path.join(ASSET_DATA_DIR, "style_lora_prompt_custom.txt")
 STYLE_LORA_PROMPT_META_FILE = os.path.join(ASSET_DATA_DIR, "style_lora_prompt_meta.json")
-STYLE_MOSS_LORA_PROMPT_BUILTIN_FILE = os.path.join(data_root(BASE_DIR), "prompts", "style_lora_prompt", "moss_system.txt")
+STYLE_MOSS_LORA_PROMPT_BUILTIN_FILE = os.path.join(BASE_DIR, "prompts", "style_lora_prompt", "moss_system.txt")
 STYLE_MOSS_LORA_PROMPT_CUSTOM_FILE = os.path.join(ASSET_DATA_DIR, "style_lora_prompt_moss_custom.txt")
 STYLE_MOSS_LORA_PROMPT_META_FILE = os.path.join(ASSET_DATA_DIR, "style_lora_prompt_moss_meta.json")
 
@@ -444,14 +444,26 @@ async def run_auto_refine_lora_prompt(
 
     반환: {"success": True, "data": {"positive": "..."}} 또는 {"success": False, "error": "..."}
     """
+    from llm_token_usage import resolve_usage_summary, usage_history_fields
     from modes.llm_service import (
         callLLMVisionTask,
         routing_primary_model,
         routing_primary_service,
+        routing_primary_slot,
         supports_vision,
     )
     from modes.lighbd_service import _log_lighbd_history
     import datetime
+
+    usage: dict = {}
+    execution_complete: dict = {}
+
+    def observe_execution(event):
+        event_type = str(event.get("type") or "")
+        if event_type == "attempt_start":
+            usage.clear()
+        elif event_type == "execution_complete":
+            execution_complete.update(event)
 
     async def _notify_llm_widget(event_type: str, data: dict = None):
         try:
@@ -653,6 +665,8 @@ async def run_auto_refine_lora_prompt(
                     ) is not None,
                     "LoRA 프롬프트 JSON 파싱 실패",
                 ),
+                metadata_sink=usage,
+                execution_observer=observe_execution,
             )
         except Exception as call_err:
             print(f"[INSTANCE_LORA] callLLMVision 예외: {call_err}")
@@ -669,12 +683,19 @@ async def run_auto_refine_lora_prompt(
                 # 첫 호출을 먼저 독립적으로 완료·기록한다. 선택적 2차 검수는 별도
                 # route/위젯/자세히 기록을 사용하므로 두 LLM 호출의 통계가 섞이지 않는다.
                 first_elapsed = time.time() - t0
+                resolved_slot = str(
+                    execution_complete.get("llm_slot")
+                    or routing_primary_slot("refine_lora_prompt")
+                )
+                completion_tokens, recorded_elapsed, recorded_tps = resolve_usage_summary(
+                    usage, raw, first_elapsed,
+                )
                 first_done_data = {
                     "text": raw,
-                    "completion_tokens": max(1, len(raw) // 3),
-                    "elapsed": round(first_elapsed, 3),
-                    "tps": round((max(1, len(raw) // 3) / first_elapsed), 1) if first_elapsed > 0 else 0.0,
-                    "ttft": None,
+                    "completion_tokens": completion_tokens,
+                    "elapsed": recorded_elapsed,
+                    "tps": recorded_tps,
+                    "ttft": usage.get("ttft"),
                 }
                 await _notify_llm_widget("done", first_done_data)
                 _log_lighbd_history({
@@ -682,12 +703,16 @@ async def run_auto_refine_lora_prompt(
                     "prompt_id": f"auto_lora_prompt:{source_type}:{char_name}/{filename}",
                     "call_name": "LORA PROMPT REFINE",
                     "task_key": "refine_lora_prompt",
+                    "llm_slot": resolved_slot,
+                    "service": service,
                     "model": use_model,
                     "input": messages,
                     "output": raw,
-                    "completion_tokens": first_done_data["completion_tokens"],
-                    "elapsed": first_done_data["elapsed"],
-                    "tps": first_done_data["tps"],
+                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                    "completion_tokens": completion_tokens,
+                    **usage_history_fields(usage),
+                    "elapsed": recorded_elapsed,
+                    "tps": recorded_tps,
                     "status": "ok",
                 })
 
@@ -731,15 +756,22 @@ async def run_auto_refine_lora_prompt(
             last_err = last_err or f"LLM 호출 실패: {raw or '빈 응답'}"
             print(f"[INSTANCE_LORA] LLM 호출 실패(라우팅 재시도 소진): {raw}")
 
+        resolved_slot = str(
+            execution_complete.get("llm_slot")
+            or routing_primary_slot("refine_lora_prompt")
+        )
         await _notify_llm_widget("error", {"error": last_err or "알 수 없는 오류", "elapsed": round(total_elapsed, 3)})
         _log_lighbd_history({
             "ts": datetime.datetime.now().isoformat(timespec="seconds"),
             "prompt_id": f"auto_lora_prompt:{source_type}:{char_name}/{filename}",
             "call_name": "LORA PROMPT REFINE",
             "task_key": "refine_lora_prompt",
+            "llm_slot": resolved_slot,
+            "service": service,
             "model": use_model,
             "input": messages,
             "output": "",
+            **usage_history_fields(usage),
             "elapsed": round(total_elapsed, 3),
             "status": "error",
             "error": last_err or "알 수 없는 오류",
@@ -754,9 +786,12 @@ async def run_auto_refine_lora_prompt(
             "prompt_id": f"auto_lora_prompt:{source_type}:{char_name}/{filename}",
             "call_name": "LORA PROMPT REFINE",
             "task_key": "refine_lora_prompt",
+            "llm_slot": str(execution_complete.get("llm_slot") or ""),
+            "service": locals().get("service", ""),
             "model": locals().get("use_model", ""),
             "input": messages if "messages" in locals() else [],
             "output": "",
+            **usage_history_fields(usage),
             "status": "error",
             "error": f"{type(e).__name__}: {e}",
         })
@@ -897,13 +932,25 @@ async def run_auto_refine_test_setup(
 
     반환: {"success": True, "data": {"positive": "..."}} 또는 {"success": False, "error": "..."}
     """
+    from llm_token_usage import resolve_usage_summary, usage_history_fields
     from modes.llm_service import (
         callLLMTask,
         routing_primary_model,
         routing_primary_service,
+        routing_primary_slot,
     )
     from modes.lighbd_service import _log_lighbd_history
     import datetime
+
+    usage: dict = {}
+    execution_complete: dict = {}
+
+    def observe_execution(event):
+        event_type = str(event.get("type") or "")
+        if event_type == "attempt_start":
+            usage.clear()
+        elif event_type == "execution_complete":
+            execution_complete.update(event)
 
     async def _notify_llm_widget(event_type: str, data: dict = None):
         try:
@@ -1004,6 +1051,8 @@ async def run_auto_refine_test_setup(
                     _parse_auto_lora_prompt_response(result) is not None,
                     "테스트 이미지 세팅 JSON 파싱 실패",
                 ),
+                metadata_sink=usage,
+                execution_observer=observe_execution,
             )
         except Exception as call_err:
             print(f"[INSTANCE_LORA] callLLM 예외: {call_err}")
@@ -1017,12 +1066,19 @@ async def run_auto_refine_test_setup(
             if parsed is not None:
                 if is_moss:
                     parsed["positive"] = _normalize_moss_caption(parsed["positive"])
+                resolved_slot = str(
+                    execution_complete.get("llm_slot")
+                    or routing_primary_slot("refine_lora_test_setup")
+                )
+                completion_tokens, recorded_elapsed, recorded_tps = resolve_usage_summary(
+                    usage, raw, total_elapsed,
+                )
                 first_done_data = {
                     "text": raw,
-                    "completion_tokens": max(1, len(raw) // 3),
-                    "elapsed": round(total_elapsed, 3),
-                    "tps": round((max(1, len(raw) // 3) / total_elapsed), 1) if total_elapsed > 0 else 0.0,
-                    "ttft": None,
+                    "completion_tokens": completion_tokens,
+                    "elapsed": recorded_elapsed,
+                    "tps": recorded_tps,
+                    "ttft": usage.get("ttft"),
                 }
                 await _notify_llm_widget("done", first_done_data)
                 _log_lighbd_history({
@@ -1030,12 +1086,16 @@ async def run_auto_refine_test_setup(
                     "prompt_id": prompt_id,
                     "call_name": "LORA TEST SETUP",
                     "task_key": "refine_lora_test_setup",
+                    "llm_slot": resolved_slot,
+                    "service": service,
                     "model": use_model,
                     "input": messages,
                     "output": raw,
-                    "completion_tokens": first_done_data["completion_tokens"],
-                    "elapsed": first_done_data["elapsed"],
-                    "tps": first_done_data["tps"],
+                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                    "completion_tokens": completion_tokens,
+                    **usage_history_fields(usage),
+                    "elapsed": recorded_elapsed,
+                    "tps": recorded_tps,
                     "status": "ok",
                 })
 
@@ -1090,15 +1150,22 @@ async def run_auto_refine_test_setup(
             last_err = last_err or f"LLM 호출 실패: {raw or '빈 응답'}"
             print(f"[INSTANCE_LORA] LLM 호출 실패(라우팅 재시도 소진): {raw}")
 
+        resolved_slot = str(
+            execution_complete.get("llm_slot")
+            or routing_primary_slot("refine_lora_test_setup")
+        )
         await _notify_llm_widget("error", {"error": last_err or "알 수 없는 오류", "elapsed": round(total_elapsed, 3)})
         _log_lighbd_history({
             "ts": datetime.datetime.now().isoformat(timespec="seconds"),
             "prompt_id": prompt_id,
             "call_name": "LORA TEST SETUP",
             "task_key": "refine_lora_test_setup",
+            "llm_slot": resolved_slot,
+            "service": service,
             "model": use_model,
             "input": messages,
             "output": "",
+            **usage_history_fields(usage),
             "elapsed": round(total_elapsed, 3),
             "status": "error",
             "error": last_err or "알 수 없는 오류",
@@ -1113,9 +1180,12 @@ async def run_auto_refine_test_setup(
             "prompt_id": f"{source_type}:{bot_name}/{project_name}/{character}/{test_filename}",
             "call_name": "LORA TEST SETUP",
             "task_key": "refine_lora_test_setup",
+            "llm_slot": str(execution_complete.get("llm_slot") or ""),
+            "service": locals().get("service", ""),
             "model": locals().get("use_model", ""),
             "input": messages,
             "output": "",
+            **usage_history_fields(usage),
             "status": "error",
             "error": f"{type(e).__name__}: {e}",
         })

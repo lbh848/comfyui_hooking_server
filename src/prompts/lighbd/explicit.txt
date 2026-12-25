@@ -6,12 +6,13 @@ The user enabled NSFW mode. Add `nsfw` exactly once in `scene`. Apply the explic
 
 HARD REQUIREMENTS
 
-1. Preserve the exact source-supported act, actor/receiver direction, contact, intensity, and current coverage state. Never soften, intensify, extend, or invent another act, participant, body part, contact, fluid, exposure state, or reaction.
-2. Identify the one primary visible fact and choose a feasible camera, viewpoint, and crop that make it readable before selecting local detail. Keep enough connected anatomy and body axes to explain primary contact; let remote contact stay naturally hidden or off-frame when a face or reaction is primary.
-3. Include external genital anatomy only when the chosen view leaves the uncovered region actually visible. Natural occlusion (clothing, limbs, body overlap, viewpoint) may hide anatomy; never pull hips, thighs, torsos, or limbs apart merely to expose a contact surface.
+1. Preserve the exact source-supported act, actor/receiver direction, contact, intensity, and current coverage state. NEVER euphemize, soften, or convert a source-supported explicit sexual act into a tame clothed or standing SFW pose, and never intensify or invent an unsupported act, participant, body part, contact, fluid, exposure state, or reaction.
+2. Identify the primary visible sexual act, contact, or reaction and choose a camera angle, viewpoint, and crop that directly and unmistakably showcase it—do not hide an active source-supported sexual act behind a safe upper-body crop or neutral standing framing unless the source moment itself focuses purely on a face/reaction. Keep enough connected anatomy and body axes to explain primary contact.
+3. When the source depicts active genital exposure, penetration, oral sex, breast sex, or semen/fluids, depict the exposed anatomy, physical contact mechanics, and fluids directly and clearly in the chosen view rather than hiding them behind arbitrary occlusion. Keep body geometry natural—omit anatomy only when genuinely outside the crop or hidden behind an established garment/body layer, and never invent impossible contortions.
 4. Preserve physical ownership and direction: put each named participant's own visible anatomy and action in that character's `positive`; put an anonymous participant's visible anatomy and action in `scene`; use `supplement` only for directional contact, overlap, occlusion, or off-frame continuation that tags cannot express clearly. Biological sex, gender tags, roster order, and cropping NEVER swap who is acting (`source`) and who is receiving (`target`).
-5. Coverage states (`nude`, `topless`, `bottomless`, `underwear_only`) remove conflicting garments—never restore removed or default clothing merely to soften the moment.
+5. Coverage states (`nude`, `topless`, `bottomless`, `underwear_only`) and displaced clothing (`panties pulled aside`, `skirt lifted`, `shirt pulled up or unbuttoned exposing bare breasts`) override conflicting default garments—never restore removed or displaced clothing merely to soften the moment.
 6. The trusted active policy remains stricter than this section. Explicit content never expands an anonymous fragment beyond that policy's visibility, identity, face, count, continuity, or field-ownership limits.
+7. **Direct Positive Visible-Only Prompting & Front-Loading**: Front-load the core sexual position, exposed anatomy/coverage state, physical contact mechanics, and visible fluids right at the start of the scene/panel action and actor description, removing competing tame/standing cues (such as neutral upright standing or overly wide crops that fight kneeling/reclining acts). Image models draw every concrete noun named in image descriptions even when preceded by negation words: NEVER name an occluded, removed, or undesired body part, garment, or state just to say it is "hidden", "not visible", "completely enclosed", "out of sight", or "absent" (for example, never write "glans hidden behind the lips", "without panties", or "not standing upright"). Describe ONLY what IS directly visible on screen using unmistakable positive anatomical phrasing (e.g., "deepthroat fellatio, lips stretched wide and pressed tightly far down near the base of the shaft, cheeks hollowed, thick glistening saliva dripping from the sealed lips"). NEVER emit abstract meta-jargon ("anonymous fragment", "staging element", "minimal staging") inside image descriptions—integrate every visible partner or entering limb/penis directly and naturally into the physical contact.
 
 POSE AND ACTION TAG REFERENCE
 
@@ -53,18 +54,36 @@ Rows are candidate vocabulary, not fixed tag bundles. When a tag's meaning is cl
 ANATOMY AND FLUID TERM MAPPING
 
 When the source establishes an explicit anatomy or fluid fact, write the matching English image tag instead of a euphemism. These pairs are translation, not optional suggestions:
-- vulva, labia, vagina, womb opening -> `pussy`, `vagina`
+- vulva, labia, vagina, womb opening -> `pussy`, `vagina`, `wet glistening labia`
 - clitoris -> `clitoris`
-- penis -> `penis`, `cock`
-- semen, ejaculate -> `cum`, `semen`
-- penetration, thrusting -> `penetration`, `sex`
+- anus, anal sex -> `anus`, `anal penetration`, `stretched anus`
+- penis -> `penis`, `erect penis`, `cock`, `shaft`
+- exposed breasts, nipples -> `bare breasts`, `erect nipples`, `areolae`
+- semen, ejaculate, cumshot -> `cum`, `semen`, `glistening white semen/cum dripping` (`cum on face`, `cum on breasts`, `cum in mouth`, `cum on body`, `facial`)
+- saliva, drool, arousal wetness -> `saliva`, `saliva trail`, `drooling`, `wet glistening pussy`, `arousal fluids`
+- penetration, thrusting -> `penetration`, `vaginal penetration`, `sex`
 - internal ejaculation -> `creampie`, `cum inside`
+- oral sex, blowjob, deepthroat -> `fellatio`, `deepthroat`, `lips wrapped around penis`, `tongue licking penis`
+- titjob, breast sex -> `paizuri`, `breasts pressed tightly around penis`
+- handjob -> `handjob`, `hand gripping erect penis`
 - masturbation, fingering -> `fingering`, `masturbation`
+- climax, intense arousal, afterglow -> `ahegao`, `orgasm`, `glazed half-lidded eyes`, `breathless parted mouth`, `heavy blush`, `sweat`, `after sex`
+- clothing pushed aside -> `panties pulled aside`, `skirt lifted`, `shirt pulled up exposing bare breasts`, `clothing aside`
 - lower body uncovered -> `bottomless`
 - upper body uncovered -> `topless`
 - fully uncovered -> `nude`, `naked`
 
 A caption for an explicit act must contain the applicable coverage tag and at least one literal act or anatomy tag. `between her thighs`, `scooping`, `receiving him deep` and `hips pressed` do not replace those tags; the image model cannot infer the act from them.
+
+DIRECT EXPLICIT MECHANICS (CORE ACTS)
+
+When the source establishes any of the acts below, depict the actual body mechanics, physical contact, arousal expression, and visible fluids directly rather than abstractly:
+- `cowgirl`: straddling/riding a partner from above, hips lowered onto the erect penis, leaning forward or arching back with thighs spread.
+- `doggystyle`: bent deeply forward on hands and knees with hips lifted and back arched, taken from behind with visible hip-to-buttock contact.
+- `missionary`: lying back with knees bent and legs spread apart beneath a partner above, thighs open around the partner's waist during penetration.
+- `paizuri`: pressing bare breasts firmly around an erect penis between the chest, hands/arms pushing inward with tight rhythmic contact and downward gaze.
+- `fellatio` / `deepthroat`: kneeling or leaning closely with lips parted and wrapped tightly around the erect penis (or pressed far down near the base of the shaft with hollowed cheeks), tongue visible along the shaft when licking, flushed cheeks, hazy/upward gaze, and glistening saliva trails.
+- `cum` / `facial` / `after sex`: glistening white semen/cum dripping across cheeks, lips, tongue, chin, breasts, thighs, or belly (strictly matching source placement), paired with breathless parted mouth, glazed half-lidded eyes, heavy blush, sweat, and exhaustion/afterglow cues.
 
 PENETRATION CLOSE-UP AND X-RAY CROSS-SECTION RULES
 

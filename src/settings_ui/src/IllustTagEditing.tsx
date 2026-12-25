@@ -158,18 +158,18 @@ function TagChip({ entry, locked = false, used = false, descriptions, scope, sou
 }
 
 export function SourceTags({ groups, mode, descriptions, scope, gender, used, disabled, onAdd, loading, fallback, error, onReload }: {
-  groups: TagGroups; mode: "chips" | "text"; descriptions: boolean; scope: string; gender: string; used: TagEntry[]; disabled: boolean; onAdd: (entry: TagEntry) => void;
+  groups: TagGroups; mode: "chips" | "text"; descriptions: boolean; scope: string; gender: string; used: TagEntry[]; disabled: boolean; onAdd?: (entry: TagEntry) => void;
   loading: boolean; fallback: boolean; error: string; onReload: () => void;
 }) {
   const usedTags = new Set(used.map(item => tagIdentityKey(item.tag)));
   return <section className="illust-tag-source" aria-label="원본 태그">
     <div className="illust-tag-section-heading"><h3>원본 태그</h3><span className="field-help">{fallback ? "저장된 카드 기준" : "메인 대표 이미지 기준"}</span><button type="button" className="icon-button" aria-label="원본 태그 새로고침" onClick={onReload} disabled={disabled || loading}><RefreshCw size={14} /></button></div>
-    <p className="field-help">{mode === "chips" ? "클릭하면 선택한 영역에 추가됩니다. 원하는 영역으로 끌어 놓을 수도 있습니다." : "원본 태그를 복사해 편집본에 붙여 넣을 수 있습니다."}</p>
+    <p className="field-help">{mode === "chips" ? (onAdd ? "클릭하면 선택한 영역에 추가됩니다. 원하는 영역으로 끌어 놓을 수도 있습니다." : "태그 탭을 선택하면 클릭하거나 끌어 놓아 추가할 수 있습니다.") : "원본 태그를 복사해 편집본에 붙여 넣을 수 있습니다."}</p>
     {loading ? <IllustrationLoading error="" retry={onReload} /> : <>
       {error && <IllustrationFeedback error={`${error} 저장된 카드 태그를 표시합니다.`} />}
       {fallback && !error && <p className="field-help">메인 대표 이미지에 태그 프롬프트가 없어 저장된 카드 태그를 표시합니다.</p>}
       {([['appearance', '외모/신체'], ['outfit', '복장'], ['etc', '미분류']] as const).map(([group, label]) => <div className={`illust-source-group ${group}`} key={group}>
-        <h4>{label}<Badge>{groups[group].length}</Badge></h4>{mode === "text" ? <p className="illust-tag-source-text">{groups[group].map(item => item.tag).join(", ") || "태그 없음"}</p> : <div className="illust-edit-chips">{groups[group].length ? groups[group].map(entry => <TagChip key={tagIdentityKey(entry.tag)} entry={entry} locked={isGenderTag(entry.tag, gender)} used={usedTags.has(tagIdentityKey(entry.tag))} descriptions={descriptions} scope={scope} disabled={disabled} onAdd={() => onAdd(entry)} />) : <span className="field-help">태그 없음</span>}</div>}
+        <h4>{label}<Badge>{groups[group].length}</Badge></h4>{mode === "text" ? <p className="illust-tag-source-text">{groups[group].map(item => item.tag).join(", ") || "태그 없음"}</p> : <div className="illust-edit-chips">{groups[group].length ? groups[group].map(entry => <TagChip key={tagIdentityKey(entry.tag)} entry={entry} locked={isGenderTag(entry.tag, gender)} used={usedTags.has(tagIdentityKey(entry.tag))} descriptions={descriptions} scope={scope} disabled={disabled} onAdd={onAdd ? () => onAdd(entry) : undefined} />) : <span className="field-help">태그 없음</span>}</div>}
       </div>)}
     </>}
   </section>;
@@ -187,7 +187,7 @@ export function TagEditor({ name, label, value, known, gender = "", scope, mode,
     event.preventDefault(); event.stopPropagation(); setOver(false);
     try {
       const item: DragTag = JSON.parse(event.dataTransfer.getData(tagMime));
-      if (item.scope === scope && item.entry?.tag && !isGenderTag(item.entry.tag, gender)) onMove(item.source, name, item.entry, before);
+      if (item.scope === scope && item.entry?.tag && !isGenderTag(item.entry.tag, gender)) { onActivate(); onMove(item.source, name, item.entry, before); }
     } catch { /* Ignore unrelated drags such as files or browser text selections. */ }
   }
   return <section className={`illust-tag-edit ${name}${active ? " active" : ""}${over ? " drag-over" : ""}`} aria-label={`${label} 편집`} onFocus={onActivate} onPointerDown={onActivate}

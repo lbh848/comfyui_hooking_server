@@ -4,6 +4,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import sys
 import traceback
 from pathlib import Path, PurePosixPath
@@ -13,6 +14,18 @@ from app_paths import WORKFLOW_DIR, WORKFLOW_FILENAMES, resolve_install_path
 
 from .crypto import WorkflowPackError, create_workflow_pack
 from .manifest import InstallManifest, load_install_manifest
+
+# Users' own copies of older workflows still declare model IDs the catalog replaced.
+_REPLACED_MODEL_IDS = {"snapref-moss-v1-pre1": "snapref-moss-v4"}
+
+# Text is normalized by _workflow_string_values. Missing an exotic path is better than flagging prose or a regex.
+_MACHINE_PATH_RE = re.compile(
+    r"(?:^|(?<=[\"'=]))[a-z]:/"  # A drive starting a line or value.
+    r"|(?<=\s)[a-z]:/+[^/\s]+/"  # A drive inside text needs a folder.
+    r"|(?:^|(?<=[\s\"'=]))(?://[^/\s]+/[^/\s]|/(?:home|users|root|mnt)/[^/\s]+/)"  # UNC or Unix home.
+    r"|%userprofile%",
+    re.MULTILINE,
+)
 
 
 def _get_dotted(config: dict, dotted_key: str):
@@ -148,6 +161,7 @@ def _workflow_model_ids(source: Path, manifest: InstallManifest, *, include_runt
     declared_model_ids = extra.get("model_ids", []) if isinstance(extra, dict) else []
     if not isinstance(declared_model_ids, list) or not all(isinstance(value, str) for value in declared_model_ids):
         raise WorkflowPackError(f"워크플로우 model_ids가 문자열 배열이 아닙니다: {source.name}")
+    declared_model_ids = [_REPLACED_MODEL_IDS.get(value, value) for value in declared_model_ids]
     unknown = set(declared_model_ids) - {str(model["id"]) for model in manifest.models}
     if unknown:
         raise WorkflowPackError(f"등록되지 않은 워크플로우 모델: {source.name}: {', '.join(sorted(unknown))}")
@@ -169,6 +183,39 @@ def _workflow_model_ids(source: Path, manifest: InstallManifest, *, include_runt
             if str(model["id"]) not in matched:
                 matched.append(str(model["id"]))
     return sorted(matched)
+
+
+def _machine_path_fields(value: object, node: str = "", field: str = ""):
+    """Yield (node, field, value) for strings that only resolve on one PC."""
+    if isinstance(value, dict):
+        node_type = value.get("type") or value.get("class_type")
+        if isinstance(node_type, str) and ("widgets_values" in value or "class_type" in value):
+            node, field = f"{node_type}(id={value.get('id', field)})", ""
+        for key, nested in value.items():
+            yield from _machine_path_fields(nested, node, f"{field}.{key}" if field else str(key))
+    elif isinstance(value, list):
+        for index, nested in enumerate(value):
+            yield from _machine_path_fields(nested, node, f"{field}[{index}]")
+    elif isinstance(value, str):
+        for text in _workflow_string_values(value, include_runtime_fields=True):
+            match = _MACHINE_PATH_RE.search(text)
+            if match:
+                yield node, field, text[match.start():match.start() + 160]
+                break
+
+
+def _reject_machine_paths(sources: Iterable[Path]) -> None:
+    """The pack is built from installed copies, which may hold paths of this PC."""
+    found = [
+        f"workflow={source.name}, node={node or '-'}, field={field}, path={path}"
+        for source in sources
+        for node, field, path in _machine_path_fields(json.loads(source.read_text(encoding="utf-8")))
+    ]
+    if found:
+        raise WorkflowPackError(
+            "배포 워크플로우에 특정 PC의 절대 경로가 있습니다. 상대 경로로 바꾸거나 비운 뒤 다시 생성하세요:\n"
+            + "\n".join(found)
+        )
 
 
 def build_workflow_items(
@@ -208,6 +255,7 @@ def build_workflow_items(
                 "model_ids": _workflow_model_ids(source, manifest),
             }
         )
+    _reject_machine_paths(grouped)
     return sorted(items, key=lambda item: item["id"])
 
 

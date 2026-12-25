@@ -130,6 +130,56 @@ class NameTagTests(unittest.IsolatedAsyncioTestCase):
         from settings_illustration import allowed_illustration_path
         self.assertTrue(allowed_illustration_path("/api/bot_mode/suggest_name_tag", "POST"))
         self.assertFalse(allowed_illustration_path("/api/bot_mode/suggest_name_tag", "GET"))
+        self.assertTrue(allowed_illustration_path("/api/bot_mode/suggest_name_tags_batch", "POST"))
+        self.assertFalse(allowed_illustration_path("/api/bot_mode/suggest_name_tags_batch", "GET"))
+        self.assertTrue(allowed_illustration_path("/api/bot_mode/secondary_settings", "GET"))
+        self.assertTrue(allowed_illustration_path("/api/bot_mode/secondary_settings", "POST"))
+
+    async def test_batch_resolves_multiple_characters_in_single_llm_call(self):
+        caller = self.caller({"items": [
+            {"key": "a", "candidate_id": 1, "confidence": "high", "reason": "미쿠 일치", "tag": "invented"},
+            {"key": "b", "candidate_id": 1, "confidence": "high", "reason": "히나 일치"},
+        ]})
+        result = await module.suggest_name_tags_batch({
+            "work": "블루 아카이브",
+            "items": [
+                {"key": "a", "character": "하츠네 미쿠"},
+                {"key": "b", "character": "히나"},
+            ],
+        }, dictionary=self.dictionary, llm_caller=caller)
+        self.assertEqual(caller.await_count, 1)
+        self.assertEqual(result["results"]["a"]["tag"], "hatsune miku")
+        self.assertEqual(result["results"]["b"]["tag"], r"hina \(blue archive\)")
+
+    async def test_batch_rejects_out_of_pool_and_preserves_candidates_on_failure(self):
+        bad_caller = self.caller({"items": [
+            {"key": "a", "candidate_id": 99, "confidence": "high", "reason": "bad id"},
+        ]})
+        result = await module.suggest_name_tags_batch({
+            "items": [{"key": "a", "character": "미쿠"}],
+        }, dictionary=self.dictionary, llm_caller=bad_caller)
+        self.assertEqual(result["results"]["a"]["tag"], "")
+        self.assertEqual(result["results"]["a"]["candidates"][0]["tag"], "hatsune miku")
+        self.assertTrue(result["results"]["a"]["warning"])
+
+    async def test_batch_expands_missing_names_then_selects(self):
+        caller = self.caller(
+            {"items": [{"key": "m", "queries": ["hatsune_miku"]}]},
+            {"items": [
+                {"key": "m", "candidate_id": 1, "confidence": "high", "reason": "확장 일치"},
+                {"key": "h", "candidate_id": 1, "confidence": "high", "reason": "히나 일치"},
+            ]},
+        )
+        result = await module.suggest_name_tags_batch({
+            "work": "블루 아카이브",
+            "items": [
+                {"key": "m", "character": "初音ミク"},
+                {"key": "h", "character": "히나"},
+            ],
+        }, dictionary=self.dictionary, llm_caller=caller)
+        self.assertEqual(caller.await_count, 2)
+        self.assertEqual(result["results"]["m"]["tag"], "hatsune miku")
+        self.assertEqual(result["results"]["h"]["tag"], r"hina \(blue archive\)")
 
 
 if __name__ == "__main__":

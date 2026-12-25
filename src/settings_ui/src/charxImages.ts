@@ -1,6 +1,12 @@
 import { inflateSync, strFromU8 } from "fflate";
 import type { BotBatchFile } from "../../frontend/static/bot_batch.js";
 import { readCharacterLore, type CharacterLoreEntry } from "./characterLore";
+import {
+  decodeRisumMetadataBytes,
+  extractCardAssetScripts,
+  extractModuleAssetScripts,
+  type ImportedAssetScriptSource,
+} from "./archiveAssetScripts";
 
 export const imageTypes: Record<string, string> = {
   png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp",
@@ -262,11 +268,12 @@ async function openZipArchive(archive: File, signal: AbortSignal) {
 // RisuAI maps card.json's data.assets names to ZIP entries using embeded://.
 // Keep those names even when the archive itself uses numbered asset filenames.
 export async function collectCharxImages(source: FileList | DataTransfer | Iterable<File>, signal: AbortSignal,
-  onProgress?: (message: string) => void, metadataOnly = false): Promise<{ files: BotBatchFile[]; skipped: number; loreEntries: CharacterLoreEntry[]; globalNotes: ImportedGlobalNote[]; cardNames: string[] }> {
+  onProgress?: (message: string) => void, metadataOnly = false): Promise<{ files: BotBatchFile[]; skipped: number; loreEntries: CharacterLoreEntry[]; globalNotes: ImportedGlobalNote[]; assetScripts: ImportedAssetScriptSource[]; cardNames: string[] }> {
   const archives = Array.from("files" in source ? source.files : source);
   const files: BotBatchFile[] = [];
   const loreEntries: CharacterLoreEntry[] = [];
   const globalNotes: ImportedGlobalNote[] = [];
+  const assetScripts: ImportedAssetScriptSource[] = [];
   const cardNames: string[] = [];
   let skipped = 0;
   let totalSize = 0;
@@ -295,6 +302,19 @@ export async function collectCharxImages(source: FileList | DataTransfer | Itera
       loreEntries.push(...readCharacterLore(card.data.character_book?.entries, archive.name));
       if (typeof card.data.post_history_instructions === "string" && card.data.post_history_instructions.trim()) {
         globalNotes.push({ source: archive.name, content: card.data.post_history_instructions });
+      }
+      const cardScripts = extractCardAssetScripts(card.data, archive.name);
+      if (cardScripts) assetScripts.push(cardScripts);
+      const moduleEntry = zip.entries.get("module.risum");
+      if (moduleEntry && moduleEntry.originalSize <= maxMetadataSize && moduleEntry.compressedSize <= maxMetadataSize + 1024 * 1024) {
+        try {
+          const moduleBytes = await zip.readEntry(moduleEntry);
+          const moduleObj = decodeRisumMetadataBytes(moduleBytes);
+          const moduleScripts = extractModuleAssetScripts(moduleObj, `${archive.name}/module.risum`);
+          if (moduleScripts) assetScripts.push(moduleScripts);
+        } catch {
+          // Ignore malformed or non-RISUM embedded module.risum files.
+        }
       }
       if (metadataOnly) continue;
       const assets: ImageAsset[] = [];
@@ -349,5 +369,5 @@ export async function collectCharxImages(source: FileList | DataTransfer | Itera
       throw new Error(`${archive.name}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  return { files, skipped, loreEntries, globalNotes, cardNames };
+  return { files, skipped, loreEntries, globalNotes, assetScripts, cardNames };
 }

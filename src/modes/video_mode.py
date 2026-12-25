@@ -37,6 +37,7 @@ except Exception:
     traceback.print_exc()
     HAS_AVIF = False
 
+from llm_token_usage import usage_history_fields
 from modes import llm_service
 from modes.lighbd_service import _log_lighbd_history
 from modes.video_postprocess import (
@@ -3415,9 +3416,9 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                     "output": draft,
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
+                    **usage_history_fields(metadata),
                     "elapsed": round(elapsed, 3),
                     "tps": round(tps, 2),
-                    "ttft": metadata.get("ttft"),
                     "status": "ok",
                 }
             )
@@ -3465,6 +3466,7 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                     "model": model_name,
                     "input": messages,
                     "output": str(raw_response or ""),
+                    **usage_history_fields(metadata),
                     "elapsed": round(elapsed, 3),
                     "status": "error",
                     "error": error_text,
@@ -3664,9 +3666,9 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                     "output": draft,
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
+                    **usage_history_fields(metadata),
                     "elapsed": round(elapsed, 3),
                     "tps": round(tps, 2),
-                    "ttft": metadata.get("ttft"),
                     "status": "ok",
                 }
             )
@@ -3716,6 +3718,7 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                     "model": model_name,
                     "input": messages,
                     "output": str(raw_response or ""),
+                    **usage_history_fields(metadata),
                     "elapsed": round(elapsed, 3),
                     "status": "error",
                     "error": error_text,
@@ -3933,9 +3936,9 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                     "output": draft,
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
+                    **usage_history_fields(metadata),
                     "elapsed": round(elapsed, 3),
                     "tps": round(tps, 2),
-                    "ttft": metadata.get("ttft"),
                     "status": "ok",
                 }
             )
@@ -3986,6 +3989,7 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                     "model": model_name,
                     "input": messages,
                     "output": str(raw_response or ""),
+                    **usage_history_fields(metadata),
                     "elapsed": round(elapsed, 3),
                     "status": "error",
                     "error": error_text,
@@ -4150,6 +4154,7 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                             "model": translation_model_name,
                             "input": translation_messages,
                             "output": translated,
+                            **usage_history_fields(translation_metadata),
                             "elapsed": round(elapsed, 3),
                             "status": "fallback",
                             "fallback": "original_instruction",
@@ -4180,6 +4185,7 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                         "output": translated,
                         "prompt_tokens": prompt_tokens,
                         "completion_tokens": completion_tokens,
+                        **usage_history_fields(translation_metadata),
                         "elapsed": round(elapsed, 3),
                         "status": "ok",
                     }
@@ -4210,6 +4216,7 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                         "model": translation_model_name,
                         "input": translation_messages,
                         "output": str(raw_translation or ""),
+                        **usage_history_fields(translation_metadata),
                         "elapsed": round(elapsed, 3),
                         "status": "fallback",
                         "fallback": "original_instruction",
@@ -4354,6 +4361,7 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                         "output": visual_context,
                         "prompt_tokens": visual_prompt_tokens,
                         "completion_tokens": visual_completion_tokens,
+                        **usage_history_fields(visual_metadata),
                         "elapsed": round(visual_elapsed, 3),
                         "status": "ok",
                     }
@@ -4509,8 +4517,8 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                             "output": candidate,
                             "prompt_tokens": candidate_prompt_tokens,
                             "completion_tokens": candidate_completion_tokens,
+                            **usage_history_fields(candidate_metadata),
                             "elapsed": round(candidate_elapsed, 3),
-                            "ttft": candidate_metadata.get("ttft"),
                             "status": "ok",
                             "candidate_number": candidate_number,
                         }
@@ -4662,9 +4670,9 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                     "output": response_text,
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
+                    **usage_history_fields(metadata),
                     "elapsed": round(elapsed, 3),
                     "tps": round(tps, 2),
-                    "ttft": metadata.get("ttft"),
                     "status": "ok",
                     "selected_candidate": selected_candidate,
                     "selection_response": str(raw_selection or "").strip(),
@@ -4744,6 +4752,7 @@ Preserve the user's explicit content, but discard invented micro-acting, generic
                     "model": model_name,
                     "input": messages or visual_messages,
                     "output": response_text or raw_response_text,
+                    **usage_history_fields(metadata),
                     "elapsed": round(elapsed, 3),
                     "status": "error",
                     "error": error_text,

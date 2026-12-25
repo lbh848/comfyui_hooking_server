@@ -7,15 +7,39 @@ export const presetCategories: Record<string, string> = {
 export const visibilityCategories = { ...presetCategories, characters: "캐릭터", chain_presets: "체인 프리셋" };
 export type PresetValue = string | string[] | Record<string, unknown>;
 export type PresetState = "active" | "hidden";
-export interface PresetEntry { category: string; name: string; value: PresetValue; state: PresetState; scope: "builtin" | "local" }
+export interface PresetEntry { category: string; name: string; value: PresetValue; state: PresetState; scope: "builtin" | "local"; group: string }
+export interface PresetGroupsCatalog { groups: string[]; assignments: Record<string, Record<string, string>> }
 export interface PresetCatalog {
   active: Record<string, Record<string, PresetValue>>;
   hidden: Record<string, Record<string, PresetValue>>;
   builtin: Record<string, Record<string, PresetValue>>;
   builtin_hidden?: Record<string, Record<string, PresetValue>>;
   chains: Record<PresetState, { name: string; slot_count: number; repeat: number }[]> & { builtin?: { name: string; slot_count: number; repeat: number }[]; builtin_hidden?: { name: string; slot_count: number; repeat: number }[] };
+  preset_groups?: PresetGroupsCatalog;
   revision: string;
-  capabilities?: { delete_presets?: boolean; replace_scope_conflicts?: boolean };
+  capabilities?: { delete_presets?: boolean; replace_scope_conflicts?: boolean; preset_groups?: boolean };
+}
+export const PRESET_DEFAULT_LOCAL_FILTER = "local:__default__";
+export const PRESET_CUSTOM_GROUP_PREFIX = "group:";
+export function matchesPresetScopeFilter(entry: PresetEntry, filter: string): boolean {
+  if (filter === "all") return true;
+  if (filter === "builtin") return entry.scope === "builtin";
+  if (filter === "local") return entry.scope === "local";
+  if (filter === PRESET_DEFAULT_LOCAL_FILTER) return entry.scope === "local" && !entry.group;
+  if (filter.startsWith(PRESET_CUSTOM_GROUP_PREFIX)) {
+    return entry.scope === "local" && entry.group === filter.slice(PRESET_CUSTOM_GROUP_PREFIX.length);
+  }
+  return true;
+}
+export function listCustomPresetGroups(catalog: PresetCatalog | null): string[] {
+  if (!catalog?.preset_groups) return [];
+  const names = new Set<string>(catalog.preset_groups.groups || []);
+  for (const mapping of Object.values(catalog.preset_groups.assignments || {})) {
+    for (const group of Object.values(mapping || {})) {
+      if (group) names.add(group);
+    }
+  }
+  return [...names].sort((a, b) => a.localeCompare(b, "ko", { numeric: true }));
 }
 export const presetKey = (entry: PresetEntry) => JSON.stringify([entry.scope, entry.category, entry.state, entry.name]);
 export function presetCategoryFromSearch(search: string) {
@@ -39,13 +63,17 @@ export const normalizePresetName = (name: string) => name.trim()
 export const valueText = (value: PresetValue) => Array.isArray(value) ? value.join(", ") : typeof value === "string" ? value : JSON.stringify(value, null, 2);
 export function presetEntries(catalog: PresetCatalog): PresetEntry[] {
   const result: PresetEntry[] = [];
+  const assignments = catalog.preset_groups?.assignments || {};
   for (const [scope, state, categories] of [["builtin", "active", catalog.builtin], ["builtin", "hidden", catalog.builtin_hidden || {}], ["local", "active", catalog.active], ["local", "hidden", catalog.hidden]] as const)
     for (const [category, entries] of Object.entries(categories))
-      for (const [name, value] of Object.entries(entries)) result.push({ category, name, value, state, scope });
+      for (const [name, value] of Object.entries(entries)) {
+        const group = scope === "local" ? (assignments[category]?.[name] || "") : "";
+        result.push({ category, name, value, state, scope, group });
+      }
   for (const state of ["active", "hidden"] as const)
-    for (const chain of catalog.chains[state]) result.push({ category: "chain_presets", name: chain.name, value: chain, state, scope: "local" });
-  for (const chain of catalog.chains.builtin || []) result.push({ category: "chain_presets", name: chain.name, value: chain, state: "active", scope: "builtin" });
-  for (const chain of catalog.chains.builtin_hidden || []) result.push({ category: "chain_presets", name: chain.name, value: chain, state: "hidden", scope: "builtin" });
+    for (const chain of catalog.chains[state]) result.push({ category: "chain_presets", name: chain.name, value: chain, state, scope: "local", group: assignments.chain_presets?.[chain.name] || "" });
+  for (const chain of catalog.chains.builtin || []) result.push({ category: "chain_presets", name: chain.name, value: chain, state: "active", scope: "builtin", group: "" });
+  for (const chain of catalog.chains.builtin_hidden || []) result.push({ category: "chain_presets", name: chain.name, value: chain, state: "hidden", scope: "builtin", group: "" });
   return result.sort((a, b) => a.name.localeCompare(b.name, "ko", { numeric: true }));
 }
 export async function presetRequest<T>(action = "", body?: unknown, revision?: string, signal?: AbortSignal): Promise<T> {

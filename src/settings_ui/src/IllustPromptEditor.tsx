@@ -37,8 +37,8 @@ const promptGroups: PromptGroup[] = [
   { id: "npc_generation", title: "NPC 생성 노드", description: "대화에 등장한 미등록 인물의 외모와 복장을 정해 캐릭터 카드와 대표 이미지를 만듭니다. ANIMA는 공용 지침을, MOSS는 bbox 없이 요약 캡션으로 그리는 MOSS 전용 지침을 사용합니다. 자동 삭제까지의 미사용 횟수는 생성 설정 > 파이프라인 > NPC 생성에서 정합니다.", fields: [
     { key: "npc_generation", label: "NPC 캐릭터 카드 생성 지침 (ANIMA)" },
     { key: "npc_generation_moss", label: "NPC 캐릭터 카드 생성 지침 (MOSS · bbox 없음)" },
-    { key: "npc_generation_secondary", label: "2차봇 원작 캐릭터 이름 태그 지침" },
-    { key: "npc_generation_secondary_crossover", label: "2차봇(크로스오버) 원작 캐릭터 이름 태그 지침" },
+    { key: "npc_generation_secondary", label: "2차봇 원작 캐릭터 이름 태그 지침", help: "출력 모드가 2차 삽화·2차 만화(단일 작품)일 때 사용합니다." },
+    { key: "npc_generation_secondary_crossover", label: "2차봇(크로스오버) 원작 캐릭터 이름 태그 지침", help: "출력 모드가 2차 삽화·2차 만화(크로스오버)일 때 사용합니다." },
   ] },
   { id: "plan", title: "PLAN", description: "선택된 장면의 구도·동작·접촉을 계획합니다. 공용 지침은 공유 프롬프트에서 편집합니다.", fields: [
     { key: "call2_plan", label: "선택 장면 구체화 지침" },
@@ -77,8 +77,8 @@ const promptGroups: PromptGroup[] = [
   ] },
   { id: "shared", title: "공유 프롬프트", description: "여러 단계에서 함께 사용하는 지침입니다. 장르 지침은 장르 입력 시, NSFW 및 물리 접촉 지침은 NSFW를 켰을 때 포함됩니다.", fields: [
     { key: "genre", label: "장르·세계관 공통 지침" },
-    { key: "genre_secondary", label: "2차봇 작품 배경 지침", help: "장르가 2차봇일 때 작품명과 함께 전달됩니다. LLM의 기존 작품 지식을 배경·시대 해석에 사용합니다." },
-    { key: "genre_secondary_crossover", label: "2차봇(크로스오버) 배경 지침", help: "장르가 2차봇(크로스오버)일 때 전달됩니다. 배경 장르·주요 등장 작품은 참고 힌트로만 사용하며 배경에 작품명 태그를 강제로 넣지 않습니다." },
+    { key: "genre_secondary", label: "2차봇 작품 배경 지침", help: "출력 모드가 2차 삽화·2차 만화이고 2차봇 설정이 단일 작품일 때 작품명과 함께 전달됩니다." },
+    { key: "genre_secondary_crossover", label: "2차봇(크로스오버) 배경 지침", help: "출력 모드가 2차 삽화·2차 만화이고 2차봇 설정이 크로스오버일 때 전달됩니다. 배경 장르·주요 등장 작품은 참고 힌트로만 사용하며 배경에 작품명 태그를 강제로 넣지 않습니다." },
     { key: "call2_jailbreak", label: "외부 LLM 호환성 지침" },
     { key: "call2_explicit", label: "NSFW 및 물리 접촉 지침" },
   ] },

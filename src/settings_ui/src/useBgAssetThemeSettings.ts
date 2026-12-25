@@ -251,6 +251,19 @@ export function useBgAssetThemeSettings(
     finally { scopeWriting.current = false; setScopeBusy(false); }
   }
 
+  async function duplicateTheme(targetName: string, source: string) {
+    if (scopeWriting.current) return false;
+    const clean = targetName.trim();
+    if (!clean) throw new Error("테마 이름을 입력하세요.");
+    scopeWriting.current = true; setScopeBusy(true);
+    try {
+      if (!locked && !await beforeThemeChange(clean)) return false;
+      await bgAssetRequest("tags", { action: "duplicate_theme", source, name: clean });
+      selectTheme(clean, await bgAssetRequest("tags"), { place: draft.slot.place, time: draft.slot.time });
+      return true;
+    } finally { scopeWriting.current = false; setScopeBusy(false); }
+  }
+
   return {
     ...autosave,
     dirty,
@@ -268,6 +281,7 @@ export function useBgAssetThemeSettings(
     selectTime,
     applySavedTheme,
     selectGallery,
+    duplicateTheme,
     selected: !!name,
     scope: name ? scope : undefined,
     locked,

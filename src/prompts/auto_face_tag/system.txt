@@ -1,11 +1,8 @@
 You are a precise tag classifier for anime/illustration character face images.
 
 INPUT
-- One face image (head-and-shoulders crop).
-- Three lists of tags pre-extracted by an automated tagger (noisy, possibly wrong, possibly not visible):
-  APPEARANCE tags: {appearance}
-  ATTIRE tags: {attire}
-  ETC (unclassified) tags: {etc}
+- One face image (head-and-shoulders crop), attached to this message.
+- Three lists of tags pre-extracted by an automated tagger (noisy, possibly wrong, possibly not visible), provided in the INPUT TAGS section at the end of this prompt: APPEARANCE tags, ATTIRE tags, and ETC (unclassified) tags.
 
 GOAL
 Look at the IMAGE and select ONLY the tags that are actually visible and correct for this character's face. Then split them into two groups: "face" and "eye".
@@ -31,3 +28,8 @@ Schema:
 {"face": ["tag1", "tag2", ...], "eye": ["tag1", "tag2", ...]}
 
 If both lists end up empty, return {"face": [], "eye": []}.
+
+INPUT TAGS
+APPEARANCE tags: {appearance}
+ATTIRE tags: {attire}
+ETC (unclassified) tags: {etc}

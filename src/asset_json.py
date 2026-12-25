@@ -14,12 +14,15 @@ from modes.prompt_path_normalizer import _CONTROL_BLOCK_HEADER_RE
 import workflow_profiles
 
 from illustration_json import (
+    COMMON_ARTIST_KEY,
     DEFAULT_CLIP_DEVICE,
     MOSS_SNAPREF_DEFAULT_MEGAPIXELS,
     MOSS_SNAPREF_MAX_MEGAPIXELS,
     MOSS_SNAPREF_MIN_MEGAPIXELS,
     _embed_moss_asset,
     build_moss_reference,
+    common_artist_tags_for_bases,
+    current_moss_reference,
     enabled_lora_list,
     illustration_fields,
     is_moss_document,
@@ -73,6 +76,8 @@ def prepare_asset_prompt(positive: str, negative: str, *, snapref_enabled=False,
             seed = workflow.get("seed", -1) if isinstance(workflow, dict) else -1
             if isinstance(workflow, dict) and (isinstance(seed, bool) or not isinstance(seed, int) or seed < 0):
                 workflow["seed"] = random.randint(0, 2**32 - 1)
+            if "reference" in workflow:
+                workflow["reference"] = current_moss_reference(workflow["reference"])
             return MossPromptBuilder.dumps(candidate)
     payload = asset_document(positive, negative)
     fields = payload["fields"]
@@ -171,6 +176,10 @@ def build_asset_moss_document(document: dict, preset: dict) -> dict:
     common_triggers = _dedupe_segments([
         tag for item in common_loras for tag in _split_clean_tags(item.get("trigger", ""))
     ])
+    common_artists = common_artist_tags_for_bases(
+        settings.get(COMMON_ARTIST_KEY), ("moss", "anima")
+    )
+    from modes.illust_prompt_builder import IllustPromptBuilder
 
     multi = fields.get("MULTI_CHAR", {})
     if isinstance(multi, dict) and multi.get("enable") and "layout" in multi:
@@ -214,8 +223,19 @@ def build_asset_moss_document(document: dict, preset: dict) -> dict:
             *(tag for group_val in background_triggers for tag in _split_clean_tags(group_val)),
         ])
         summary_trigger_keys = {tag.casefold() for tag in summary_triggers}
+        shared_before_keys = {
+            IllustPromptBuilder._tag_identity_key(tag)
+            for entry in [*summary_triggers, *shared["before_char"]]
+            for tag in IllustPromptBuilder._split_top_level_tags(entry)
+            if tag.strip()
+        }
+        missing_artists = [
+            tag for tag in common_artists
+            if (key := IllustPromptBuilder._tag_identity_key(tag)) and key not in shared_before_keys
+        ]
         summary_parts = _dedupe_segments([
             *summary_triggers,
+            *missing_artists,
             *shared["before_char"],
             *shared["after_char"],
             multi.get("background_prompt", ""),
@@ -254,12 +274,25 @@ def build_asset_moss_document(document: dict, preset: dict) -> dict:
         quality_text = str(fields.get("ANIMA_QUALITY") or "").strip()
         content_text = str(fields.get("ANIMA_CONTENT") or "").strip()
         existing_keys = {
-            tag.casefold()
+            IllustPromptBuilder._tag_identity_key(tag)
             for part in (quality_text, content_text)
-            for tag in _split_clean_tags(part)
+            for tag in IllustPromptBuilder._split_top_level_tags(part)
+            if tag.strip()
         }
-        missing_common = [tag for tag in common_triggers if tag.casefold() not in existing_keys]
-        summary_caption = join_moss_caption_parts((*missing_common, quality_text, content_text))
+        missing_common = [
+            tag for tag in common_triggers
+            if (key := IllustPromptBuilder._tag_identity_key(tag)) and key not in existing_keys
+        ]
+        existing_keys.update(
+            IllustPromptBuilder._tag_identity_key(tag)
+            for tag in missing_common
+            if tag.strip()
+        )
+        missing_artists = [
+            tag for tag in common_artists
+            if (key := IllustPromptBuilder._tag_identity_key(tag)) and key not in existing_keys
+        ]
+        summary_caption = join_moss_caption_parts((*missing_common, *missing_artists, quality_text, content_text))
         moss = {"summary": {"caption": summary_caption}}
 
     sampling = settings.get("workflow.sampling") or {}

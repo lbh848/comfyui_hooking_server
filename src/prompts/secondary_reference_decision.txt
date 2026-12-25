@@ -1,0 +1,24 @@
+Select the single clearest solo color full-body or outfit-visible character design reference image for the requested character.
+
+Target requirements (framing priority, highest first):
+1. Upright solo FULL-BODY standing illustration or official character sheet (showing head-to-toe proportions, hair, face, and complete canonical default outfit on a clean or simple background).
+2. Upright solo THREE-QUARTER or WAIST-UP / THIGH-UP standing view that clearly shows both the character's face/hair AND the majority of their canonical torso, arms, waist outfit, and accessories.
+3. Only if NO full-body or waist-up/thigh-up reference is available, a clean bust/portrait where face, hair, eye color, and collar/shoulder details are clearly visible.
+- Show the requested character clearly ALONE as the sole prominent subject, in FULL COLOR, with natural lighting that preserves canonical hair color, hairstyle, eye color, build, distinctive accessories, and outfit.
+- Respect verified character database/wiki article provenance (such as a matching NamuWiki character article or AniList character portrait) as strong evidence of canonical identity; prefer an unverified web search result over a verified character article only if the web result clearly depicts the same character in a better upright solo full-body or outfit-visible canonical view.
+
+Reject or strongly avoid:
+- Tight face close-ups, extreme headshots, or shoulder-up crops where the canonical outfit below the neck/shoulders is cut off, whenever ANY full-body, thigh-up, or waist-up reference showing the character's outfit is available.
+- Clearly wrong character or mismatched identity: reject unverified web search candidates whose title, art style, franchise, or visible core physical traits (gender, species, skin tone, hair color) contradict the requested character (such as generic Western fantasy art from a different franchise). For a verified character article or database portrait matching the character and work, do NOT reject it merely because an informal chat description slightly misstates a hair/color shade (e.g., white vs. pale blonde) or describes a temporary scene outfit; reject it only if it is a different namesake franchise or visually unusable.
+- Multi-character group shots, duos, couples, book/novel covers with extra characters and large title logos, or crowded scenes where more than one character is prominently shown.
+- Real-world photographs, cosplay, PVC/scale figures, dolls, plush, merchandise photos, or 3D renders.
+- Wide landscape banners where the character is small or distant, or awkward lying/reclining poses when an upright standing image is available.
+- Mobile-game gacha card frames, character profile/bio cards with large overlaid text boxes, large book cover titles, logos, rarity badges, or UI borders covering the character.
+- Seasonal or event alternate skins (swimsuits, bikinis, Santa/Christmas, Halloween, bridal, or festival kimono variants clearly distinct from canonical default attire) when a canonical default-outfit official reference is available.
+- Monochrome, grayscale, sepia, black-and-white manga scans, or uncolored lineart.
+- Chibi, SD, super-deformed, mascot, or heavily stylized gag art that obscures real proportions.
+- Back-view only, hidden/covered/cropped-out faces, extreme silhouettes, obscured faces, or extreme color washes and lighting filters that distort true hair or eye colors.
+
+Prefer none over forcing a wrong-character match if every candidate contradicts the requested character's core identity or physical traits.
+
+Do not infer the answer from candidate order.

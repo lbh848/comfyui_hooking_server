@@ -14,14 +14,12 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shutil
-import stat
 import threading
 import time
 import traceback
-from urllib.parse import quote, unquote, urlencode, urlsplit
+from urllib.parse import quote, urlencode
 import uuid
 import zipfile
-import zlib
 
 from aiohttp import web
 
@@ -49,6 +47,18 @@ from modes.visual_profiles import (
 from modes.word_rules import normalize_word_rules
 from runtime_temp import runtime_temp_root
 from settings_resources import ResourceLibrary
+from transfer_archive import (
+    STREAM_CHUNK_SIZE,
+    copy_stream_with_sha256 as _copy_stream_with_sha256,
+    ensure_inside as _ensure_inside,
+    extract_zip_entry as _extract_zip_entry,
+    find_lora_preview as _find_lora_preview,
+    is_link_or_junction as _is_link_or_junction,
+    read_zip_json as _read_zip_json,
+    receive_zip_part,
+    safe_relative_posix as _safe_relative_posix,
+    validate_archive_entries as _validate_archive_entries,
+)
 
 bot_mode_module = import_module("modes.bot_mode")
 bot_lora_mode_module = import_module("modes.bot_lora_mode")
@@ -58,12 +68,8 @@ BOT_EXPORT_FORMAT = "soya-illustration-bot"
 BOT_EXPORT_VERSION = 1
 FALLBACK_IMPORTED_LORA_PROJECT = "imported"
 IMPORTED_LORA_SESSION = "v1"
-MAX_IMPORT_ZIP_SIZE_GB = 20
-MAX_IMPORT_ZIP_SIZE = MAX_IMPORT_ZIP_SIZE_GB * 1024 * 1024 * 1024
-MAX_MANIFEST_JSON_BYTES = 64 * 1024 * 1024
 MAX_LORA_SIDECAR_BYTES = 8 * 1024 * 1024
 STAGING_TTL_SECONDS = 30 * 60
-STREAM_CHUNK_SIZE = 1024 * 1024
 
 LORA_FILE_EXTENSIONS = {".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin"}
 CARD_LORA_KEYS = ("loras", "face_loras", "loras_solo", "loras_group", "style_loras")
@@ -81,68 +87,12 @@ FACE_FILENAMES = (
     "_face_image_source.json",
 )
 CHARACTER_CONFIG_FILENAMES = ("_utility_settings.json",)
-_WINDOWS_RESERVED_STEMS = {
-    "CON", "PRN", "AUX", "NUL",
-    *(f"COM{index}" for index in range(1, 10)),
-    *(f"LPT{index}" for index in range(1, 10)),
-}
-_ILLEGAL_PART_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
-
-
-def _safe_relative_posix(value: str, *, single_segment: bool = False) -> PurePosixPath:
-    if not isinstance(value, str) or not value or "\\" in value:
-        raise ValueError(f"허용되지 않는 상대 경로입니다: {value!r}")
-    path = PurePosixPath(value)
-    if path.is_absolute() or not path.parts:
-        raise ValueError(f"허용되지 않는 상대 경로입니다: {value!r}")
-    if single_segment and len(path.parts) != 1:
-        raise ValueError(f"파일 이름 형식을 확인하세요: {value!r}")
-    for part in path.parts:
-        if (
-            not part
-            or part in {".", ".."}
-            or part.endswith((".", " "))
-            or _ILLEGAL_PART_RE.search(part)
-            or part.split(".", 1)[0].upper() in _WINDOWS_RESERVED_STEMS
-        ):
-            raise ValueError(f"허용되지 않는 경로 이름입니다: {value!r}")
-    return path
-
-
-def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
-    mode = (info.external_attr >> 16) & 0o170000
-    return mode == stat.S_IFLNK
-
-
-def _is_link_or_junction(path: Path) -> bool:
-    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
-
-
-def _ensure_inside(root: Path, candidate: Path) -> Path:
-    resolved_root = root.resolve()
-    resolved_candidate = candidate.resolve()
-    if resolved_candidate == resolved_root or not resolved_candidate.is_relative_to(resolved_root):
-        raise ValueError(f"허용된 폴더 범위를 벗어난 경로입니다: {candidate}")
-    return resolved_candidate
-
-
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         while chunk := stream.read(STREAM_CHUNK_SIZE):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _copy_stream_with_sha256(source: Path, writer) -> tuple[int, str]:
-    digest = hashlib.sha256()
-    total = 0
-    with source.open("rb") as reader:
-        while chunk := reader.read(STREAM_CHUNK_SIZE):
-            writer.write(chunk)
-            digest.update(chunk)
-            total += len(chunk)
-    return total, digest.hexdigest()
 
 
 def _loras_root(project_root: Path) -> Path:
@@ -163,39 +113,6 @@ def _normalize_lora_relative_path(entry: dict) -> str:
     if not normalized:
         return ""
     return _safe_relative_posix(normalized).as_posix()
-
-
-def _find_lora_preview(lora_file: Path, entry: dict, read_root: Path) -> Path | None:
-    raw_preview_url = str(entry.get("preview_url") or "").strip()
-    if raw_preview_url:
-        try:
-            name = unquote(urlsplit(raw_preview_url).path.rsplit("/", 1)[-1])
-            if name:
-                safe_name = _safe_relative_posix(name, single_segment=True).as_posix()
-                if Path(safe_name).suffix.lower() in PREVIEW_EXTENSIONS:
-                    candidate = lora_file.parent / safe_name
-                    if (
-                        candidate.is_file()
-                        and not _is_link_or_junction(candidate)
-                        and candidate.resolve().is_relative_to(read_root.resolve())
-                    ):
-                        return candidate
-        except ValueError:
-            pass
-
-    found = preview_path(lora_file, read_root)
-    if found is not None and found.is_file():
-        return found
-
-    for ext in PREVIEW_EXTENSIONS:
-        candidate = lora_file.parent / f"{lora_file.stem}-1{ext}"
-        if (
-            candidate.is_file()
-            and not _is_link_or_junction(candidate)
-            and candidate.resolve().is_relative_to(read_root.resolve())
-        ):
-            return candidate
-    return None
 
 
 def _find_lora_sidecar(
@@ -1085,48 +1002,6 @@ def _suggest_bot_name(source_name: str, occupied: set[str]) -> tuple[str, bool]:
     return candidate, False
 
 
-def _read_zip_json(archive: zipfile.ZipFile, name: str):
-    try:
-        info = archive.getinfo(name)
-    except KeyError as exc:
-        raise ValueError(f"봇 익스포트 파일에 '{name}'이 없습니다.") from exc
-    if _is_zip_symlink(info):
-        raise ValueError(f"안전하지 않은 링크 항목이 포함되어 있습니다: {name}")
-    if info.file_size > MAX_MANIFEST_JSON_BYTES:
-        raise ValueError(f"메타데이터 파일 크기가 너무 큽니다: {name}")
-    try:
-        raw = archive.read(info)
-    except RuntimeError as exc:
-        detail = str(exc).lower()
-        if "encrypted" in detail or "password" in detail:
-            raise ValueError("암호가 설정된 ZIP 파일은 가져올 수 없습니다.") from None
-        raise ValueError(f"ZIP 파일 내부 '{name}'을(를) 읽지 못했습니다. 파일이 손상되었는지 확인하세요.") from None
-    except NotImplementedError:
-        raise ValueError("지원하지 않는 압축 방식의 ZIP 파일입니다.") from None
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError):
-        raise ValueError(
-            f"ZIP 파일이 손상되어 '{name}'을(를) 읽을 수 없습니다. 파일을 다시 익스포트하거나 다운로드한 뒤 시도하세요."
-        ) from None
-    try:
-        return json.loads(raw.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"'{name}' JSON 형식을 읽을 수 없습니다.") from exc
-
-
-def _validate_archive_entries(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
-    entries: dict[str, zipfile.ZipInfo] = {}
-    for info in archive.infolist():
-        if info.is_dir():
-            continue
-        if _is_zip_symlink(info):
-            raise ValueError(f"심볼릭 링크가 포함된 ZIP 파일은 가져올 수 없습니다: {info.filename}")
-        normalized = _safe_relative_posix(info.filename).as_posix()
-        if normalized in entries:
-            raise ValueError(f"중복된 파일 경로가 포함되어 있습니다: {normalized}")
-        entries[normalized] = info
-    return entries
-
-
 def inspect_bot_import_zip(zip_path: Path, *, project_root: Path = SOURCE_DIR) -> dict:
     """Validate an uploaded bot export ZIP and summarize its contents."""
     token = bot_mode_module.set_bot_scope("illust")
@@ -1294,29 +1169,6 @@ def _apply_imported_system_prompt(bot: dict, preset_info: dict, bot_data: dict, 
     bot["preset_scope"] = "local"
     bot["system_prompt_preset"] = chosen
     bot["system_prompt"] = content
-
-
-def _extract_zip_entry(archive: zipfile.ZipFile, info: zipfile.ZipInfo, destination: Path) -> int:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    written = 0
-    try:
-        with archive.open(info, "r") as reader, destination.open("wb") as writer:
-            while chunk := reader.read(STREAM_CHUNK_SIZE):
-                writer.write(chunk)
-                written += len(chunk)
-    except RuntimeError as exc:
-        detail = str(exc).lower()
-        if "encrypted" in detail or "password" in detail:
-            raise ValueError("암호가 설정된 ZIP 파일은 가져올 수 없습니다.") from None
-        raise ValueError(f"ZIP 파일 내부 '{Path(info.filename).name}'을(를) 추출하지 못했습니다. 파일이 손상되었는지 확인하세요.") from None
-    except NotImplementedError:
-        raise ValueError("지원하지 않는 압축 방식의 ZIP 파일입니다.") from None
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError):
-        raise ValueError(
-            f"ZIP 파일이 손상되어 '{Path(info.filename).name}'을(를) 추출할 수 없습니다. "
-            "파일을 다시 익스포트하거나 다운로드한 뒤 시도하세요."
-        ) from None
-    return written
 
 
 def commit_bot_import(
@@ -2187,20 +2039,7 @@ def register_bot_transfer(app: web.Application, bot_mode_instance, project_root:
                 raise ValueError("가져올 ZIP 파일을 선택하세요.")
 
             import_id, temp_path = manager.create_import_path()
-            size = 0
-            with temp_path.open("wb") as stream:
-                while chunk := await part.read_chunk(size=STREAM_CHUNK_SIZE):
-                    size += len(chunk)
-                    if size > MAX_IMPORT_ZIP_SIZE:
-                        raise ValueError(f"ZIP 파일은 {MAX_IMPORT_ZIP_SIZE_GB}GB 이하만 가져올 수 있습니다.")
-                    writing = asyncio.create_task(asyncio.to_thread(stream.write, chunk))
-                    try:
-                        await asyncio.shield(writing)
-                    except asyncio.CancelledError:
-                        await asyncio.gather(writing, return_exceptions=True)
-                        raise
-            if size == 0:
-                raise ValueError("선택한 ZIP 파일이 비어 있습니다.")
+            await receive_zip_part(part, temp_path)
 
             inspected = await asyncio.to_thread(inspect_bot_import_zip, temp_path, project_root=project_root)
             manager.register_import(import_id, temp_path)

@@ -199,6 +199,7 @@ class IllustrationModelPresets:
         else:
             saved = copy.deepcopy(preset)
             saved.pop("scope", None)
+            saved.pop("import_id", None)
             base = read_config(self.config_file) if self.config_file.exists() else {}
             resolved = self._resolve_builtin(original, base) if original else None
             for profile, path in saved["config"][self.paths_key].items():
@@ -275,6 +276,54 @@ class IllustrationModelPresets:
         fields = self._carry_compatible(workflow_json_defaults(workflow), previous["fields"])
         preset["workflows"][profile] = {"path": source, "fields": fields}
 
+    def effective_fields(self, preset: dict, profile: str) -> tuple[dict, str, dict]:
+        """Read one profile's workflow, its file revision, and the values it runs with."""
+        source = preset["config"][self.paths_key].get(profile, "")
+        workflow, source_revision = read_workflow(source)
+        entry = preset["workflows"].get(profile)
+        defaults = workflow_json_defaults(workflow)
+        if entry and entry.get("path") == source:
+            fields = copy.deepcopy(entry["fields"])
+        elif entry and entry.get("fields"):
+            # A workflow path changed outside the preset editor; keep values
+            # that the new workflow still exposes instead of resetting them.
+            fields = self._carry_compatible(defaults, entry["fields"])
+        else:
+            fields = defaults
+        return workflow, source_revision, workflow_json_defaults(update_workflow_json_settings(workflow, fields))
+
+    def imported_preset(self, config: dict, workflows: dict, workshop: str | None = None) -> dict:
+        """Validate a transferred preset against this installation's workflow files."""
+        if (not isinstance(config, dict) or set(config) - set(self.config_keys)
+                or not {self.type_key, self.paths_key} <= set(config)
+                or not isinstance(workflows, dict) or set(workflows) - set(self.local_profiles)):
+            raise ValueError("가져올 그림 모델 프리셋 항목을 확인하세요.")
+        candidate = dict(config)
+        if "chansub_workflow_type" in self.config_keys:
+            candidate.setdefault("chansub_workflow_type", "anima")
+        self.validate_config(candidate)
+        preset = {"config": self.selected_config(candidate), "workflows": {}}
+        if workshop == "illustration" and uses_dual_vae(preset):
+            raise ValueError("이 프리셋은 감정 삽화 워크숍에서 선택하세요.")
+        for profile, fields in workflows.items():
+            source = preset["config"][self.paths_key].get(profile, "")
+            workflow, _revision = read_workflow(source)
+            preset["workflows"][profile] = {
+                "path": source, "fields": workflow_json_defaults(update_workflow_json_settings(workflow, fields))}
+        return preset
+
+    @staticmethod
+    def _already_imported(document: dict, body: dict) -> bool:
+        """Recognize a repeated import whose first response was lost, refusing any other use of its ID."""
+        identity, import_id = body.get("preset_id"), body.get("import_id")
+        if (not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{32}", identity)
+                or not isinstance(import_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", import_id)):
+            raise ValueError("가져올 프리셋의 식별자를 확인하세요.")
+        existing = [item for item in document["presets"] if item["id"] == identity]
+        if any(item["scope"] != "local" or item.get("import_id") != import_id for item in existing):
+            raise PresetConflict("같은 식별자를 사용하는 다른 프리셋이 있습니다. ZIP 파일을 다시 선택하세요.")
+        return bool(existing)
+
     def change(self, config: dict, body: dict, workshop: str | None = None) -> dict:
         document = self.read(config, workshop)
         if body.get("action") == "lock":
@@ -282,36 +331,46 @@ class IllustrationModelPresets:
             if isinstance(token, str):
                 self._builtin_unlock_tokens.pop(token, None)
             return self.view(document, workshop)
-        if body.get("revision") != self.view(document, workshop)["revision"] or body.get("preset_id") != document["active_id"]:
-            raise PresetConflict("프리셋이 변경되었습니다. 목록을 다시 불러오세요.")
         active = self.active(document)
         action = body.get("action")
+        # An import only appends a preset, so edits made while its LoRA files
+        # were installing do not conflict with it.
+        if action != "import" and (body.get("revision") != self.view(document, workshop)["revision"]
+                                   or body.get("preset_id") != document["active_id"]):
+            raise PresetConflict("프리셋이 변경되었습니다. 목록을 다시 불러오세요.")
+        if action == "import" and self._already_imported(document, body):
+            return self.view(document, workshop)
         if action == "unlock":
             if body.get("confirmed") is not True:
                 raise ValueError("배포 풀기 경고를 먼저 확인하세요.")
             token = secrets.token_urlsafe(32)
             self._builtin_unlock_tokens[token] = "emotion" if workshop == "emotion" else "illustration"
             return {**self.view(document, workshop), "builtin_unlock_token": token}
-        if not active and action != "create":
+        if not active and action not in {"create", "import"}:
             raise ValueError("그림 모델 프리셋을 먼저 만드세요.")
         if action in {"rename", "delete", "config"}:
             self._require_editable(active, body, workshop)
-        if action in {"create", "duplicate", "rename"}:
+        if action in {"create", "duplicate", "import", "rename"}:
             name = body.get("name")
             if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80:
                 raise ValueError("프리셋 이름을 1~80자로 입력하세요.")
             name = name.strip()
             if any(item["name"].casefold() == name.casefold() and (action != "rename" or item["id"] != active["id"]) for item in document["presets"]):
                 raise ValueError("같은 이름의 프리셋이 있습니다.")
-            if action in {"create", "duplicate"}:
+            if action in {"create", "duplicate", "import"}:
                 # A new emotion preset starts from what the emotion workshop is
                 # currently using, not from the illustration workshop's config.
                 base = active["config"] if workshop == "emotion" and active else self.selected_config(config)
-                source = {"config": copy.deepcopy(base), "workflows": {}} if action == "create" else active
+                source = ({"config": copy.deepcopy(base), "workflows": {}} if action == "create"
+                          else self.imported_preset(body.get("config"), body.get("workflows"), workshop) if action == "import"
+                          else active)
                 active = copy.deepcopy(source)
-                active["id"] = uuid.uuid4().hex
+                active["id"] = body["preset_id"] if action == "import" else uuid.uuid4().hex
                 active["scope"] = "local"
                 active.pop("description", None)
+                active.pop("import_id", None)
+                if action == "import":
+                    active["import_id"] = body["import_id"]
                 document["presets"].append(active)
                 document["active_id"] = active["id"]
             active["name"] = name
@@ -374,18 +433,8 @@ class IllustrationModelPresets:
         if body is not None:
             self._require_editable(preset, body, workshop)
         source = preset["config"][self.paths_key].get(profile, "")
-        workflow, source_revision = read_workflow(source)
         entry = preset["workflows"].get(profile)
-        defaults = workflow_json_defaults(workflow)
-        if entry and entry.get("path") == source:
-            fields = copy.deepcopy(entry["fields"])
-        elif entry and entry.get("fields"):
-            # A workflow path changed outside the preset editor; keep values
-            # that the new workflow still exposes instead of resetting them.
-            fields = self._carry_compatible(defaults, entry["fields"])
-        else:
-            fields = defaults
-        fields = workflow_json_defaults(update_workflow_json_settings(workflow, fields))
+        workflow, source_revision, fields = self.effective_fields(preset, profile)
         token = revision([preset_id, source, source_revision, fields])
         if body is not None:
             if body.get("path") != source or body.get("revision") != token:
@@ -484,7 +533,7 @@ def register_model_preset_runtime(server, prefix, presets, on_change=None, works
             async with workflow_lock:
                 if request.method == "POST":
                     body = await request.json()
-                    if not isinstance(body, dict) or set(body) - {"action", "preset_id", "target_id", "revision", "name", "config", "scope", "confirmed", "builtin_unlock_token", "workshop"}:
+                    if not isinstance(body, dict) or set(body) - {"action", "preset_id", "target_id", "revision", "name", "config", "scope", "confirmed", "builtin_unlock_token", "workshop", "workflows", "import_id"}:
                         raise ValueError("프리셋 요청을 확인하세요.")
                     selected_workshop = requested_workshop(request, body)
                     result = presets.change(server.app_config, body, selected_workshop)

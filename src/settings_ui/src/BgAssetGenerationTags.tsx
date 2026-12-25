@@ -1,6 +1,8 @@
 import { useId, useState, type ReactNode } from "react";
+import { LockKeyhole } from "lucide-react";
 import { BgAssetForm } from "./BgAssetForm";
 import { BgAssetI2iControl } from "./BgAssetI2iControl";
+import { AssetBuiltinStatusBanner, suggestCopyName, type AssetScope, type AssetScopeAction } from "./AssetScopeControls";
 import { TagTextarea } from "./TagTextarea";
 import {
   assetCapabilities,
@@ -10,6 +12,7 @@ import {
   bgAssetPresetFields,
   joinBgTags,
   splitBgTags,
+  validateBgFolderName,
   type AssetRecord,
 } from "./bgAsset";
 import { useIllustrationModelSelection } from "./IllustrationModelSelection";
@@ -29,13 +32,22 @@ const bgThemeInlineFields: BgInlineField[] = [
 
 export function BgAssetGenerationTags({
   slot, defaults, tags, reloadTags, onStyleChange, themeSettings,
-  disabled, styleDisabled, styleLocked, keyboardEnabled, onKeyboardChange, extraTools,
+  disabled, styleDisabled, styleLocked,
+  styleName, styleScope, styleUnlocked, styleError = "", existingStyleNames,
+  onStyleScopeAction, onDuplicateStyle, onDuplicateTheme, onNavigate,
+  keyboardEnabled, onKeyboardChange, extraTools,
 }: {
   slot: AssetRecord; defaults: AssetRecord; tags: AssetRecord;
   reloadTags: () => void;
   onStyleChange: (patch: AssetRecord) => void;
   themeSettings: ReturnType<typeof useBgAssetThemeSettings>;
   disabled: boolean; styleDisabled: boolean; styleLocked: boolean;
+  styleName: string; styleScope?: AssetScope; styleUnlocked: boolean; styleError?: string;
+  existingStyleNames: string[];
+  onStyleScopeAction: (action: AssetScopeAction) => Promise<boolean>;
+  onDuplicateStyle: (name: string) => Promise<boolean>;
+  onDuplicateTheme: (name: string, source: string) => Promise<boolean>;
+  onNavigate: (page: "style" | "theme") => void;
   keyboardEnabled: boolean; onKeyboardChange: (enabled: boolean) => void;
   extraTools?: ReactNode;
 }) {
@@ -59,7 +71,8 @@ export function BgAssetGenerationTags({
 
   const isStyle = field.section === "style";
   const locked = isStyle ? styleLocked : themeSettings.locked;
-  const editorDisabled = disabled || (isStyle ? styleDisabled : themeSettings.scopeBusy) || locked;
+  const sectionDisabled = disabled || (isStyle ? styleDisabled : themeSettings.scopeBusy);
+  const editorDisabled = sectionDisabled || locked;
 
   function renderThemeInlineEditor() {
     if (!themeSettings.selected) {
@@ -165,9 +178,14 @@ export function BgAssetGenerationTags({
     <AssetGalleryKeyboardTools enabled={keyboardEnabled} onChange={onKeyboardChange} extraTools={extraTools} />
     {(["theme", "style"] as const).map(section => {
       const sectionLabel = section === "style" ? "그림체" : "배경";
+      const rowLocked = section === "style" ? styleLocked : themeSettings.locked;
+      const targetName = section === "style" ? styleName : themeSettings.name;
       const items = section === "style" ? styleFields : bgThemeInlineFields;
       return <div className="asset-generation-tag-row" role="group" aria-label={`${sectionLabel} 태그`} key={section}>
-        <span className="asset-generation-tag-label">{sectionLabel}</span>
+        <span className="asset-generation-tag-label" title={rowLocked ? `배포 ${section === "style" ? "배경 그림체" : "테마"}${targetName ? ` ‘${targetName}’` : ""} · 읽기 전용` : undefined}>
+          {sectionLabel}
+          {rowLocked && <LockKeyhole size={11} className="asset-generation-row-lock" aria-hidden="true" />}
+        </span>
         <div className="asset-generation-tag-buttons">{items.map(item =>
           <button type="button" className="button" key={item.key} aria-pressed={field.key === item.key} aria-controls={editorId}
             onClick={() => setSelected(item.key)}>{item.label}</button>)}
@@ -175,6 +193,44 @@ export function BgAssetGenerationTags({
       </div>;
     })}
     <div id={editorId} className="asset-generation-tag-editor" role="region" aria-label={`${field.label} 태그 편집`}>
+      {isStyle && !styleName && <div className="asset-builtin-banner is-empty" role="status">
+        <div className="asset-builtin-banner-copy">
+          <p>선택된 배경 그림체가 없습니다. 그림체 설정에서 배경 그림체 프리셋을 선택하거나 추가하세요.</p>
+        </div>
+        <div className="asset-builtin-banner-actions">
+          <button type="button" className="button secondary small" onClick={() => onNavigate("style")}>그림체 설정</button>
+        </div>
+      </div>}
+      <AssetBuiltinStatusBanner
+        kindLabel={isStyle ? "배경 그림체" : "테마"}
+        targetName={isStyle ? styleName : themeSettings.name}
+        fieldLabel={field.label}
+        scope={isStyle ? styleScope : themeSettings.scope}
+        unlocked={isStyle ? styleUnlocked : themeSettings.unlocked}
+        showUnlockedNotice
+        disabled={sectionDisabled}
+        error={isStyle ? styleError : themeSettings.error}
+        onScopeAction={isStyle ? onStyleScopeAction : themeSettings.scopeAction}
+        duplicate={isStyle ? {
+          title: "배경 그림체 프리셋 복제",
+          fieldLabel: "새 배경 그림체 이름",
+          initialName: suggestCopyName(styleName, existingStyleNames, " 복사"),
+          maxLength: 80,
+          onSubmit: onDuplicateStyle,
+          error: styleError,
+        } : {
+          title: "테마 복제",
+          fieldLabel: "새 테마 이름",
+          initialName: suggestCopyName(themeSettings.name, Object.keys(tags.themes || {}), " 복사"),
+          maxLength: 80,
+          validate: name => validateBgFolderName(name, "테마 이름"),
+          onSubmit: name => onDuplicateTheme(name, themeSettings.name),
+        }}
+        settingsAction={{
+          label: isStyle ? "그림체 설정" : "배경 설정",
+          onClick: () => onNavigate(isStyle ? "style" : "theme"),
+        }}
+      />
       {isStyle ? (
         <BgAssetForm
           slot={slot}
@@ -188,7 +244,6 @@ export function BgAssetGenerationTags({
           disabled={editorDisabled}
         />
       ) : renderThemeInlineEditor()}
-      {locked && <p className="field-help">{isStyle ? "그림체" : "배경"} 설정에서 배포 풀기 후 편집할 수 있습니다.</p>}
     </div>
   </div>;
 }

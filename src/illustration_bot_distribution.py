@@ -388,7 +388,7 @@ async def _handle_bot_distribution_write(request: web.Request, body, handler):
                     distribution.require_unlocked(request.headers.get("X-Bot-Distribution-Token", ""))
             # Suggestions do not write bot data. Release the write lock while the
             # LLM runs so its cancellation request can reach the queue immediately.
-            if request.path not in {"/api/bot_mode/suggest_name_tag", "/api/bot_mode/character_lore_auto_link", "/api/bot_mode/lore_npcs/analyze", "/api/bot_mode/lore_npcs/generate", "/api/bot_mode/lore_npcs/classify_images", "/api/bot_mode/auto_batch", "/api/bot_mode/character_cards/suggest_metadata", "/api/bot_mode/character_cards/suggest_metadata/cancel"}:
+            if request.path not in {"/api/bot_mode/suggest_name_tag", "/api/bot_mode/suggest_name_tags_batch", "/api/bot_mode/character_lore_auto_link", "/api/bot_mode/lore_npcs/analyze", "/api/bot_mode/lore_npcs/generate", "/api/bot_mode/lore_npcs/classify_images", "/api/bot_mode/auto_batch", "/api/bot_mode/character_cards/suggest_metadata", "/api/bot_mode/character_cards/suggest_metadata/cancel", "/api/bot_mode/character_cards/suggest_profile_split"}:
                 response = await handler(request)
                 if affected and isinstance(response, web.Response) and response.status < 400:
                     result = json.loads(response.body) if response.content_type == "application/json" else {}

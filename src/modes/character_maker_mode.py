@@ -19,6 +19,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -483,10 +484,11 @@ MOSS_FORENSIC_TEXT_KEYS = (
 MOSS_APPEARANCE_SECTION_KEYS = (
     "body_eyes_ears",
     "hair_bangs_curls",
-    "headpiece_ribbons",
     "wings_nonhuman",
 )
 MOSS_OUTFIT_SECTION_KEYS = (
+    "headwear_eyewear_ribbons",
+    "headpiece_ribbons",
     "neck_shoulders_mantle",
     "bodice_chest",
     "sleeves_gloves",
@@ -496,6 +498,164 @@ MOSS_OUTFIT_SECTION_KEYS = (
     "legwear",
     "footwear",
     "held_props",
+)
+# Shared across both MOSS and Anima branches of _revision_messages().
+_VISIBILITY_AND_OMISSION_RULES = (
+    "OMISSION-EQUALS-ABSENCE & FRAMING VISIBILITY RULES (MANDATORY): "
+    "1. Every tag or prose detail placed in ANY positive field (fields.appearance, "
+    "fields.outfit, fields.expression, fields.composition, or top-level natural_language) "
+    "is read by the image-generation model as an active instruction to draw that element. "
+    "Mentioning off-frame body parts, garments, legwear, or footwear forces the camera to "
+    "zoom out and breaks tight crops. "
+    "2. Anything that must NOT be drawn — whether explicitly removed/hidden/excluded by "
+    "the user, cut off outside the requested framing/crop, or occluded by the camera angle "
+    "— MUST be completely DELETED/OMITTED from EVERY unlocked field (appearance, outfit, "
+    "expression, composition, AND natural_language). "
+    "3. NEVER retain excluded or out-of-frame details 'for completeness' or 'to preserve "
+    "outfit records', and NEVER write negative or meta exclusion phrases ('no boots', "
+    "'without legwear', 'boots out of frame', 'cropped above knees', 'legs cut off') "
+    "because naming an excluded item still causes the model to draw it. "
+    "4. Framing/crop pruning guide — when a shot scale or crop is requested (or changed), "
+    "scan ALL unlocked fields, explicitly including any prior framing/pose text or tags "
+    "currently inside current_fields.expression (asset character settings merge "
+    "composition into expression), as well as appearance, outfit, composition, and "
+    "natural_language: "
+    "- cowboy shot (thighs-up, head to upper/mid-thigh; do NOT mention 'knees' in framing "
+    "prose): frame from the head down to upper or mid-thigh; DELETE all footwear (boots, "
+    "shoes, heels, toe caps), lower-leg anatomy (knees, calves, ankles, feet, toes), "
+    "lower-leg or full-leg legwear (socks, kneehighs, knee-high socks, full-length "
+    "pantyhose/tights extending down the legs or into boots), foot/ground posture (legs "
+    "together, pointed toes, standing on ground, full body), and off-frame landmark "
+    "references ('to below the knees', 'down into the boots', 'to knee level', 'to around knee level', "
+    "'to calf level', 'from hip to toe'). NEVER invent or retain stereotypical lower-leg or "
+    "footwear items (such as school-uniform 'knee-high socks', 'brown loafers', 'boots', or "
+    "'thighhighs') when framing is cowboy shot or tighter, and strip below-frame coat/panel "
+    "length landmarks ('to around knee level', 'to calf level'). Keep only details actually "
+    "visible down to the upper/mid thighs. "
+    "- upper body / waist-up: frame head to waist/lower chest (NEVER 'to below the waist'); "
+    "DELETE everything below the waist (skirts, pants, shorts, overskirt/hip panels, hip or "
+    "lower-waist bows and hanging skirt chains, thighs, legs, legwear, footwear, and "
+    "lower-body posture). "
+    "- portrait / bust shot / head-and-shoulders: frame head, neck, and shoulders/upper "
+    "chest; DELETE lower torso, waist, skirts, legs, footwear, and off-frame arms, hands, "
+    "or held props. "
+    "- close-up / face focus: frame head/face only; DELETE clothing below the neck/collar, "
+    "arms, hands (unless touching the face), props, off-frame wings/tails, and lower body. "
+    "- full body: frame head to footwear; only here should lower legs, full legwear, "
+    "footwear, and foot posture be included. "
+    "- occluded camera angles (e.g. from behind): omit details hidden from that viewpoint. "
+)
+# Shared across both MOSS and Anima branches of _revision_messages().
+_FIELD_SEPARATION_AND_POSE_RULES = (
+    "4-SECTION CHARACTER ARCHITECTURE & STRICT SEPARATION (MANDATORY): "
+    "Every character consists of 4 distinct, independently swappable sections. Each visual "
+    "fact belongs in EXACTLY ONE section — ZERO cross-section mixing, ZERO leakage of pose "
+    "or framing into permanent fields, and ZERO duplication into natural_language: "
+    "1. SECTION 1 — Appearance (fields.appearance): PERMANENT biological/physical identity "
+    "ONLY (must remain valid when outfits, poses, expressions, or framing are swapped): "
+    "official Danbooru character tag (MOSS exception only when confirmed), neutral "
+    "gender/age presentation (use 'girl' for standard female anime characters — NEVER "
+    "replace 'girl' with 'woman' or 'young woman' unless the character is distinctly "
+    "mature/older adult; use 'boy' for youthful male characters and 'man' for distinctly "
+    "adult/older male characters — e.g., 'a slender girl', 'a tall lean adult man'), body "
+    "build/stature/chest size, skin tone, face shape, fixed eye color & static eye "
+    "shape/lashes (when visible), hair color/length/texture/style/bangs/curls, facial "
+    "marks (scars, moles, freckles, tattoos), and species/nonhuman anatomy (ears, wings, "
+    "tails, horns, fangs, halo, fur/feathers/scales). "
+    "STRICTLY FORBIDDEN in fields.appearance: ALL clothing, uniforms, and occupation/"
+    "costume labels ('military officer', 'maid', 'knight', 'schoolgirl'), ALL headwear "
+    "('hat', 'cap', 'peaked cap', 'helmet', 'crown', 'diadem', 'tiara', 'hair ribbon', "
+    "'hair bow', 'hairpin'), ALL eyewear ('sunglasses', 'glasses', 'visor', 'monocle'), "
+    "ALL jewelry/chokers/props, the verb 'wearing', ANY direct or indirect mention of "
+    "removable clothing, headwear, eyewear, or hair accessories ('wearing black-tinted "
+    "eyewear', 'tucked under the cap', 'visible beneath the cap', 'beneath the headwear', "
+    "'covered by the cap brim', 'tied with white ribbon bands', 'eyes hidden behind "
+    "sunglasses', 'eyes concealed behind his eyewear'), negative hairstyle wording ('with no "
+    "ponytail', 'no bangs' — describe only positive hair form like 'loose voluminous hair'), "
+    "transient eye open/closed/wink states ('her right eye is open', 'winking' — describe "
+    "visible eyes as symmetric permanent biological traits like 'large amber-orange eyes "
+    "framed by dark lashes'), parenthetical meta labels ('(fixed eye color: ...)'), "
+    "cheek blush ('blush' belongs strictly in fields.expression), "
+    "AND all pose/posture/head tilt/hand contact/expression/gaze/framing. Unclothed/"
+    "unaccessorized biological test: every word in fields.appearance must still be true if "
+    "the character removes all clothes, hats, glasses, and ribbons (write 'two short curled "
+    "side tufts near both ears', NEVER 'tied with white ribbon bands'). If eyewear (such as "
+    "sunglasses) covers the eyes, simply OMIT eyes from fields.appearance rather than stating "
+    "they are covered or concealed. When editing existing fields, actively rewrite any "
+    "occupation/uniform subject noun already in current_fields.appearance into neutral human "
+    "terms (e.g., 'An adult male military officer' -> 'An adult man', 'a maid girl' -> 'a "
+    "girl'). "
+    "2. SECTION 2 — Outfit (fields.outfit): ALL wearable clothing, headwear, eyewear, hair "
+    "accessories/ribbons, jewelry, and static carried props ONLY, plus legwear and footwear "
+    "ONLY when visible within the target shot framing (NEVER invent or keep socks, knee-highs, "
+    "tights, shoes, loafers, or boots for cowboy shot, upper body, portrait, or close-up; "
+    "completely pose-neutral): caps/hats/crowns/diadems/hair ribbons/hairpins, "
+    "sunglasses/glasses, jewelry/chokers/collars, coats/capes/mantles, "
+    "tops/jackets/bodices/shirts/ties, sleeves/cuffs/gloves (static garment design ONLY), "
+    "belts/sashes/hip ornaments, skirts/pants/shorts/overskirts, visible legwear, visible "
+    "footwear, and static physical design of separate held props (material, color, length, "
+    "motif — never arm height, hand grip action, or body angle; gripping/touching one's own "
+    "cap, hat, collar, belt, hair, or body is pure pose, not a prop). "
+    "STRICTLY FORBIDDEN in fields.outfit: inherent body/appearance traits (hair color/"
+    "style, eye color, skin tone, body build, chest/bust size, height, wings/ears/tails/"
+    "horns), ALL arm/hand/body pose & actions ('right arm raised', 'bent at the elbow', "
+    "'glove curled over the cap brim', 'gripping the cap', 'hand on hip', 'hand resting "
+    "on belt', 'hands in pockets', 'arms crossed', 'standing', 'sitting', 'kneeling', "
+    "'legs together', 'pointed toes'), facial expressions/emotions/gaze, AND ALL camera "
+    "framing, crop, or visibility-boundary phrasing ('cowboy shot', 'upper body', 'full body', "
+    "'within the framing', 'within the mid-thigh framing', 'visible down to the upper thighs', "
+    "'continuing from the waist down into the upper thighs', or below-frame hem landmarks "
+    "like 'to around knee level' in a cowboy shot — name the in-frame garment cleanly by "
+    "cut and color alone, e.g. 'matching dark navy uniform trousers'). "
+    "3. SECTION 3 — Expression & Composition (fields.expression + fields.composition, "
+    "stored together as the character's expression/composition section): per-shot acting, "
+    "pose, and camera ONLY, cleanly split in JSON as: "
+    "- fields.expression: EXCLUSIVELY facial expression, eyebrows, eyelids/eye openness "
+    "or tension, mouth/lips, blush/tears/sweat, and gaze direction. NEVER repeat fixed "
+    "eye color, eyelash color, hair, skin tone, sunglasses/eyewear, or headwear — NEVER "
+    "write 'behind the sunglasses', 'behind his eyewear', 'eyelids hidden behind sunglasses', "
+    "or 'under the cap'. When eyewear covers the eyes, describe ONLY the visible facial "
+    "expression (brows, mouth/lips, cheeks, chin, and overall gaze direction such as 'gazing "
+    "directly forward toward the viewer'; NOT 'teal-blue eyes with dark lashes gazing forward' "
+    "or 'eyes hidden behind dark-tinted sunglasses'). "
+    "- fields.composition: SOLE destination for shot framing/scale ('cowboy shot', 'upper "
+    "body', 'full body', 'portrait', 'close-up'), camera angle ('straight-on', 'from "
+    "above', 'from below', 'from behind', 'three-quarter view'), body/head posture "
+    "('standing', 'sitting', 'head tilt', 'facing forward'), arm/hand placement, gestures, "
+    "and holding/gripping actions. NEVER include emotion or expression adjectives ('startled', "
+    "'angry', 'smug', 'smiling', 'sad') — keep emotional/facial states strictly in "
+    "fields.expression. NEVER repeat appearance traits (hair color/style, wing "
+    "count/type, ears, skin tone, build) or outfit/accessory colors, materials, or "
+    "garment-state adjectives on body parts (including bare 'gloved', 'booted', 'clothed', "
+    "'sleeved', as well as 'navy-gloved', 'white-gloved', 'black leather glove', garment "
+    "colors/trims, hat/diadem/sunglasses details, or prop colors/finials) — use neutral "
+    "anatomical terms ('hands', 'right hand', 'left hand', 'feet', 'head', 'waist', 'hip', "
+    "'upper thighs') and plain item nouns ('the cap brim', 'the belt', 'the baton') ONLY "
+    "when a gesture specifically interacts with that item. "
+    "4. SECTION 4 — Natural Language (top-level natural_language): strictly supplementary "
+    "notes NOT already covered by Sections 1-3 — NEVER a recap or duplicate of appearance, "
+    "outfit, expression, or composition, and NEVER any expression, emotion, affect "
+    "adjective, gaze, pose, hand/arm action, framing, or mood/atmosphere wording: "
+    "- In MOSS mode (where Sections 1-3 are already full natural English prose): ALWAYS "
+    "default to '' (empty string). Populate ONLY when the user explicitly requests text "
+    "in natural_language, and never duplicate appearance, outfit, expression, or "
+    "composition. "
+    "- In Anima mode (where Sections 1-3 are Danbooru tags): default to '' whenever tags "
+    "suffice; write a short neutral English phrase ONLY for permanent physical spatial "
+    "nuance that pure tags cannot express unambiguously — NEVER repeat full tag lists, "
+    "NEVER include removable outfit garments, and NEVER include expression, gaze, pose, "
+    "hand/arm actions, framing, or mood/atmosphere. "
+    "5. SINGLE-HOME & ACTIVE CLEANUP: before outputting JSON, verify every fact appears "
+    "in ONLY its single proper section. If any unlocked field in current_fields or "
+    "current_natural_language already contains misplaced or duplicated details (e.g., "
+    "occupation/uniform titles like 'military officer' -> rewrite to 'adult man', "
+    "cap/sunglasses/crown/ribbons, or eyewear/headwear anchors like 'behind sunglasses'/"
+    "'behind his eyewear'/'beneath the cap' in appearance; body traits, pose, or framing/"
+    "visibility phrases like 'visible down to...', 'within the framing', or 'to around "
+    "knee level' in outfit; eye color, wings, eyewear/headwear anchors like 'behind "
+    "sunglasses', or garment adjectives like 'gloved hands' in expression or composition; "
+    "or recapped appearance/outfit/pose/framing in natural_language), actively move, "
+    "rewrite, or delete them so all 4 sections stay strictly clean. "
 )
 
 
@@ -587,6 +747,148 @@ def _parse_reference_bboxes(raw: str) -> tuple[dict[str, Any] | None, str]:
     return {"regions": normalized}, ""
 
 
+_MOSS_REFINEMENT_SCOPES = frozenset({
+    "already_clean",
+    "detail_only",
+    "pose_or_framing_fix",
+})
+
+_MOSS_BODY_SIDE_NOUNS = (
+    r"(?:arm|hand|shoulder|hip|thigh|leg|knee|foot|ankle|boot|side|cheek|chest|eye|ear)"
+)
+_MOSS_LEFT_VIEWER_LEFT_RE = re.compile(
+    rf"\bleft\s+(?:\w+\s+){{0,2}}{_MOSS_BODY_SIDE_NOUNS}\b(?:(?!\bright\b)[^.;,]){{0,24}}\(viewer'?s\s+left\)"
+)
+_MOSS_RIGHT_VIEWER_RIGHT_RE = re.compile(
+    rf"\bright\s+(?:\w+\s+){{0,2}}{_MOSS_BODY_SIDE_NOUNS}\b(?:(?!\bleft\b)[^.;,]){{0,24}}\(viewer'?s\s+right\)"
+)
+
+
+def _detect_moss_prompt_conflicts(fields: dict[str, list[str]]) -> list[str]:
+    """Deterministically detect anatomical/viewer L-R mismatches, leg conflicts,
+    negative/comparative diff leaks, and hard cross-section leaks in MOSS fields."""
+    if not isinstance(fields, dict):
+        return []
+
+    def _join(key: str) -> str:
+        val = fields.get(key)
+        if isinstance(val, list):
+            return " ".join(str(x).strip() for x in val if isinstance(x, str) and x.strip()).lower()
+        return str(val or "").strip().lower()
+
+    appearance = _join("appearance")
+    outfit = _join("outfit")
+    expression = _join("expression")
+    composition = _join("composition")
+    all_text = " ".join(part for part in (appearance, outfit, expression, composition) if part)
+    if not all_text:
+        return []
+
+    conflicts: list[str] = []
+    seen: set[str] = set()
+
+    def _add(msg: str) -> None:
+        if msg not in seen:
+            seen.add(msg)
+            conflicts.append(msg)
+
+    pose_view_text = f"{expression} {composition}"
+    is_from_behind = ("from behind" in pose_view_text) or ("back view" in pose_view_text)
+
+    if not is_from_behind:
+        for sec_name, text in (
+            ("appearance", appearance),
+            ("outfit", outfit),
+            ("expression", expression),
+            ("composition", composition),
+        ):
+            if _MOSS_LEFT_VIEWER_LEFT_RE.search(text):
+                _add(
+                    f"L/R mismatch in {sec_name}: front-facing character's LEFT must pair with "
+                    "(viewer's right), never (viewer's left)."
+                )
+            if _MOSS_RIGHT_VIEWER_RIGHT_RE.search(text):
+                _add(
+                    f"L/R mismatch in {sec_name}: front-facing character's RIGHT must pair with "
+                    "(viewer's left), never (viewer's right)."
+                )
+
+    leg_text = f"{outfit} {expression} {composition}"
+    for side in ("right", "left"):
+        stands_on = bool(
+            re.search(rf"\bstands?\s+on\b[^.;,]{{0,24}}\b{side}\s+(?:leg|foot)\b", leg_text)
+            or re.search(rf"\bstanding\s+{side}\s+(?:leg|foot)\b", leg_text)
+        )
+        raised_same = bool(
+            re.search(rf"\b(?:raised|lifted)\s+{side}\s+(?:leg|thigh|knee|foot)\b", leg_text)
+            or re.search(rf"\b{side}\s+(?:leg|thigh|knee|foot)\s+(?:is\s+)?(?:raised|lifted)\b", leg_text)
+        )
+        if stands_on and raised_same:
+            _add(
+                f"Same-leg contradiction: {side} leg/foot is described as BOTH standing and raised "
+                "across outfit/composition; standing and raised legs must be opposite sides."
+            )
+
+    for phrase in (
+        "no biological wings",
+        "rather than centered",
+        "instead of ",
+        "blush-free",
+        "with no ponytail",
+        "without shoes",
+        "without boots",
+        "without legwear",
+        "not visible",
+        "out of frame",
+    ):
+        if phrase in all_text:
+            _add(f"Negative or comparative diff leak: remove '{phrase.strip()}' and state positive form only.")
+
+    for phrase in (
+        "behind sunglasses",
+        "behind the sunglasses",
+        "behind his eyewear",
+        "behind her eyewear",
+        "beneath the cap",
+        "beneath the headwear",
+        "tucked under the cap",
+        "covered by the cap",
+        "military officer",
+        "military commander",
+        "(fixed eye color:",
+    ):
+        if phrase in appearance:
+            _add(f"Cross-section leak in appearance: remove '{phrase}'.")
+    if re.search(r"\bwearing\b", appearance):
+        _add("Cross-section leak in appearance: remove verb 'wearing' and move wearables to outfit.")
+    if re.search(r"\bblush\b", appearance):
+        _add("Cross-section leak in appearance: remove 'blush' (cheek blush belongs strictly in expression, not permanent appearance).")
+
+    for phrase in (
+        "behind the sunglasses",
+        "behind sunglasses",
+        "behind his eyewear",
+        "behind her eyewear",
+        "covered by dark-lens",
+        "covered by sunglasses",
+    ):
+        if phrase in expression:
+            _add(f"Cross-section leak in expression: remove '{phrase}'.")
+
+    for phrase in (
+        "within the framing",
+        "within the mid-thigh framing",
+        "visible down to",
+    ):
+        if phrase in outfit:
+            _add(f"Framing/visibility leak in outfit: remove '{phrase}'.")
+
+    if re.search(r"\bgloved\b", composition):
+        _add("Garment-state adjective leak in composition: replace 'gloved' with neutral 'hand'/'hands'.")
+
+    return conflicts
+
+
 def _parse_moss_forensic_audit(raw: str) -> tuple[dict[str, Any] | None, str]:
     """Validate and normalize Stage-1 14-slot visual forensic blueprint."""
     try:
@@ -621,6 +923,19 @@ def _parse_moss_forensic_audit(raw: str) -> tuple[dict[str, Any] | None, str]:
     scope_note = parsed.get("user_scope_note", "")
     if isinstance(scope_note, str) and scope_note.strip():
         normalized["user_scope_note"] = _strip_unbalanced_edge_quotes(scope_note)[:600]
+    spatial_anchor = parsed.get("spatial_anchor")
+    if isinstance(spatial_anchor, dict):
+        normalized["spatial_anchor"] = {
+            str(k).strip(): _strip_unbalanced_edge_quotes(str(v))[:300]
+            for k, v in spatial_anchor.items()
+            if str(k).strip() and str(v or "").strip()
+        }
+    elif isinstance(spatial_anchor, str) and spatial_anchor.strip():
+        normalized["spatial_anchor"] = {"summary": _strip_unbalanced_edge_quotes(spatial_anchor)[:400]}
+    else:
+        normalized["spatial_anchor"] = {}
+    raw_scope = str(parsed.get("refinement_scope") or "").strip().lower()
+    normalized["refinement_scope"] = raw_scope if raw_scope in _MOSS_REFINEMENT_SCOPES else ""
     return normalized, ""
 
 
@@ -655,6 +970,22 @@ def _parse_moss_sectioned_synthesis(
         return None, "appearance_sections(객체)가 없습니다."
     if not isinstance(outfit_sec, dict):
         return None, "outfit_sections(객체)가 없습니다."
+
+    app_sec = dict(app_sec)
+    outfit_sec = dict(outfit_sec)
+    # Route misplaced headwear/eyewear/ribbon keys out of appearance into outfit.
+    for misplaced_key in ("headwear_eyewear_ribbons", "headpiece_ribbons"):
+        if misplaced_key in app_sec:
+            migrated_val = app_sec.pop(misplaced_key)
+            existing_val = outfit_sec.get(misplaced_key)
+            if isinstance(existing_val, str):
+                has_existing = bool(existing_val.strip())
+            elif isinstance(existing_val, list):
+                has_existing = any(str(x).strip() for x in existing_val)
+            else:
+                has_existing = bool(existing_val)
+            if not has_existing:
+                outfit_sec[misplaced_key] = migrated_val
 
     def _collect_section_parts(
         section_map: dict[str, Any], preferred_keys: tuple[str, ...]
@@ -2070,51 +2401,44 @@ class CharacterMakerService:
             "Keep character fields focused on the character rather than background scenery or "
             "weather effects unless the user explicitly asks for them. "
         )
-        natural_language_restrictions = (
-            "STRICT RULE FOR top-level natural_language (MANDATORY): "
-            "natural_language is a reusable character-level field shared across different "
-            "expression presets, so NEVER include facial expressions, emotions, personality or "
-            "affect adjectives, gaze cues, pose descriptions, or atmosphere/mood/vibe/lighting-mood "
-            "descriptions in natural_language. Forbidden in natural_language: smiles, frowns, "
-            "blushes, winks, tears, eye-contact/gaze (e.g. 'smiling warmly', 'smiling cheerfully', "
-            "'looking at the viewer', 'cheerful', 'confident', 'shy', 'angry', 'sad', 'serene', "
-            "'playful', 'emotional intent', 'posing confidently'), and atmosphere/mood/vibe/"
-            "lighting-mood wording (e.g. 'warm atmosphere', 'cozy mood', 'ethereal vibe', "
-            "'dramatic mood', 'melancholic ambiance', 'mystical aura', 'moody lighting'). "
-            "Put ALL facial expressions, emotions, and gaze exclusively in fields.expression, "
-            "and ALL pose/framing exclusively in fields.composition — never in natural_language "
-            "(and never in fields.appearance or fields.outfit). "
-            "If current_natural_language already contains any expression, emotion, pose, mood, "
-            "atmosphere, or redundant full-character summary and natural_language is unlocked, "
-            "actively delete those parts. "
-        )
         has_attached_images = bool(image_manifest)
         if resolved_family == "moss":
             visual_audit_rules = (
                 "PRE-WRITE VISUAL AUDIT (when images are attached): "
                 "Emit a compact 'visual_audit' object as the FIRST JSON key, written in concise, "
-                "concrete English (NEVER Korean) with 5 short literal entries inspected from BOTH "
-                "the full image and any *_CROP_* close-ups: "
-                "head_hair_wings (hair color/ponytail sweep side, full blunt bangs vs parted forehead, "
-                "spiral curls/ringlets, exact headpiece silhouette/gems/ribbons, eyes, ear tilt, exact "
-                "count & structure of wings/tails/horns), "
-                "shoulders_bodice_sleeves (explicitly separate character's RIGHT shoulder vs LEFT "
-                "shoulder — which is bare vs covered by a mantle/cape — exact vertical ending length "
-                "of any cape/mantle, and which exact edge has fur/trim; choker vs high collar; bodice "
-                "neckline cut & CENTER panel color/bars vs SIDE panels color/clasps; chest bow/brooch; "
-                "RIGHT sleeve/glove vs LEFT sleeve/glove), "
-                "waist_hips_skirt_overskirt (sash solid vs striped; explicitly separate RIGHT hip vs "
-                "LEFT hip bows/crests/ruffles; inner skirt shape & hem emblem; exact ending length of "
-                "overskirt/peplum flaps relative to mid-thigh/knees), "
-                "legwear_footwear_props (exact legwear: seamless full pantyhose/tights vs thigh-highs "
-                "vs socks vs bare legs + pattern; exact boot shaft height/stripes/cuff gems/heels; "
-                "prop relative length, shaft color/thickness, grip point relative to finial, finial "
-                "shape, angle), "
-                "and mismatches_to_fix (list of mismatches between GENERATED_CURRENT and USER_UPLOADED_* "
-                "naming exact old phrases in current_fields to delete, or [] on first turn). "
-                "MANDATORY: Every color, asymmetry, bare-skin zone, and ornament recorded in "
-                "visual_audit MUST be explicitly transferred into fields.appearance or fields.outfit "
-                "— never drop a color or collapse an asymmetric left/right garment into a symmetric one. "
+                "concrete English (NEVER Korean) with 4 short literal entries partitioned "
+                "1-to-1 with the 4 character sections, inspected from BOTH the full image and "
+                "any *_CROP_* close-ups: "
+                "appearance_audit (permanent biological/physical traits ONLY: gender/age, "
+                "build, skin tone, hair color/length/style/sweep/bangs/curls independent of "
+                "headwear, static eye color/shape if visible — NOT sunglasses, ears, marks, "
+                "exact count & geometry of wings/tails/horns -> fields.appearance ONLY), "
+                "outfit_audit (ALL wearable items within target framing ONLY: headwear/caps/"
+                "hats/crowns/diadems/hair ribbons/hairpins, eyewear/sunglasses/glasses, "
+                "jewelry/choker/collar, asymmetric mantle/coat & vertical ending length & trim "
+                "edges, bodice/top cut & color zones, L/R sleeve & glove garment design ONLY "
+                "— never arm/hand pose, waist/sash & L/R hip ornaments, skirt/trousers & "
+                "overskirt length, legwear, footwear height, and static physical design of "
+                "separate props — never hand/arm grip pose -> fields.outfit ONLY), "
+                "expression_and_composition_audit (facial expression/brows/mouth/blush/gaze "
+                "-> fields.expression; framing, angle, body posture, arm/hand placement, "
+                "gestures & gripping actions -> fields.composition, using neutral body terms, "
+                "ZERO eye color/wings/glove colors/garment descriptions), "
+                "and section_cleanup_fixes (list of mismatches against USER_UPLOADED_* or "
+                "user feedback, PLUS every misplaced or duplicated detail already sitting in "
+                "the wrong section of current_fields or current_natural_language to move or "
+                "delete — including headwear/eyewear/clothing/uniform role in appearance, "
+                "body traits/pose/framing in outfit, eye color/wings/glove colors/garment "
+                "details in expression/composition, or recapped text in natural_language — "
+                "or [] if none). "
+                "MANDATORY: Every static visible design detail recorded in visual_audit "
+                "within the target framing and not excluded by the user MUST be placed in "
+                "EXACTLY its single proper section (appearance_audit -> fields.appearance; "
+                "outfit_audit -> fields.outfit; expression/gaze -> fields.expression; "
+                "framing/pose/actions -> fields.composition) — never drop a visible color or "
+                "collapse an asymmetric left/right garment into a symmetric one, never copy "
+                "items across sections, and omit anything excluded by the user or outside the "
+                "requested framing completely. "
                 if has_attached_images
                 else ""
             )
@@ -2133,10 +2457,12 @@ class CharacterMakerService:
                 "*_CROP_* close-up images, and actively DELETE/REPLACE every wrong, generic, or "
                 "contradictory phrase in current_fields rather than appending onto broken text. "
                 + prior_turn_rules
-                + natural_language_restrictions
+                + _FIELD_SEPARATION_AND_POSE_RULES
+                + _VISIBILITY_AND_OMISSION_RULES
                 + "MOSS natural-language rules (MANDATORY): "
                 "1. Concrete, dense English prose across ALL image fields (no Danbooru tag lists). "
-                "Cover every visible zone thoroughly without filler or repetition across fields. "
+                "Cover every zone visible within the target framing thoroughly without filler, "
+                "repetition across fields, or out-of-frame details. "
                 "2. Positive-only phrasing (CRITICAL): NEVER write negative phrasing inside fields "
                 "or natural_language ('no X', 'without X', 'not pleated', 'no bare thighs', 'instead "
                 "of thigh-highs') — naming forbidden items causes MOSS to draw them. State ONLY the "
@@ -2145,7 +2471,9 @@ class CharacterMakerService:
                 "covering the entire legs from under the skirt down into the boots'). "
                 "3. Avoid strong-prior generic stereotypes that distort actual geometry: do not call "
                 "a narrow pointed spire/circlet a generic 'crown tiara'; do not call a slender short "
-                "baton a 'magic staff' or 'scepter'; do not call short mid-thigh overskirt flaps "
+                "magical baton a 'magic staff' or 'scepter' (and NEVER force non-wand props like "
+                "metal handles, suitcase handles, poles, umbrellas, or tools into 'baton/wand' — "
+                "name the actual object literally); do not call short mid-thigh overskirt flaps "
                 "'coat-tails' (write 'short mid-thigh-length peplum overskirt panels ending well "
                 "above the knees'); do not call a smooth flared skirt 'pleated' unless crisp pleats "
                 "are visible; for an asymmetric one-shoulder mantle, explicitly name which shoulder "
@@ -2158,35 +2486,62 @@ class CharacterMakerService:
                 "zone (center corset panel vs side panels vs chest bow vs sash vs underlayer); state "
                 "explicit left-vs-right placement for shoulders, sleeves, gloves, hip bows/crests/"
                 "ruffles, ponytail sweep side, and props; state exact counts ('exactly four wings — "
-                "one upper pair and one lower pair'); for held props state relative length, shaft "
-                "thickness/color, exact grip position right beneath or along the shaft relative to "
-                "the finial, finial motif/size, and shaft angle/tip. "
+                "one upper pair and one lower pair'); for separate signature props, separate static "
+                "prop physical design (relative length, shaft thickness/color, finial motif/size, "
+                "tip color -> fields.outfit) from holding hand, arm height/angle, and grip action "
+                "(-> fields.composition ONLY). "
                 "5. Official Danbooru character tag exception: ONLY for an established character "
                 "with a confirmed official Danbooru tag (or explicitly supplied), place that exact "
                 "tag as the FIRST element of fields.appearance (lowercase, spaces, unescaped "
                 "parentheses e.g. 'asuna (blue archive)'). Omit it for original/unidentified characters. "
-                "6. Field scope: "
-                "fields.appearance = build, gender/age presentation ('a slender young woman'), hair "
-                "color/style/sweep/bangs/curls, headpiece/ribbons, eyes, facial marks, ears/wings/"
-                "tails/horns. "
-                "fields.outfit = top-to-bottom clothing: bare skin zones, choker/collar, asymmetric "
-                "mantle & exact trim edges, bodice cut & color zones, L/R sleeves & gloves, sash & "
-                "L/R hip ornaments, inner skirt shape/emblem, overskirt/peplum length/borders, exact "
-                "legwear (pantyhose vs thigh-highs vs socks vs bare), footwear, and held prop. "
-                "fields.expression = ONLY facial expression, brows, eyes, mouth, blush, gaze. "
-                "fields.composition = ONLY framing/shot scale, angle, posture, hand placement. When "
-                "USER_UPLOADED_* shows a full-body outfit and no tight crop is requested, frame as a "
-                "full-body standing portrait showing head to footwear so all regions can be verified. "
+                "6. Field scope (4-section boundaries, ZERO cross-section duplication): "
+                "fields.appearance = permanent biological/physical identity ONLY: neutral "
+                "gender/age presentation ('a slender girl', 'a boy', 'an adult man' — use 'girl' "
+                "for standard female anime characters, reserving 'woman' ONLY for distinctly "
+                "mature/older adult female characters; actively rewrite occupation/uniform titles "
+                "like 'military officer'), build/stature/chest "
+                "size, skin tone, hair color/length/style/sweep/bangs/curls independent of "
+                "headwear (no 'beneath the cap'/'tucked under cap'), fixed eye color/shape when "
+                "uncovered (if covered by eyewear, omit eyes rather than writing 'behind "
+                "sunglasses'/'behind eyewear' or parenthetical meta labels), facial marks, "
+                "ears/wings/tails/horns (NO clothing, headwear/caps/diadems/ribbons, "
+                "eyewear/sunglasses, jewelry, pose, head tilt, expression, or framing). "
+                "fields.outfit = ALL wearable items strictly within the target visible framing, "
+                "completely pose-neutral: headwear/caps/hats/crowns/diadems/hair ribbons/"
+                "hairpins, eyewear/sunglasses/glasses, bare skin zones, choker/collar, "
+                "asymmetric mantle & exact trim edges, bodice cut & color zones, L/R sleeve & "
+                "glove garment design, sash & L/R hip ornaments, inner skirt shape/emblem, "
+                "overskirt/peplum length/borders, legwear & footwear ONLY when visible within "
+                "target framing (pantyhose vs thigh-highs vs socks vs bare), and static prop "
+                "design — omitting legwear, footwear, lower garments, and off-frame props "
+                "whenever cropped out or excluded, and with ZERO body traits, arm/hand "
+                "positions, gripping/resting actions, body posture, expression, or framing/"
+                "visibility phrases ('visible down to the upper thighs', 'within the framing', "
+                "'to around knee level' in cowboy shot). "
+                "fields.expression = ONLY facial expression, brows, eyelids state, mouth, blush, "
+                "and gaze (ZERO fixed eye color, eyelash color, 'behind the sunglasses'/"
+                "'behind eyewear', headwear, hair, or framing). "
+                "fields.composition = SOLE field for framing/shot scale, camera angle, body "
+                "posture, gestures, arm/hand placement, and holding/gripping actions (ZERO "
+                "hair/wings/ears/build and ZERO glove/garment/hat/prop color, material, or "
+                "garment-state adjectives like 'gloved hands' — use neutral terms like 'hands', "
+                "'right hand', 'left hand', 'the cap brim', 'the baton'). "
+                "Always honor any user-requested framing/crop (such as cowboy shot, upper body, "
+                "portrait, or close-up) and prune conflicting framing cues (including any "
+                "prior framing/pose text currently in current_fields.expression) and all "
+                "out-of-frame details from EVERY unlocked field. Default to a full-body "
+                "standing portrait showing head to footwear ONLY when USER_UPLOADED_* shows a "
+                "full-body outfit and no tighter crop is requested. "
                 "NEVER copy background colors, patterns, UI cards, text, speech bubbles, floating "
                 "sparkles, or decorative background motifs from USER_UPLOADED_* into fields.composition "
                 "or any other field — background is controlled separately by the style preset. "
-                "7. Top-level natural_language: NEVER write a full-character recap summary or any "
-                "expression/emotion/gaze/mood/pose wording. Default to '' (empty string); for complex "
-                "reference characters, optionally write ONE short strictly expression-free structural "
-                "disambiguation sentence reinforcing ONLY 3-5 drift-prone physical constraints (e.g., "
-                "full blunt bangs covering forehead, exact wing count, short mid-thigh overskirt "
-                "length, asymmetric left-only mantle / bare right shoulder, prop grip point) without "
-                "repeating a general character summary. "
+                "7. Top-level natural_language: ALWAYS default to '' (empty string) in MOSS mode, "
+                "because Sections 1-3 are already full natural English prose. Write text in "
+                "natural_language ONLY when the user explicitly requests supplementary text in "
+                "natural_language — NEVER duplicate appearance, outfit, expression, or "
+                "composition, and actively clear unlocked current_natural_language to '' "
+                "whenever it recaps appearance/outfit or leaks pose, framing, expression, gaze, "
+                "or mood. "
                 "8. Forbidden tokens: rewrite legacy Danbooru tags on unlocked fields into natural "
                 "English. Never emit subject-count tags (1girl, solo), underscores, emphasis weights "
                 "((tag:1.2)), quality/score/rating/artist/LoRA triggers, layout JSON/bboxes, abstract "
@@ -2207,14 +2562,31 @@ class CharacterMakerService:
             )
         else:
             model_guidance = (
-                "Natural-language guidance for the Anima model (which uses a Qwen LLM text encoder "
-                "and understands descriptive sentences well): when natural_language is used, write "
-                "concrete, neutral English sentences describing physical appearance details, outfit "
-                "construction, accessory/prop placement, or spatial structure that pure tags cannot "
-                "convey precisely (e.g. 'a large blue peony flower tucked behind her left ear'); "
-                "never include facial expressions, emotions, mood, or atmosphere in natural_language "
-                "(keep all expression/emotion details in fields.expression); natural_language may be "
-                "empty string '' when tags already cover the visual details. "
+                "Natural-language & tag-placement guidance for the Anima model (which uses a "
+                "Qwen LLM text encoder): put biological/physical traits ONLY in "
+                "fields.appearance (use '1girl' for standard female anime characters; do NOT add "
+                "'young woman' or 'woman' unless the character is explicitly a mature adult "
+                "woman); put ALL wearable clothing, headwear, eyewear, hair ribbons/"
+                "accessories, jewelry, static props — plus legwear/footwear ONLY when visible "
+                "inside the requested shot framing (NEVER invent or keep socks, knee-highs, "
+                "loafers, shoes, or boots for cowboy shot, upper body, portrait, or close-up) "
+                "— ONLY in fields.outfit; "
+                "put facial expression/brows/mouth/blush/gaze tags (WITHOUT eye color, eyewear, "
+                "or headwear) ONLY in fields.expression; and put ALL pose, gesture, and framing "
+                "Danbooru tags (such as 'arms crossed', 'hand on hip', 'holding hat', 'adjusting "
+                "headwear', 'hand in pocket', 'standing', 'sitting', 'looking back', 'head tilt', "
+                "'cowboy shot', 'upper body', and 'from behind') — WITHOUT appearance or outfit "
+                "tags — EXCLUSIVELY in fields.composition. For top-level natural_language: "
+                "default to '' whenever tags suffice; write a short neutral positive-only "
+                "English phrase ONLY for permanent physical spatial nuance that pure tags cannot "
+                "express unambiguously (e.g. 'a large blue peony flower tucked behind her left "
+                "ear'). NEVER duplicate appearance/outfit tags in natural_language, NEVER put "
+                "removable clothing/accessories, poses, gestures, framing, expressions, emotions, "
+                "gaze, or mood/atmosphere into natural_language, actively CLEAR unlocked "
+                "current_natural_language to '' whenever it duplicates appearance/outfit tags or "
+                "mentions removable clothing, pose, framing, expression, or mood (e.g., 'Dale is "
+                "an old man ... dressed in a brown linen tunic'), and strictly omit any excluded "
+                "or out-of-frame items across all unlocked fields. "
             )
             system = (
                 "You are a collaborative character-design editor for an image-generation UI. "
@@ -2227,7 +2599,7 @@ class CharacterMakerService:
                 + vision_banner_rules
                 + "When USER_UPLOADED_* (REF) images are attached: if the user asks to transfer only "
                 "specific attributes (for example, outfit only), extract all visible details of "
-                "those requested attributes into concrete tags and natural_language while preserving "
+                "those requested attributes into the matching tag field(s) only while preserving "
                 "unrelated fields of the current character; if the user asks to recreate the "
                 "reference character or compare GENERATED_CURRENT against USER_UPLOADED_* to fix "
                 "wrong or missing tags, systematically inspect every visible region — hairstyle "
@@ -2237,9 +2609,11 @@ class CharacterMakerService:
                 "placement, skirt layers, legwear/tights/socks, footwear, and held props — actively "
                 "remove tags in current_fields that contradict USER_UPLOADED_* or caused wrong "
                 "features in GENERATED_CURRENT, and add every prominent feature visible in "
-                "USER_UPLOADED_* that is missing from GENERATED_CURRENT. "
+                "USER_UPLOADED_* within the user's requested framing and scope (omitting any "
+                "out-of-frame or user-excluded features) that is missing from GENERATED_CURRENT. "
                 + prior_turn_rules
-                + natural_language_restrictions
+                + _FIELD_SEPARATION_AND_POSE_RULES
+                + _VISIBILITY_AND_OMISSION_RULES
                 + "natural_language is optional neutral descriptive text inserted into the image "
                 "prompt; it may be empty. "
                 + model_guidance
@@ -2459,6 +2833,7 @@ class CharacterMakerService:
         feedback: str,
         *,
         image_manifest: list[dict[str, Any]],
+        current_prompt_conflicts: list[str] | None = None,
     ) -> list[dict[str, str]]:
         """Stage-1 vision forensic inspector for MOSS reference recreation & visual diff."""
         has_current = any(item.get("role") == "CURRENT" for item in image_manifest)
@@ -2474,48 +2849,100 @@ class CharacterMakerService:
                 "GENERATED_CURRENT (blue banner) IS attached alongside USER_UPLOADED_* (red banner)"
                 + crop_phrase
                 + ". Compare GENERATED_CURRENT against USER_UPLOADED_* region by region and list "
-                "EVERY concrete discrepancy in visual_diff_fixes (wrong hairstyle count, swapped "
-                "left/right shoulder/arm/hip/hand, wrong bodice color, wrong mantle length or fur "
-                "edge, wrong overskirt length, missing tights/pantyhose, wrong boot height, wrong "
-                "prop length/color/hand/finial, leaked background, etc.). "
+                "ONLY genuine concrete visual discrepancies in visual_diff_fixes (wrong hairstyle "
+                "count, swapped left/right shoulder/arm/hip/hand/leg/foot, wrong bodice color, "
+                "wrong mantle length or fur edge, wrong overskirt length, missing tights/pantyhose, "
+                "missing or duplicated asymmetric boot/shoe, wrong boot height, wrong hip/torso "
+                "twist or raised-knee side/height, wrong expression mouth curvature such as deadpan "
+                "vs smirk, wrong prop length/color/hand/finial, leaked background, etc.). NEVER "
+                "flag features in GENERATED_CURRENT that already match USER_UPLOADED_* (matching "
+                "deadpan/serious expression, matching single-boot + bare-tights raised foot, "
+                "matching cuffs/trims, or matching pose elements). Verify asymmetric footwear "
+                "(one booted foot vs one bare/stockinged foot), raised vs standing leg and thigh-"
+                "bow viewer-side placement (viewer's left vs viewer's right directly on "
+                "USER_UPLOADED_* rather than trusting swapped text in current_fields), torso/hip "
+                "3/4 side twist vs flat straight-on stance, and literal mouth curvature directly "
+                "on USER_UPLOADED_*. "
+                "Strictly respect any framing/crop (e.g. cowboy shot, upper body, portrait, "
+                "close-up) or explicit item exclusions in user_feedback: NEVER flag "
+                "intentionally cropped-out or user-excluded elements (such as boots or full-leg "
+                "legwear in a cowboy shot) as missing discrepancies; DO flag it in "
+                "visual_diff_fixes if GENERATED_CURRENT zoomed out to show off-frame regions or "
+                "drew an item the user asked to omit, OR if current_fields or "
+                "current_natural_language has cross-section contamination (headwear/eyewear/"
+                "clothing/uniform role in appearance; body traits/pose/framing in outfit; eye "
+                "color/wings/glove colors/garment details in expression or composition; "
+                "duplicated appearance/outfit/pose/framing in natural_language). "
             )
         elif has_current:
             diff_rule = (
                 "GENERATED_CURRENT is attached with no separate reference image. Compare "
-                "GENERATED_CURRENT against user_feedback and current_fields, and list EVERY "
-                "missing, drifted, or contradictory visual detail in visual_diff_fixes. "
+                "GENERATED_CURRENT against user_feedback and current_fields, and list ONLY "
+                "genuine missing, drifted, or contradictory visual details in visual_diff_fixes "
+                "(NEVER flag features that already match user_feedback). "
+                "Strictly respect any framing/crop (e.g. cowboy shot, upper body, portrait, "
+                "close-up) or explicit item exclusions in user_feedback: NEVER flag "
+                "intentionally cropped-out or user-excluded elements as missing discrepancies; "
+                "DO flag it in visual_diff_fixes if GENERATED_CURRENT zoomed out to show "
+                "off-frame regions or drew an item the user asked to omit, OR if current_fields "
+                "or current_natural_language has cross-section contamination (headwear/eyewear/"
+                "clothing/uniform role in appearance; body traits/pose/framing in outfit; eye "
+                "color/wings/glove colors/garment details in expression or composition; "
+                "duplicated appearance/outfit/pose/framing in natural_language). "
             )
         else:
             diff_rule = (
                 "No GENERATED_CURRENT image is attached; inspect USER_UPLOADED_*"
                 + crop_phrase
-                + " thoroughly and set visual_diff_fixes to []. "
+                + " thoroughly, strictly respecting any framing/crop or exclusions in "
+                "user_feedback, and set visual_diff_fixes to [] (except listing any "
+                "cross-section contamination in current_fields or current_natural_language: "
+                "headwear/eyewear/clothing/uniform role in appearance; body traits/pose/framing "
+                "in outfit; eye color/wings/glove colors/garment details in expression or "
+                "composition; duplicated appearance/outfit/pose/framing in natural_language). "
             )
         system = (
             "You are Stage 1 (Forensic Visual Inspector) of a deep character-design pipeline "
             "for the MOSS image model. Your ONLY job is exhaustive, pixel-accurate visual "
             "observation of the attached reference character image(s)"
             + crop_phrase
-            + ". Write EVERY JSON string value in concise, concrete English (1-2 dense sentences "
-            "per slot; NEVER write Korean). Use exact English garment and visual terminology "
+            + ". Write EVERY JSON string value in concise, concrete English. Keep each zone "
+            "concise (1 short sentence; 2 max for complex armor/garments) — prioritize top "
+            "high-impact visual anchors over micro-stencils or redundant texture adjectives; "
+            "NEVER write Korean. Use exact English garment and visual terminology "
             "directly. Do NOT guess generic tropes and do NOT omit small ornaments, colors, "
             "garment lengths, or asymmetries. "
             + diff_rule
             + "CRITICAL VERIFICATION CHECKLIST (inspect matching close-up crops when present): "
-            "1. Hair count & bangs: verify exact hairstyle count — single high/side ponytail vs "
-            "twin tails vs half-up vs loose hair (never mistake hair trailing behind one shoulder "
-            "for a second ponytail). State which side any ponytail sweeps toward (viewer's left vs "
-            "viewer's right). Verify whether blunt bangs completely cover the forehead down to the "
-            "eyebrows or leave forehead skin parted/exposed. Note cheek sidelocks and spiral curls. "
-            "2. Headpiece & hair accessories: exact vertical silhouette and height (tall narrow "
-            "pointed spire/diadem vs low flat circlet vs hat/hairpin), metal color (silver vs "
-            "gold), forehead arch/wire and hanging gem resting over bangs, AND distinguish fabric "
-            "cloth ribbon bows tied behind/around the headpiece (exact colors & tails) from actual "
-            "feathered/wing ornaments (never mistake cloth bow loops for angel wings). "
-            "3. Eyes, ears, wings/nonhuman: exact eye color/shape, ear shape and tilt, body build, "
-            "and EXACT count & geometry of any wings/horns/tail (e.g., exact wing count such as "
-            "4 = 2 upper + 2 lower, angular geometric stained-glass crystal vs rounded butterfly/"
-            "feathered, frame color, translucent membrane tint colors — or 'none'). "
+            "1. Hair count & bangs: describe ONLY positive biological hair geometry "
+            "independently of headwear and hair accessories (do NOT write 'tucked under the "
+            "cap', 'beneath the headwear', 'covered by the cap brim', 'with no ponytail', "
+            "'tied with ribbon bands/hair ties', or mention hats/ribbons here — write positive "
+            "form like 'loose voluminous hair' or 'two short curled side tufts near both ears', "
+            "and record ALL hair ribbons, ties, and caps strictly in headpiece_and_ribbons). "
+            "Verify exact hairstyle count "
+            "— single high/side ponytail vs twin tails vs half-up vs loose hair (never mistake "
+            "hair trailing behind one shoulder for a second ponytail). State which side any "
+            "ponytail sweeps toward (viewer's left vs viewer's right). Verify whether blunt bangs "
+            "completely cover the forehead down to the eyebrows or leave forehead skin "
+            "parted/exposed. Note cheek sidelocks and spiral curls. "
+            "2. Headwear, eyewear & hair accessories (WEARABLE OUTFIT items — Stage 2 places "
+            "these in outfit_sections, NEVER in appearance_sections): record ALL headwear "
+            "(hats/caps, helmets, tall narrow pointed spire/diadem vs low flat circlet, "
+            "hairpins), ALL eyewear (sunglasses, glasses, visor, monocle), metal color (silver "
+            "vs gold), forehead arch/wire and hanging gem resting over bangs, AND distinguish "
+            "fabric cloth ribbon bows tied behind/around the headwear (exact colors & tails) "
+            "from actual feathered/wing ornaments (never mistake cloth bow loops for angel wings). "
+            "3. Eyes, ears, wings/nonhuman (biological traits ONLY): exact biological eye "
+            "color/shape (if eyes are completely covered by eyewear, write 'not visible / "
+            "covered' here so Stage 2 omits eyes from appearance, and record the eyewear "
+            "design strictly in headpiece_and_ribbons; if one eye is winking or closed in the "
+            "reference image, record the permanent biological eye color/shape neutrally for "
+            "both eyes — NEVER write 'her right eye is open' or wink state here, and put "
+            "winking/eye-closure strictly in expression_and_pose), ear shape and tilt, body build/skin "
+            "tone, and EXACT count & geometry of any wings/horns/tail (e.g., exact wing count "
+            "such as 4 = 2 upper + 2 lower, angular geometric stained-glass crystal vs rounded "
+            "butterfly/feathered, frame color, translucent membrane tint colors — or 'none'). "
             "4. Neck, shoulders & outer mantle/cape length: "
             "- Distinguish a low fitted choker (leaving upper neck and collarbones bare) vs a high "
             "standing collar / turtleneck / scarf, noting exact choker colors and center gem. "
@@ -2534,10 +2961,12 @@ class CharacterMakerService:
             "collared), center chest bow & brooch exact color/shape, CENTER front panel exact color "
             "and horizontal bars/chevrons/fasteners/buttons, and SIDE panels exact color, trim "
             "borders, and clasp tabs. "
-            "6. Arms, sleeves & gloves — SEPARATE RIGHT vs LEFT: explicitly record BOTH "
-            "[character's RIGHT arm (viewer's left)] (upper-arm sleeve color/cut/off-shoulder fit, "
-            "forearm/cuff shape & color, glove length/color) AND [character's LEFT arm (viewer's "
-            "right)] (upper-arm sleeve/inner flared sleeve color, forearm, glove length/color). "
+            "6. Arms, sleeves & gloves — SEPARATE RIGHT vs LEFT: explicitly record ONLY static "
+            "garment/glove design in arms_sleeves_gloves (sleeve color/cut/cuff/buttons/off-shoulder "
+            "fit and glove material/color/length) for BOTH [character's RIGHT arm (viewer's left)] "
+            "AND [character's LEFT arm (viewer's right)]. Record ALL arm elevation, elbow bend, "
+            "hand placement, resting on hip/belt, touching/gripping cap or clothing, and gestures "
+            "EXCLUSIVELY in expression_and_pose. "
             "WRIST-vs-HIP CHECK: if a hand rests on a hip, verify whether a nearby ribbon bow or "
             "ornament belongs to the WAIST/HIP BELT (record under waist_and_hips) vs the wrist/arm. "
             "7. Waist, hips & lower garment: verify whether the waist belt/sash is solid or striped "
@@ -2548,35 +2977,92 @@ class CharacterMakerService:
             "AND any outer overskirt/peplum flaps (exact colors, surface grid/pattern, border color "
             "& thickness, tip cutout inlays, ruffled underlayer if visible, and EXACT ending height "
             "relative to the legs: upper-thigh, mid-thigh well above knees, knee-length, or calf). "
+            "THIGH BOW / GARTER SIDE CHECK: if a thigh bow or garter strap is present, state "
+            "explicitly WHICH leg (standing vs raised, pairing anatomical side with viewer's left "
+            "or viewer's right verified directly on USER_UPLOADED_*) carries it. "
             "8. Legwear & footwear: distinguish seamless full-length pantyhose/tights (covering "
             "entire thighs with zero bare skin above stockings) vs thigh-high stockings vs socks vs "
             "bare legs, plus opacity and faint lace motifs; record EXACT footwear shaft height "
             "(shoes, ankle boots, mid-calf boots below the knees, knee-high boots, or thigh-high "
             "boots), main color, vertical stripe/panel color, strap clasps, pointed/winged cuff "
             "trim, exact gem position (top front of cuff vs ankle), and heel color. "
-            "9. Held props — ALL 5 ATTRIBUTES: inspect pixels directly and record (a) exact hand "
-            "holding it (character's RIGHT [viewer's left] vs LEFT [viewer's right]), (b) EXACT "
-            "length relative to the body (palm-sized, short forearm-length ~35-45cm baton/wand, "
-            "waist-length rod, or tall full-height floor-length staff), (c) EXACT shaft/body color "
-            "& thickness (verify from pixels — e.g. dark midnight-blue vs black vs silver vs gold), "
-            "(d) EXACT grip position along the shaft (e.g. gripped right at the top collar directly "
-            "beneath the finial vs mid-shaft vs bottom handle) and diagonal angle, and (e) exact "
-            "finial motif/colors/size and opposite ferrule tip color (or 'none'). "
-            "10. Ignore reference UI frames, speech bubbles, text banners, background wallpaper, "
+            "ASYMMETRIC FOOTWEAR CHECK: verify whether BOTH feet wear shoes/boots OR only ONE "
+            "foot wears a boot/shoe while the opposite/raised foot is bare or in pantyhose/"
+            "stockings only; explicitly record BOTH feet side by side (booted standing foot AND "
+            "bare/tights raised foot, each paired with viewer's left vs viewer's right). "
+            "9. Held props — SEPARATE OBJECT DESIGN FROM POSE: in held_props, record ONLY static "
+            "object appearance (object type, relative length such as palm-sized / forearm-length "
+            "~35-45cm baton / waist-length rod / full-height staff, shaft/body color & thickness, "
+            "finial motif/colors/size, and opposite ferrule tip color — write 'none' if a hand is "
+            "merely touching/gripping clothing, headwear, or a belt). Record ALL hand/arm pose "
+            "(which hand holds it, elevation, grip position along the shaft, and diagonal angle) "
+            "EXCLUSIVELY in expression_and_pose. "
+            "10. Pose twist, leg asymmetry & expression curvature (record in expression_and_pose): "
+            "- Verify hip/torso rotation directly on USER_UPLOADED_*: distinguish a three-quarter "
+            "or side-facing hip twist (e.g., hips turned sideways toward viewer's left showing "
+            "hip/buttock curve while upper torso/head turns toward the viewer) from a flat "
+            "straight-on front stance — NEVER label a strongly twisted 3/4 pose as 'straight-on'. "
+            "- For one-legged or raised-knee poses, verify directly on USER_UPLOADED_* WHICH leg "
+            "is standing vs lifted (viewer's left vs viewer's right), how high the knee lifts, "
+            "and which direction the raised knee points. "
+            "- Verify mouth corner curvature literally: flat or slightly downturned closed lips "
+            "with angled/cool brows = serious, deadpan, or unimpressed pout (NEVER mislabel a "
+            "flat/downturned pout as a 'smirk' or 'smile'). "
+            "11. Ignore reference UI frames, speech bubbles, text banners, background wallpaper, "
             "and added red/blue inspection headers. "
-            "Return ONE JSON object with these exact keys: "
-            "character_overview, hair_and_bangs, headpiece_and_ribbons, eyes_ears_wings_nonhuman, "
+            "12. user_scope_note & non-visible slots: in user_scope_note, explicitly summarize "
+            "any user-requested framing/crop boundary (e.g., 'cowboy shot: head to mid-thigh — "
+            "omit knees, calves, full-length legwear, footwear, and foot posture'), camera angle, "
+            "partial-attribute scope, or explicit exclusions/removals (or write 'full-body "
+            "reference recreation' when none). If any audit slot is not visible in the "
+            "reference image or is intentionally out of frame/excluded by user_feedback, write "
+            "a short non-empty English marker such as 'not visible / out of frame' instead of "
+            "leaving multiple required keys empty. "
+            "0. MANDATORY SPATIAL ANCHOR FIRST: emit spatial_anchor as the FIRST JSON key "
+            "before any of the 14 zones, verified directly on USER_UPLOADED_*: "
+            "{\"facing\":\"front | three-quarter toward viewer's left | three-quarter toward "
+            "viewer's right | from behind\",\"standing_leg\":\"left | right | both | out of frame\","
+            "\"raised_leg\":\"left | right | none\",\"right_arm_viewers_left\":\"...\","
+            "\"left_arm_viewers_right\":\"...\",\"footwear_symmetry\":\"paired | single boot on "
+            "standing <side> + bare/tights on raised <other side> | out of frame\"}. "
+            "IRON ANATOMICAL RULE: when facing toward the viewer (front or 3/4 front), "
+            "character's RIGHT = viewer's LEFT and character's LEFT = viewer's RIGHT — NEVER "
+            "pair 'left' with (viewer's left) or 'right' with (viewer's right), and standing_leg "
+            "and raised_leg MUST be opposite sides! Every subsequent zone must agree 100% with "
+            "spatial_anchor. "
+            + (
+                "PASS-2 REFINEMENT CLASSIFICATION: emit refinement_scope as one of "
+                "'already_clean' (GENERATED_CURRENT already matches USER_UPLOADED_* faithfully on "
+                "pose, framing, expression, and all major visible details AND current_prompt_conflicts "
+                "is empty -> set visual_diff_fixes to []), 'detail_only' (overall pose, silhouette, "
+                "limb geometry, and framing already match well; only localized outfit/color/ornament/"
+                "hair/face details or current_prompt_conflicts text fixes need updating), or "
+                "'pose_or_framing_fix' (overall pose, raised-leg geometry, hip/torso twist, framing/"
+                "crop, or asymmetric footwear/limb structure in GENERATED_CURRENT is genuinely wrong). "
+                "NEVER invent micro-texture filler ('very faint fine mesh/grid texture', 'pointed "
+                "fingertip silhouettes') in visual_diff_fixes when GENERATED_CURRENT already looks "
+                "faithful; ALWAYS flag every item listed in current_prompt_conflicts inside "
+                "visual_diff_fixes. "
+                if has_current
+                else ""
+            )
+            + "Return ONE JSON object with these exact keys: "
+            "spatial_anchor, "
+            + ("refinement_scope, " if has_current else "")
+            + "character_overview, hair_and_bangs, headpiece_and_ribbons, eyes_ears_wings_nonhuman, "
             "neck_and_shoulders, bodice_and_chest, arms_sleeves_gloves, waist_and_hips, "
             "skirt_and_overskirt, legwear, footwear, held_props, expression_and_pose, "
             "user_scope_note, visual_diff_fixes."
         )
-        payload = {
+        payload: dict[str, Any] = {
             "world_context": session.get("world_context", ""),
             "user_feedback": feedback,
             "current_fields": session.get("fields", {}),
             "image_legend": self._image_legend(image_manifest),
             "image_manifest": image_manifest,
         }
+        if current_prompt_conflicts:
+            payload["current_prompt_conflicts"] = list(current_prompt_conflicts)
         return [
             {"role": "system", "content": system},
             {
@@ -2594,62 +3080,179 @@ class CharacterMakerService:
         session: dict[str, Any],
         feedback: str,
         forensic_audit: dict[str, Any],
+        *,
+        deep_pass: int = 1,
     ) -> list[dict[str, str]]:
         """Stage-2 structured MOSS natural-language prompt synthesizer."""
+        has_current_fields = any(
+            (session.get("fields") or {}).get(k) for k in EDITABLE_FIELDS
+        )
+        if deep_pass >= 2 and has_current_fields:
+            scope_rule = (
+                "1. Scope, Framing Visibility & Diff — PASS 2 SURGICAL REFINEMENT MODE (DO NOT "
+                "BREAK WHAT ALREADY WORKS): current_fields generated GENERATED_CURRENT. Preserve "
+                "EVERY accurate, working detail and phrasing from current_fields whose visual "
+                "feature already matches USER_UPLOADED_* in GENERATED_CURRENT (such as matching "
+                "expression, working single-boot + bare-tights foot asymmetry, matching fur cuffs/"
+                "trims, or matching pose elements). Modify ONLY the concrete discrepancies listed "
+                "in forensic_audit.visual_diff_fixes (plus correct any swapped viewer's left/"
+                "viewer's right labels, negative/comparative wording, or cross-section leaks). "
+                "NEVER discard or reinvent a working expression, asymmetric footwear description, "
+                "or pose silhouette from current_fields! ANTI-BLOAT RULE: replace wrong details "
+                "in place rather than appending extra filler sentences; NEVER add micro-texture "
+                "filler just to make a change. If forensic_audit.refinement_scope == "
+                "'already_clean' and visual_diff_fixes is empty, keep working current_fields "
+                "verbatim without padding! "
+            )
+        else:
+            scope_rule = (
+                "1. Scope, Framing Visibility & Diff: For full recreation or reference-fix "
+                "requests, rewrite all applicable in-frame sections completely from "
+                "forensic_audit. For partial-attribute requests (e.g. hair only), keep unrelated "
+                "current_fields and rewrite only requested sections. If "
+                "forensic_audit.visual_diff_fixes is non-empty, fix EVERY listed discrepancy "
+                "across all fields. "
+            )
         system = (
             "Stage 2 (MOSS Prompt Synthesizer for Qwen3.5 text encoder). Cross-check forensic_audit "
-            "against the attached reference image(s) and faithfully translate EVERY detail into "
-            "concrete, literal English MOSS prose split across the JSON sections below. NEVER "
-            "invent, alter, drop, or swap any color, metal, motif, material, left/right side, "
-            "garment length, boot height, or prop shape!\n"
+            "against the attached reference image(s) and faithfully translate EVERY detail that is "
+            "visible within the user's requested framing and scope into concrete, literal English "
+            "MOSS prose split across the JSON sections below. NEVER invent, alter, drop, or swap "
+            "any color, metal, motif, material, left/right side, garment length, boot height, or "
+            "prop shape that is visible within the user's requested framing and scope!\n"
             "RULES:\n"
-            "1. Scope & Diff: For full recreation or reference-fix requests, rewrite all applicable "
-            "sections completely from forensic_audit. For partial-attribute requests (e.g. hair "
-            "only), keep unrelated current_fields and rewrite only requested sections. If "
-            "forensic_audit.visual_diff_fixes is non-empty, fix EVERY listed discrepancy across "
-            "all fields.\n"
-            "2. Literal Fidelity (1-3 dense English sentences per non-empty section; '' if absent): "
+            + scope_rule
+            + "OMISSION-EQUALS-ABSENCE: anything "
+            "excluded by user_feedback or forensic_audit.user_scope_note, OR falling outside "
+            "the target framing, MUST be completely omitted from EVERY output section (never "
+            "retained 'for completeness'). Set out-of-frame or excluded appearance_sections or "
+            "outfit_sections keys to '' — e.g., for cowboy shot (head to upper/mid-thigh), set "
+            "footwear to '' and omit knees, calves, ankles, feet, lower-leg/full-leg legwear, "
+            "foot posture, and knee/boot landmark references across ALL sections including "
+            "appearance_sections, outfit_sections, composition, and natural_language; for upper "
+            "body (head to waist/lower chest, NEVER 'to below the waist'), also set "
+            "skirt_overskirt and any below-waist hip bows/hanging skirt chains to ''; for "
+            "portrait/bust shot/close-up omit all "
+            "below-chest or below-neck outfit and prop sections. Convert 'not visible / out of "
+            "frame', 'not visible / covered', or 'none' markers from forensic_audit by omitting "
+            "that detail cleanly (or setting empty slots to '') rather than writing meta text "
+            "or eyewear/headwear cross-section references.\n"
+            "2. Literal Fidelity & HARD LENGTH BUDGET (<= 2,200 characters total across ALL 4 "
+            "sections combined; NEVER exceed 2,400 chars even for complex mecha/armor): "
+            "appearance_sections <= 420 chars total; outfit_sections <= 1,250 chars total (max 1 "
+            "crisp sentence per non-empty sub-slot — summarize dense armor/stickers by the 3-4 "
+            "strongest visual anchors per zone, omitting tiny micro-text or redundant shading "
+            "words); expression <= 180 chars; composition <= 380 chars; '' if absent. "
+            "NEVER repeat the same material or garment phrase ('bare shoulders', 'white pantyhose', "
+            "'glossy red ribbon straps') across multiple outfit_sections keys. Obey "
+            "forensic_audit.spatial_anchor strictly across outfit_sections and composition: on "
+            "front/3-4 front poses, character's RIGHT = (viewer's left), character's LEFT = "
+            "(viewer's right), and standing_leg != raised_leg. "
             "Preserve exact metal/colors (silver vs gold, dark navy vs teal vs white), exact hair "
             "count & bangs, exact wing count & stained-glass/crystal geometry (never add feathers "
-            "if crystal), exact character RIGHT vs LEFT shoulders/arms/hips/hands (for ANY "
-            "asymmetrical garment, side ponytail, hip bow, or held prop, ALWAYS pair anatomical "
-            "side with viewer side in parentheses — e.g. 'her left shoulder (viewer's right)', "
-            "'her right hip (viewer's left)', 'her left hand (viewer's right)' — and keep every "
-            "section 100% consistent on which side wears which garment!), exact fur edge, exact "
+            "if crystal), exact character RIGHT vs LEFT shoulders/arms/hips/hands/legs/knees/"
+            "thighs/feet/thigh-bows-or-garters (for ANY asymmetrical garment, side ponytail, hip "
+            "bow, thigh bow/garter, raised vs standing leg, booted vs bare/tights foot, or held "
+            "prop, ALWAYS pair anatomical side with viewer side in parentheses — e.g. 'her left "
+            "shoulder (viewer's right)', 'her right hip (viewer's left)', 'her left hand (viewer's "
+            "right)', 'her raised right thigh (viewer's left)' — and keep outfit_sections and "
+            "composition 100% consistent on which side wears which garment and which leg is "
+            "raised!), exact fur edge, exact "
             "bodice color zones, exact skirt pattern, exact legwear (full seamless tights vs "
             "stockings), exact footwear height (preserve mid-calf below the knees literally — NEVER "
-            "turn mid-calf boots into 'knee-high'), and exact prop hand, shaft color, finial motif "
-            "butterfly crystal finial), grip point, and tip color.\n"
-            "3. Positive-Only Phrasing: NEVER use negative words ('no X', 'without X', 'not "
-            "pleated', 'no bare thighs') in English descriptions; describe only visible form.\n"
+            "turn mid-calf boots into 'knee-high'), and exact static prop appearance (shaft color, "
+            "finial motif such as butterfly crystal finial, and tip color) in "
+            "outfit_sections.held_props — while placing holding hand, arm height/angle, and grip "
+            "posture EXCLUSIVELY in composition (never in outfit_sections or natural_language). "
+            "ASYMMETRIC FOOTWEAR LOCK: whenever only ONE foot wears a boot/shoe in USER_UPLOADED_*, "
+            "ALWAYS describe BOTH feet together inside outfit_sections.footwear using positive "
+            "visible form (e.g., 'a single dark glossy ankle boot with ... on her standing left "
+            "foot (viewer's right), while her raised right foot (viewer's left) is covered smoothly "
+            "in opaque white pantyhose alone, toes pointed downward'), so MOSS never mirrors boots "
+            "onto both feet. "
+            "POSE TWIST & EXPRESSION FIDELITY LOCK: preserve exact 3/4 side hip/torso twist and "
+            "raised-knee height/direction in composition (NEVER flatten a strongly twisted 3/4 "
+            "pose into 'straight-on'), and match mouth curvature literally in expression (NEVER "
+            "turn a flat or downturned serious, deadpan, or pouting mouth in USER_UPLOADED_* into "
+            "'smirk', 'smile', or 'sultry').\n"
+            "3. Positive-Only Phrasing: NEVER use negative, exclusion, meta, or comparative diff "
+            "phrasing copied from forensic_audit or visual_diff_fixes ('no X', 'without X', "
+            "'blush-free', 'She has no biological wings, horns, or tail.', 'rather than centered', "
+            "'instead of X', 'not pleated', 'no bare thighs', 'boots out of frame', 'cropped above "
+            "knees', 'without legwear') in English descriptions; simply omit excluded, absent, or "
+            "off-frame items and state ONLY the positive visible form (when fixing placement from "
+            "visual_diff_fixes, write e.g. 'placed asymmetrically on her right chest (viewer's "
+            "left)', NEVER 'rather than centered').\n"
             "4. Anti-Drift Length & Noun Locks:\n"
             "- Never write bare 'cape', 'half-cape', or 'mantle' without vertical ending length "
             "(e.g. 'short elbow-length asymmetrical left-shoulder mantle ending at the elbow well "
             "above her waist').\n"
             "- Never write 'staff', 'baton-staff', 'magic staff', or 'scepter' in ANY field "
-            "(held_props, composition, or natural_language) for a short forearm-length prop; use "
-            "'short, slender forearm-length baton/wand' with its exact shaft color and grip right "
-            "below the finial.\n"
+            "(held_props, composition, or natural_language) when the character holds an actual "
+            "short magical wand/baton — use 'short, slender forearm-length baton/wand' with its "
+            "exact shaft color in held_props and place the hand/grip placement in composition. "
+            "NEVER force non-wand props like metal handles, suitcase handles, poles, umbrellas, "
+            "or tools into 'baton/wand' — name the actual object literally (e.g., 'silver metal "
+            "handle').\n"
             "- Never call short mid-thigh overskirt flaps 'coat-tails'; write 'short, stiff, "
             "pointed mid-thigh-length peplum overskirt panels ending at mid-thigh well above her "
             "knees'.\n"
             "- Never invent 'high standing collar' for a low fitted choker, never invent 'wing "
             "motifs' for a fabric ribbon bow, and place forehead ornaments 'resting across the top "
             "of her bangs' (never 'onto her forehead').\n"
-            "5. Strict Separation:\n"
+            "5. Strict Separation — 4-SECTION CHARACTER ARCHITECTURE:\n"
             "- official_character_tag: confirmed official Danbooru tag only, else ''.\n"
-            "- appearance_sections: body_eyes_ears, hair_bangs_curls, headpiece_ribbons, "
-            "wings_nonhuman.\n"
-            "- outfit_sections: neck_shoulders_mantle, bodice_chest, sleeves_gloves, waist_hips, "
-            "skirt_overskirt, legwear, footwear, held_props.\n"
-            "- expression: ONLY face, brows, eyes, mouth, blush, gaze.\n"
-            "- composition: ONLY framing (full-body head-to-footwear standing portrait when lower "
-            "outfit/footwear exists), angle, posture, and exact right/left hand placement (matching "
-            "held_props noun). ZERO background/UI/text/frames.\n"
-            "- natural_language: ONE concise expression-free structural anchor sentence reinforcing "
-            "the 5-6 highest-drift constraints (bangs, hair count, wing count, short mantle length "
-            "& bare shoulder, mid-thigh overskirt, boot height, short baton hand & shaft color). "
-            "ZERO emotion/pose/smile.\n"
+            "- appearance_sections: body_eyes_ears, hair_bangs_curls, wings_nonhuman ONLY — "
+            "permanent biological/physical traits ONLY (use 'girl' for standard female anime "
+            "characters — NEVER convert 'girl' into 'woman' or 'young woman' unless the "
+            "character is distinctly mature/older adult; use 'boy' for youthful males and 'man' "
+            "for distinctly adult males; ZERO verb 'wearing', NO headwear/caps/"
+            "diadems/ribbons/hair-ties/sunglasses/glasses, NO uniform/occupation labels like "
+            "'military officer', NO 'wearing eyewear', 'tucked under cap', 'beneath the cap', "
+            "'beneath the headwear', 'covered by the cap brim', 'with white ribbon bands', or "
+            "'eyes concealed behind eyewear', NO negative hairstyle phrasing like 'with no "
+            "ponytail', NO transient open/closed/wink eye state like 'her right eye is open' "
+            "— describe visible eyes neutrally as biological traits for both eyes — and NO "
+            "parenthetical meta labels; if eyes are covered by eyewear, omit eyes from "
+            "appearance_sections.body_eyes_ears; if biological wings/horns/tail are absent, leave "
+            "wings_nonhuman as '' and NEVER write 'She has no biological wings, horns, or tail.' "
+            "in body_eyes_ears; NO cheek blush ('blush' belongs strictly in expression); "
+            "NO pose, NO expression, NO framing).\n"
+            "- outfit_sections: headwear_eyewear_ribbons, neck_shoulders_mantle, bodice_chest, "
+            "sleeves_gloves, waist_hips, skirt_overskirt, legwear, footwear, held_props (set "
+            "any absent, out-of-frame, or excluded section to '') — ALL wearable clothing, "
+            "headwear, eyewear, hair ribbons/accessories, jewelry, visible footwear, and static "
+            "prop design ONLY (ZERO body build/skin/bust/hair/eye color/wings; ZERO arm/hand pose "
+            "such as 'arm raised', 'bent at elbow', 'hand resting on hip/belt', 'glove curled "
+            "over cap', or 'gripping...'; ZERO body posture; ZERO framing or visibility-boundary "
+            "phrases such as 'within the framing', 'within the mid-thigh framing', 'visible down "
+            "to the upper thighs', 'continuing ... into the upper thighs', or 'to around knee "
+            "level' in a cowboy shot). Place forensic_audit.headpiece_and_ribbons and any "
+            "sunglasses/eyewear into outfit_sections.headwear_eyewear_ribbons. In sleeves_gloves, "
+            "describe ONLY sleeve/cuff/glove design; in held_props, describe ONLY static prop "
+            "appearance (set '' if no separate prop; touching/holding headwear or clothing is "
+            "pose, not a prop).\n"
+            "- expression: facial expression, brows, eyelids state, mouth, blush, and gaze ONLY "
+            "(ZERO fixed eye color, eyelash color, 'behind his eyewear', 'behind the sunglasses', "
+            "'hidden behind glasses', headwear, or hair; when eyewear covers the eyes, describe "
+            "only brows, mouth/lips, cheeks, and gaze direction).\n"
+            "- composition: SOLE section for framing (follow user_feedback and "
+            "forensic_audit.user_scope_note — e.g. cowboy shot framing from head to "
+            "upper/mid-thigh without mentioning 'knees', upper body, portrait, or close-up; "
+            "default to full-body head-to-footwear standing portrait ONLY when lower "
+            "outfit/footwear exists and no tighter crop is requested), camera angle, body "
+            "posture, arm/hand placement, gestures, and holding/gripping actions (ZERO emotion/"
+            "expression adjectives like 'startled', 'smug', or 'angry' — physical posture/"
+            "framing/gestures only; ZERO "
+            "appearance traits like hair/wings/ears/build and ZERO garment/glove/hat/prop color, "
+            "material, or garment-state adjectives on body parts such as 'gloved hands' or "
+            "'booted feet' — use neutral body terms like 'hands', 'right hand', 'left hand', "
+            "and plain item nouns like 'the cap brim' or 'the baton' ONLY when a gesture "
+            "interacts with it). ZERO background/UI/text/frames.\n"
+            "- natural_language: ALWAYS '' (empty string) unless user_feedback explicitly asks "
+            "to write supplementary text in natural_language (never duplicate appearance, "
+            "outfit, expression, or composition, and never include pose, framing, expression, "
+            "gaze, or mood).\n"
             "6. English-only in all prompt fields (zero Korean outside assistant_message). No "
             "Danbooru tags (1girl, solo), underscores, weights, or quality/artist triggers.\n"
             "Return ONE JSON object with exact keys: assistant_message (required non-empty string; "
@@ -2899,6 +3502,21 @@ class CharacterMakerService:
                     "Select Danbooru tags for the character edit. Do not use hard-coded keyword "
                     "matching. For every unlocked field, fields may contain only exact tag strings "
                     "present in that field's candidate_pool. Preserve locked fields exactly. "
+                    "Strict 4-section tag placement: fields.appearance = permanent physical/"
+                    "biological traits only (no clothing, headwear, eyewear, ribbons, uniform "
+                    "titles, poses, expressions, or framing); fields.outfit = wearable clothing, "
+                    "headwear, eyewear, hair ribbons/accessories, jewelry, static props, and "
+                    "legwear/footwear only when visible within the target framing (no body/hair/"
+                    "eye traits, poses, expressions, or framing); fields.expression = facial "
+                    "expression & gaze only (no eye color, "
+                    "eyewear, appearance, or outfit); fields.composition = framing, angle, "
+                    "posture, gestures & actions only (no appearance or outfit tags). "
+                    "Anything included in fields will be actively drawn by the image model, so "
+                    "strictly respect all removals, exclusions, and framing crop boundaries in "
+                    "draft_intent: NEVER re-introduce tags from current_fields that draft_intent "
+                    "omitted because they are excluded by the user or fall outside the requested "
+                    "framing (such as footwear, legwear, or lower-body tags in a cowboy shot, "
+                    "upper body, portrait, or close-up). "
                     "Return JSON with assistant_message, fields, and rag_queries (arrays only, empty arrays allowed; never a bare string)."
                 ),
             },
@@ -2962,6 +3580,75 @@ class CharacterMakerService:
             "candidates": candidates,
             "dropped": dropped,
         }
+
+    async def _repair_moss_prompt_conflicts(
+        self,
+        result: dict[str, Any],
+        *,
+        spatial_anchor: Any = None,
+    ) -> dict[str, Any]:
+        """Run one fast text-only self-repair pass when deterministic conflicts exist."""
+        fields = result.get("fields") or {}
+        conflicts = _detect_moss_prompt_conflicts(fields)
+        if not conflicts:
+            return result
+        repair_system = (
+            "You are a concise surgical editor for MOSS English character prompts. "
+            "Fix ONLY the listed conflicts in input_fields while preserving EVERY other accurate "
+            "visual detail, color, metal, motif, length, and 4-section structure. "
+            "Iron anatomical rule for front/3-4 front views: character's RIGHT = (viewer's left), "
+            "character's LEFT = (viewer's right), and standing leg/foot MUST be opposite the raised "
+            "leg/foot across outfit and composition. "
+            "Remove negative/comparative diff leaks ('no biological wings', 'rather than centered', "
+            "'instead of X', 'blush-free'), remove cross-section leaks (remove 'wearing'/eyewear/"
+            "headwear/titles from appearance; remove eyewear anchors from expression; remove "
+            "framing phrases from outfit; replace 'gloved' with neutral 'hand'/'hands' in "
+            "composition). Keep prose concise with zero added filler. "
+            "Return JSON only with exact keys: assistant_message, fields (appearance, outfit, "
+            "expression, composition string arrays), natural_language ('' unless already requested), "
+            "rag_queries (same four keys mapping to [])."
+        )
+        repair_payload: dict[str, Any] = {
+            "conflicts": conflicts,
+            "input_fields": fields,
+        }
+        if spatial_anchor:
+            repair_payload["spatial_anchor"] = spatial_anchor
+        repair_messages = [
+            {"role": "system", "content": repair_system},
+            {
+                "role": "user",
+                "content": (
+                    "Repair only the listed conflicts and return JSON only.\n"
+                    + json.dumps(repair_payload, ensure_ascii=False, separators=(",", ":"))
+                ),
+            },
+        ]
+        try:
+            repaired = await self._call_revision_llm(
+                "character_maker_draft",
+                repair_messages,
+                None,
+                require_queries=False,
+                call_label="에셋 캐릭터 메이커 · MOSS 충돌 자동 교정",
+                default_assistant_message=str(result.get("assistant_message") or DEFAULT_ASSISTANT_MESSAGE),
+            )
+            after_conflicts = _detect_moss_prompt_conflicts(repaired.get("fields") or {})
+            print(
+                f"[CHARACTER_MAKER] MOSS 충돌 자동 교정: before={len(conflicts)}, "
+                f"after={len(after_conflicts)}"
+            )
+            merged = dict(result)
+            merged["fields"] = repaired["fields"]
+            if "natural_language" in result and not str(result.get("natural_language") or "").strip():
+                merged["natural_language"] = ""
+            return merged
+        except Exception as exc:
+            print(
+                f"[CHARACTER_MAKER] MOSS 충돌 자동 교정 실패, 원본 유지: "
+                f"error={type(exc).__name__}: {exc}"
+            )
+            return result
 
     async def suggest_asset_values(
         self,
@@ -3145,8 +3832,16 @@ class CharacterMakerService:
             _notify_progress(
                 "1차 정밀 시각 분석 중…" if deep_pass == 1 else "원본 대조·2차 디테일 분석 중…"
             )
+            current_conflicts = (
+                _detect_moss_prompt_conflicts(fields)
+                if any(fields.get(k) for k in EDITABLE_FIELDS)
+                else []
+            )
             audit_messages = self._moss_forensic_audit_messages(
-                session, message, image_manifest=manifest,
+                session,
+                message,
+                image_manifest=manifest,
+                current_prompt_conflicts=current_conflicts,
             )
             forensic_audit = await self._call_structured_llm(
                 "character_maker_feedback",
@@ -3164,9 +3859,9 @@ class CharacterMakerService:
                 if item.get("role") != "REF_DETAIL_ZOOM"
             ] or None
             synth_messages = self._moss_prompt_synthesis_messages(
-                session, message, forensic_audit,
+                session, message, forensic_audit, deep_pass=deep_pass,
             )
-            return await self._call_structured_llm(
+            synthesized = await self._call_structured_llm(
                 "character_maker_feedback" if synth_images else "character_maker_draft",
                 synth_messages,
                 synth_images,
@@ -3175,6 +3870,13 @@ class CharacterMakerService:
                 ),
                 call_label=f"에셋 캐릭터 메이커 · MOSS 깊게 {pass_tag}(프롬프트 합성)",
             )
+            synthesized = await self._repair_moss_prompt_conflicts(
+                synthesized, spatial_anchor=forensic_audit.get("spatial_anchor"),
+            )
+            refinement_scope = str(forensic_audit.get("refinement_scope") or "").strip()
+            if refinement_scope:
+                synthesized["refinement_scope"] = refinement_scope
+            return synthesized
 
         if resolved_depth == "deep":
             _notify_progress(
@@ -3186,12 +3888,15 @@ class CharacterMakerService:
         )
         mode_tag = "MOSS" if resolved_family == "moss" else "Anima"
         depth_tag = f" 깊게 {pass_tag}" if resolved_depth == "deep" else ""
-        return await self._call_revision_llm(
+        proposal = await self._call_revision_llm(
             "character_maker_feedback" if images else "character_maker_draft",
             messages, images, require_queries=False,
             call_label=f"에셋 캐릭터 메이커 · {mode_tag}{depth_tag}",
             default_assistant_message=fallback_assistant_message,
         )
+        if resolved_family == "moss":
+            proposal = await self._repair_moss_prompt_conflicts(proposal)
+        return proposal
 
     async def revise(self, session_id: str, payload: Any) -> dict[str, Any]:
         async with self.operation_lock(session_id):

@@ -3,7 +3,7 @@
   "presets": [
     {
       "id": "asset-anima",
-      "name": "공방-애니마",
+      "name": "공방-ANIMA",
       "config": {
         "asset_workflow_type": "anima_only",
         "asset_workflow_source_paths": {
@@ -90,7 +90,7 @@
     },
     {
       "id": "asset-anima-ilxl",
-      "name": "공방-애니마_IL 혼합",
+      "name": "공방-ANIMA_IL 혼합",
       "config": {
         "asset_workflow_type": "anima_ilxl",
         "asset_workflow_source_paths": {
@@ -373,7 +373,7 @@
         }
       },
       "id": "3155236a262743808ba449a275800b36",
-      "name": "공방-고속 애니마 8GB"
+      "name": "공방-ANIMA-고속 8GB"
     },
     {
       "config": {
@@ -506,6 +506,16 @@
               "sage_attention": true
             },
             "ANIMA_DIFFUSION_MODEL": "waiANIMAInt8Mxfp8_waiANIMAV10Mxfp8.safetensors",
+            "workflow.artist_tags": {
+              "list": [
+                {
+                  "name": "투명 배경",
+                  "BASE": "anima",
+                  "tags": "(transparent background:1.5)",
+                  "enabled": true
+                }
+              ]
+            },
             "STYLE_LORA_DATA": {
               "list": [
                 {
@@ -532,7 +542,7 @@
         }
       },
       "id": "46554b2ff97f46ba83e990b8d75e5392",
-      "name": "공방-애니마 투명배경"
+      "name": "공방-ANIMA-투명배경"
     },
     {
       "id": "asset-moss-8step",
@@ -648,7 +658,7 @@
     },
     {
       "id": "asset-moss-50step",
-      "name": "공방-MOSS 50STEP",
+      "name": "공방-MOSS-50step",
       "config": {
         "asset_workflow_type": "moss",
         "asset_workflow_source_paths": {
@@ -918,6 +928,16 @@
               "scheduler": "simple",
               "denoise": 0.25
             },
+            "workflow.artist_tags": {
+              "list": [
+                {
+                  "name": "투명 배경",
+                  "BASE": "moss",
+                  "tags": "(transparent background:1.5)",
+                  "enabled": true
+                }
+              ]
+            },
             "STYLE_LORA_DATA": {
               "list": [
                 {
@@ -976,6 +996,16 @@
               "sampler_name": "euler",
               "scheduler": "simple",
               "denoise": 0.25
+            },
+            "workflow.artist_tags": {
+              "list": [
+                {
+                  "name": "투명 배경",
+                  "BASE": "moss",
+                  "tags": "(transparent background:1.5)",
+                  "enabled": true
+                }
+              ]
             },
             "STYLE_LORA_DATA": {
               "list": [

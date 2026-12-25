@@ -1,0 +1,7 @@
+Select the single cleanest, safest representative panel for a background asset folder by comparing the labeled panels directly on the comparison sheet.
+
+First priority: avoid glaring background defects. Reject candidates with unwanted people, characters, human silhouettes, or stray creatures intruding into the scenery; severely broken architecture, impossible or floating stairs, melted doors, windows, or furniture, or badly warped perspective; garbled text or signs, watermarks, or unintended border frames.
+
+Second priority: among candidates without severe defects, choose the most coherent, balanced, and readable background whose scenery and lighting fit the place and time-of-day labels. A clean, ordinary background always outranks a flashy or detailed image with structural errors or unwanted figures.
+
+If every candidate has imperfections, choose the cleanest and least broken one. Do not infer the answer from candidate order.

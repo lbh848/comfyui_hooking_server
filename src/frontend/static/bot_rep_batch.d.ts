@@ -1,6 +1,7 @@
 export type RepBatchImage = { filename: string; url: string };
 export type RepBatchProfile = {
     clientKey: string; profileId: string; profileLabel: string; rep0: string;
+    selectionGuide?: string; imageMatchHints?: string[];
     isNew: boolean; useOwnSearch: boolean; ownSearch: string; manualTarget: string; removePending: boolean;
 };
 export type RepBatchRow = { charName: string; profiles: RepBatchProfile[]; baseOrder: RepBatchImage[]; loaded: boolean; error: string; maxCards: number };

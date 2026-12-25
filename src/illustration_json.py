@@ -64,10 +64,176 @@ DEFAULT_NAG_SCALE = 3.0
 DEFAULT_NAG_TAU = 2.5
 DEFAULT_ANIMA_NAG_ALPHA = 0.3
 DEFAULT_MOSS_NAG_ALPHA = 0.25
+COMMON_ARTIST_KEY = "workflow.artist_tags"
+_COMMON_ARTIST_BASES = ("anima", "sdxl", "moss")
+_COMMON_ARTIST_ENTRY_FIELDS = {"name", "BASE", "tags", "enabled"}
+_MAX_COMMON_ARTIST_NAME = 120
+_MAX_COMMON_ARTIST_TAGS = 4000
 REFERENCE_PREPROCESS_LABELS = {
     "none": "전처리 없음", "lineart": "선만 따기(흑백)",
     "lineart_color": "선만 따기(원본 색상)", "grayscale": "흑백화",
 }
+
+
+def default_common_artist_tags() -> dict:
+    return {"list": []}
+
+
+def normalize_common_artist_tags(value) -> dict:
+    if not isinstance(value, dict):
+        return default_common_artist_tags()
+    merged = copy.deepcopy(value)
+    if isinstance(merged.get("list"), list):
+        normalized_items = []
+        for item in merged["list"]:
+            if not isinstance(item, dict):
+                normalized_items.append(item)
+                continue
+            entry = copy.deepcopy(item)
+            entry.setdefault("name", "")
+            entry.setdefault("tags", "")
+            entry.setdefault("enabled", True)
+            normalized_items.append(entry)
+        merged["list"] = normalized_items
+    return merged
+
+
+def validate_common_artist_tags(value) -> None:
+    if not isinstance(value, dict) or set(value) != {"list"} or not isinstance(value["list"], list):
+        raise ValueError("공통 아티스트 태그 설정에는 list 배열이 필요합니다.")
+    for item in value["list"]:
+        if (not isinstance(item, dict) or set(item) - _COMMON_ARTIST_ENTRY_FIELDS
+                or item.get("BASE") not in _COMMON_ARTIST_BASES
+                or not isinstance(item.get("name", ""), str)
+                or len(item.get("name", "")) > _MAX_COMMON_ARTIST_NAME
+                or not isinstance(item.get("tags", ""), str)
+                or len(item.get("tags", "")) > _MAX_COMMON_ARTIST_TAGS
+                or not isinstance(item.get("enabled", True), bool)):
+            raise ValueError("공통 아티스트 태그의 이름·계열·태그·사용 여부를 확인하세요.")
+
+
+def enabled_common_artist_list(value) -> list[dict]:
+    """Return the common artist tag entries switched on in the preset editor."""
+    items = value.get("list") if isinstance(value, dict) else value
+    return [item for item in items or [] if isinstance(item, dict) and item.get("enabled", True) is not False]
+
+
+def _has_balanced_brackets(text: str) -> bool:
+    stack: list[str] = []
+    closing_for = {"(": ")", "[": "]", "{": "}"}
+    escaped = False
+    for char in text or "":
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char in closing_for:
+            stack.append(closing_for[char])
+        elif char in closing_for.values():
+            if not stack or char != stack[-1]:
+                return False
+            stack.pop()
+    return not stack
+
+
+def _split_common_artist_tags(text: str) -> list[str]:
+    from modes.illust_prompt_builder import IllustPromptBuilder
+
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(lines) > 1 and all(_has_balanced_brackets(line) for line in lines):
+        tags: list[str] = []
+        for line in lines:
+            tags.extend(IllustPromptBuilder._split_top_level_tags(line))
+        return tags
+    return IllustPromptBuilder._split_top_level_tags(raw)
+
+
+def common_artist_tags_for_bases(value, bases: tuple[str, ...] = ("anima",)) -> list[str]:
+    from modes.illust_prompt_builder import IllustPromptBuilder
+
+    allowed = {base.strip().lower() for base in bases}
+    collected: list[str] = []
+    for item in enabled_common_artist_list(value):
+        if str(item.get("BASE") or "anima").strip().lower() not in allowed:
+            continue
+        collected.extend(_split_common_artist_tags(item.get("tags", "")))
+    return IllustPromptBuilder.deduplicate_tag_list(collected)
+
+
+def _prepend_unique_tags(existing_text: str, additions: list[str]) -> str:
+    from modes.illust_prompt_builder import IllustPromptBuilder
+
+    existing = str(existing_text or "").strip()
+    if not additions:
+        return existing
+    existing_keys = {
+        IllustPromptBuilder._tag_identity_key(tag)
+        for tag in IllustPromptBuilder._split_top_level_tags(existing)
+        if tag.strip()
+    }
+    missing = [
+        tag for tag in additions
+        if (key := IllustPromptBuilder._tag_identity_key(tag)) and key not in existing_keys
+    ]
+    if not missing:
+        return existing
+    prefix = ", ".join(missing)
+    return f"{prefix}, {existing}" if existing else prefix
+
+
+def merge_common_artist_tags(fields: dict, defaults, *, anima_bases: tuple[str, ...] = ("anima",)) -> None:
+    """Merge enabled common artist tags into V2 prompt fields without duplicates."""
+    from modes.illust_prompt_builder import IllustPromptBuilder
+
+    anima_tags = common_artist_tags_for_bases(defaults, anima_bases)
+    if anima_tags:
+        fields["ANIMA_ARTIST"] = ", ".join(IllustPromptBuilder.deduplicate_tag_list([
+            *anima_tags,
+            *IllustPromptBuilder._split_top_level_tags(str(fields.get("ANIMA_ARTIST") or "")),
+        ]))
+        if "ANIMA_CONTENT" in fields:
+            fields["ANIMA_CONTENT"] = _prepend_unique_tags(str(fields.get("ANIMA_CONTENT") or ""), anima_tags)
+        multi = fields.get("MULTI_CHAR")
+        if isinstance(multi, dict) and multi.get("enable"):
+            before_char = multi.setdefault("shared_tag", {}).setdefault("before_char", [])
+            if isinstance(before_char, list):
+                existing_keys = {
+                    IllustPromptBuilder._tag_identity_key(tag)
+                    for entry in before_char
+                    if isinstance(entry, str)
+                    for tag in IllustPromptBuilder._split_top_level_tags(entry)
+                    if tag.strip()
+                }
+                missing = [
+                    tag for tag in anima_tags
+                    if (key := IllustPromptBuilder._tag_identity_key(tag)) and key not in existing_keys
+                ]
+                if missing:
+                    before_char[:0] = missing
+
+    sdxl_tags = common_artist_tags_for_bases(defaults, ("sdxl",))
+    if sdxl_tags and ("SDXL_ARTIST" in fields or "SDXL_CONTENT" in fields):
+        fields["SDXL_ARTIST"] = ", ".join(IllustPromptBuilder.deduplicate_tag_list([
+            *sdxl_tags,
+            *IllustPromptBuilder._split_top_level_tags(str(fields.get("SDXL_ARTIST") or "")),
+        ]))
+        if "SDXL_CONTENT" in fields:
+            fields["SDXL_CONTENT"] = _prepend_unique_tags(str(fields.get("SDXL_CONTENT") or ""), sdxl_tags)
+
+
+def _prepend_moss_summary_tags(moss: dict, tags: list[str]) -> None:
+    if not tags or not isinstance(moss, dict):
+        return
+    summary = moss.setdefault("summary", {})
+    if not isinstance(summary, dict):
+        return
+    caption = str(summary.get("caption") or "").strip()
+    summary["caption"] = _prepend_unique_tags(caption, tags)
 
 
 def default_nag_settings(family: str = "anima") -> dict:
@@ -536,6 +702,8 @@ def enabled_lora_fields(fields: dict) -> dict:
     for key, value in fields.items():
         if _is_lora_data_key(key) and isinstance(value, dict) and isinstance(value.get("list"), list):
             value["list"] = enabled_lora_list(value)
+        elif key == COMMON_ARTIST_KEY and isinstance(value, dict) and isinstance(value.get("list"), list):
+            value["list"] = enabled_common_artist_list(value)
         elif key == STYLE_REF_KEY and isinstance(value, dict):
             fields[key] = enabled_style_ref(value)
     return fields
@@ -658,6 +826,9 @@ def workflow_json_defaults(workflow: dict) -> dict:
                 read_prompt_path(payload, NAG_KEY),
                 family="moss" if is_moss_document(payload) else "anima",
             )
+            result[COMMON_ARTIST_KEY] = normalize_common_artist_tags(
+                read_prompt_path(payload, COMMON_ARTIST_KEY),
+            )
         if not is_moss_document(payload) and "ANIMA_FIRST_SAMPLER" in keys:
             result[STYLE_REF_KEY] = normalize_style_ref(read_prompt_path(payload, STYLE_REF_KEY))
         for key, value_type in keys.items():
@@ -711,6 +882,9 @@ def validate_workflow_json_settings(fields: dict, defaults: dict) -> None:
             continue
         if key == NAG_KEY:
             validate_nag_settings(value)
+            continue
+        if key == COMMON_ARTIST_KEY:
+            validate_common_artist_tags(value)
             continue
         if _is_lora_data_key(key):
             if not isinstance(value, dict) or set(value) != {"list"} or not isinstance(value["list"], list):
@@ -793,6 +967,8 @@ def update_workflow_json_settings(workflow: dict, fields: dict) -> dict:
             if NAG_KEY in defaults and isinstance(fields.get(NAG_KEY), dict):
                 for subkey, subval in defaults[NAG_KEY].items():
                     fields[NAG_KEY].setdefault(subkey, subval)
+            if COMMON_ARTIST_KEY in defaults and isinstance(fields.get(COMMON_ARTIST_KEY), dict):
+                fields[COMMON_ARTIST_KEY] = normalize_common_artist_tags(fields[COMMON_ARTIST_KEY])
         else:
             for key in ("workflow.clip", "workflow.clip_device", "workflow.sequential_offload"):
                 if key in defaults:
@@ -808,6 +984,11 @@ def update_workflow_json_settings(workflow: dict, fields: dict) -> dict:
                     fields[STYLE_REF_KEY] = copy.deepcopy(defaults[STYLE_REF_KEY])
                 elif isinstance(fields[STYLE_REF_KEY], dict):
                     fields[STYLE_REF_KEY] = normalize_style_ref(fields[STYLE_REF_KEY])
+            if COMMON_ARTIST_KEY in defaults:
+                if COMMON_ARTIST_KEY not in fields:
+                    fields[COMMON_ARTIST_KEY] = copy.deepcopy(defaults[COMMON_ARTIST_KEY])
+                elif isinstance(fields[COMMON_ARTIST_KEY], dict):
+                    fields[COMMON_ARTIST_KEY] = normalize_common_artist_tags(fields[COMMON_ARTIST_KEY])
     validate_workflow_json_settings(fields, defaults)
     result = copy.deepcopy(workflow)
     _apply_basic_sampling_controls(result, fields.get("ANIMA_FIRST_SAMPLER", {}))
@@ -962,7 +1143,7 @@ def write_document_seed(document: dict, seed: int) -> bool:
     return False
 
 
-MOSS_SNAPREF_ADAPTER = "snapref_moss_v1_pre1.safetensors"
+MOSS_SNAPREF_ADAPTER = "snapref_moss_v4.safetensors"
 MOSS_SNAPREF_MAX_PICTURES_PER_CHAR = 4
 MOSS_SNAPREF_DEFAULT_MEGAPIXELS = 0.5
 MOSS_SNAPREF_MIN_MEGAPIXELS = 0.2
@@ -970,6 +1151,15 @@ MOSS_SNAPREF_MAX_MEGAPIXELS = 1.0
 MOSS_EMBED_MAX_SIDE = 1024
 MOSS_EMBED_COMPRESS_THRESHOLD = 120 * 1024
 _MOSS_ASSET_CACHE: dict[tuple[str, int, int], tuple[str, str, str, str]] = {}
+
+
+def current_moss_reference(reference):
+    """Move a saved SnapRef Moss reference off the retired PRE1 adapter without mutating it."""
+    # Only the retired name is replaced: the document editor lets users name another adapter.
+    if (isinstance(reference, dict) and reference.get("mode") == "snapref_moss"
+            and reference.get("adapter") == "snapref_moss_v1_pre1.safetensors"):
+        return {**reference, "adapter": MOSS_SNAPREF_ADAPTER}
+    return reference
 
 
 def _embed_asset(assets: dict, path: Path) -> str:
@@ -1283,6 +1473,7 @@ def build_moss_reference(fields: dict, bot_dir, assets: dict, layout: dict) -> d
     return {
         "activate": True,
         "mode": "snapref_moss",
+        "reference_mode": "cs" if settings.get("mode") == "cs" else "char",
         "adapter": MOSS_SNAPREF_ADAPTER,
         "pictures": pictures,
         "char": pictures[0]["name"],
@@ -1447,7 +1638,7 @@ def _moss_regeneration(document: dict, negative: str, workflow_defaults: dict,
             "source": str(control.get("source") or ""),
         }
     if reference_active:
-        rebuilt["workflow"]["reference"] = copy.deepcopy(reference)
+        rebuilt["workflow"]["reference"] = copy.deepcopy(current_moss_reference(reference))
     saved_dmeta = workflow.get("dialogue_meta")
     has_text_items = any(
         isinstance(entry, dict) and str(entry.get("label") or "").strip().lower() == "text"
@@ -1463,11 +1654,38 @@ def _moss_regeneration(document: dict, negative: str, workflow_defaults: dict,
     return MossPromptBuilder.dumps(rebuilt)
 
 
+def _moss_style_lora_triggers(lora_list: list[dict]) -> list[str]:
+    """Collect enabled global MOSS/ANIMA style LoRA triggers in order without duplicates."""
+    from modes.illust_prompt_builder import IllustPromptBuilder
+
+    collected: list[str] = []
+    for item in lora_list or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("enabled", True) is False:
+            continue
+        if str(item.get("CHAR") or "").strip():
+            continue
+        base = str(item.get("BASE") or "anima").strip().lower()
+        if base not in {"moss", "anima"}:
+            continue
+        try:
+            if not float(item.get("str", 1.0)):
+                continue
+        except (TypeError, ValueError):
+            continue
+        trigger = str(item.get("trigger") or "").strip()
+        if trigger:
+            collected.extend(_split_common_artist_tags(trigger))
+    return IllustPromptBuilder.deduplicate_tag_list(collected)
+
+
 def _moss_document(fields: dict, negative: str, layout, *, workflow_defaults: dict,
                    seed=None, single_subject: bool = False, bot_dir=None,
                    assets: dict | None = None,
                    dialogue_repair: dict | None = None) -> str:
     """Emit ``{"moss": ..., "workflow": ...}`` for a MOSS workflow."""
+    from modes.illust_prompt_builder import IllustPromptBuilder
     from modes.moss_prompt_builder import (
         MossNpcPromptBuilder, MossPromptBuilder, add_character_lora_triggers,
         build_controller, build_moss_hiresfix, build_moss_layout, extract_dialogue_meta,
@@ -1485,7 +1703,6 @@ def _moss_document(fields: dict, negative: str, layout, *, workflow_defaults: di
     else:
         moss = build_moss_layout(layout, fields.get("ANIMA_CONTENT", ""), fields=fields,
                                  image_width=width, image_height=height)
-    reference = None if single_subject else build_moss_reference(fields, bot_dir, assets, moss)
     # Character-card LoRAs have no loader of their own in the MOSS graph. Merge
     # them with the preset's common set so the one batch loader applies both.
     lora_list = merge_lora_lists(
@@ -1493,6 +1710,15 @@ def _moss_document(fields: dict, negative: str, layout, *, workflow_defaults: di
         fields.get("STYLE_LORA_DATA", {}),
         workflow_defaults.get("STYLE_LORA_DATA", {}),
     )
+    moss_style_triggers = _moss_style_lora_triggers(lora_list)
+    moss_artist_tags = common_artist_tags_for_bases(
+        workflow_defaults.get(COMMON_ARTIST_KEY), ("moss", "anima")
+    )
+    _prepend_moss_summary_tags(
+        moss,
+        IllustPromptBuilder.deduplicate_tag_list([*moss_style_triggers, *moss_artist_tags]),
+    )
+    reference = None if single_subject else build_moss_reference(fields, bot_dir, assets, moss)
     if not single_subject:
         lora_list = prune_dropped_character_loras(lora_list, moss, layout)
     sampling = (fields.get("workflow.sampling") or fields.get("MOSS_FIRST_SAMPLER")
@@ -1595,7 +1821,18 @@ def build_illustration_json(positive: str, negative: str, *, input_dir,
             raise ValueError(f"잘못된 DUAL_VAE 출력 대상: {render_target}")
         fields["RENDER_TARGET"] = render_target
     moss_workflow = moss_layout is not None or is_moss_prompt_defaults(workflow_defaults)
+    if (not moss_workflow
+            and not positive.lstrip().startswith("{")
+            and isinstance(workflow_defaults, dict)
+            and COMMON_ARTIST_KEY in workflow_defaults):
+        merge_common_artist_tags(
+            fields,
+            workflow_defaults.get(COMMON_ARTIST_KEY),
+            anima_bases=("anima",),
+        )
     for key, defaults in (workflow_defaults or {}).items():
+        if key == COMMON_ARTIST_KEY:
+            continue
         if key.startswith("workflow.") and not moss_workflow:
             payload.setdefault("workflow", {})
             if read_prompt_path(payload, key) is None:
@@ -1614,8 +1851,11 @@ def build_illustration_json(positive: str, negative: str, *, input_dir,
                 fields.setdefault(key.removesuffix("_DATA") + "_ACTIVATE",
                                   bool((fields.get(key) or {}).get("list")))
                 continue
-            include_triggers = (render_target is None or key not in {"LORA_DATA", "BG_LORA_DATA"}
-                                or key == ("LORA_DATA" if render_target == "character" else "BG_LORA_DATA"))
+            include_triggers = (
+                not moss_workflow
+                and (render_target is None or key not in {"LORA_DATA", "BG_LORA_DATA"}
+                     or key == ("LORA_DATA" if render_target == "character" else "BG_LORA_DATA"))
+            )
             merge_workflow_loras(fields, key, defaults, include_triggers=include_triggers)
             continue
         if key not in fields:

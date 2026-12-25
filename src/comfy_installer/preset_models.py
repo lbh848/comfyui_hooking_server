@@ -17,6 +17,32 @@ from preset_locations import PRESET_LOCATIONS
 from .manifest import InstallManifest
 
 
+# Preset fields that name one model file, with the folders it can live in.
+PRESET_MODEL_FIELDS = (
+    ("ANIMA_DIFFUSION_MODEL", ("diffusion_models/",)),
+    ("ILXL_CHECKPOINT", ("checkpoints/",)),
+    ("workflow.model", ("diffusion_models/", "checkpoints/")),
+    ("workflow.clip", ("text_encoders/", "clip/")),
+    ("workflow.vae", ("vae/",)),
+)
+
+
+def manifest_model_paths(models: list[dict]) -> dict[str, set[str]]:
+    """Manifest model IDs by their path inside the ComfyUI models folder."""
+    result = {}
+    for model in models:
+        path = str(model["relative_path"]).replace("\\", "/").casefold().removeprefix("models/")
+        result.setdefault(path, set()).add(model["id"])
+    return result
+
+
+def resolve_manifest_model(model_paths: dict[str, set[str]], value: str, folders: tuple[str, ...]) -> set[str]:
+    path = value.replace("\\", "/").casefold().removeprefix("models/")
+    if path.startswith(folders):
+        return model_paths.get(path, set())
+    return set().union(*(model_paths.get(folder + path, set()) for folder in folders))
+
+
 def distribution_preset_models(manifest: InstallManifest, items: list[dict], *, workflow_root: Path | None = None,
                                include_user: bool = False) -> dict:
     """Only each shipped preset's selected local profile contributes requirements.
@@ -34,16 +60,7 @@ def distribution_preset_models(manifest: InstallManifest, items: list[dict], *, 
         by_filename.setdefault(PurePosixPath(str(item.get("filename", "")).replace("\\", "/")).name.casefold(), []).append(item)
     by_binding = {binding: item for item in items for binding in item.get("bindings", [])}
     result = {item["id"]: {"ids": set(), "errors": []} for item in items}
-    model_paths = {}
-    for model in manifest.models:
-        path = str(model["relative_path"]).replace("\\", "/").casefold().removeprefix("models/")
-        model_paths.setdefault(path, set()).add(model["id"])
-
-    def resolve(value: str, folders: tuple[str, ...]) -> set[str]:
-        path = value.replace("\\", "/").casefold().removeprefix("models/")
-        if path.startswith(folders):
-            return model_paths.get(path, set())
-        return set().union(*(model_paths.get(folder + path, set()) for folder in folders))
+    model_paths = manifest_model_paths(manifest.models)
 
     for key, store, configured_paths in (
         ("illustration_model", IllustrationModelPresets, None),
@@ -76,13 +93,7 @@ def distribution_preset_models(manifest: InstallManifest, items: list[dict], *, 
                 fields = workflow_json_defaults(json.loads((workflow_root / matches[0]["filename"]).read_text(encoding="utf-8-sig")))
             fields = fields or {}
             references = []
-            for field, folders in (
-                ("ANIMA_DIFFUSION_MODEL", ("diffusion_models/",)),
-                ("ILXL_CHECKPOINT", ("checkpoints/",)),
-                ("workflow.model", ("diffusion_models/", "checkpoints/")),
-                ("workflow.clip", ("text_encoders/", "clip/")),
-                ("workflow.vae", ("vae/",)),
-            ):
+            for field, folders in PRESET_MODEL_FIELDS:
                 if fields.get(field):
                     references.append((str(fields[field]), folders))
             for field, value in fields.items():
@@ -90,7 +101,7 @@ def distribution_preset_models(manifest: InstallManifest, items: list[dict], *, 
                     references.extend((str(lora["lora_path"]), ("loras/",))
                                       for lora in enabled_lora_list(value) if lora.get("lora_path"))
             for name, folders in references:
-                identities = resolve(name, folders)
+                identities = resolve_manifest_model(model_paths, name, folders)
                 for item in matches:
                     requirements = result[item["id"]]
                     if len(identities) == 1:

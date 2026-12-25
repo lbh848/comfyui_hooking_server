@@ -8,6 +8,7 @@ import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
+import random
 import shutil
 import uuid
 from urllib.parse import urlencode
@@ -18,6 +19,7 @@ from PIL import Image
 from asset_json import join_moss_caption_parts
 from asset_preset_scope import write_scope_documents
 from configuration import settings_lock
+from illustration_json import is_moss_document, read_document_seed, write_document_seed
 from json_store import write_json_atomic
 
 MAX_UPLOAD_IMAGES = 6
@@ -196,6 +198,23 @@ class AssetCharacterMaker:
             raise ValueError("캐릭터를 찾을 수 없습니다. 다시 선택하세요.")
         return catalog, catalog["characters"][name]
 
+    @staticmethod
+    def _orphan_pending_uploads(state):
+        pending = state.get("pending")
+        if not isinstance(pending, dict):
+            return []
+        saved_upload_ids = {
+            item.get("id")
+            for version in state.get("versions") or []
+            if isinstance(version, dict)
+            for item in version.get("uploaded_images") or []
+            if isinstance(item, dict) and item.get("id")
+        }
+        return [
+            item for item in (pending.get("uploaded_images") or [])
+            if isinstance(item, dict) and item.get("id") not in saved_upload_ids
+        ]
+
     def _read(self, name):
         path = self.path(name)
         state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
@@ -204,17 +223,7 @@ class AssetCharacterMaker:
         if state.get("name") != name or not isinstance(state.get("versions"), list):
             raise ValueError("캐릭터 버전 파일을 확인하세요.")
         if state.get("pending") and state["pending"]["id"] not in self.running:
-            saved_upload_ids = {
-                item.get("id")
-                for version in state.get("versions") or []
-                if isinstance(version, dict)
-                for item in version.get("uploaded_images") or []
-                if isinstance(item, dict) and item.get("id")
-            }
-            orphan_uploads = [
-                item for item in (state["pending"].get("uploaded_images") or [])
-                if isinstance(item, dict) and item.get("id") not in saved_upload_ids
-            ]
+            orphan_uploads = self._orphan_pending_uploads(state)
             state.update(pending=None, error="서버 재시작으로 AI 요청이 중단되었습니다. 다시 요청하세요.")
             write_json_atomic(path, state)
             self._remove_uploaded_files(name, orphan_uploads)
@@ -441,7 +450,7 @@ class AssetCharacterMaker:
         generate=False, deep_pass=None, auto_refined=False,
         message_override=None, parent_id_override=None,
         feedback_image_version_id_override=None, keep_uploaded_images=False,
-        stage_label="",
+        stage_label="", reuse_image_from_version_id=None,
     ):
         with settings_lock(self.characters.path):
             state = self._read(name)
@@ -495,6 +504,15 @@ class AssetCharacterMaker:
                     extra["auto_refined"] = True
                 if uploaded_images and not auto_refined:
                     extra["uploaded_images"] = uploaded_images
+                if reuse_image_from_version_id and not generate:
+                    reused = next(
+                        (v for v in state["versions"] if v["id"] == reuse_image_from_version_id),
+                        None,
+                    )
+                    if reused:
+                        for img_key in ("image_path", "image_updated_at"):
+                            if img_key in reused:
+                                extra[img_key] = reused[img_key]
                 version = self._append(
                     state, "proposal", before, after,
                     parent_id=parent_id_override or pending["base_id"],
@@ -509,17 +527,7 @@ class AssetCharacterMaker:
                     if deep_pass is not None:
                         pending["deep_pass"] = deep_pass
             else:
-                saved_upload_ids = {
-                    item.get("id")
-                    for version in state.get("versions") or []
-                    if isinstance(version, dict)
-                    for item in version.get("uploaded_images") or []
-                    if isinstance(item, dict) and item.get("id")
-                }
-                orphan_uploads = [
-                    item for item in (pending.get("uploaded_images") or [])
-                    if isinstance(item, dict) and item.get("id") not in saved_upload_ids
-                ]
+                orphan_uploads = self._orphan_pending_uploads(state)
             if error and pending.get("version_id"):
                 target = next(v for v in state["versions"] if v["id"] == pending["version_id"])
                 target["image_error"] = error
@@ -558,11 +566,28 @@ class AssetCharacterMaker:
             write_json_atomic(self.path(name), state)
             return str(path), copy.deepcopy(version)
 
+    def cancel(self, name, request_id=""):
+        with settings_lock(self.characters.path):
+            _, character = self._character(name)
+            state = self._read(name)
+            pending = state.get("pending")
+            if not pending or (request_id and pending.get("id") != request_id):
+                return self._public(state, character), ""
+            cancelled_id = pending["id"]
+            orphan_uploads = self._orphan_pending_uploads(state)
+            state.update(pending=None, error="")
+            write_json_atomic(self.path(name), state)
+            if orphan_uploads:
+                self._remove_uploaded_files(name, orphan_uploads)
+            self.running.discard(cancelled_id)
+            return self._public(state, character), cancelled_id
 
-def generation_job(template, values):
+
+def generation_job(template, values, *, seed: int | None = None):
     """The template contains style/model/reference settings, with editable text left empty."""
-    from illustration_json import is_moss_document
     job = copy.deepcopy(template)
+    if seed is not None and isinstance(job.get("prompt_json"), dict):
+        write_document_seed(job["prompt_json"], int(seed))
     tags = [tag for key in ("appearance", "expression", "composition", "outfit")
             for tag in values.get(f"raw_{key}_tags", [])]
     if is_moss_document(job.get("prompt_json")):
@@ -608,6 +633,34 @@ def generation_job(template, values):
 def register_character_maker_runtime(server, prepare_generation=None):
     store = AssetCharacterMaker(server.asset_mode.character_presets,
                                 Path(server.CONFIG_FILE).parent / "asset_character_versions")
+    active_runs = {}
+
+    def observe_future_exception(future):
+        if future.cancelled():
+            return
+        try:
+            future.exception()
+        except BaseException:
+            pass
+
+    async def cancel_active_item(run_state):
+        item = run_state.get("current_item")
+        if item is None or not getattr(item, "id", None):
+            return
+        cancel_fn = getattr(server.queue_manager, "cancel_item", None)
+        if not callable(cancel_fn):
+            return
+        try:
+            try:
+                await cancel_fn(
+                    item.id,
+                    allow_running=True,
+                    reason="사용자가 캐릭터 메이커 요청을 중지했습니다.",
+                )
+            except TypeError:
+                await cancel_fn(item.id)
+        except Exception as exc:
+            print(f"[CHARACTER_MAKER] 활성 큐 항목 취소 실패: item={item.id}, error={exc}")
 
     async def read_request(request):
         if request.content_type and request.content_type.startswith("multipart/"):
@@ -693,19 +746,43 @@ def register_character_maker_runtime(server, prepare_generation=None):
                     result, before, history = store.begin(begin_body, uploaded_files=uploaded_files)
                     name, pending = result["name"], result["pending"]
                     request_id = pending["id"]
+                    run_state = {
+                        "cancelled": False,
+                        "current_item": None,
+                        "pass1_seed": None,
+                        "user_fixed_seed": False,
+                    }
+                    active_runs[request_id] = run_state
                     uploaded_refs_snapshot = copy.deepcopy(pending.get("uploaded_images") or [])
                     detected_bbox_regions = []
 
-                    def set_stage(stage_label):
-                        store.update_pending_stage(name, request_id, stage_label)
+                    async def register_queue_item(item):
+                        run_state["current_item"] = item
+                        if run_state["cancelled"]:
+                            await cancel_active_item(run_state)
+                            return False
+                        return True
 
-                    async def enqueue_image(values, *, label_suffix="", next_stage_label="", next_deep_pass=None, on_done=None):
+                    def set_stage(stage_label):
+                        if not run_state["cancelled"]:
+                            store.update_pending_stage(name, request_id, stage_label)
+
+                    async def enqueue_image(
+                        values, *, seed: int | None = None, label_suffix="",
+                        next_stage_label="", next_deep_pass=None, on_done=None,
+                    ):
+                        if run_state["cancelled"]:
+                            return
                         item = await server.queue_manager.add_item(
                             "asset_generation",
                             label=f"캐릭터 메이커 이미지{label_suffix} · {name}",
-                            params={"body": generation_job(template, values), "asset_model_preset": snapshot},
+                            params={"body": generation_job(template, values, seed=seed), "asset_model_preset": snapshot},
                         )
                         def image_completed(future):
+                            if run_state["cancelled"]:
+                                observe_future_exception(future)
+                                active_runs.pop(request_id, None)
+                                return
                             try:
                                 saved_path, saved_version = store.finish_image(
                                     name, request_id, future.result(),
@@ -713,17 +790,30 @@ def register_character_maker_runtime(server, prepare_generation=None):
                                     next_deep_pass=next_deep_pass,
                                 )
                             except BaseException as exc:
-                                store.finish(
-                                    name, request_id, before,
-                                    error=str(exc) or "이미지 생성이 취소되었습니다. 다시 생성하세요.",
-                                )
+                                active_runs.pop(request_id, None)
+                                if not run_state["cancelled"]:
+                                    store.finish(
+                                        name, request_id, before,
+                                        error=str(exc) or "이미지 생성이 취소되었습니다. 다시 생성하세요.",
+                                    )
+                                return
+                            if run_state["cancelled"]:
+                                active_runs.pop(request_id, None)
                                 return
                             if on_done and saved_path and saved_version:
                                 asyncio.ensure_future(on_done(saved_path, saved_version))
+                            else:
+                                active_runs.pop(request_id, None)
                         item.completion_future.add_done_callback(image_completed)
+                        await register_queue_item(item)
 
                     async def schedule_deep_pass2(image1_path, version1):
+                        if run_state["cancelled"]:
+                            active_runs.pop(request_id, None)
+                            return
                         async def run_pass2(_item):
+                            if run_state["cancelled"]:
+                                return {"success": True, "cancelled": True}
                             ref_entries = (
                                 store.uploaded_image_entries(name, uploaded_refs_snapshot)
                                 if uploaded_refs_snapshot
@@ -734,12 +824,52 @@ def register_character_maker_runtime(server, prepare_generation=None):
                                 pass2_message = (
                                     f"Deep refinement pass (2/2) for the user's request: {orig_msg}\n"
                                     "Compare GENERATED_CURRENT carefully against USER_UPLOADED_* and all "
-                                    "*_CROP_* close-ups. Identify EVERY concrete discrepancy (hairstyle "
-                                    "count/bangs, headpiece, left/right asymmetry, mantle/cape ending "
-                                    "length, collar, bodice color panels, sleeves/gloves, hip ornaments, "
-                                    "skirt shape/pattern, overskirt length, legwear, footwear height, "
-                                    "held prop hand/length/shaft color/finial, leaked background) and "
-                                    "produce a corrected prompt that fixes every mismatch. "
+                                    "*_CROP_* close-ups strictly within the framing and scope requested by "
+                                    "the user. PRESERVE WHAT ALREADY MATCHES: keep every working detail from "
+                                    "current_fields whose visual feature in GENERATED_CURRENT already "
+                                    "matches USER_UPLOADED_* — do NOT overwrite a matching deadpan/serious "
+                                    "expression with a smirk/smile, do NOT drop a working single-boot vs "
+                                    "bare-tights foot asymmetry (keep BOTH feet described together in "
+                                    "footwear whenever only one foot wears a boot/shoe), and do NOT "
+                                    "flatten a working 3/4 hip/torso twist. Identify and fix ONLY genuine "
+                                    "concrete visible discrepancies (hairstyle count/bangs, headpiece, "
+                                    "left/right asymmetry, mantle/cape ending length, collar, bodice color "
+                                    "panels, sleeves/gloves, hip/thigh ornaments and exact leg side, "
+                                    "skirt shape/pattern, overskirt length, legwear, asymmetric vs paired "
+                                    "footwear height, raised vs standing leg side, hip/torso twist angle, "
+                                    "held prop hand/length/shaft color/finial, leaked background). "
+                                    "NEVER copy comparative or negative diff phrasing ('rather than "
+                                    "centered', 'instead of X', 'no biological wings, horns, or tail', "
+                                    "'blush-free') into any output field — state only positive visible "
+                                    "form. ANTI-BLOAT: edit wrong details in place, NEVER append "
+                                    "micro-texture filler just to make a change, and resolve any "
+                                    "left/right contradictions (front-facing right = viewer's left, "
+                                    "left = viewer's right; standing leg != raised leg). "
+                                    "Strictly obey any user-requested framing crop (e.g., cowboy shot, "
+                                    "upper body, portrait, close-up) or exclusions: NEVER re-add "
+                                    "out-of-frame legwear, footwear, lower-body details, or user-excluded "
+                                    "items just because they appear in USER_UPLOADED_*. If "
+                                    "GENERATED_CURRENT zoomed out to draw off-frame regions or rendered "
+                                    "an excluded item, completely delete all mentions/tags of those "
+                                    "items from EVERY field (appearance, outfit, expression, composition) "
+                                    "and natural_language without using negative or meta wording. "
+                                    "Enforce all 4 character sections cleanly with ZERO mixing or "
+                                    "duplication: appearance = permanent physical/biological traits "
+                                    "only (NO headwear, eyewear, ribbons, clothing, uniform titles "
+                                    "like 'military officer', eyewear/headwear anchors like 'behind "
+                                    "sunglasses'/'beneath the cap', pose, expression, or framing); "
+                                    "outfit = all wearable clothing, headwear, eyewear, hair "
+                                    "accessories/ribbons, and static prop design within target "
+                                    "framing (NO body traits, pose, arm/hand actions, or framing/"
+                                    "visibility wording like 'within the framing'/'visible down "
+                                    "to...'); expression + composition = acting/gaze/pose/framing "
+                                    "only (NO eye color, wings, eyewear/headwear anchors like "
+                                    "'behind sunglasses'/'beneath the cap', glove colors, garment "
+                                    "adjectives like 'gloved hands', or garment/prop descriptions); "
+                                    "natural_language = empty '' in MOSS mode (unless explicitly "
+                                    "requested by the user) or strictly non-redundant supplementary "
+                                    "nuance in Anima mode — NEVER repeating appearance, outfit, "
+                                    "expression, or composition. "
                                     "Include a concise summary of the key fixes in assistant_message "
                                     "(in Korean when the user's request is in Korean)."
                                 )
@@ -747,8 +877,41 @@ def register_character_maker_runtime(server, prepare_generation=None):
                                 pass2_message = (
                                     f"Deep self-review pass (2/2) for the user's request: {orig_msg}\n"
                                     "Inspect GENERATED_CURRENT against the user's request and current "
-                                    "fields. Identify any missing, drifted, or contradictory details "
-                                    "and produce an improved prompt. "
+                                    "fields. PRESERVE WHAT ALREADY MATCHES: keep every working detail from "
+                                    "current_fields that already matches the user's request in "
+                                    "GENERATED_CURRENT — do NOT overwrite a matching deadpan/serious "
+                                    "expression with a smirk/smile, do NOT drop a working single-boot vs "
+                                    "bare-tights foot asymmetry, and do NOT flatten a working 3/4 hip/"
+                                    "torso twist. Identify and fix ONLY genuine missing, drifted, or "
+                                    "contradictory details, and NEVER copy comparative or negative diff "
+                                    "phrasing ('rather than centered', 'instead of X', 'no biological "
+                                    "wings, horns, or tail', 'blush-free') into any output field. "
+                                    "ANTI-BLOAT: edit wrong details in place, NEVER append micro-texture "
+                                    "filler just to make a change, and resolve any left/right "
+                                    "contradictions. "
+                                    "If GENERATED_CURRENT zoomed out beyond the requested framing or "
+                                    "drew any user-excluded item, completely delete every mention or "
+                                    "tag of those out-of-frame or excluded elements from EVERY field "
+                                    "(appearance, outfit, expression, composition) and natural_language "
+                                    "— never keep them for reference and never use negative or meta "
+                                    "exclusion wording. "
+                                    "Enforce all 4 character sections cleanly with ZERO mixing or "
+                                    "duplication: appearance = permanent physical/biological traits "
+                                    "only (NO headwear, eyewear, ribbons, clothing, uniform titles "
+                                    "like 'military officer', eyewear/headwear anchors like 'behind "
+                                    "sunglasses'/'beneath the cap', pose, expression, or framing); "
+                                    "outfit = all wearable clothing, headwear, eyewear, hair "
+                                    "accessories/ribbons, and static prop design within target "
+                                    "framing (NO body traits, pose, arm/hand actions, or framing/"
+                                    "visibility wording like 'within the framing'/'visible down "
+                                    "to...'); expression + composition = acting/gaze/pose/framing "
+                                    "only (NO eye color, wings, eyewear/headwear anchors like "
+                                    "'behind sunglasses'/'beneath the cap', glove colors, garment "
+                                    "adjectives like 'gloved hands', or garment/prop descriptions); "
+                                    "natural_language = empty '' in MOSS mode (unless explicitly "
+                                    "requested by the user) or strictly non-redundant supplementary "
+                                    "nuance in Anima mode — NEVER repeating appearance, outfit, "
+                                    "expression, or composition. "
                                     "Include a concise summary of the key fixes in assistant_message "
                                     "(in Korean when the user's request is in Korean)."
                                 )
@@ -770,6 +933,62 @@ def register_character_maker_runtime(server, prepare_generation=None):
                             proposal2 = await server.character_maker.suggest_asset_values(
                                 name, version1["after"]["values"], pass2_message, pass2_history, **pass2_kwargs,
                             )
+                            if run_state["cancelled"]:
+                                active_runs.pop(request_id, None)
+                                return {"success": True, "cancelled": True}
+                            refinement_scope = str(
+                                proposal2.get("refinement_scope") or "detail_only"
+                            ).strip().lower()
+                            v1_values = version1["after"]["values"]
+                            p2_fields = proposal2.get("fields") or {}
+                            p2_expr = list(dict.fromkeys([
+                                *(p2_fields.get("expression") or []),
+                                *(p2_fields.get("composition") or []),
+                            ]))
+                            p2_merged = {
+                                "raw_appearance_tags": (
+                                    _merge_moss_prose_items(p2_fields.get("appearance") or [])
+                                    if resolved_family == "moss"
+                                    else list(p2_fields.get("appearance") or [])
+                                ),
+                                "raw_outfit_tags": (
+                                    _merge_moss_prose_items(p2_fields.get("outfit") or [])
+                                    if resolved_family == "moss"
+                                    else list(p2_fields.get("outfit") or [])
+                                ),
+                                "raw_expression_tags": (
+                                    _merge_moss_prose_items(p2_expr)
+                                    if resolved_family == "moss"
+                                    else p2_expr
+                                ),
+                                "natural_language": (
+                                    proposal2["natural_language"]
+                                    if proposal2.get("natural_language") is not None
+                                    else v1_values.get("natural_language", "")
+                                ),
+                            }
+                            fields_changed = any(
+                                p2_merged[k] != v1_values.get(k)
+                                for k in (
+                                    "raw_appearance_tags",
+                                    "raw_outfit_tags",
+                                    "raw_expression_tags",
+                                    "natural_language",
+                                )
+                            )
+                            if refinement_scope == "already_clean" and not fields_changed:
+                                store.finish(
+                                    name, request_id, version1["after"], proposal2,
+                                    generate=False,
+                                    deep_pass=2,
+                                    auto_refined=True,
+                                    message_override="2차 자동 검수 (1차 유지)",
+                                    parent_id_override=version1["id"],
+                                    feedback_image_version_id_override=version1["id"],
+                                    reuse_image_from_version_id=version1["id"],
+                                )
+                                active_runs.pop(request_id, None)
+                                return {"success": True}
                             version2 = store.finish(
                                 name, request_id, version1["after"], proposal2,
                                 generate=True,
@@ -780,21 +999,40 @@ def register_character_maker_runtime(server, prepare_generation=None):
                                 feedback_image_version_id_override=version1["id"],
                                 stage_label="2차 이미지 생성 중…",
                             )
-                            if version2:
+                            if version2 and not run_state["cancelled"]:
+                                pass1_seed = run_state["pass1_seed"]
+                                if run_state["user_fixed_seed"]:
+                                    pass2_seed = pass1_seed
+                                elif refinement_scope == "pose_or_framing_fix" and pass1_seed is not None:
+                                    rng = random.SystemRandom()
+                                    pass2_seed = pass1_seed
+                                    while pass2_seed == pass1_seed:
+                                        pass2_seed = rng.randint(0, 2**32 - 1)
+                                else:
+                                    pass2_seed = pass1_seed
                                 await enqueue_image(
                                     version2["after"]["values"],
+                                    seed=pass2_seed,
                                     label_suffix=" (2차 보정)",
                                 )
+                            else:
+                                active_runs.pop(request_id, None)
                             return {"success": True}
 
                         def pass2_completed(future):
+                            if run_state["cancelled"]:
+                                observe_future_exception(future)
+                                active_runs.pop(request_id, None)
+                                return
                             try:
                                 future.result()
                             except BaseException as exc:
-                                store.finish(
-                                    name, request_id, version1["after"],
-                                    error=str(exc) or "2차 디테일 보정이 취소되었습니다. 1차 결과는 보관되었습니다.",
-                                )
+                                active_runs.pop(request_id, None)
+                                if not run_state["cancelled"]:
+                                    store.finish(
+                                        name, request_id, version1["after"],
+                                        error=str(exc) or "2차 디테일 보정이 취소되었습니다. 1차 결과는 보관되었습니다.",
+                                    )
 
                         try:
                             item2 = await server.queue_manager.add_item(
@@ -804,13 +1042,19 @@ def register_character_maker_runtime(server, prepare_generation=None):
                                 runtime_handler=run_pass2,
                             )
                             item2.completion_future.add_done_callback(pass2_completed)
+                            await register_queue_item(item2)
                         except BaseException as exc:
-                            store.finish(
-                                name, request_id, version1["after"],
-                                error=str(exc) or "2차 디테일 보정을 시작하지 못했습니다. 1차 결과는 보관되었습니다.",
-                            )
+                            active_runs.pop(request_id, None)
+                            if not run_state["cancelled"]:
+                                store.finish(
+                                    name, request_id, version1["after"],
+                                    error=str(exc) or "2차 디테일 보정을 시작하지 못했습니다. 1차 결과는 보관되었습니다.",
+                                )
 
                     async def run(_item):
+                        if run_state["cancelled"]:
+                            active_runs.pop(request_id, None)
+                            return {"success": True, "cancelled": True}
                         image_path = store.image_path(name, pending["image_version_id"]) if pending.get("image_version_id") else None
                         kwargs = {"image_path": image_path, "model_family": resolved_family}
                         if uploaded_refs_snapshot:
@@ -823,6 +1067,9 @@ def register_character_maker_runtime(server, prepare_generation=None):
                         proposal = await server.character_maker.suggest_asset_values(
                             name, before["values"], pending["message"], history, **kwargs,
                         )
+                        if run_state["cancelled"]:
+                            active_runs.pop(request_id, None)
+                            return {"success": True, "cancelled": True}
                         will_run_pass2 = resolved_depth == "deep" and template is not None
                         version = store.finish(
                             name, request_id, before, proposal,
@@ -831,10 +1078,22 @@ def register_character_maker_runtime(server, prepare_generation=None):
                             keep_uploaded_images=will_run_pass2,
                             stage_label="1차 이미지 생성 중…" if will_run_pass2 else "",
                         )
-                        if template is not None and version:
+                        if template is not None and version and not run_state["cancelled"]:
                             if will_run_pass2:
+                                initial_seed = read_document_seed(template.get("prompt_json"))
+                                if (
+                                    isinstance(initial_seed, int)
+                                    and not isinstance(initial_seed, bool)
+                                    and initial_seed >= 0
+                                ):
+                                    run_state["pass1_seed"] = initial_seed
+                                    run_state["user_fixed_seed"] = True
+                                else:
+                                    run_state["pass1_seed"] = random.SystemRandom().randint(0, 2**32 - 1)
+                                    run_state["user_fixed_seed"] = False
                                 await enqueue_image(
                                     version["after"]["values"],
+                                    seed=run_state["pass1_seed"],
                                     label_suffix=" (1차)",
                                     next_stage_label="원본 대조·2차 디테일 보정 중…",
                                     next_deep_pass=2,
@@ -842,14 +1101,22 @@ def register_character_maker_runtime(server, prepare_generation=None):
                                 )
                             else:
                                 await enqueue_image(version["after"]["values"])
+                        else:
+                            active_runs.pop(request_id, None)
                         return {"success": True}
 
                     def completed(future):
+                        if run_state["cancelled"]:
+                            observe_future_exception(future)
+                            active_runs.pop(request_id, None)
+                            return
                         try:
                             future.result()
                         except BaseException as exc:
-                            store.finish(name, request_id, before,
-                                         error=str(exc) or "AI 요청이 취소되었습니다. 다시 요청하세요.")
+                            active_runs.pop(request_id, None)
+                            if not run_state["cancelled"]:
+                                store.finish(name, request_id, before,
+                                             error=str(exc) or "AI 요청이 취소되었습니다. 다시 요청하세요.")
 
                     try:
                         if body.get("action") == "generate":
@@ -860,9 +1127,23 @@ def register_character_maker_runtime(server, prepare_generation=None):
                                 params={"character": name}, runtime_handler=run,
                             )
                             item.completion_future.add_done_callback(completed)
+                            await register_queue_item(item)
                     except Exception as exc:
-                        store.finish(name, request_id, before, error=str(exc))
-                        raise
+                        active_runs.pop(request_id, None)
+                        if not run_state["cancelled"]:
+                            store.finish(name, request_id, before, error=str(exc))
+                            raise
+                        result = store.read(name)
+                elif body.get("action") == "cancel":
+                    result, cancelled_id = store.cancel(
+                        body.get("name"),
+                        request_id=str(body.get("request_id") or ""),
+                    )
+                    if cancelled_id:
+                        run_state = active_runs.pop(cancelled_id, None)
+                        if run_state is not None:
+                            run_state["cancelled"] = True
+                            await cancel_active_item(run_state)
                 else:
                     result = store.change(body)
                     if body.get("action") in {"apply", "rollback"}:

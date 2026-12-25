@@ -7,7 +7,7 @@ export type InternalLoraSource = keyof typeof internalLoraLabels;
 export type InternalLoraFilter = InternalLoraSource | "all";
 export const internalLoraFilterLabels: Record<InternalLoraFilter, string> = { all: "전체", ...internalLoraLabels };
 export type PickerLora = LoraEntry & { sourceUrl?: string; internalSource?: InternalLoraSource; detail?: string;
-  botName?: string; projectName?: string; characterName?: string; visualCardId?: string };
+  botName?: string; projectName?: string; characterName?: string; visualCardId?: string; visualCardLabel?: string };
 export type BotLoraGroup = { botName: string; projects: string[]; items: PickerLora[] };
 const folders: Record<InternalLoraSource, string> = { asset: "SOYA_ASSET_LORA", bot: "SOYA_BOT_LORA", style: "SOYA_STYLE_LORA" };
 export const loraPath = (value = "") => value.replaceAll("\\", "/").replace(/^loras\//i, "");
@@ -131,7 +131,8 @@ export function internalPickerLoras(source: InternalLoraSource, data: LoraData):
       const item = add(character.lora_path, `${character.char_name} · ${character.visual_card_label || character.visual_card_id || "기본 카드"}`,
         character.BASE || "anima", character.trigger, thumbnail, `봇 · ${bot.bot_name} · ${project.project_name} · ${character.session}`);
       if (item) Object.assign(item, { botName: bot.bot_name, projectName: project.project_name,
-        characterName: character.char_name, visualCardId: character.visual_card_id || "" });
+        characterName: character.char_name, visualCardId: character.visual_card_id || "",
+        visualCardLabel: character.visual_card_label || "" });
     }
   } else {
     for (const item of data.items || []) for (const [base, raw] of Object.entries(item.profiles || {})) {

@@ -36,6 +36,7 @@ from asset_json import join_moss_caption_parts
 from asset_preset_scope import AssetPresetLock, write_scope_documents
 from configuration import settings_lock
 from illustration_json import (
+    COMMON_ARTIST_KEY,
     DEFAULT_CLIP_DEVICE,
     MOSS_SNAPREF_ADAPTER,
     MOSS_SNAPREF_DEFAULT_MEGAPIXELS,
@@ -44,6 +45,7 @@ from illustration_json import (
     MOSS_SNAPREF_MIN_MEGAPIXELS,
     REFERENCE_PREPROCESS_LABELS,
     SCHEMA as ILLUSTRATION_V2_SCHEMA,
+    common_artist_tags_for_bases,
     enabled_lora_list,
     illustration_edit_prompts,
     workflow_json_defaults,
@@ -3682,19 +3684,31 @@ def _assemble_moss_document(
     common_triggers = _dedupe_tags([
         tag for item in common_loras for tag in _split_clean_tags(str(item.get("trigger") or ""))
     ])
+    common_artists = common_artist_tags_for_bases(
+        wf_fields.get(COMMON_ARTIST_KEY), ("moss", "anima")
+    )
+    from modes.illust_prompt_builder import IllustPromptBuilder
 
     moss = copy.deepcopy(converted)
     source_dialogue_meta = moss.pop("_dialogue_meta", None)
     summary_obj = dict(moss.get("summary") or {}) if isinstance(moss.get("summary"), dict) else {}
     base_summary = str(summary_obj.get("caption") or "").strip()
-    prefix_tags = _dedupe_tags([
+    prefix_tags = IllustPromptBuilder.deduplicate_tag_list([
         *common_triggers,
+        *common_artists,
         *managed_tags["artist"],
         *managed_tags["quality"],
         *managed_tags.get("background", []),
     ])
-    existing_keys = {tag.casefold() for tag in _split_clean_tags(base_summary)}
-    missing_prefix = [tag for tag in prefix_tags if tag.casefold() not in existing_keys]
+    existing_keys = {
+        IllustPromptBuilder._tag_identity_key(tag)
+        for tag in IllustPromptBuilder._split_top_level_tags(base_summary)
+        if tag.strip()
+    }
+    missing_prefix = [
+        tag for tag in prefix_tags
+        if (key := IllustPromptBuilder._tag_identity_key(tag)) and key not in existing_keys
+    ]
     summary_obj["caption"] = join_moss_caption_parts((*missing_prefix, base_summary))
     moss["summary"] = summary_obj
     if not moss.get("items"):
@@ -3865,12 +3879,24 @@ def _assemble_anima_document(
         for tag in _split_clean_tags(str(item.get("trigger") or ""))
     ])
 
-    artist_text = ", ".join(managed_tags["artist"])
+    from modes.illust_prompt_builder import IllustPromptBuilder
+
+    common_anima_artists = common_artist_tags_for_bases(
+        wf_fields.get(COMMON_ARTIST_KEY), ("anima",)
+    )
+    common_sdxl_artists = common_artist_tags_for_bases(
+        wf_fields.get(COMMON_ARTIST_KEY), ("sdxl",)
+    )
+    artist_text = ", ".join(IllustPromptBuilder.deduplicate_tag_list([
+        *common_anima_artists, *managed_tags["artist"],
+    ]))
     quality_text = ", ".join(managed_tags["quality"])
     background_preset_tags = list(managed_tags.get("background", []))
     background_preset_text = ", ".join(background_preset_tags)
     negative_anima = ", ".join(managed_tags["negative"])
-    sdxl_artist_text = ", ".join(managed_tags["sdxl_artist"] or managed_tags["artist"])
+    sdxl_artist_text = ", ".join(IllustPromptBuilder.deduplicate_tag_list([
+        *common_sdxl_artists, *(managed_tags["sdxl_artist"] or managed_tags["artist"]),
+    ]))
     sdxl_quality_text = ", ".join(managed_tags["sdxl_quality"] or managed_tags["quality"])
     sdxl_background_preset_text = ", ".join(managed_tags.get("sdxl_background", []))
     negative_sdxl = ", ".join(managed_tags["sdxl_negative"] or managed_tags["negative"])

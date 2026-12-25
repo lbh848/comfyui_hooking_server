@@ -29,6 +29,35 @@ LLM_IMAGE_ASPECT_RATIOS = (
     ("16:9", 16, 9, "wide landscape"),
 )
 
+LLM_IMAGE_ASPECT_RATIO_TOKENS = tuple(label for label, _, _, _ in LLM_IMAGE_ASPECT_RATIOS)
+DEFAULT_LLM_IMAGE_ASPECT_RATIOS = ",".join(LLM_IMAGE_ASPECT_RATIO_TOKENS)
+_ASPECT_RATIO_BY_TOKEN = {label.lower(): label for label in LLM_IMAGE_ASPECT_RATIO_TOKENS}
+
+
+def parse_llm_image_size_aspect_ratios(value) -> list[str]:
+    """Return selected aspect ratios in canonical order, or [] if none are valid."""
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        return []
+    wanted: set[str] = set()
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, str):
+            continue
+        token = item.strip().lower().replace("：", ":").replace(" ", "")
+        canonical = _ASPECT_RATIO_BY_TOKEN.get(token)
+        if canonical is not None:
+            wanted.add(canonical)
+    return [label for label in LLM_IMAGE_ASPECT_RATIO_TOKENS if label in wanted]
+
+
+def normalize_llm_image_size_aspect_ratios(value) -> str:
+    """Normalize saved or incoming aspect ratios into a canonical non-empty CSV string."""
+    selected = parse_llm_image_size_aspect_ratios(value)
+    return ",".join(selected) if selected else DEFAULT_LLM_IMAGE_ASPECT_RATIOS
+
 
 def normalize_llm_image_size_megapixels(value) -> float:
     """Clamp a saved or incoming megapixel value into the supported range."""
@@ -64,12 +93,17 @@ def size_for_aspect_ratio(megapixels: float, ratio_w: float, ratio_h: float) -> 
     return (width, height)
 
 
-def llm_image_size_options(megapixels: float = LLM_IMAGE_SIZE_DEFAULT_MEGAPIXELS) -> list[dict]:
+def llm_image_size_options(
+    megapixels: float = LLM_IMAGE_SIZE_DEFAULT_MEGAPIXELS,
+    aspect_ratios=None,
+) -> list[dict]:
     """Return deduplicated candidate sizes for prompts and UI previews."""
     mp = normalize_llm_image_size_megapixels(megapixels)
+    allowed = set(parse_llm_image_size_aspect_ratios(aspect_ratios)) if aspect_ratios is not None else set()
+    entries = [item for item in LLM_IMAGE_ASPECT_RATIOS if item[0] in allowed] if allowed else list(LLM_IMAGE_ASPECT_RATIOS)
     seen: set[tuple[int, int]] = set()
     options: list[dict] = []
-    for label, rw, rh, orientation in LLM_IMAGE_ASPECT_RATIOS:
+    for label, rw, rh, orientation in entries:
         width, height = size_for_aspect_ratio(mp, rw, rh)
         if (width, height) in seen:
             continue
@@ -83,6 +117,14 @@ def llm_image_size_options(megapixels: float = LLM_IMAGE_SIZE_DEFAULT_MEGAPIXELS
     return options
 
 
+def llm_image_size_options_for_canvas(canvas_sizes: dict | None) -> list[dict]:
+    """Return candidate sizes filtered by the canvas_sizes MP budget and selected ratios."""
+    return llm_image_size_options(
+        llm_image_size_megapixels(canvas_sizes),
+        aspect_ratios=llm_image_size_aspect_ratios(canvas_sizes),
+    )
+
+
 def llm_image_size_config() -> dict:
     """Metadata exposed to the settings UI so frontend and backend stay aligned."""
     return {
@@ -94,6 +136,7 @@ def llm_image_size_config() -> dict:
         "max_side": LLM_IMAGE_SIZE_MAX_SIDE,
         "multiple": LLM_IMAGE_SIZE_MULTIPLE,
         "pixels_per_megapixel": PIXELS_PER_MEGAPIXEL,
+        "default_aspect_ratios": list(LLM_IMAGE_ASPECT_RATIO_TOKENS),
         "aspect_ratios": [
             {"aspect": label, "ratio_w": rw, "ratio_h": rh, "orientation": orientation}
             for label, rw, rh, orientation in LLM_IMAGE_ASPECT_RATIOS
@@ -111,19 +154,39 @@ def llm_image_size_megapixels(canvas_sizes: dict | None) -> float:
     return normalize_llm_image_size_megapixels(canvas_sizes.get("llm_image_size_megapixels"))
 
 
+def llm_image_size_aspect_ratios(canvas_sizes: dict | None) -> list[str]:
+    if isinstance(canvas_sizes, dict):
+        selected = parse_llm_image_size_aspect_ratios(canvas_sizes.get("llm_image_size_aspect_ratios"))
+        if selected:
+            return selected
+    return list(LLM_IMAGE_ASPECT_RATIO_TOKENS)
+
+
 def llm_image_size_pairs(canvas_sizes: dict | None) -> list[list[int]]:
     return [
         [item["width"], item["height"]]
-        for item in llm_image_size_options(llm_image_size_megapixels(canvas_sizes))
+        for item in llm_image_size_options_for_canvas(canvas_sizes)
     ]
 
 
 def default_llm_image_size(canvas_sizes: dict | None, *, character_count: int = 1) -> tuple[int, int]:
-    """Fallback size within the user's MP budget when the LLM omits image_size."""
-    mp = llm_image_size_megapixels(canvas_sizes)
+    """Fallback size within the user's MP budget and selected ratios when the LLM omits image_size."""
+    options = llm_image_size_options_for_canvas(canvas_sizes)
     if character_count >= 2:
-        return size_for_aspect_ratio(mp, 4, 3)
-    return size_for_aspect_ratio(mp, 1, 1)
+        preferred_aspect = "4:3"
+        target_ratio = 4.0 / 3.0
+    else:
+        preferred_aspect = "1:1"
+        target_ratio = 1.0
+    for option in options:
+        if option["aspect"] == preferred_aspect:
+            return (option["width"], option["height"])
+    target_log_ratio = math.log(target_ratio)
+    best = min(
+        options,
+        key=lambda item: abs(math.log(item["width"] / item["height"]) - target_log_ratio),
+    )
+    return (best["width"], best["height"])
 
 
 def parse_image_size_value(value, *, aspect_options: list[dict] | None = None) -> tuple[int, int] | None:
@@ -179,7 +242,7 @@ def resolve_llm_chosen_image_size(
     standard SDXL buckets or oversized hallucinations) snap to the closest
     candidate by log aspect-ratio distance so VRAM budgets are never exceeded.
     """
-    options = llm_image_size_options(llm_image_size_megapixels(canvas_sizes))
+    options = llm_image_size_options_for_canvas(canvas_sizes)
     parsed = parse_image_size_value(raw_value, aspect_options=options)
     if parsed is None:
         return default_llm_image_size(canvas_sizes, character_count=character_count)

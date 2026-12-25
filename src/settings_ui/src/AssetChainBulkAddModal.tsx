@@ -17,6 +17,7 @@ type ApplyMode = "append" | "replace";
 type PresetRow = {
   name: string;
   scope: string;
+  customGroup: string;
   preview: string;
   group: string;
   inChain: boolean;
@@ -72,8 +73,9 @@ export function AssetChainBulkAddModal({
       ? (tags.natural_language_presets || {})
       : getAssetPresetValues(tags, field.category);
     const scopes = tags.preset_scopes?.[field.category] || {};
+    const customGroups = tags.preset_groups?.[field.category] || {};
     const names = Object.keys(values).sort((a, b) => a.localeCompare(b, "ko", { numeric: true }));
-    const { groups, resolveGroup } = buildAssetChainGroups(names);
+    const { groups, resolveGroup } = buildAssetChainGroups(names, customGroups);
     const rows: PresetRow[] = names.map(name => {
       const rawValue = values[name];
       const preview = Array.isArray(rawValue)
@@ -84,6 +86,7 @@ export function AssetChainBulkAddModal({
       return {
         name,
         scope: scopes[name] || "local",
+        customGroup: scopes[name] === "local" ? (customGroups[name] || "") : "",
         preview,
         group: resolveGroup(name),
         inChain: existingValues.has(name),
@@ -346,6 +349,7 @@ export function AssetChainBulkAddModal({
                     <span className="asset-chain-tool-row-title">
                       <strong>{row.name}</strong>
                       <Badge tone={row.scope === "builtin" ? "lavender" : "neutral"}>{row.scope === "builtin" ? "배포" : "사용자"}</Badge>
+                      {row.customGroup && <Badge tone="rose">{row.customGroup}</Badge>}
                       {row.inChain && <Badge tone="green">체인에 있음</Badge>}
                     </span>
                     {row.preview && <span className="asset-chain-tool-row-preview">{row.preview}</span>}

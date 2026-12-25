@@ -91,6 +91,8 @@ function LiveCard({ stream, streams, connected, follow, notify, refresh }: {
   const [contentExpanded, setContentExpanded] = useState(false);
   const contentId = useId();
   const pending = useRef(false);
+  const singlePass = Boolean(stream.single_pass);
+  const singlePassHint = "단일 패스 판단 모델 호출에서는 지원하지 않습니다.";
   const racePeer = !!stream.race_id && streams.some((peer) => peer.source === stream.source && peer.stream_id !== stream.stream_id && peer.race_id === stream.race_id);
   const parallelAvailable = stream.parallel_retry_available ?? stream.parallel_retry_supported;
   async function control(action: StreamAction) {
@@ -108,9 +110,9 @@ function LiveCard({ stream, streams, connected, follow, notify, refresh }: {
     <header><Badge tone="lavender">{llmSlotLabel(stream.llm_slot)}</Badge><strong>{stream.call_name || stream.task_key || "LLM 호출"}</strong><Badge tone={connected ? "green" : "neutral"}>{connected ? stream.status || "응답 중" : "연결 확인 중"}</Badge></header>
     <div className="llm-log-meta">{modelLabel(stream)}{stream.race_role && <span> · {stream.race_role === "original" ? "원본" : stream.race_role === "parallel" ? "병렬 재시도" : stream.race_role}</span>}</div>
     <div className="llm-live-controls">
-      <button className="button secondary small" disabled={busy || !connected || !!stream.race_id} title="현재 연결을 끊고 같은 요청을 다시 실행" onClick={() => void control("retry")}>재시도</button>
-      <button className="button secondary small" disabled={busy || !connected || !parallelAvailable || racePeer} title="같은 요청을 하나 더 실행하고 먼저 완료된 응답을 사용" onClick={() => void control("parallel_retry")}>병렬로 재시도</button>
-      <button className="button secondary small" disabled={busy || !connected || !stream.text} title="현재까지 받은 내용을 결과로 사용" onClick={() => void control("use_partial")}>현재 내용 사용</button>
+      <button className="button secondary small" disabled={busy || !connected || singlePass || !!stream.race_id} title={singlePass ? singlePassHint : "현재 연결을 끊고 같은 요청을 다시 실행"} onClick={() => void control("retry")}>재시도</button>
+      <button className="button secondary small" disabled={busy || !connected || singlePass || !parallelAvailable || racePeer} title={singlePass ? singlePassHint : "같은 요청을 하나 더 실행하고 먼저 완료된 응답을 사용"} onClick={() => void control("parallel_retry")}>병렬로 재시도</button>
+      <button className="button secondary small" disabled={busy || !connected || singlePass || !stream.text} title={singlePass ? singlePassHint : "현재까지 받은 내용을 결과로 사용"} onClick={() => void control("use_partial")}>현재 내용 사용</button>
       <button className="button danger small" disabled={busy || !connected} onClick={() => void control("cancel")}>{busy ? "요청 중…" : "중지"}</button>
     </div>
     <Stats stats={{ ...stream, elapsed }} />
@@ -121,7 +123,7 @@ function LiveCard({ stream, streams, connected, follow, notify, refresh }: {
     <div id={contentId} className="llm-live-content" hidden={!contentExpanded}>
       {contentExpanded && <>
         {reasoning && <section><h4>추론 내용</h4><Output label="라이브 추론 내용" text={reasoning} follow={follow} /></section>}
-        <section><h4>실시간 출력</h4><Output label="라이브 출력" text={stream.text || "첫 응답을 기다리고 있습니다…"} follow={follow} /></section>
+        <section><h4>실시간 출력</h4><Output label="라이브 출력" text={stream.text || (singlePass ? "단일 패스 응답을 기다리고 있습니다… 완료되면 로그 이력에 결과가 표시됩니다." : "첫 응답을 기다리고 있습니다…")} follow={follow} /></section>
       </>}
     </div>
   </article>;

@@ -197,7 +197,7 @@ class IllustPromptBuilder:
            - char_tag의 모든 단어가 세그먼트 단어 집합에 있으면 매칭
            - 다중 단어 태그("long hair")가 세그먼트의 "long red hair"에도 걸리도록
         6. 점수 내림차순 그리디 1:1 배정
-        7. 이미지 이름 태그 옵션이 켜져 있으면 카드 이름 대신 해당 태그 삽입
+        7. 이미지 이름 태그 옵션이 켜져 있고 태그가 비어 있지 않을 때만 카드 이름 대신 해당 태그 삽입
         8. (absolute_tags) 매칭된 캐릭터의 절대 태그 중 세그먼트에 없는 것만 삽입
         9. 후속 캐릭터별 처리기가 읽을 수 있도록 " | " 로 재조립
         """
@@ -351,9 +351,10 @@ class IllustPromptBuilder:
         """배정된 CHAR 세그먼트에 카드의 이미지 이름/절대 태그를 적용한다."""
         updated_segments = list(segments)
 
-        # 세그먼트 맨 앞에 이미지용 이름을 삽입한다. 캐릭터별 옵션이
-        # 활성화된 경우 카드 이름/NAME 값의 정확한 최상위 태그를 이미지 이름
-        # 태그로 바꾼다. NAME/SPEAK와 카드 식별자는 수정하지 않는다.
+        # 캐릭터별 이미지 이름 태그 옵션이 켜져 있고 태그 값이 비어 있지 않은 경우에만
+        # CHAR 세그먼트에 이미지 이름 태그를 적용한다. 카드 저장명/NAME 값을 자동으로
+        # 삽입하지 않아 이름표/텍스트 노이즈를 방지한다. NAME/SPEAK와 카드 식별자는
+        # 수정하지 않는다.
         for seg_idx, name in assignment.items():
             seg = updated_segments[seg_idx]
             card_name = card_name_by_candidate[name]
@@ -365,48 +366,45 @@ class IllustPromptBuilder:
             image_name_tag = str(
                 (char_data or {}).get("image_name_tag") or ""
             ).strip()
-            insert_name = name
-            if use_image_name_tag:
-                if image_name_tag:
-                    insert_name = image_name_tag
-                else:
-                    print(
-                        f"[ILLUST_NAME_INSERT] 이미지 이름 태그가 비어 카드 이름 사용: "
-                        f"char={card_name!r}"
-                    )
+            if not (use_image_name_tag and image_name_tag):
+                continue
 
             top_level_tags = IllustPromptBuilder._split_top_level_tags(seg)
-            existing_keys = {
-                IllustPromptBuilder._top_level_tag_core(tag)
+            image_identity = (
+                IllustPromptBuilder._tag_identity_key(image_name_tag)
+                or image_name_tag.casefold()
+            )
+            existing_identities = {
+                IllustPromptBuilder._tag_identity_key(tag)
+                or IllustPromptBuilder._top_level_tag_core(tag)
                 for tag in top_level_tags
             }
             replace_keys = {name.casefold(), card_name.casefold()}
-            if use_image_name_tag and image_name_tag:
-                replaced_tags = []
-                inserted = False
-                image_key = image_name_tag.casefold()
-                for tag in top_level_tags:
-                    if IllustPromptBuilder._top_level_tag_core(tag) in replace_keys:
-                        if image_key not in existing_keys and not inserted:
-                            replaced_tags.append(image_name_tag)
-                            inserted = True
-                        continue
-                    replaced_tags.append(tag)
-                if image_key not in {
-                    IllustPromptBuilder._top_level_tag_core(tag)
-                    for tag in replaced_tags
-                }:
-                    replaced_tags.insert(0, image_name_tag)
-                updated_segments[seg_idx] = ", ".join(replaced_tags)
-                print(
-                    f"[ILLUST_NAME_INSERT] 이미지 이름 태그 적용: "
-                    f"char={card_name!r}, tag={image_name_tag!r}"
-                )
-                continue
-
-            if insert_name.casefold() in existing_keys:
-                continue
-            updated_segments[seg_idx] = insert_name + ", " + seg
+            replaced_tags = []
+            inserted = False
+            for tag in top_level_tags:
+                tag_core = IllustPromptBuilder._top_level_tag_core(tag)
+                tag_identity = IllustPromptBuilder._tag_identity_key(tag) or tag_core
+                if tag_identity == image_identity:
+                    if not inserted:
+                        replaced_tags.append(
+                            IllustPromptBuilder._prefer_tag_variant(tag, image_name_tag)
+                        )
+                        inserted = True
+                    continue
+                if tag_core in replace_keys:
+                    if image_identity not in existing_identities and not inserted:
+                        replaced_tags.append(image_name_tag)
+                        inserted = True
+                    continue
+                replaced_tags.append(tag)
+            if not inserted:
+                replaced_tags.insert(0, image_name_tag)
+            updated_segments[seg_idx] = ", ".join(replaced_tags)
+            print(
+                f"[ILLUST_NAME_INSERT] 이미지 이름 태그 적용: "
+                f"char={card_name!r}, tag={image_name_tag!r}"
+            )
 
         # 매칭된 캐릭터의 absolute_tags 주입 (이미 있으면 스킵, 가중치 변형은 중복 대신 승격)
         if characters:
@@ -710,7 +708,11 @@ class IllustPromptBuilder:
         LLM repeats those same tags two or three times and causes duplicated prompt output.
 
         Each unique tag is kept once in its most specific semantic field:
-        ``gender_tag`` > ``absolute_tags`` > ``eye_tags`` > ``face_tags`` > ``appearance``.
+        ``gender_tag`` > ``absolute_tags`` > ``eye_tags`` > ``appearance`` > ``face_tags``.
+        When ``appearance`` is supplied and non-empty, any residual ``face_tags`` entries are
+        folded onto the end of ``appearance`` (and ``face_tags`` is cleared) so multi-color hair
+        and identity tags stay together in original card order for LLM consumers, while
+        ``face_tags``-only callers (such as Face Detailer) remain unchanged.
         Weighted or escaped-paren variants from lower-priority fields are promoted to the
         owning field (except ``gender_tag``) so user weights are preserved without duplication.
         """
@@ -750,8 +752,8 @@ class IllustPromptBuilder:
         field_order = (
             ("absolute_tags", absolute_tags),
             ("eye_tags", eye_tags),
-            ("face_tags", face_tags),
             ("appearance", appearance),
+            ("face_tags", face_tags),
         )
         parsed = {name: parse_field(raw) for name, raw in field_order}
         kept_entries: dict[str, list[tuple[str, object]]] = {name: [] for name, _ in field_order}
@@ -784,6 +786,18 @@ class IllustPromptBuilder:
                     continue
                 owner_slot[tag_key] = (name, len(kept_entries[name]))
                 kept_entries[name].append((tag, entry))
+
+        if parsed["appearance"][1] and kept_entries["face_tags"]:
+            appearance_uses_dicts = parsed["appearance"][0] and any(
+                isinstance(entry, dict) for _, entry in parsed["appearance"][1]
+            )
+            for tag, entry in kept_entries["face_tags"]:
+                if appearance_uses_dicts:
+                    folded_entry = dict(entry) if isinstance(entry, dict) else {"tag": tag}
+                else:
+                    folded_entry = tag
+                kept_entries["appearance"].append((tag, folded_entry))
+            kept_entries["face_tags"] = []
 
         result: dict[str, object] = {"gender_tag": gender_str}
         for name, _ in field_order:

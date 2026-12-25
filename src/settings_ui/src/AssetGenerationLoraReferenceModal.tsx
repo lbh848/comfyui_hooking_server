@@ -2,6 +2,8 @@ import { useId, useState } from "react";
 import { UserRound } from "lucide-react";
 import { Badge, Modal, SettingsTabs, Toggle } from "./components";
 import { AssetForm } from "./AssetForm";
+import { ASSET_FOLDER_NAME_HELP, ASSET_FOLDER_NAME_MAX_LENGTH, validateAssetCharacterName } from "./assetFolderName";
+import { AssetBuiltinStatusBanner, suggestCopyName, type AssetScope, type AssetScopeAction } from "./AssetScopeControls";
 import { AssetReferences } from "./AssetReferences";
 import { IllustLoras } from "./IllustLoras";
 import { assetCapabilities, assetModelPreset, type AssetRecord } from "./asset";
@@ -35,8 +37,12 @@ export function AssetGenerationLoraReferenceModal({
   disabled,
   characterDisabled,
   characterLocked,
+  characterScope,
+  characterUnlocked,
   characterStatus,
   characterError,
+  onCharacterScopeAction,
+  onDuplicateCharacter,
   onNavigate,
   onClose,
 }: {
@@ -48,8 +54,12 @@ export function AssetGenerationLoraReferenceModal({
   disabled: boolean;
   characterDisabled: boolean;
   characterLocked: boolean;
+  characterScope?: AssetScope;
+  characterUnlocked: boolean;
   characterStatus: string;
   characterError: string;
+  onCharacterScopeAction: (action: AssetScopeAction) => Promise<boolean>;
+  onDuplicateCharacter: (name: string, source: string) => Promise<boolean>;
   onNavigate: (page: "character") => void;
   onClose: () => void;
 }) {
@@ -130,7 +140,7 @@ export function AssetGenerationLoraReferenceModal({
                   {!characterSelected
                     ? "캐릭터를 먼저 선택하면 LoRA와 레퍼런스를 설정할 수 있습니다."
                     : characterLocked
-                      ? "배포 캐릭터는 캐릭터 설정에서 잠금을 해제한 뒤 편집할 수 있습니다."
+                      ? "배포 캐릭터는 읽기 전용입니다. 사용자로 복제하거나 배포 풀기 후 편집할 수 있습니다."
                       : `변경 사항은 선택한 캐릭터 설정에 자동 저장됩니다.${characterStatus ? ` · ${characterStatus}` : ""}`}
                 </p>
               </div>
@@ -149,7 +159,28 @@ export function AssetGenerationLoraReferenceModal({
               </button>
             </div>
           </div>
-          {characterError && <p className="settings-feedback error" role="alert">{characterError}</p>}
+          {characterSelected && characterScope === "builtin" && (
+            <AssetBuiltinStatusBanner
+              kindLabel="캐릭터"
+              targetName={slot.character}
+              scope={characterScope}
+              unlocked={characterUnlocked}
+              showUnlockedNotice
+              disabled={disabled || characterDisabled}
+              error={characterError}
+              onScopeAction={onCharacterScopeAction}
+              duplicate={{
+                title: "캐릭터 복제",
+                fieldLabel: "새 캐릭터 이름",
+                initialName: suggestCopyName(slot.character, Object.keys(tags.characters || {}), "_copy"),
+                helpText: ASSET_FOLDER_NAME_HELP,
+                maxLength: ASSET_FOLDER_NAME_MAX_LENGTH,
+                validate: name => validateAssetCharacterName(name, "캐릭터 이름"),
+                onSubmit: name => onDuplicateCharacter(name, slot.character),
+              }}
+            />
+          )}
+          {characterError && !(characterSelected && characterScope === "builtin") && <p className="settings-feedback error" role="alert">{characterError}</p>}
         </div>
 
         {referenceSupported && (

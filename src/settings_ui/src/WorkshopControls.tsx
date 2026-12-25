@@ -2,18 +2,18 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Check, ChevronDown, FlaskConical, Images, LoaderCircle, Mountain, Power, Settings, ShieldCheck, Sparkles, Layers, Blend, WandSparkles } from "lucide-react";
 import { Modal } from "./components";
 import { useWorkshopTailscaleUrl } from "./externalConnection";
-import { disabledWorkshops, useWorkshopNavigation, type Workshop } from "./WorkshopNavigation";
+import { disabledWorkshops, useWorkshopNavigation, workshopLabels, type Workshop } from "./WorkshopNavigation";
 import { collectUnsavedChanges, type UnsavedChange } from "./unsavedChanges";
 import "./workshop-controls.css";
 
 const workspaces = [
-  { id: "setting", label: "설정", description: "설치 · 실행 · 리소스 관리", href: "/setting/", icon: Settings },
-  { id: "illust", label: "삽화", description: "삽화 백업 · 그림 모델 · 봇", href: "/illust/", icon: Images },
-  { id: "emotion", label: "감정 삽화", description: "감정 삽화 · 배경 합성 모드", href: "/emotion/", icon: Blend },
-  { id: "asset", label: "에셋", description: "에셋 생성 · 에셋 일괄 생성", href: "/asset/", icon: Layers },
-  { id: "bg-asset", label: "배경 에셋", description: "배경 생성 · 배경 일괄 생성 · 익스포트", href: "/bg-asset/", icon: Mountain },
-  { id: "lora", label: "로라", description: "에셋 · 봇 · 그림체 LoRA", href: "/lora/", icon: WandSparkles },
-  { id: "lab", label: "실험실", description: "실험적 기능 · LiVE 2D 화", href: "/lab/", icon: FlaskConical },
+  { id: "setting", description: "설치 · 실행 · 리소스 관리", href: "/setting/", icon: Settings },
+  { id: "illust", description: "삽화 백업 · 그림 모델 · 봇", href: "/illust/", icon: Images },
+  { id: "emotion", description: "VN 삽화 · 배경 합성 모드", href: "/emotion/", icon: Blend },
+  { id: "asset", description: "에셋 생성 · 에셋 일괄 생성", href: "/asset/", icon: Layers },
+  { id: "bg-asset", description: "배경 생성 · 배경 일괄 생성 · 익스포트", href: "/bg-asset/", icon: Mountain },
+  { id: "lora", description: "에셋 · 봇 · 그림체 LoRA", href: "/lora/", icon: WandSparkles },
+  { id: "lab", description: "실험적 기능 · LiVE 2D 화", href: "/lab/", icon: FlaskConical },
 ] as const;
 
 export function WorkshopSwitcher({ current, onOpen }: { current: Workshop; onOpen: () => void }) {
@@ -22,6 +22,7 @@ export function WorkshopSwitcher({ current, onOpen }: { current: Workshop; onOpe
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
   const active = workspaces.find(workspace => workspace.id === current)!;
+  const activeLabel = workshopLabels[active.id];
   const ActiveIcon = active.icon;
 
   return <div className="workshop-switcher" onKeyDown={event => {
@@ -31,20 +32,20 @@ export function WorkshopSwitcher({ current, onOpen }: { current: Workshop; onOpe
     if (event.key === "ArrowDown" && !open) { event.preventDefault(); onOpen(); setOpen(true); }
   }}>
     <button ref={trigger} type="button" className="brand workshop-trigger" aria-expanded={open} aria-controls={id}
-      aria-label={`Comfy 공방 ${active.label} · 작업 공간 전환`} onClick={() => { if (!open) onOpen(); setOpen(value => !value); }}>
+      aria-label={`Comfy 공방 ${activeLabel} · 작업 공간 전환`} onClick={() => { if (!open) onOpen(); setOpen(value => !value); }}>
       <span className="brand-mark"><ActiveIcon size={20} /></span>
       <span className="workshop-brand-text">
         <strong>Comfy<span>공방</span><Sparkles size={12} /></strong>
-        <small>{active.label}</small>
+        <small>{activeLabel}</small>
       </span>
       <ChevronDown size={15} className="workshop-caret" />
     </button>
     {open && <nav id={id} className="workshop-popover" aria-label="작업 공간 선택">
       <p>작업 공간 전환</p>
-      {workspaces.map(({ id: key, label, description, href, icon: Icon }) => {
+      {workspaces.map(({ id: key, description, href, icon: Icon }) => {
         const content = <>
           <span className="workshop-option-icon"><Icon size={19} /></span>
-          <span><strong>Comfy 공방 {label}</strong><small>{description}</small></span>
+          <span><strong>{workshopLabels[key]}</strong><small>{description}</small></span>
           {key === current && <Check size={16} className="workshop-selected" />}
         </>;
         if (disabledWorkshops.has(key)) {

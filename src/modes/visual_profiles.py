@@ -167,6 +167,27 @@ def _normalize_aliases(values, *, field: str) -> list[str]:
     return result
 
 
+def _normalize_image_match_hints(values, *, field: str) -> list[str]:
+    if values is None:
+        return []
+    if isinstance(values, str):
+        values = values.split(",")
+    if not isinstance(values, list):
+        error = f"{field}는 문자열 배열이어야 합니다."
+        print(f"[CHARACTER_CARD] 이미지 매칭 힌트 검증 실패: {error}, value={values!r}")
+        raise VisualProfileValidationError(error)
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        hint = _clean_text(value)[:120]
+        if hint and hint.casefold() not in seen:
+            seen.add(hint.casefold())
+            result.append(hint)
+            if len(result) >= 32:
+                break
+    return result
+
+
 def _normalize_rep_images(values, *, field: str) -> list[str]:
     if not isinstance(values, list):
         error = f"{field}는 문자열 배열이어야 합니다."
@@ -341,12 +362,18 @@ def normalize_visual_card(raw: dict, *, field: str = "card") -> dict:
         set(raw) - _CARD_RENDER_KEYS - _CARD_BOOLEAN_METADATA_KEYS - {
             "id", "label", "selection_guide", "visual_context", "aliases", "appearance",
             "default_outfit", "default_outfit_id", "outfits", "outfit_presets",
+            "image_match_hints",
         }
     )
     if unknown:
         error = f"{field}에 지원하지 않는 필드가 있습니다: {unknown}"
         print(f"[CHARACTER_CARD] 카드 필드 검증 실패: {error}")
         raise VisualProfileValidationError(error)
+    image_match_hints = _normalize_image_match_hints(
+        raw.get("image_match_hints"), field=f"{field}.image_match_hints",
+    )
+    if image_match_hints:
+        result["image_match_hints"] = image_match_hints
     for key in _CARD_RENDER_KEYS:
         if key not in raw or key in _DEPRECATED_CARD_RENDER_KEYS:
             continue
@@ -440,6 +467,7 @@ def cards_to_character_profiles(character_name: str, cards: list[dict]) -> dict:
             "default_outfit": deepcopy(card["default_outfit"]),
             "outfit_presets": deepcopy(card["outfit_presets"]),
             "skip_lb_extra_batch_refine": card["skip_lb_extra_batch_refine"],
+            "image_match_hints": deepcopy(card.get("image_match_hints") or []),
             "render_overrides": render_overrides,
         })
     return {
@@ -472,7 +500,7 @@ def character_profiles_to_cards(raw: dict) -> list[dict]:
             key: deepcopy(profile[key]) for key in (
                 "id", "label", "selection_guide", "visual_context", "aliases", "appearance",
                 "default_outfit", "default_outfit_id", "outfits", "outfit_presets",
-                "skip_lb_extra_batch_refine",
+                "skip_lb_extra_batch_refine", "image_match_hints",
             )
             if key in profile
         }

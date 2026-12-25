@@ -1,0 +1,112 @@
+.modal.auto-rep-mode-modal {
+  width: min(540px, calc(100vw - 32px));
+}
+
+.auto-rep-mode-body {
+  display: grid;
+  gap: 14px;
+}
+
+.auto-rep-mode-description {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.auto-rep-mode-body > .field-help,
+.auto-rep-mode-body > .settings-feedback {
+  margin: 0;
+}
+
+.auto-rep-mode-choices {
+  display: grid;
+  gap: 10px;
+}
+
+.auto-rep-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--control-border);
+  border-radius: 10px;
+  background: var(--panel);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.auto-rep-mode-card:hover:not(.disabled) {
+  border-color: var(--rose);
+}
+
+.auto-rep-mode-card.selected {
+  border-color: var(--rose);
+  background: var(--rose-soft);
+}
+
+.auto-rep-mode-card:focus-within {
+  outline: 2px solid var(--rose);
+  outline-offset: 2px;
+}
+
+.auto-rep-mode-card.disabled {
+  opacity: 0.62;
+  background: var(--bg);
+  cursor: not-allowed;
+}
+
+.auto-rep-mode-card > input[type="radio"] {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  flex-shrink: 0;
+  accent-color: var(--rose);
+}
+
+.auto-rep-mode-card-content {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.auto-rep-mode-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.auto-rep-mode-card-head strong {
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.auto-rep-mode-card-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.auto-rep-mode-card-help {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.auto-rep-mode-actions {
+  flex-wrap: wrap;
+}
+
+@media (max-width: 640px) {
+  .auto-rep-mode-actions {
+    justify-content: stretch;
+  }
+
+  .auto-rep-mode-actions .button {
+    flex: 1 1 140px;
+    justify-content: center;
+  }
+}

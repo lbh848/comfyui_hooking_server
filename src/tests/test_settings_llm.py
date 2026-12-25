@@ -141,12 +141,11 @@ class LlmTestTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(streaming=streaming):
                 self.document["draft"]["llms"][9]["stream"] = streaming
                 events = await self.collect()
-                expected_reasoning = self.engine._approx_tokens(self.reasoning)
-                expected_total = expected_reasoning + self.engine._approx_tokens("Hello from the test model")
+                expected_total = self.engine._approx_tokens("Hello from the test model")
                 self.assertEqual(events[-1]["completion_tokens"], expected_total)
                 record = records[-1]
-                self.assertEqual(record["reasoning_tokens"], expected_reasoning)
-                self.assertTrue(record["reasoning_tokens_estimated"])
+                self.assertNotIn("reasoning_tokens", record)
+                self.assertNotIn("reasoning_tokens_estimated", record)
                 self.assertTrue(record["tokens_estimated"])
                 self.assertAlmostEqual(record["tps"], expected_total / record["elapsed"])
 
@@ -171,8 +170,9 @@ class LlmTestTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(success)
                 controlled = True
         self.assertTrue(controlled)
-        self.assertEqual(records[-1]["reasoning_tokens"], thinking)
-        self.assertEqual(records[-1]["completion_tokens"], thinking + self.engine._approx_tokens("Hello "))
+        self.assertNotIn("reasoning_tokens", records[-1])
+        self.assertNotIn("reasoning_tokens_estimated", records[-1])
+        self.assertEqual(records[-1]["completion_tokens"], self.engine._approx_tokens("Hello "))
 
     async def test_provider_error_is_not_success_and_key_is_redacted(self):
         self.fail = True

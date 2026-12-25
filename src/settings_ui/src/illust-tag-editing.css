@@ -13,8 +13,8 @@
 .illust-tag-board-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin: 2px 0 10px; color: var(--muted); font-size: 12px; }
 .illust-tag-board-heading p { margin: 0; }
 .illust-tag-board-heading span { color: var(--rose-dark); }
-.illust-tag-group-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; margin-bottom: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--lavender); flex-shrink: 0; }
-.illust-tag-group-tabs button { display: flex; align-items: center; justify-content: center; gap: 6px; flex: 1 0 auto; min-height: 40px; padding: 6px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 13px; white-space: nowrap; cursor: pointer; }
+.illust-tag-group-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 4px; margin-bottom: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--lavender); flex-shrink: 0; }
+.illust-tag-group-tabs button { display: flex; align-items: center; justify-content: center; gap: 4px; min-width: 0; min-height: 40px; padding: 6px 6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 13px; white-space: nowrap; cursor: pointer; }
 .illust-tag-group-tabs .badge { flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .illust-tag-group-tabs button[aria-selected=true] { background: var(--panel); border-color: var(--rose); color: var(--rose-dark); font-weight: 650; box-shadow: 0 1px 3px #0000000d; }
 .illust-tag-panel { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; overflow-y: auto; }
@@ -82,15 +82,16 @@
 .illust-tag-history-image { border: 0; background: var(--lavender); padding: 0; cursor: zoom-in; }
 .illust-tag-history-image img { width: 100%; height: 130px; object-fit: contain; display: block; }
 .illust-tag-prompt-preview { max-height: 55vh; padding: 14px; background: var(--lavender); border-radius: 8px; }
-.illust-negative-tag-stack { display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
-.illust-shared-negative-box { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--lavender); }
-.illust-shared-negative-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
-.illust-shared-negative-head label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 13px; }
-.illust-shared-negative-box textarea { width: 100%; min-height: 54px; resize: vertical; }
-.illust-shared-negative-box .field-help { margin: 0; }
+.illust-tag-panel-stack { display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
+.illust-tag-panel-stack > .illust-tag-edit { flex: 1 1 0; min-height: 190px; }
+.illust-tag-panel-stack .illust-tag-edit > .field textarea { min-height: 96px; }
+.illust-tag-secondary-panel { gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.illust-tag-secondary-panel > .field-help, .illust-tag-secondary-panel p { margin: 0; }
+.illust-tag-secondary-panel input { width: 100%; min-width: 0; }
+.illust-tag-secondary-panel .illust-secondary-candidates { max-height: 220px; }
 @media (min-width: 1001px) and (max-width: 1200px) {
   .illust-tag-workspace { gap: 12px; }
-  .illust-tag-group-tabs button { font-size: 12px; }
+  .illust-tag-group-tabs button { font-size: 12px; padding: 6px 4px; gap: 3px; }
 }
 @media (max-width: 1000px) {
   .illust-tag-workspace { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); grid-template-areas: "images source" "board board"; overflow-y: auto; align-content: start; }
@@ -99,6 +100,7 @@
   .illust-tag-original > .illust-tag-source { max-height: 300px; flex: auto; }
   .illust-tag-board { min-height: 380px; }
   .illust-tag-panel { overflow: visible; }
+  .illust-tag-panel-stack > .illust-tag-edit { flex: 1 0 auto; }
 }
 @media (max-width: 760px) {
   .modal.illust-tag-editor-modal { width: calc(100vw - 16px); height: calc(100dvh - 16px); max-height: calc(100dvh - 16px); }
@@ -107,7 +109,8 @@
   .illust-tag-images, .illust-tag-original, .illust-tag-board { flex-shrink: 0; }
   .illust-tag-board { min-height: 0; }
   .illust-tag-board .illust-tag-edit { min-height: 220px; }
-  .illust-tag-group-tabs button { font-size: 12px; }
+  .illust-tag-board .illust-tag-panel-stack > .illust-tag-edit { min-height: 190px; }
+  .illust-tag-group-tabs button { font-size: 12px; padding: 6px 4px; }
   .illust-tag-toolbar { align-items: flex-start; }
   .illust-tag-toolbar > .illust-actions { gap: 6px; }
   .illust-tag-toolbar .button { padding: 8px; font-size: 11px; }

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import io
 import os
 from pathlib import Path
@@ -178,6 +178,26 @@ def _write_plans_to_zip(
     return completed_files
 
 
+@contextmanager
+def open_export_zip(destination: Path, compression: int, cancel_event: threading.Event | None = None):
+    """Write a ZIP beside its destination and publish it only when complete."""
+    destination = Path(destination).resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f"{destination.name}.part")
+    try:
+        with zipfile.ZipFile(temporary, "w", compression, allowZip64=True) as archive:
+            yield archive
+        if cancel_event is not None and cancel_event.is_set():
+            raise AssetExportCancelledError("ZIP 내보내기가 취소되었습니다.")
+        os.replace(temporary, destination)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def write_asset_export_zip(
     mode,
     plans: list[tuple[str, dict]],
@@ -188,32 +208,16 @@ def write_asset_export_zip(
     cancel_event: threading.Event | None = None,
 ) -> dict:
     """Stream selected export plans directly into a disk-backed ZIP file."""
-    destination = Path(destination).resolve()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(f"{destination.name}.part")
-    try:
-        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
-            file_count = _write_plans_to_zip(
-                mode,
-                plans,
-                archive,
-                postprocess_settings=postprocess_settings,
-                on_progress=on_progress,
-                cancel_event=cancel_event,
-            )
-        if cancel_event is not None and cancel_event.is_set():
-            raise AssetExportCancelledError("ZIP 내보내기가 취소되었습니다.")
-        os.replace(temporary, destination)
-        return {
-            "file_count": file_count,
-            "size": destination.stat().st_size,
-        }
-    except BaseException:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    with open_export_zip(destination, zipfile.ZIP_DEFLATED, cancel_event) as archive:
+        file_count = _write_plans_to_zip(
+            mode,
+            plans,
+            archive,
+            postprocess_settings=postprocess_settings,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+    return {"file_count": file_count, "size": Path(destination).stat().st_size}
 
 
 def export_asset_zip(
@@ -237,13 +241,14 @@ def export_asset_zip(
 class AssetExportJobManager:
     """Tracks asynchronous asset/background ZIP export jobs and temporary download files."""
 
-    def __init__(self, project_root: Path = SOURCE_DIR):
+    def __init__(self, project_root: Path = SOURCE_DIR, *, folder: str = "asset-export"):
         self.project_root = Path(project_root).resolve()
+        self.folder = folder
         self._lock = threading.Lock()
         self._jobs: dict[str, dict] = {}
 
     def _export_dir(self) -> Path:
-        target = runtime_temp_root(self.project_root) / "asset-export"
+        target = runtime_temp_root(self.project_root) / self.folder
         target.mkdir(parents=True, exist_ok=True)
         return target
 
@@ -325,13 +330,39 @@ class AssetExportJobManager:
         apply_postprocess: bool,
         format_error: Callable[[str], str] | None = None,
     ) -> dict:
+        return self.start_zip_job(
+            workspace=workspace,
+            write=lambda zip_path, on_progress, cancel_event: write_asset_export_zip(
+                mode, plans, zip_path, postprocess_settings=postprocess_settings,
+                on_progress=on_progress, cancel_event=cancel_event,
+            ),
+            total_files=sum(plan["file_count"] for _, plan in plans),
+            total_items=len(plans),
+            first_item=plans[0][0] if plans else "",
+            filename=filename,
+            apply_postprocess=apply_postprocess,
+            format_error=format_error,
+        )
+
+    def start_zip_job(
+        self,
+        *,
+        workspace: str,
+        write: Callable[[Path, Callable[[dict], None], threading.Event], dict],
+        total_files: int,
+        total_items: int,
+        first_item: str,
+        filename: str,
+        apply_postprocess: bool = False,
+        format_error: Callable[[str], str] | None = None,
+    ) -> dict:
+        """Run any ZIP writer as a tracked job; it returns file_count and size."""
         self.sweep()
         job_id = secrets.token_urlsafe(18)
         export_dir = self._export_dir().resolve()
         zip_path = (export_dir / f"{job_id}.zip").resolve()
         part_path = zip_path.with_name(f"{zip_path.name}.part")
         now = time.monotonic()
-        total_files = sum(plan["file_count"] for _, plan in plans)
         cancel_event = threading.Event()
         job = {
             "job_id": job_id,
@@ -341,9 +372,9 @@ class AssetExportJobManager:
             "percent": 0,
             "total_files": total_files,
             "completed_files": 0,
-            "total_items": len(plans),
+            "total_items": total_items,
             "completed_items": 0,
-            "current_item": plans[0][0] if plans else "",
+            "current_item": first_item,
             "current_file": "",
             "current_action": "",
             "apply_postprocess": bool(apply_postprocess),
@@ -374,14 +405,7 @@ class AssetExportJobManager:
 
         def _worker() -> None:
             try:
-                written = write_asset_export_zip(
-                    mode,
-                    plans,
-                    zip_path,
-                    postprocess_settings=postprocess_settings,
-                    on_progress=_on_progress,
-                    cancel_event=cancel_event,
-                )
+                written = write(zip_path, _on_progress, cancel_event)
                 finished = time.monotonic()
                 with self._lock:
                     current = self._jobs.get(job_id)
@@ -402,7 +426,7 @@ class AssetExportJobManager:
                         phase="completed",
                         percent=100,
                         completed_files=written["file_count"],
-                        completed_items=len(plans),
+                        completed_items=total_items,
                         current_item="",
                         current_file="",
                         current_action="",

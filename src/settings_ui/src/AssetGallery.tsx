@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronRight, Clock3, Download, FolderOpen, Pencil, RefreshCw, Star, Trash2, UserRound, WandSparkles } from "lucide-react";
+import { Check, CheckSquare, ChevronRight, Clock3, Download, Eye, FolderOpen, Pencil, RefreshCw, Star, Trash2, UserRound, WandSparkles } from "lucide-react";
 import { Empty, Modal, Panel } from "./components";
 import { AssetImageEdit } from "./AssetImageEdit";
 import { AssetCharacterFolders, AssetOutfitFolders, formatNonRepresentativeResult, summarizeNonRepresentativeImages, type AssetGallerySortOrder } from "./AssetGalleryGroups";
+import { AssetImageBulkDeleteModal, AssetImageSelectionBar, formatBulkImageDeleteResult, useAssetImageSelection } from "./AssetImageBulkDelete";
 import { IllustrationMaskOverlay } from "./IllustrationMaskPreview";
 import { assetMedia, assetOutputLabels, assetRequest, useAssetResource, type AssetRecord } from "./asset";
 import { withAssetPostprocessMedia, type PostprocessPreviewBannerState } from "./assetPostprocess";
@@ -187,24 +188,35 @@ export function AssetGallery({ tags, selection, focusTarget = null, onFocusConsu
   const names = [...new Set<string>([...Object.keys(groupTags.characters || {}), ...(characters.data?.characters || [])])];
   const groupFor = (name: string): string => groupTags.characters?.[name]?.group || "";
   const groupNames = [...new Set(names.map(groupFor).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ko"));
-  const visibleImages: AssetRecord[] = (images.data?.images || []).filter((item: AssetRecord) => item.filename.includes(search));
-  const representative: AssetRecord | undefined = images.data?.images?.find((image: AssetRecord) => image.is_representative);
+  const allImages: AssetRecord[] = useMemo(() => images.data?.images || [], [images.data?.images]);
+  const visibleImages: AssetRecord[] = useMemo(() => {
+    const filtered = allImages.filter((item: AssetRecord) => item.filename.includes(imageSearch));
+    filtered.sort((left, right) => {
+      const byName = left.filename.localeCompare(right.filename, "ko", { numeric: true });
+      if (sortOrder === "name-asc") return byName;
+      if (sortOrder === "name-desc") return -byName;
+      const byTime = (imageTime(left)?.date.getTime() || 0) - (imageTime(right)?.date.getTime() || 0);
+      return sortOrder === "newest" ? -byTime || -byName : byTime || byName;
+    });
+    return filtered;
+  }, [allImages, imageSearch, sortOrder]);
+  const imageSelection = useAssetImageSelection({
+    enabled: !onPick && !!character && !!combination,
+    folderKey: selectionKey({ character, ...combination }),
+    imagesLoaded: images.data !== null,
+    allImages,
+    visibleImages,
+  });
+  const representative: AssetRecord | undefined = allImages.find((image: AssetRecord) => image.is_representative);
   const nonRepSummary = useMemo(
     () => (character
       ? summarizeNonRepresentativeImages(
-        combination ? (images.data?.images || []) : (gallery.data?.gallery || []),
+        combination ? allImages : (gallery.data?.gallery || []),
         combination ? "images" : "folders",
       )
       : { deletableCount: 0, folderCount: 0, skippedNoRepCount: 0, hasRepresentative: false }),
-    [character, combination, images.data?.images, gallery.data?.gallery],
+    [character, combination, allImages, gallery.data?.gallery],
   );
-  visibleImages.sort((left, right) => {
-    const byName = left.filename.localeCompare(right.filename, "ko", { numeric: true });
-    if (sortOrder === "name-asc") return byName;
-    if (sortOrder === "name-desc") return -byName;
-    const byTime = (imageTime(left)?.date.getTime() || 0) - (imageTime(right)?.date.getTime() || 0);
-    return sortOrder === "newest" ? -byTime || -byName : byTime || byName;
-  });
   const showPostprocess = !onPick && !!postprocess?.active && postprocessPreview;
   const activePostprocessRevision = showPostprocess ? (postprocess?.revision || "1") : "";
   const rawImageUrl = (image: AssetRecord) => assetMedia(character, combination!.outfit, combination!.expression, image.filename);
@@ -295,6 +307,7 @@ export function AssetGallery({ tags, selection, focusTarget = null, onFocusConsu
       const result = await assetRequest(`asset_mode/${path}`, { ...target, filename: image.filename });
       if (path === "delete_image") {
         setPreview(null); setDeleting(null);
+        imageSelection.removeFilenames([image.filename]);
         if (result.folder_removed) setMessage("마지막 이미지를 삭제하여 빈 폴더도 함께 정리했습니다.");
       }
       // Refresh in place so card actions preserve the gallery's scroll position.
@@ -321,6 +334,7 @@ export function AssetGallery({ tags, selection, focusTarget = null, onFocusConsu
         expression: targetCombination?.expression || "",
       });
       setCleanupOpen(false);
+      imageSelection.exitSelecting();
       setPreview(current => (current && !current.is_representative ? null : current));
       setMessage(formatNonRepresentativeResult(result, !!targetCombination));
       const [updatedGallery, updatedCharacters, updatedImages] = await Promise.all([
@@ -336,13 +350,65 @@ export function AssetGallery({ tags, selection, focusTarget = null, onFocusConsu
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { imageWriting.current = false; setBusy(false); }
   }
+  async function deleteSelectedImages() {
+    if (!character || !combination || busy || imageWriting.current || onPick) return;
+    const targetFilenames = imageSelection.selectedFilenames;
+    if (!targetFilenames.length) return;
+    const targetCharacter = character;
+    const targetCombination = combination;
+    imageWriting.current = true; setBusy(true); setError(""); setMessage("");
+    try {
+      const result = await assetRequest("asset_mode/delete_image", {
+        character: targetCharacter,
+        outfit: targetCombination.outfit,
+        expression: targetCombination.expression,
+        filenames: targetFilenames,
+      });
+      const deletedNames: string[] = Array.isArray(result.deleted_filenames) ? result.deleted_filenames : targetFilenames;
+      const failedItems: AssetRecord[] = Array.isArray(result.failed) ? result.failed : [];
+      const deletedSet = new Set(deletedNames);
+      imageSelection.setConfirmOpen(false);
+      imageSelection.removeFilenames(deletedNames);
+      setPreview(current => (current && deletedSet.has(current.filename) ? null : current));
+      setMessage(formatBulkImageDeleteResult(result));
+      if (failedItems.length > 0) {
+        setError(`${failedItems.length}장은 삭제하지 못했습니다.`);
+      }
+      const [updatedImages, updatedGallery, updatedCharacters] = await Promise.all([
+        assetRequest(`asset_mode/characters/${encodeURIComponent(targetCharacter)}/outfits/${encodeURIComponent(targetCombination.outfit)}/expressions/${encodeURIComponent(targetCombination.expression)}/images`),
+        assetRequest(`asset_mode/characters/${encodeURIComponent(targetCharacter)}/gallery`),
+        assetRequest("asset_mode/characters"),
+      ]);
+      images.setData(updatedImages);
+      gallery.setData(updatedGallery);
+      characters.setData(updatedCharacters);
+      if (!updatedImages.images?.length || !failedItems.length) {
+        imageSelection.exitSelecting();
+      }
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { imageWriting.current = false; setBusy(false); }
+  }
   useAssetGalleryKeyboard({
-    enabled: keyboardEnabled && !onPick && !deletingFolder && !cleanupOpen, busy, level: selectionKey({ character, ...combination }),
+    enabled: keyboardEnabled && !onPick && !deletingFolder && !cleanupOpen && !imageSelection.confirmOpen, busy, level: selectionKey({ character, ...combination }),
     area: combination ? imageScrollArea : scrollArea, previewArea, deleteActions, previewKey: preview?.filename || null, deleting: !!deleting,
-    onBack: character ? () => { void browse(combination ? character : ""); } : null,
+    onBack: imageSelection.selecting ? () => imageSelection.exitSelecting() : character ? () => { void browse(combination ? character : ""); } : null,
     onClosePreview: () => setPreview(null), onCloseDelete: () => setDeleting(null),
     onPreview: key => { const image = visibleImages.find(image => image.filename === key); if (image) setPreview(image); },
-    onDelete: key => { const image = combination && images.data?.images?.find((image: AssetRecord) => image.filename === key); if (image) requestDelete(image); },
+    onDelete: key => {
+      if (preview) {
+        const image = combination && images.data?.images?.find((image: AssetRecord) => image.filename === key);
+        if (image) requestDelete(image);
+        return;
+      }
+      if (imageSelection.selecting) {
+        if (imageSelection.selectedFilenames.length > 0) {
+          setError(""); setMessage(""); imageSelection.setConfirmOpen(true);
+        }
+        return;
+      }
+      const image = combination && images.data?.images?.find((image: AssetRecord) => image.filename === key);
+      if (image) requestDelete(image);
+    },
     onRepresentative: key => {
       const image = combination && images.data?.images?.find((image: AssetRecord) => image.filename === key);
       if (image) void action("set_representative", image);
@@ -370,6 +436,14 @@ export function AssetGallery({ tags, selection, focusTarget = null, onFocusConsu
   return <>
     {controls && <section className="panel asset-generation-toolbar" aria-label="에셋 생성 도구">{controls}{navigation}</section>}
     <Panel className={`asset-gallery-panel${internalScroll ? " asset-gallery-scroll-panel" : ""}${scrollable ? " asset-gallery-bounded" : ""}${className ? ` ${className}` : ""}`} title={onPick ? "에셋 갤러리" : "생성된 에셋"} aside={<div className="asset-gallery-header-actions">
+      {!onPick && character && combination && <button
+        type="button"
+        className="button secondary asset-gallery-select-toggle"
+        aria-pressed={imageSelection.selecting}
+        disabled={busy || (!imageSelection.selecting && !allImages.length)}
+        title={imageSelection.selecting ? "다중 선택 모드를 종료합니다." : "삭제할 이미지를 여러 장 선택합니다."}
+        onClick={() => { setError(""); setMessage(""); imageSelection.toggleSelecting(); }}
+      ><CheckSquare size={14} aria-hidden="true" />{imageSelection.selecting ? "선택 종료" : "다중 선택"}</button>}
       {!onPick && character && <button
         type="button"
         className="button secondary asset-gallery-cleanup-button"
@@ -405,16 +479,39 @@ export function AssetGallery({ tags, selection, focusTarget = null, onFocusConsu
       {character && !gallery.data && !gallery.error && <p role="status">에셋을 불러오는 중…</p>}
       {(character ? gallery.data && !gallery.data.gallery?.length : !names.length) && <Empty title="에셋이 없습니다">캐릭터와 프리셋을 선택해 이미지를 생성하세요.</Empty>}
     </div>
+    {!onPick && character && combination && imageSelection.selecting && <AssetImageSelectionBar
+      totalCount={allImages.length}
+      visibleCount={visibleImages.length}
+      selectedCount={imageSelection.selectedFilenames.length}
+      nonRepCount={imageSelection.visibleNonRepFilenames.length}
+      filtered={!!imageSearch.trim()}
+      allVisibleSelected={imageSelection.allVisibleSelected}
+      allNonRepSelected={imageSelection.allNonRepSelected}
+      busy={busy}
+      onSelectNonRep={imageSelection.selectNonRepresentative}
+      onSelectAll={imageSelection.selectAllVisible}
+      onClear={imageSelection.clearSelection}
+      onDelete={() => { setError(""); setMessage(""); imageSelection.setConfirmOpen(true); }}
+      onExit={imageSelection.exitSelecting}
+    />}
     {character && combination && <div className="asset-gallery-body" data-keyboard-enabled={keyboardEnabled || undefined} ref={imageScrollArea} tabIndex={internalScroll ? 0 : undefined} role={internalScroll ? "region" : undefined} aria-label={internalScroll ? "생성된 에셋 목록" : undefined}>
       {feedback}
-      <div className="asset-gallery-grid asset-gallery-images">{visibleImages.map((image: AssetRecord) => <div className={`asset-image-card${image.is_representative ? " is-representative" : ""}`} key={image.filename}><button type="button" className="asset-image" data-asset-gallery-item={image.filename} disabled={busy} onClick={() => void openImage(image)}>
-            <div className="asset-image-preview"><img loading="lazy" src={imageUrl(image)} alt={image.filename} />{image.is_representative && representativeBadge}</div><span className="asset-image-caption"><span className="asset-image-filename" title={image.filename}>{image.filename}</span>{generationDuration(image) && <span className="asset-image-duration" title={durationHint}><Clock3 size={12} />{generationDuration(image)}</span>}</span></button>
+      <div className="asset-gallery-grid asset-gallery-images">{visibleImages.map((image: AssetRecord) => {
+        const isSelected = imageSelection.selecting && imageSelection.selectedFilenameSet.has(image.filename);
+        return <div className={`asset-image-card${image.is_representative ? " is-representative" : ""}${imageSelection.selecting ? " is-selecting" : ""}${isSelected ? " is-delete-selected" : ""}`} key={image.filename}><button type="button" className="asset-image" data-asset-gallery-item={image.filename} aria-pressed={imageSelection.selecting ? isSelected : undefined} disabled={busy} onMouseDown={imageSelection.selecting ? event => { if (event.shiftKey) event.preventDefault(); } : undefined} onClick={event => { if (imageSelection.selecting) imageSelection.toggleImage(image.filename, event.shiftKey); else void openImage(image); }}>
+            <div className="asset-image-preview"><img loading="lazy" src={imageUrl(image)} alt={image.filename} />{image.is_representative && representativeBadge}{imageSelection.selecting && <span className={`asset-image-select-badge${isSelected ? " is-selected" : ""}`} aria-hidden="true">{isSelected && <Check size={14} strokeWidth={3} />}</span>}</div><span className="asset-image-caption"><span className="asset-image-filename" title={image.filename}>{image.filename}</span>{generationDuration(image) && <span className="asset-image-duration" title={durationHint}><Clock3 size={12} />{generationDuration(image)}</span>}</span></button>
             {!onPick && <div className="asset-image-actions">
-              <button type="button" className="button secondary" disabled={busy} aria-pressed={!!image.is_representative} onClick={() => void action("set_representative", image)}><Star size={14} />{image.is_representative ? "대표 해제" : "대표 설정"}</button>
-              <button type="button" className="button secondary" disabled={busy || image.is_animated} title={image.is_animated ? "영상 에셋에는 EDIT 툴을 사용할 수 없습니다" : "EDIT 툴 호출"} onClick={() => { setMessage(""); setEditing({ image, character, outfit: combination!.outfit, expression: combination!.expression, url: rawImageUrl(image) }); }}><Pencil size={14} />Edit</button>
-              <button type="button" className="button danger" disabled={busy} aria-label={`${image.filename} 삭제`} onClick={() => requestDelete(image)}><Trash2 size={14} />삭제</button>
+              {imageSelection.selecting ? <>
+                <label className="asset-check asset-image-select-check" onMouseDown={imageSelection.onCheckboxLabelMouseDown}><input type="checkbox" disabled={busy} aria-label={`${image.filename} 삭제 선택`} checked={isSelected} onKeyDown={imageSelection.onCheckboxKeyDown} onChange={event => imageSelection.onCheckboxChange(image.filename, event)} /><span>선택</span></label>
+                <button type="button" className="button secondary asset-image-preview-button" disabled={busy} onClick={() => void openImage(image)}><Eye size={14} aria-hidden="true" />크게 보기</button>
+              </> : <>
+                <button type="button" className="button secondary" disabled={busy} aria-pressed={!!image.is_representative} onClick={() => void action("set_representative", image)}><Star size={14} />{image.is_representative ? "대표 해제" : "대표 설정"}</button>
+                <button type="button" className="button secondary" disabled={busy || image.is_animated} title={image.is_animated ? "영상 에셋에는 EDIT 툴을 사용할 수 없습니다" : "EDIT 툴 호출"} onClick={() => { setMessage(""); setEditing({ image, character, outfit: combination!.outfit, expression: combination!.expression, url: rawImageUrl(image) }); }}><Pencil size={14} />Edit</button>
+                <button type="button" className="button danger" disabled={busy} aria-label={`${image.filename} 삭제`} onClick={() => requestDelete(image)}><Trash2 size={14} />삭제</button>
+              </>}
             </div>}
-          </div>)}</div>
+          </div>;
+      })}</div>
       {!images.data && !images.error && <p role="status">에셋을 불러오는 중…</p>}
       {images.data && !images.data.images?.length && <Empty title="에셋이 없습니다">캐릭터와 프리셋을 선택해 이미지를 생성하세요.</Empty>}
     </div>}
@@ -466,6 +563,17 @@ export function AssetGallery({ tags, selection, focusTarget = null, onFocusConsu
         {error && <p className="settings-feedback error" role="alert">{error}</p>}
         <div className="modal-actions" ref={deleteActions}><button type="button" className="button secondary" autoFocus disabled={busy} onClick={() => setDeleting(null)}>취소</button><button type="button" className="button danger" disabled={busy} onClick={() => void action("delete_image", deleting.image, { character: deleting.character, outfit: deleting.outfit, expression: deleting.expression })}><Trash2 size={15} />{busy ? "삭제 중…" : "삭제"}</button></div>
       </Modal>}
+      {imageSelection.confirmOpen && character && combination && <AssetImageBulkDeleteModal
+        title="선택한 에셋 삭제"
+        locationLabel={`${character} / ${combination.outfit} / ${combination.expression}`}
+        images={imageSelection.selectedImages}
+        allImagesCount={allImages.length}
+        busy={busy}
+        error={error}
+        imageUrl={imageUrl}
+        onClose={() => imageSelection.setConfirmOpen(false)}
+        onConfirm={() => void deleteSelectedImages()}
+      />}
       {cleanupOpen && character && <Modal title="대표 외 이미지 일괄 삭제" className="asset-delete-modal" backgroundable={false} closeDisabled={busy} onClose={() => setCleanupOpen(false)}>
         <div className="asset-delete-target">
           {combination && representative && <img src={imageUrl(representative)} alt="유지되는 대표 이미지" />}

@@ -966,6 +966,7 @@ def _profile_with(
         profile["vram_mode"] = vram_mode
     if dynamic_off is not None:
         profile["disable_dynamic_vram"] = dynamic_off
+        profile["vram_management_mode"] = "disabled" if dynamic_off else "dynamic"
     extra_values = list(parse_comfy_extra_args(str(profile.get("extra_args") or "")))
     if cpu_vae is not None:
         extra_values = [value for value in extra_values if value != "--cpu-vae"]

@@ -6,6 +6,7 @@ from uuid import UUID
 from aiohttp import web
 
 from modes import illustration_context_pipeline as pipeline
+from modes.archive_asset_scripts import load_bot_archive_asset_scripts
 from modes.bot_mode import bot_scope
 from modes.character_lore import (
     classify_lore_images, format_character_lore, generate_lore_npc_cards, normalize_character_lore,
@@ -49,18 +50,39 @@ def register_lore_npcs(server):
         try:
             body = await request.json()
             bot_name = body.get("bot_name")
-            bot, _ = server.bot_mode._bot_archive_store(bot_name)
+            bot, archive_store = server.bot_mode._bot_archive_store(bot_name)
             workshop = "emotion" if bot_scope() == "emotion" else "illustration"
             selected_key = "emotion_bot_selected" if workshop == "emotion" else "bot_selected"
             snapshot = server._capture_illustration_runtime_snapshot(
                 {**server.app_config, selected_key: bot_name}, workshop=workshop)
             if request.path.endswith(("/generate", "/analyze")):
-                analysis = await run(body, generate_lore_npc_cards, body.get("entries"), bot,
-                    batch_chars=body.get("batch_chars", 20000), toggles=snapshot["illustration_context_toggles"],
-                    workshop=workshop)
+                raw_asset_scripts = body.get("asset_scripts")
+                if not raw_asset_scripts:
+                    raw_asset_scripts = await asyncio.to_thread(
+                        load_bot_archive_asset_scripts, archive_store.directory,
+                    )
+                analysis = await run(
+                    body,
+                    generate_lore_npc_cards,
+                    body.get("entries"),
+                    bot,
+                    batch_chars=body.get("batch_chars", 20000),
+                    toggles=snapshot["illustration_context_toggles"],
+                    workshop=workshop,
+                    filenames=body.get("filenames"),
+                    global_notes=body.get("global_notes"),
+                    asset_scripts=raw_asset_scripts,
+                )
                 return web.json_response({"candidates": [], **analysis})
             if request.path.endswith("/classify_images"):
-                classified = await run(body, classify_lore_images, body, bot)
+                classify_body = body
+                if not body.get("asset_scripts"):
+                    saved_scripts = await asyncio.to_thread(
+                        load_bot_archive_asset_scripts, archive_store.directory,
+                    )
+                    if saved_scripts:
+                        classify_body = {**body, "asset_scripts": saved_scripts}
+                classified = await run(body, classify_lore_images, classify_body, bot)
                 return web.json_response({"groups": [], **classified})
 
             entries = normalize_character_lore(body.get("entries"))
@@ -79,15 +101,32 @@ def register_lore_npcs(server):
                 return await render_character_image(server, root, render_bot, snapshot,
                     npc_generated=True, label=f"NPC 대표 이미지 · {name}")
 
+            def _has_appearance_tags(card_dict) -> bool:
+                if not isinstance(card_dict, dict):
+                    return False
+                appearance = card_dict.get("appearance")
+                if isinstance(appearance, list):
+                    return any(str(tag).strip() for tag in appearance)
+                return bool(str(appearance or "").strip())
+
             source = ""
             prompts = {}
             prepared_cards = None
-            if "card" in candidate:
+            profiles = candidate.get("profiles") if isinstance(candidate.get("profiles"), list) else []
+            has_prepared_appearance = (
+                _has_appearance_tags(profiles[0].get("card") if profiles and isinstance(profiles[0], dict) else profiles[0] if profiles else None)
+                if profiles
+                else _has_appearance_tags(candidate.get("card"))
+            )
+            if profiles and has_prepared_appearance:
+                prepared_cards = {name: {"profiles": profiles, **(candidate.get("card") or {})}}
+            elif "card" in candidate and has_prepared_appearance:
                 prepared_cards = {name: candidate["card"]}
-            elif request.path.endswith("/register"):
+            elif request.path.endswith("/register") and "card" not in candidate and not profiles:
                 raise ValueError("생성한 외형 카드가 없습니다. 로어북 기반 NPC 생성을 다시 실행하세요.")
             else:
-                # A form already open before the combined generation has only candidate identities.
+                # Either an older form with only candidate identities or an image-backed profile
+                # whose images were manually unassigned (empty appearance tags).
                 source = "\n\n".join(f"[{anchor}] {format_character_lore([entry])}"
                                      for anchor, entry in zip(anchors, entries))
                 if len(source) > 24000:

@@ -23,6 +23,7 @@ from comfy_allocation import (
     CURRENT_COMFY_EXECUTION_TARGET,
     REMOTE_COMFY_TARGETS,
 )
+from llm_token_usage import usage_history_fields
 from modes import llm_service
 from modes.lighbd_service import _log_lighbd_history
 
@@ -761,6 +762,7 @@ class QwenEditMode:
                     "output": translated,
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
+                    **usage_history_fields(metadata),
                     "elapsed": round(elapsed, 3),
                     "tps": round(tps, 2),
                     "status": "ok",
@@ -802,6 +804,7 @@ class QwenEditMode:
                     "task_key": "qwen_edit_translate",
                     "input": messages,
                     "output": "",
+                    **usage_history_fields(metadata),
                     "elapsed": round(elapsed, 3),
                     "status": "error",
                     "error": error_text,

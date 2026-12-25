@@ -75,8 +75,6 @@ def backup_policy(path: str | Path) -> BackupPolicy | None:
                 return BackupPolicy(parent / "backups/presets/user" / relative)
             if parts[0] == "chain_presets" and (len(parts) == 2 or len(parts) == 3 and parts[1] == "hidden"):
                 return BackupPolicy(parent / "backups/presets/user" / relative, ignored_keys=("saved_at",))
-            if relative.as_posix() == "prompts/bot_system_prompt/presets.json":
-                return BackupPolicy(parent / "backups/presets/user" / relative)
     return None
 
 
@@ -600,7 +598,6 @@ def backup_presets(project_root: str | Path) -> dict:
     paths.update(root / relative for relative in (
         "src/defaults/illustration/bot.json", "src/defaults/emotion/bot.json",
         "src/prompts/bot_system_prompt/presets.json",
-        "data/prompts/bot_system_prompt/presets.json",
     ))
     saved, errors = [], []
     for path in sorted(paths):

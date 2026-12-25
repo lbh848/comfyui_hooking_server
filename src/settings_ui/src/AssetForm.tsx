@@ -12,7 +12,7 @@ import { AssetReferences } from "./AssetReferences";
 import { useIllustrationModelSelection } from "./IllustrationModelSelection";
 import { assetModelPreset, assetStyleMaskBox, assetStyleValues, loadAssetCharacterSettings } from "./asset";
 import { AssetMaskCanvas } from "./AssetMaskCanvas";
-import { AssetGroupedOptions, AssetScopeControls, type AssetScopeAction } from "./AssetScopeControls";
+import { AssetGroupedOptions, AssetScopeControls, suggestCopyName, type AssetScopeAction } from "./AssetScopeControls";
 import { assetBatchSelectValue, assetBatchSkip } from "./assetBatch";
 import { PresetManagementLink } from "./PresetManagementLink";
 
@@ -43,7 +43,8 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
   const shows = (key: string) => (!field || field === key) && (!fields || fields.includes(key));
   const characterLocked = characterReadOnly || tags.preset_scopes?.characters?.[slot.character] === "builtin" && !builtinUnlockToken;
   const tagOptions = (values: AssetRecord, category: string) => <AssetGroupedOptions items={Object.keys(values).map(name => ({ id: name, name,
-    scope: tags.preset_scopes?.[category]?.[name] || "local" }))} />;
+    scope: tags.preset_scopes?.[category]?.[name] || "local",
+    group: tags.preset_groups?.[category]?.[name] || "" }))} />;
   function applyCharacter(name: string, catalog: AssetRecord, keepValues = false) {
     if (onCharacterSelect) onCharacterSelect(name, catalog, keepValues);
     else onChange({ ...(keepValues ? {} : loadAssetCharacterSettings(name, catalog).values), character: name });
@@ -62,8 +63,10 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
     return <button type="button" className="button" disabled={disabled || busy} aria-label={`${label} 프리셋으로 저장`}
       onClick={() => {
         setError(""); setPendingOverwrite(null);
-        setDialog({ key, category, raw, name: slot[key] ? `${slot[key]} 복사` : "", text,
-          scope: tags.preset_scopes?.[category]?.[slot[key]] || "local" });
+        setDialog({ key, category, raw, name: slot[key] || "", text,
+          scope: tags.preset_scopes?.[category]?.[slot[key]] || "local",
+          group: tags.preset_scopes?.[category]?.[slot[key]] === "local" ? (tags.preset_groups?.[category]?.[slot[key]] || "") : "",
+          newGroupMode: false });
       }}><Save size={13} />프리셋으로 저장</button>;
   }
   function presetSendActions(category: string, label: string, onSend: () => void) {
@@ -174,7 +177,8 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
           }
         }
         const saved = await presetRequest<{ name: string }>("save", { category: dialog.category, name, tags_text: dialog.text,
-          scope: dialog.scope, builtin_unlock_token: presetUnlockToken, operation: replacement ? "update" : "create",
+          scope: dialog.scope, group: dialog.scope === "local" ? String(dialog.group || "").trim() : "",
+          builtin_unlock_token: presetUnlockToken, operation: replacement ? "update" : "create",
           original_name: replacement?.name, target_state: "active" }, revision);
         onChange({ [dialog.key]: saved.name, [dialog.raw]: isNaturalLanguageDialog ? dialog.text.trim() : [dialog.text] });
       }
@@ -217,7 +221,7 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
       {!section && <h3 className="asset-section-heading">캐릭터 설정</h3>}
       {showPresetSelectors && shows("character") && <div className="field asset-character-controls"><label>캐릭터<SearchableSelect aria-label="캐릭터" value={slot.character || ""} onChange={event => void selectCharacter(event.target.value)}><option value="">캐릭터 선택</option>{slot.character && !tags.characters?.[slot.character] && <option value={slot.character}>{slot.character}</option>}{tagOptions(tags.characters || {}, "characters")}</SearchableSelect></label>
         {mode !== "presets" && <div className="asset-actions"><button type="button" className="button" onClick={() => { setError(""); setDialog({ character: true, name: "" }); }}><Plus size={13} />추가</button>
-          <button type="button" className="button" disabled={!slot.character} onClick={() => { setError(""); setDialog({ character: true, name: `${slot.character}_copy`, source: slot.character }); }}><Copy size={13} />복제</button>
+          <button type="button" className={`button${characterLocked ? " primary" : ""}`} disabled={!slot.character} onClick={() => { setError(""); setDialog({ character: true, name: suggestCopyName(slot.character, Object.keys(tags.characters || {}), "_copy"), source: slot.character }); }}><Copy size={13} />{characterLocked ? "사용자로 복제" : "복제"}</button>
           <button type="button" className="button danger" disabled={!slot.character || characterLocked} onClick={async () => {
             if (!window.confirm(`캐릭터 “${slot.character}”와 저장된 모든 에셋 이미지를 삭제할까요? 이 작업은 되돌릴 수 없습니다.`)) return;
             setBusy(true); setError("");
@@ -250,9 +254,22 @@ export function AssetForm({ slot, tags, onChange, reloadTags, inventory, disable
       </> : <form className="asset-form" onSubmit={event => { event.preventDefault(); void saveDialog(); }}><label className="field">이름<input autoFocus required disabled={busy} value={dialog.name} aria-invalid={!!characterNameError} onChange={event => { setError(""); setDialog({ ...dialog, name: event.target.value }); }} /></label>
         {dialog.character && <p className="field-help">{ASSET_FOLDER_NAME_HELP}</p>}
         {!dialog.character && <>
-          <label className="field">저장 그룹<select disabled={busy} value={dialog.scope} onChange={event => setDialog({ ...dialog, scope: event.target.value })}>
+          <label className="field">저장 그룹<select disabled={busy} value={dialog.scope} onChange={event => setDialog({ ...dialog, scope: event.target.value, ...(event.target.value === "builtin" ? { group: "", newGroupMode: false } : {}) })}>
             <option value="builtin">배포 그룹</option><option value="local">사용자 그룹</option>
           </select></label>
+          {dialog.scope === "local" && <div className="asset-fields">
+            <label className="field">사용자 지정 그룹
+              <select disabled={busy} value={dialog.newGroupMode ? "__new__" : (dialog.group || "")} onChange={event => {
+                if (event.target.value === "__new__") setDialog({ ...dialog, newGroupMode: true, group: "" });
+                else setDialog({ ...dialog, newGroupMode: false, group: event.target.value });
+              }}>
+                <option value="">비배포 (기본)</option>
+                {(Array.isArray(tags.custom_preset_groups) ? tags.custom_preset_groups : []).map((groupName: string) => <option key={groupName} value={groupName}>{groupName}</option>)}
+                <option value="__new__">+ 새 그룹 직접 입력</option>
+              </select>
+            </label>
+            {dialog.newGroupMode && <label className="field">새 그룹 이름<input maxLength={60} placeholder="예: beyond despair" disabled={busy} value={dialog.group || ""} onChange={event => setDialog({ ...dialog, group: event.target.value })} /></label>}
+          </div>}
           {dialog.scope === "builtin" && <AssetScopeControls unlocked={!!presetUnlockToken} disabled={busy} onAction={presetScopeAction} />}
           <TagTextarea value={dialog.text} onChange={text => setDialog({ ...dialog, text })} disabled={busy} enabled={!isNaturalLanguageDialog} rows={6} label={isNaturalLanguageDialog ? "자연어" : "태그"} />
           <p className="field-help">프리셋 이름 변경·삭제·숨김은 <PresetManagementLink category={dialog.category} className="asset-inline-link" disabled={busy} onNavigate={() => setDialog(null)}>프리셋 관리</PresetManagementLink>에서 할 수 있습니다.</p>

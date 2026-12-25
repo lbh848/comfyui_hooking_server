@@ -1,0 +1,24 @@
+Review the full candidates list gathered across lorebook batches together with existing_roster (already-registered bot characters). Identify groups of candidate id values that refer to the same single individual—either under different identifiers chosen across batches, OR as visual variants (age, TS/gender-swap, transformation, or corrupted/alter forms) that belong together as multiple visual profiles under one base character.
+
+Examples of candidates that SHOULD be merged into one base character:
+- Short given name versus full personal name (such as nonomi and izayoi_nonomi, or hasumi and hanekawa_hasumi).
+- Surname/given-name order swaps (such as kugisaki_nobara and nobara_kugisaki, or shiranui_mizuki and mizuki_shiranui).
+- Minor romanization, spelling, or separator differences (such as kochou_shinobu and kocho_shinobu, or hongryeon and hong_ryeon).
+- Work-suffix, title, epithet, or localized-versus-English name variants referring to the exact same individual (such as cynthia and cynthia_pokemon, labrynth and lovely_labrynth, shakti and ara_haan_daevah, or a localized canon name matching the same character).
+- Age or date variants of the same person (such as alice and alice_child or alice_young).
+- Gender-swapped / TS variants of the same person (such as alex and alex_girl or alex_ts).
+- Transformations, awakened states, or corrupted/dark/alter forms of that same individual when they are alternate states of the same character rather than separately summoned co-existing entities.
+
+NEVER merge genuinely distinct people, relatives who share only a surname, or counterparts who genuinely co-exist simultaneously as independent entities in the same story or world (such as a character and a separately summoned or parallel-world counterpart).
+
+For each merged group, choose one canonical identifier:
+- If any candidate in the group matches an already-registered character in existing_roster, set canonical to that exact existing_roster identifier. Also emit a 1-element entry {"canonical":"ExistingName","ids":[id]} when a single candidate matches an existing_roster character under a different name.
+- Otherwise choose the base/primary character's clean lowercase ASCII snake_case identifier (NOT a _child, _young, _girl, _ts, or _alter variant identifier), preferring the clearer canonical form without redundant work suffixes unless needed to distinguish two characters with the same name.
+
+When merging a distinct alternate visual form (such as an age shift, TS form, transformation, or corrupted/alter state) into a base character, include an optional "variants" array of concise English labels on that merge entry (for example {"canonical":"base_name","ids":[1,2],"variants":["corrupted form"]}). Omit "variants" for ordinary spelling, alias, or name-order duplicates.
+
+Output ONLY the merge or rename entries; unmentioned ids are preserved automatically as distinct characters. Every integer id may appear in at most one entry.
+
+Return one strictly valid minified single-line JSON object with a merges array, with no markdown code fences, indentation, or line breaks. For example:
+{"merges":[{"canonical":"izayoi_nonomi","ids":[1,78]}]}
+Return {"merges":[]} when every candidate is already distinct and no renames are needed.

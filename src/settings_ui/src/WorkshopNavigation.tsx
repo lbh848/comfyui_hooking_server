@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { hasIllustrationWorkSession } from "./illustrationWorkSession";
 
 export type Workshop = "setting" | "illust" | "emotion" | "asset" | "bg-asset" | "lora" | "lab";
-export const workshopLabels: Record<Workshop, string> = { setting: "설정", illust: "삽화", emotion: "감정 삽화", asset: "에셋", "bg-asset": "배경 에셋", lora: "로라", lab: "실험실" };
+export const workshopLabels: Record<Workshop, string> = { setting: "설정", illust: "삽화", emotion: "VN 삽화", asset: "에셋", "bg-asset": "배경 에셋", lora: "로라", lab: "실험실" };
 export const disabledWorkshops: ReadonlySet<Workshop> = new Set(["emotion"]);
 
 type NavigationState = { current: Workshop; locations: Partial<Record<Workshop, string>> };

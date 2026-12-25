@@ -53,7 +53,9 @@ def main():
 
     workflow = json.loads((RESOURCES / "workflow.json").read_text(encoding="utf-8"))
     analyze = next(node for node in workflow["nodes"] if node["type"] == "SoyaGemma4Vision_mdsoya")
-    analyze["widgets_values"][8] = str(binary)
+    # The template's relative path follows the installation when its folder is moved.
+    if args.llama_binary is not None:
+        analyze["widgets_values"][8] = analyze["widgets_values_named"]["binary_path"] = str(binary)
     target = args.workflow_output or comfy_root / "user/default/workflows" / WORKFLOW_NAME
     contents = json.dumps(workflow, ensure_ascii=False, indent=2) + "\n"
     if target.exists() and json.loads(target.read_text(encoding="utf-8")) != workflow:

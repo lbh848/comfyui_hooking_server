@@ -25,7 +25,7 @@ const stateViews = {
   outfit: {
     title: "복장·헤어 시간표",
     label: "OUTFIT 슬롯별 복장·헤어 상태",
-    help: "왼쪽에서 오른쪽으로 상태를 이어받습니다. 파란색은 OUTFIT가 직접 출력한 값이고, 회색은 앞 SLOT에서 이어받은 값입니다. 각 항목은 새 값이 나오는 지점부터 독립적으로 바뀝니다.",
+    help: "기본 프로필과 달라진 변경분(오버라이드)만 기록하며 왼쪽에서 오른쪽으로 이어받습니다. 빈 칸은 선택된 프로필 카드의 기본 복장·머리가 그대로 적용됨을 뜻합니다. 파란색은 OUTFIT가 직접 출력한 변경·해제 값이고, 회색은 앞 SLOT에서 이어받은 값입니다.",
     fields: [["outfit", "복장"], ["hair", "헤어"]],
   },
   emotion: {
@@ -122,7 +122,7 @@ function TrackedStateTable({ data, kind }: { data: StateTable; kind: StateKind }
             const direct = Object.hasOwn(changes, field);
             return <div className="illust-flow-state-value" key={field} data-field={field} data-source={direct ? "direct" : "inherited"}>
               <strong>{caption} · {direct ? kind === "profile" ? "판정" : kind === "emotion" ? "결정" : "직접" : "이어받음"}</strong>
-              <p>{resultText(state[field] || (kind === "outfit" ? "(태그 없음)" : "(정보 없음)"))}</p>
+              <p>{resultText(state[field] || (kind === "outfit" ? "(기본 프로필 유지)" : "(정보 없음)"))}</p>
             </div>;
           })}</td>;
         })}</tr>)}

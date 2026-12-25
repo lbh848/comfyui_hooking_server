@@ -5,7 +5,7 @@ import { AssetGenerationStatus } from "./AssetGenerationStatus";
 import { BgAssetSettingsEditor } from "./BgAssetSettingsEditors";
 import { BgAssetStyleMaker } from "./BgAssetStyleMaker";
 import { BgAssetGallery } from "./BgAssetGallery";
-import { AssetGroupedOptions } from "./AssetScopeControls";
+import { AssetBuiltinStatusBanner, AssetGroupedOptions, suggestCopyName } from "./AssetScopeControls";
 import { SearchableSelect } from "./SearchableSelect";
 import type { AssetRecord } from "./bgAsset";
 import { useIllustrationModelSelection } from "./IllustrationModelSelection";
@@ -15,7 +15,7 @@ import type { useBgAssetStylePresets } from "./useBgAssetStylePresets";
 export function BgAssetPresetSettings({
   slot, defaults, tags, onChange, onDefaultsChange, reloadTags, disabled,
   themeSettings, stylePresets, makerOpen, onMakerToggle, targetBusy, targetError, onTargetSelect,
-  generation, generationError, makerVisible, onWorkQueue,
+  generation, generationError, makerVisible, onWorkQueue, onDuplicateStyle,
 }: {
   slot: AssetRecord; defaults: AssetRecord; tags: AssetRecord;
   onChange: (patch: AssetRecord) => void; onDefaultsChange: (patch: AssetRecord) => void;
@@ -25,6 +25,7 @@ export function BgAssetPresetSettings({
   makerOpen: boolean; onMakerToggle: () => void;
   targetBusy: boolean; targetError: string; onTargetSelect: (id: string) => void;
   generation: AssetGenerationControlsProps; generationError: string; makerVisible: boolean; onWorkQueue: () => void;
+  onDuplicateStyle?: (name: string) => Promise<boolean>;
 }) {
   const modelSelection = useIllustrationModelSelection();
   const editorProps = {
@@ -40,6 +41,27 @@ export function BgAssetPresetSettings({
     : [];
   const targetDisabled = disabled || targetBusy || themeSettings.busy || stylePresets.busy;
 
+  const lockBanner = stylePresets.locked && !makerOpen ? (
+    <AssetBuiltinStatusBanner
+      className="asset-builtin-banner--panel"
+      kindLabel="배경 그림체"
+      targetName={stylePresets.selected?.name || ""}
+      scope={stylePresets.selected?.scope}
+      unlocked={stylePresets.unlocked}
+      disabled={disabled || stylePresets.busy || !stylePresets.resource.data}
+      error={stylePresets.error}
+      onScopeAction={stylePresets.scopeAction}
+      duplicate={onDuplicateStyle && stylePresets.selected ? {
+        title: "배경 그림체 프리셋 복제",
+        fieldLabel: "새 배경 그림체 이름",
+        initialName: suggestCopyName(stylePresets.selected.name, stylePresets.presets.map(preset => preset.name), " 복사"),
+        maxLength: 80,
+        onSubmit: onDuplicateStyle,
+        error: stylePresets.error,
+      } : undefined}
+    />
+  ) : undefined;
+
   return <div className="asset-preset-workspace">
     <BgAssetStylePresets presets={stylePresets} disabled={disabled || modelSelection.disabled} />
     <div className={`asset-settings-transition${makerOpen ? " is-making" : ""}`}>
@@ -49,6 +71,7 @@ export function BgAssetPresetSettings({
         makerOpen={makerOpen}
         onMakerToggle={onMakerToggle}
         makerToggleDisabled={targetBusy}
+        lockBanner={lockBanner}
       />
       <section id="bg-style-maker-workroom" className="asset-inline-workroom" aria-label="배경 그림체 메이커 작업실" aria-hidden={!makerOpen} inert={!makerOpen}>
         <Panel title="테스트 대상 선택" className="asset-maker-target asset-group asset-group--target">

@@ -1,6 +1,6 @@
 """외부 LLM 분기 설정을 따르는 선택적 LoRA 프롬프트 2차 비전 검수."""
 
-from app_paths import data_root
+from llm_token_usage import usage_history_fields
 
 import asyncio
 import base64
@@ -15,7 +15,7 @@ import traceback
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LORA_REVIEW_SYSTEM_FILE = os.path.join(
-    data_root(BASE_DIR), "prompts", "auto_lora_prompt", "review_system.txt"
+    BASE_DIR, "prompts", "auto_lora_prompt", "review_system.txt"
 )
 LORA_REVIEW_TASK_KEY = "lora_prompt_review"
 LORA_REVIEW_MODEL_TIMEOUT_SECONDS = 180.0
@@ -407,7 +407,7 @@ async def run_lora_prompt_review(
                     "output": "" if raw_response is None else str(raw_response),
                     "completion_tokens": int(usage_sink.get("completion_tokens") or 0),
                     "prompt_tokens": int(usage_sink.get("prompt_tokens") or 0),
-                    **({"cached_tokens": int(usage_sink["cached_tokens"])} if usage_sink.get("cached_tokens") is not None else {}),
+                    **usage_history_fields(usage_sink),
                     "elapsed": round(float(event.get("elapsed") or 0.0), 3),
                     "status": "error",
                     "error": reason,
@@ -555,10 +555,13 @@ async def run_lora_prompt_review(
                 or (max(1, len(raw) // 3) if isinstance(raw, str) and raw else 0)
             ),
             "prompt_tokens": int(usage_sink.get("prompt_tokens") or 0),
-            **({"cached_tokens": int(usage_sink["cached_tokens"])} if usage_sink.get("cached_tokens") is not None else {}),
-            "elapsed": round(elapsed, 3),
+            **usage_history_fields(usage_sink),
+            "elapsed": (
+                round(float(usage_sink["elapsed"]), 3)
+                if usage_sink.get("elapsed")
+                else round(elapsed, 3)
+            ),
             "tps": float(usage_sink.get("tps") or 0.0),
-            "ttft": usage_sink.get("ttft"),
             "status": "ok" if not error else "error",
             "error": error,
         })

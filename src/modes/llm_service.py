@@ -18,8 +18,8 @@ from llm_settings import (
     DERIVED_LLM_ROUTING_TASKS,
     LLM_DECISION_DEFAULT_MODEL, LLM_DECISION_DEFAULT_URL, LLM_DECISION_SERVICE, LLM_DECISION_SLOT, LLM_DECISION_SLOTS,
     LLM_RISU_DEFAULT_MODE, LLM_RISU_SERVICE, LLM_RISU_SLOT, LLM_SP,
-    LLM_SP_DEFAULT_REASONING_EFFORT, LLM_SP_DEFAULT_THINKING_MODE, LLM_SP_DEFAULT_WORKFLOW, LLM_SP_SLOTS,
-    SLOT_DEFAULTS, fixed_sp_slot, normalize_sp_slot_id, risu_slot_display_model,
+    LLM_SP_DEFAULT_REASONING_EFFORT, LLM_SP_DEFAULT_THINKING_MODE, LLM_SP_DEFAULT_VISION_DEVICE, LLM_SP_DEFAULT_WORKFLOW, LLM_SP_SLOTS,
+    SLOT_DEFAULTS, fixed_sp_slot, local_workflow_spec, normalize_sp_slot_id, risu_slot_display_model,
     RuntimeSettingsReader, SLOT_COUNT, SLOT_IDS, SLOT_SUFFIXES, UNCONFIGURED_SERVICE, runtime_config,
 )
 
@@ -27,6 +27,7 @@ import asyncio
 import illustration_flow
 import base64
 import codecs
+from collections import OrderedDict
 import copy
 import datetime
 import functools
@@ -69,6 +70,7 @@ for _sp_slot_id in LLM_SP_SLOTS:
     _fixed_sp_config.pop(f"llm_local_workflow{_sp_suffix}", None)
     _fixed_sp_config.pop(f"llm_local_thinking_mode{_sp_suffix}", None)
     _fixed_sp_config.pop(f"llm_local_reasoning_effort{_sp_suffix}", None)
+    _fixed_sp_config.pop(f"llm_local_vision_device{_sp_suffix}", None)
     _fixed_sp_config.pop(f"llm_context_size{_sp_suffix}", None)
     _fixed_sp_config.pop(f"llm_vram_headroom_mib{_sp_suffix}", None)
 _settings_config_ctx: ContextVar[dict | None] = ContextVar("llm_settings_config", default=None)
@@ -599,6 +601,7 @@ for _sp_slot_id in LLM_SP_SLOTS:
         f"llm_local_workflow{_sp_suffix}": _sp_default["local_workflow"],
         f"llm_local_thinking_mode{_sp_suffix}": _sp_default["local_thinking_mode"],
         f"llm_local_reasoning_effort{_sp_suffix}": _sp_default["local_reasoning_effort"],
+        f"llm_local_vision_device{_sp_suffix}": _sp_default["local_vision_device"],
         f"llm_context_size{_sp_suffix}": _sp_default["context_size"],
         f"llm_vram_headroom_mib{_sp_suffix}": _sp_default["vram_headroom_mib"],
         f"llm_reasoning_budget_tokens{_sp_suffix}": _sp_default["reasoning_budget_tokens"],
@@ -699,6 +702,7 @@ def local_llm_workflow_options(slot_id: str) -> dict:
         "local_workflow": _base_config_get(f"llm_local_workflow{suffix}", LLM_SP_DEFAULT_WORKFLOW) or LLM_SP_DEFAULT_WORKFLOW,
         "local_thinking_mode": _base_config_get(f"llm_local_thinking_mode{suffix}", LLM_SP_DEFAULT_THINKING_MODE) or LLM_SP_DEFAULT_THINKING_MODE,
         "local_reasoning_effort": _base_config_get(f"llm_local_reasoning_effort{suffix}", LLM_SP_DEFAULT_REASONING_EFFORT) or LLM_SP_DEFAULT_REASONING_EFFORT,
+        "local_vision_device": _base_config_get(f"llm_local_vision_device{suffix}", LLM_SP_DEFAULT_VISION_DEVICE) or LLM_SP_DEFAULT_VISION_DEVICE,
         "reasoning_budget": _base_config_get(f"llm_reasoning_budget_tokens{suffix}") or 2048,
         "context_size": _base_config_get(f"llm_context_size{suffix}", LLM_SP["context_size"]),
         "vram_headroom_mib": _base_config_get(f"llm_vram_headroom_mib{suffix}", LLM_SP["vram_headroom_mib"]),
@@ -3141,6 +3145,24 @@ def _llm_provider_max_concurrency(slot: str, *, config: dict | None = None) -> i
                for member in _llm_provider_slots(slot, config=config))
 
 
+def _extract_local_vision_images(slot: str | None, messages: list | None) -> tuple[list[str], str]:
+    normalized = _normalize_llm_slot(slot)
+    if normalized not in LLM_SP_SLOTS or not messages:
+        return [], ""
+    try:
+        opts = local_llm_workflow_options(normalized)
+        local_workflow = opts["local_workflow"]
+        if local_workflow_spec(local_workflow).get("backend") != "strata":
+            return [], ""
+        if opts.get("local_vision_device") == "gpu":
+            return [], ""
+        from llm_sp_workflow import extract_image_data_uris
+        uris = extract_image_data_uris(messages)
+        return (uris, local_workflow) if uris else ([], "")
+    except ValueError:
+        return [], ""
+
+
 class _LlmRequestGate:
     """슬롯/프로바이더 한도 안에서 실행 가능한 대기 요청의 우선순위를 적용한다."""
 
@@ -3150,6 +3172,53 @@ class _LlmRequestGate:
         self.condition = condition if condition is not None else asyncio.Condition()
         self.provider_active = provider_active if provider_active is not None else {}
         self.waiters = waiters if waiters is not None else []
+        self.waiter_images: dict[object, tuple[list[str], str]] = {}
+        self._decode_active = 0
+        self._preencode_task: asyncio.Task | None = None
+        self._preencoded_digests: OrderedDict[str, None] = OrderedDict()
+
+    def mark_decode_started(self) -> None:
+        self._decode_active += 1
+        self._schedule_vision_preencode()
+
+    def mark_decode_finished(self) -> None:
+        self._decode_active = max(0, self._decode_active - 1)
+
+    def _schedule_vision_preencode(self) -> None:
+        if self.slot not in LLM_SP_SLOTS or self._decode_active <= 0:
+            return
+        if self._preencode_task is not None and not self._preencode_task.done():
+            return
+        next_waiter = min(
+            (pending for pending in self.waiters if pending[2] is self),
+            key=lambda entry: (entry[0], entry[1]),
+            default=None,
+        )
+        if next_waiter is None:
+            return
+        payload = self.waiter_images.get(next_waiter[3])
+        if not payload:
+            return
+        image_urls, local_workflow = payload
+        if not image_urls:
+            return
+        digest = hashlib.sha256("\n".join(image_urls).encode("utf-8")).hexdigest()[:32]
+        if digest in self._preencoded_digests:
+            return
+
+        async def _run() -> None:
+            try:
+                from llm_sp_workflow import preencode_vision_images
+                result = await preencode_vision_images(image_urls, local_workflow=local_workflow)
+                if isinstance(result, dict) and result.get("ok"):
+                    self._preencoded_digests[digest] = None
+                    self._preencoded_digests.move_to_end(digest)
+                    while len(self._preencoded_digests) > 64:
+                        self._preencoded_digests.popitem(last=False)
+            except Exception:
+                return
+
+        self._preencode_task = asyncio.create_task(_run())
 
     def has_capacity_now(self) -> bool:
         identity = _llm_provider_identity(self.slot)
@@ -3162,7 +3231,13 @@ class _LlmRequestGate:
         self.provider_active[identity] = self.provider_active.get(identity, 0) + 1
         return identity
 
-    async def acquire(self, *, wait: bool = True) -> str | None:
+    async def acquire(
+        self,
+        *,
+        wait: bool = True,
+        vision_images: list[str] | None = None,
+        local_workflow: str = "",
+    ) -> str | None:
         metadata = _stream_metadata_ctx.get() or {}
         # Ordinary calls retain FIFO alongside DETAIL. Only the existing task
         # identity and server-assigned image slot determine illustration order;
@@ -3182,9 +3257,14 @@ class _LlmRequestGate:
             cut_match = re.match(r"^(\d+)", call_name[11:].strip())
             if cut_match:
                 sub_order = int(cut_match.group(1))
-        waiter = (priority, sub_order, self, object())
+        token = object()
+        waiter = (priority, sub_order, self, token)
         async with self.condition:
             self.waiters.append(waiter)
+            if vision_images and self.slot in LLM_SP_SLOTS:
+                self.waiter_images[token] = (vision_images, local_workflow)
+                if self._decode_active > 0:
+                    self._schedule_vision_preencode()
             try:
                 while True:
                     if self.has_capacity_now():
@@ -3216,6 +3296,7 @@ class _LlmRequestGate:
                 traceback.print_exc()
                 raise
             finally:
+                self.waiter_images.pop(token, None)
                 self.waiters.remove(waiter)
                 self.condition.notify_all()
 
@@ -3310,10 +3391,11 @@ async def _fire_queue_gate_acquired() -> None:
 
 
 @asynccontextmanager
-async def _limit_llm_request(slot: str | None = None):
+async def _limit_llm_request(slot: str | None = None, *, messages: list | None = None):
     normalized = _normalize_llm_slot(slot or _llm_slot_ctx.get())
     gate = _request_gate(normalized)
-    identity = await gate.acquire()
+    vision_images, local_workflow = _extract_local_vision_images(normalized, messages)
+    identity = await gate.acquire(vision_images=vision_images, local_workflow=local_workflow)
     try:
         await _fire_queue_gate_acquired()
         yield
@@ -4906,12 +4988,60 @@ async def _call_risu_bridge(messages: list, model: str) -> str:
 
 # ─── 커스텀 판단모델 URL (System One) 호출 ───────────────────
 
+_SYSTEMONE_TOKEN_LIMIT_RE = re.compile(
+    r"requires\s+(\d+)\s+tokens?\s*;\s*(?:the\s+)?maximum\s+is\s+(\d+)",
+    re.IGNORECASE,
+)
+
+
+def _parse_systemone_token_limit_error(
+    detail: str,
+    *,
+    status_code: int | None = None,
+) -> tuple[int | None, int | None, bool]:
+    """Extract (required_tokens, max_tokens, is_token_limit_error) from a System One error."""
+    text = str(detail or "")
+    match = _SYSTEMONE_TOKEN_LIMIT_RE.search(text)
+    if match:
+        return int(match.group(1)), int(match.group(2)), True
+    if status_code == 400:
+        low = text.lower()
+        if (
+            "too many tokens" in low
+            or "token limit" in low
+            or "maximum context length" in low
+            or "context length exceeded" in low
+            or "exceeds the maximum" in low
+            or ("token" in low and "maximum" in low)
+        ):
+            return None, None, True
+    return None, None, False
+
+
 class SystemOneError(RuntimeError):
     """System One (/v1/systemone) 판단 모델 호출 오류."""
 
-    def __init__(self, message: str, *, status_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        required_tokens: int | None = None,
+        max_tokens: int | None = None,
+        token_limit_exceeded: bool = False,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.required_tokens = required_tokens
+        self.max_tokens = max_tokens
+        self.token_limit_exceeded = bool(
+            token_limit_exceeded
+            or (required_tokens is not None and max_tokens is not None)
+        )
+
+    @property
+    def is_token_limit_error(self) -> bool:
+        return self.token_limit_exceeded
 
 
 def _strip_data_uri_prefix(raw_b64: str) -> tuple[str, str]:
@@ -4984,6 +5114,48 @@ def format_systemone_result(result: dict) -> str:
     return "\n".join(lines)
 
 
+def _decision_config_error(
+    service: str,
+    normalized_slot: str,
+    model: str,
+    endpoint: str,
+    api_key: str,
+) -> str:
+    if service == UNCONFIGURED_SERVICE:
+        return "판단 모델 설정에서 프로바이더를 선택하세요."
+    if service != LLM_DECISION_SERVICE:
+        return f"선택한 슬롯({normalized_slot})의 프로바이더가 System One 판단 모델이 아닙니다: {service}"
+    if not model:
+        return "판단 모델의 모델명을 입력하세요."
+    if not api_key and not _is_local_decision_url(endpoint):
+        return "커스텀 판단모델 URL: API 키가 없습니다. 프로바이더 공통 설정에서 API 키를 입력하세요."
+    return ""
+
+
+def decision_slot_status(slot: str = LLM_DECISION_SLOT) -> dict[str, Any]:
+    """Return configuration status and metadata for the System One decision slot."""
+    normalized_slot = _normalize_llm_slot(slot)
+    overrides = _slot_config_overrides(normalized_slot)
+    service = str(overrides.get("llm_service") or UNCONFIGURED_SERVICE).strip()
+    model = str(overrides.get("llm_model") or "").strip()
+    alias = str(_base_config_get(f"llm_alias{_slot_suffix(normalized_slot)}", "") or "").strip()
+    endpoint = _normalize_systemone_url(
+        str(overrides.get("llm_url") or LLM_DECISION_DEFAULT_URL),
+        model=model,
+    )
+    api_key = str(overrides.get("llm_api_key") or "").strip()
+    reason = _decision_config_error(service, normalized_slot, model, endpoint, api_key)
+    return {
+        "configured": not reason,
+        "reason": reason,
+        "slot": normalized_slot,
+        "service": service,
+        "model": model,
+        "alias": alias,
+        "max_concurrency": _llm_max_concurrency(normalized_slot),
+    }
+
+
 async def callSystemOne(
     state: Any,
     questions: dict[str, dict],
@@ -5007,19 +5179,12 @@ async def callSystemOne(
     started = time.monotonic()
     try:
         service = str(_current_config.get("llm_service") or UNCONFIGURED_SERVICE).strip()
-        if service == UNCONFIGURED_SERVICE:
-            raise SystemOneError("판단 모델 설정에서 프로바이더를 선택하세요.")
-        if service != LLM_DECISION_SERVICE:
-            raise SystemOneError(f"선택한 슬롯({normalized_slot})의 프로바이더가 System One 판단 모델이 아닙니다: {service}")
-
         use_model = str(model if model is not None else (_current_config.get("llm_model") or "")).strip()
-        if not use_model:
-            raise SystemOneError("판단 모델의 모델명을 입력하세요.")
-
         endpoint = _normalize_systemone_url(str(_current_config.get("llm_url") or LLM_DECISION_DEFAULT_URL), model=use_model)
         api_key = str(_current_config.get("llm_api_key") or "").strip()
-        if not api_key and not _is_local_decision_url(endpoint):
-            raise SystemOneError("커스텀 판단모델 URL: API 키가 없습니다. 프로바이더 공통 설정에서 API 키를 입력하세요.")
+        config_error = _decision_config_error(service, normalized_slot, use_model, endpoint, api_key)
+        if config_error:
+            raise SystemOneError(config_error)
 
         try:
             headers = _build_openai_compat_headers(api_key=api_key)
@@ -5047,15 +5212,64 @@ async def callSystemOne(
         if timeout_sec <= 0:
             timeout_sec = 300.0
 
+        history_messages = [
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {"state": state, "questions": questions, "image_count": len(prepared_images)},
+                    ensure_ascii=False,
+                ),
+            }
+        ]
+        ctx_meta = dict(_stream_metadata_ctx.get() or {})
+        stream_metadata = {
+            "task_key": str(task_key or ctx_meta.get("task_key") or ""),
+            "call_name": str(call_name or ctx_meta.get("call_name") or "판단 모델 호출"),
+        }
+
         _llm_log(
             f"systemone 요청: slot={normalized_slot} url={endpoint} model={use_model} "
             f"questions={len(questions)} images={len(prepared_images)}"
         )
 
         async with _limit_llm_request(normalized_slot):
+            stream_id = f"systemone-{uuid.uuid4().hex}"
+            stream_record = _register_active_stream(
+                stream_id,
+                LLM_DECISION_SERVICE,
+                use_model,
+                normalized_slot,
+                stream_metadata,
+                messages=history_messages,
+                single_pass=True,
+            )
             try:
                 async with httpx.AsyncClient(timeout=timeout_sec) as client:
-                    response = await client.post(endpoint, json=body, headers=headers)
+                    post_task = asyncio.create_task(client.post(endpoint, json=body, headers=headers))
+                    cancel_task = asyncio.create_task(stream_record["_control_event"].wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            {post_task, cancel_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        cancelled_by_user = cancel_task in done and post_task in pending
+                        for pending_task in pending:
+                            pending_task.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                    except BaseException:
+                        for task in (post_task, cancel_task):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(post_task, cancel_task, return_exceptions=True)
+                        raise
+                    if cancelled_by_user:
+                        stream_record["status"] = "중지"
+                        _llm_log(f"systemone 중지: slot={normalized_slot} model={use_model}")
+                        raise SystemOneError("사용자가 판단 모델 요청을 중지했습니다.")
+                    response = post_task.result()
+            except SystemOneError:
+                raise
             except httpx.TimeoutException:
                 _llm_log(f"systemone 타임아웃: slot={normalized_slot} model={use_model}")
                 raise SystemOneError("System One 요청 시간이 초과되었습니다.") from None
@@ -5063,6 +5277,12 @@ async def callSystemOne(
                 redacted = _redact_in_text(str(exc))
                 _llm_log(f"systemone 예외: {redacted}")
                 raise SystemOneError(f"System One 요청 오류: {redacted}") from None
+            finally:
+                now = time.time()
+                stream_record["active"] = False
+                stream_record["last_event_at"] = now
+                stream_record["elapsed"] = max(0.0, now - float(stream_record["started_at"]))
+                _active_streams.pop(stream_id, None)
 
         elapsed = time.monotonic() - started
         if response.status_code != 200:
@@ -5077,9 +5297,16 @@ async def callSystemOne(
                 error_detail = response.text[:500]
             error_detail = _redact_in_text(error_detail)
             _llm_log(f"systemone 실패: {response.status_code} - {error_detail}")
+            req_tokens, max_tokens, is_token_limit = _parse_systemone_token_limit_error(
+                error_detail,
+                status_code=response.status_code,
+            )
             raise SystemOneError(
                 f"System One {response.status_code}: {error_detail}",
                 status_code=response.status_code,
+                required_tokens=req_tokens,
+                max_tokens=max_tokens,
+                token_limit_exceeded=is_token_limit,
             )
 
         try:
@@ -5116,7 +5343,7 @@ async def callSystemOne(
             _log_history(
                 LLM_DECISION_SERVICE,
                 use_model,
-                [{"role": "user", "content": json.dumps({"state": state, "questions": questions, "image_count": len(prepared_images)}, ensure_ascii=False)}],
+                history_messages,
                 format_systemone_result(result),
                 completion_tokens,
                 elapsed,
@@ -5217,7 +5444,7 @@ async def _dispatch(messages: list, service: str, model: str) -> str:
             f"slot={_normalize_llm_slot(_llm_slot_ctx.get())}, "
             f"messages={len(messages or [])}, response_base64={response_base64}"
         )
-    async with _limit_llm_request():
+    async with _limit_llm_request(messages=request_messages):
         count_task = (
             asyncio.create_task(
                 _count_gemini_original_tokens(messages, service, model)
@@ -5980,6 +6207,7 @@ async def callLLMVisionTaskResult(
     execution_observer=None,
     image_bytes: bytes | bytearray | memoryview | None = None,
     force_slot: str | None = None,
+    retry_messages: list | None = None,
 ) -> LLMExecutionResult:
     """
     작업별 라우팅 비전 LLM 호출의 공통 내부 결과를 반환한다.
@@ -6076,11 +6304,13 @@ async def callLLMVisionTaskResult(
             if source_images:
                 # 다중 이미지: 단일 image_b64 자리는 무시하고 images 로 전송.
                 return await func(
-                    copy.deepcopy(source_messages), None, "image/webp",
+                    copy.deepcopy(retry_messages if retry_messages is not None else source_messages),
+                    None, "image/webp",
                     model=model, json_mode=eff_json, images=copy.deepcopy(source_images),
                 )
             return await func(
-                copy.deepcopy(source_messages), image_b64, image_mime, model=model, json_mode=eff_json
+                copy.deepcopy(retry_messages if retry_messages is not None else source_messages),
+                image_b64, image_mime, model=model, json_mode=eff_json
             )
         finally:
             if sink_token is not None:
@@ -6231,6 +6461,8 @@ async def callLLMVisionTask(
     parent_execution_id: str = "",
     execution_observer=None,
     image_bytes: bytes | bytearray | memoryview | None = None,
+    force_slot: str | None = None,
+    retry_messages: list | None = None,
 ) -> str:
     """기존 문자열 계약을 유지하는 작업별 비전 LLM 공개 함수."""
     execution_result = await callLLMVisionTaskResult(
@@ -6243,6 +6475,8 @@ async def callLLMVisionTask(
         result_validator=result_validator,
         images=images,
         image_bytes=image_bytes,
+        force_slot=force_slot,
+        retry_messages=retry_messages,
         stream_observer=stream_observer,
         metadata_sink=metadata_sink,
         on_attempt_failure=on_attempt_failure,
@@ -6381,50 +6615,54 @@ def request_stream_control(stream_id: str, action: str) -> tuple[bool, str]:
             False,
             "action은 cancel, retry, parallel_retry, use_partial 중 하나여야 합니다.",
         )
-    coordinator = record.get("_race_coordinator")
-    if coordinator is None:
-        print(
-            f"[LLM_STREAM] 제어 요청 거부: 경쟁 조정 상태 없음 "
-            f"stream_id={stream_id}, action={normalized}"
-        )
-        return False, "스트림 경쟁 제어 상태가 손상되었습니다."
-    if normalized == "parallel_retry":
-        if coordinator.resolved:
+    if record.get("_single_pass"):
+        if normalized != "cancel":
+            return False, "단일 패스 판단 모델 호출은 중지만 지원합니다."
+    else:
+        coordinator = record.get("_race_coordinator")
+        if coordinator is None:
             print(
-                f"[LLM_STREAM] 종료된 병렬 경쟁 재요청 거부: "
+                f"[LLM_STREAM] 제어 요청 거부: 경쟁 조정 상태 없음 "
+                f"stream_id={stream_id}, action={normalized}"
+            )
+            return False, "스트림 경쟁 제어 상태가 손상되었습니다."
+        if normalized == "parallel_retry":
+            if coordinator.resolved:
+                print(
+                    f"[LLM_STREAM] 종료된 병렬 경쟁 재요청 거부: "
+                    f"stream_id={stream_id}, race_id={coordinator.race_id}"
+                )
+                return False, "이미 결과가 확정된 요청입니다."
+            active_peers = coordinator.active_attempt_ids(exclude_stream_id=stream_id)
+            if active_peers:
+                print(
+                    f"[LLM_STREAM] 병렬 재시도 중복 요청 거부: "
+                    f"stream_id={stream_id}, race_id={coordinator.race_id}, "
+                    f"active_peers={active_peers}"
+                )
+                return False, "이미 이 요청의 다른 병렬 시도가 실행 중입니다."
+            if not coordinator.capacity_available_now(stream_id):
+                gate = _request_gate(str(record.get("llm_slot") or coordinator.llm_slot))
+                limit = _llm_max_concurrency(gate.slot)
+                provider_limit = _llm_provider_max_concurrency(gate.slot)
+                provider_active = gate.provider_active.get(_llm_provider_identity(gate.slot), 0)
+                print(
+                    f"[LLM_STREAM] 병렬 재시도 여유 슬롯 없음: "
+                    f"stream_id={stream_id}, slot={gate.slot}, "
+                    f"active={gate.active}, limit={limit}"
+                )
+                return (
+                    False,
+                    f"{gate.slot.upper()} 동시 요청 "
+                    f"여유 슬롯이 없습니다. (슬롯 {gate.active}/{limit}, "
+                    f"프로바이더 {provider_active}/{provider_limit})",
+                )
+        if normalized == "retry" and coordinator.parallel_started and not coordinator.resolved:
+            print(
+                f"[LLM_STREAM] 병렬 경쟁 중 일반 재시도 거부: "
                 f"stream_id={stream_id}, race_id={coordinator.race_id}"
             )
-            return False, "이미 결과가 확정된 요청입니다."
-        active_peers = coordinator.active_attempt_ids(exclude_stream_id=stream_id)
-        if active_peers:
-            print(
-                f"[LLM_STREAM] 병렬 재시도 중복 요청 거부: "
-                f"stream_id={stream_id}, race_id={coordinator.race_id}, "
-                f"active_peers={active_peers}"
-            )
-            return False, "이미 이 요청의 다른 병렬 시도가 실행 중입니다."
-        if not coordinator.capacity_available_now(stream_id):
-            gate = _request_gate(str(record.get("llm_slot") or coordinator.llm_slot))
-            limit = _llm_max_concurrency(gate.slot)
-            provider_limit = _llm_provider_max_concurrency(gate.slot)
-            provider_active = gate.provider_active.get(_llm_provider_identity(gate.slot), 0)
-            print(
-                f"[LLM_STREAM] 병렬 재시도 여유 슬롯 없음: "
-                f"stream_id={stream_id}, slot={gate.slot}, "
-                f"active={gate.active}, limit={limit}"
-            )
-            return (
-                False,
-                f"{gate.slot.upper()} 동시 요청 "
-                f"여유 슬롯이 없습니다. (슬롯 {gate.active}/{limit}, "
-                f"프로바이더 {provider_active}/{provider_limit})",
-            )
-    if normalized == "retry" and coordinator.parallel_started and not coordinator.resolved:
-        print(
-            f"[LLM_STREAM] 병렬 경쟁 중 일반 재시도 거부: "
-            f"stream_id={stream_id}, race_id={coordinator.race_id}"
-        )
-        return False, "병렬 경쟁 중에는 일반 재시도를 사용할 수 없습니다."
+            return False, "병렬 경쟁 중에는 일반 재시도를 사용할 수 없습니다."
     control_event = record.get("_control_event")
     if not isinstance(control_event, asyncio.Event):
         print(f"[LLM_STREAM] 제어 이벤트 누락: stream_id={stream_id}")
@@ -6450,10 +6688,16 @@ def _register_active_stream(
     model: str,
     llm_slot: str,
     metadata: dict,
-    coordinator,
+    coordinator=None,
     race_role: str = "",
+    *,
+    messages: list | None = None,
+    single_pass: bool = False,
 ) -> dict:
     now = time.time()
+    prompt_messages = messages if messages is not None else (
+        coordinator.messages if coordinator is not None else []
+    )
     record = {
         "stream_id": stream_id,
         "service": service,
@@ -6462,7 +6706,8 @@ def _register_active_stream(
         "task_key": str(metadata.get("task_key", "") or ""),
         "call_name": str(metadata.get("call_name", "") or ""),
         "active": True,
-        "status": "시작",
+        "status": "응답 대기" if single_pass else "시작",
+        "single_pass": bool(single_pass),
         "text": "",
         "completion_tokens": 0,
         "prompt_tokens": 0,
@@ -6472,15 +6717,17 @@ def _register_active_stream(
         "started_at": now,
         "last_event_at": now,
         **dict.fromkeys(LLM_STREAM_TIMING_FIELDS),
-        "race_id": coordinator.race_id if race_role else "",
+        "race_id": coordinator.race_id if (coordinator is not None and race_role) else "",
         "race_role": race_role,
         "race_status": "racing" if race_role else "",
-        "parallel_retry_supported": _llm_max_concurrency(llm_slot) > 1,
+        "parallel_retry_supported": False if single_pass else _llm_max_concurrency(llm_slot) > 1,
+        **({"parallel_retry_available": False} if single_pass else {}),
         "_control_event": asyncio.Event(),
         "_control_action": "",
         "_forced_cancel_reason": "",
         "_race_coordinator": coordinator,
-        "_prompt_tokens_estimate": _approx_input_tokens(coordinator.messages),
+        "_single_pass": bool(single_pass),
+        "_prompt_tokens_estimate": _approx_input_tokens(prompt_messages),
     }
     _active_streams[stream_id] = record
     return record
@@ -6914,7 +7161,8 @@ async def _consume_stream_attempt(
     metadata = coordinator.metadata
     if preacquired_request is None:
         gate = _request_gate(llm_slot)
-        identity = await gate.acquire()
+        vision_images, local_workflow = _extract_local_vision_images(llm_slot, coordinator.messages)
+        identity = await gate.acquire(vision_images=vision_images, local_workflow=local_workflow)
     else:
         gate, identity = preacquired_request
     gate_token = _preacquired_stream_slot_ctx.set(llm_slot)
@@ -7764,6 +8012,7 @@ async def _stream_openai_compat(messages: list, model: str, url: str,
     cached_tokens = None
     reasoning_tokens = None
     last_usage_payload = None
+    finish_reason = ""
 
     _llm_log(f"{service} stream 요청: url={norm_url} model={model} family={reasoning_family}")
     yield {"type": "start", "service": service, "model": model}
@@ -7850,8 +8099,9 @@ async def _stream_openai_compat(messages: list, model: str, url: str,
                             accumulated.append(text)
                             elapsed = time.time() - t0
                             yield {"type": "delta", "text": text, "elapsed": elapsed, "ttft": ttft}
-                        finish_reason = choice.get("finish_reason")
-                        if finish_reason is not None:
+                        raw_finish_reason = choice.get("finish_reason")
+                        if isinstance(raw_finish_reason, str) and raw_finish_reason.strip():
+                            finish_reason = raw_finish_reason.strip()
                             finish_reason_seen = True
                             _llm_log(
                                 f"{service} stream finish_reason 수신: "
@@ -7902,6 +8152,7 @@ async def _stream_openai_compat(messages: list, model: str, url: str,
             "ttft": ttft,
             "reasoning_chars": len(reasoning_full),
             "reasoning_text": "".join(reasoning_parts),
+            **({"finish_reason": finish_reason} if finish_reason else {}),
             **token_stats,
         }
     except httpx.TimeoutException:
@@ -7936,6 +8187,7 @@ async def _stream_copilot(messages: list, model: str):
     cached_tokens = None
     reasoning_tokens = None
     reasoning_parts = []
+    finish_reason = ""
 
     reasoning_family = _detect_reasoning_family(
         model,
@@ -8013,8 +8265,9 @@ async def _stream_copilot(messages: list, model: str):
                                 ttft = time.time() - t0
                             accumulated.append(text)
                             yield {"type": "delta", "text": text, "elapsed": time.time() - t0, "ttft": ttft}
-                        finish_reason = choice.get("finish_reason")
-                        if finish_reason is not None:
+                        raw_finish_reason = choice.get("finish_reason")
+                        if isinstance(raw_finish_reason, str) and raw_finish_reason.strip():
+                            finish_reason = raw_finish_reason.strip()
                             finish_reason_seen = True
                             _llm_log(
                                 f"copilot stream finish_reason 수신: "
@@ -8047,6 +8300,7 @@ async def _stream_copilot(messages: list, model: str):
             "ttft": ttft,
             "reasoning_chars": len("".join(reasoning_parts)),
             "reasoning_text": "".join(reasoning_parts),
+            **({"finish_reason": finish_reason} if finish_reason else {}),
             **token_stats,
         }
     except httpx.TimeoutException:
@@ -8736,6 +8990,8 @@ async def _dispatch_stream(messages: list, service: str, model: str):
         # callers need the same first-response limit here, before Base64 decoding.
         direct_stream = _preacquired_stream_slot_ctx.get() != current_slot
         response_started = False
+        local_gate = _request_gate(current_slot) if current_slot in LLM_SP_SLOTS else None
+        local_decode_marked = False
         stream_timing = dict.fromkeys(LLM_STREAM_TIMING_FIELDS)
         first_response_timeout = _stream_idle_timeout_seconds()
         first_response_deadline = time.monotonic() + first_response_timeout
@@ -8774,6 +9030,9 @@ async def _dispatch_stream(messages: list, service: str, model: str):
                     (event_type == "delta" and (event.get("text") or event.get("reasoning")))
                     or event.get("raw_bytes", 0) > 0
                 ):
+                    if not response_started and local_gate is not None and not local_decode_marked:
+                        local_decode_marked = True
+                        local_gate.mark_decode_started()
                     response_started = True
                 if decoder is not None:
                     if event_type == "delta":
@@ -8788,6 +9047,8 @@ async def _dispatch_stream(messages: list, service: str, model: str):
                     transformed.update(await _metrics())
                 yield transformed
         finally:
+            if local_decode_marked and local_gate is not None:
+                local_gate.mark_decode_finished()
             await _close_stream_iterator(upstream)
             if count_task is not None and metrics is None:
                 if count_task.done():
@@ -8811,7 +9072,7 @@ async def _dispatch_stream(messages: list, service: str, model: str):
         finally:
             await _close_stream_iterator(events)
         return
-    async with _limit_llm_request():
+    async with _limit_llm_request(messages=request_messages):
         events = _iter_events()
         try:
             async for event in events:

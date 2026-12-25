@@ -23,6 +23,11 @@ BOUNDARY_PHRASES = {
 }
 PANEL_SHAPE = ("regular", "wide", "tall", "inset", "irregular", "diagonal",
                "borderless")
+# Still parsed for saved plans, but contours are now offered only as ``frame_contour``.
+LEGACY_PANEL_SHAPE = ("irregular", "diagonal")
+PANEL_FRAME_CONTOUR = ("straight", "slanted_top", "slanted_bottom", "slanted_side", "tapered")
+# Drawn like a slash and a backslash, for horizontal and vertical edges alike.
+PANEL_SLANT_DIRECTION = ("rising", "falling")
 PANEL_EDGE = ("top", "right", "bottom", "left")
 PANEL_CAMERA_DISTANCE = ("extreme_close_up", "close_up", "medium", "wide")
 PANEL_CAMERA_ANGLE = ("eye_level", "high_angle", "low_angle", "side_view",
@@ -109,6 +114,9 @@ SHAPE_PHRASES = {
     "diagonal": "trapezoid with a slanted edge",
     "borderless": "borderless",
 }
+# A contoured outline replaces the "rectangular" wording but keeps the panel's proportions.
+# Insets are absent on purpose: they always stay plain rectangles.
+CONTOUR_SHAPE_PREFIXES = {"regular": "", "wide": "wide ", "tall": "tall vertical "}
 CAMERA_DISTANCE_PHRASES = {
     "extreme_close_up": "extreme close-up",
     "close_up": "close-up",
@@ -160,11 +168,41 @@ def normalize_choice(value, allowed: tuple[str, ...], default: str, field: str) 
     return default
 
 
+def slant_phrase(slant_direction: str, *, vertical: bool) -> str:
+    """Name a slanted edge's direction identically for both neighbors and their divider."""
+    rising = slant_direction == "rising"
+    if vertical:
+        return f"with its top end further {'right' if rising else 'left'} than its bottom end"
+    return ("from lower left to upper right" if rising
+            else "from upper left to lower right")
+
+
+def _frame_shape_phrase(shape: str, slanted_edges: dict[str, str]) -> str:
+    """Describe a panel outline from its shape and slanted edges."""
+    prefix = CONTOUR_SHAPE_PREFIXES.get(shape)
+    if prefix is None or not slanted_edges:
+        return SHAPE_PHRASES.get(shape, SHAPE_PHRASES["regular"])
+    outline = "trapezoid" if len(slanted_edges) == 1 else "irregular quadrilateral"
+    phrase = f"{prefix}{outline} outline with " + " and ".join(
+        f"its {edge} edge slanting {slant_phrase(slant_direction, vertical=edge in ('left', 'right'))}"
+        for edge, slant_direction in slanted_edges.items())
+    # Two parallel side edges leave the width unchanged, so only an unambiguous change is stated.
+    wider_at_top = {(edge == "right") == (slant_direction == "rising")
+                    for edge, slant_direction in slanted_edges.items() if edge in ("left", "right")}
+    if len(wider_at_top) == 1:
+        phrase += f", so this panel is {'wider' if wider_at_top.pop() else 'narrower'} at the top than at the bottom"
+    return phrase
+
+
 def panel_caption(number: int, panel: dict, *, shape: str,
                   camera_distance: str, camera_angle: str, focus: str,
-                  shared_dividers: bool = False) -> str:
-    """Compose the deterministic MOSS panel caption from the enums."""
-    shape_phrase = SHAPE_PHRASES.get(shape, SHAPE_PHRASES["regular"])
+                  shared_dividers: bool = False,
+                  slanted_edges: dict[str, str] | None = None) -> str:
+    """Compose the deterministic MOSS panel caption from the enums.
+
+    ``slanted_edges`` maps each slanted edge to its ``PANEL_SLANT_DIRECTION``.
+    """
+    shape_phrase = _frame_shape_phrase(shape, slanted_edges or {})
     border = "no border, no gutter" if shape == "borderless" else "thin black border"
     camera = ", ".join(part for part in (
         CAMERA_DISTANCE_PHRASES.get(camera_distance, CAMERA_DISTANCE_PHRASES["medium"]),
@@ -441,7 +479,9 @@ def vocabulary() -> dict:
         },
         "panel": {
             # A framed inset is a complete shot on a layered borderless page.
-            "shape": list(PANEL_SHAPE),
+            "shape": [shape for shape in PANEL_SHAPE if shape not in LEGACY_PANEL_SHAPE],
+            "frame_contour": list(PANEL_FRAME_CONTOUR),
+            "slant_direction": list(PANEL_SLANT_DIRECTION),
             "camera_distance": list(PANEL_CAMERA_DISTANCE),
             "camera_angle": list(PANEL_CAMERA_ANGLE),
             "focus": list(PANEL_FOCUS),

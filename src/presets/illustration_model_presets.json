@@ -156,7 +156,7 @@
         }
       },
       "id": "e66f0b4ae7194c568920dfcfc245576f",
-      "name": "공방-고속플랫스타일"
+      "name": "공방-ANIMA-고속플랫스타일"
     },
     {
       "config": {
@@ -330,7 +330,7 @@
         }
       },
       "id": "b4c0bf59e8e84ab0b8cc196e61d2bfb8",
-      "name": "공방-애니마_IL 혼합"
+      "name": "공방-ANIMA_IL 혼합"
     },
     {
       "config": {
@@ -491,7 +491,7 @@
         }
       },
       "id": "e48c215778d14fcd84157a71d1993cc3",
-      "name": "공방-고속플랫스타일 (8GB)"
+      "name": "공방-ANIMA-고속플랫스타일 (8GB)"
     },
     {
       "config": {
@@ -670,7 +670,7 @@
         }
       },
       "id": "cc92169b246b4766895080252a9408ce",
-      "name": "공방-애니스타일"
+      "name": "공방-ANIMA-애니스타일"
     },
     {
       "config": {
@@ -955,7 +955,7 @@
         }
       },
       "id": "ce2be542bc32461c801156455de4b84e",
-      "name": "공방-애니스타일2"
+      "name": "공방-ANIMA-애니스타일2"
     },
     {
       "config": {
@@ -1182,7 +1182,7 @@
         }
       },
       "id": "cf807e298d4442938fd2c2765bd5b9af",
-      "name": "공방-애니스타일2 (8GB)"
+      "name": "공방-ANIMA-애니스타일2 (8GB)"
     },
     {
       "config": {
@@ -1349,7 +1349,7 @@
         }
       },
       "id": "a034f0001d904a6d8fd01c4734e08f5b",
-      "name": "공방-애니스타일 (8GB)"
+      "name": "공방-ANIMA-애니스타일 (8GB)"
     },
     {
       "config": {
@@ -1570,11 +1570,11 @@
         }
       },
       "id": "0d3ef490a0af42b48024dff77b117dbb",
-      "name": "공방-NAI스타일"
+      "name": "공방-ANIMA-NAI스타일"
     },
     {
       "id": "illustration-anima-rgba",
-      "name": "공방-애니마 투명배경",
+      "name": "공방-ANIMA-투명배경",
       "config": {
         "illustration_workflow_type": "v3_anima",
         "illustration_workflow_source_paths": {
@@ -1643,6 +1643,16 @@
               "scheduler": "linear_quadratic",
               "denoise": 0.25
             },
+            "workflow.artist_tags": {
+              "list": [
+                {
+                  "name": "투명 배경",
+                  "BASE": "anima",
+                  "tags": "(transparent background:1.5)",
+                  "enabled": true
+                }
+              ]
+            },
             "STYLE_LORA_DATA": {
               "list": [
                 {
@@ -1701,6 +1711,16 @@
               "sampler_name": "euler",
               "scheduler": "simple",
               "denoise": 0.25
+            },
+            "workflow.artist_tags": {
+              "list": [
+                {
+                  "name": "투명 배경",
+                  "BASE": "moss",
+                  "tags": "(transparent background:1.5)",
+                  "enabled": true
+                }
+              ]
             },
             "STYLE_LORA_DATA": {
               "list": [
@@ -1767,6 +1787,16 @@
               "scheduler": "simple",
               "denoise": 0.25
             },
+            "workflow.artist_tags": {
+              "list": [
+                {
+                  "name": "투명 배경",
+                  "BASE": "moss",
+                  "tags": "(transparent background:1.5)",
+                  "enabled": true
+                }
+              ]
+            },
             "STYLE_LORA_DATA": {
               "list": [
                 {
@@ -1795,7 +1825,7 @@
     },
     {
       "id": "78cea2cec4974b66a9322f95e5c68de6",
-      "name": "공방-애니마 투명배경 (8GB)",
+      "name": "공방-ANIMA-투명배경 (8GB)",
       "config": {
         "illustration_workflow_type": "v3_anima",
         "illustration_workflow_source_paths": {
@@ -1863,6 +1893,16 @@
               "sampler_name": "dpmpp_sde_gpu",
               "scheduler": "linear_quadratic",
               "denoise": 0.25
+            },
+            "workflow.artist_tags": {
+              "list": [
+                {
+                  "name": "투명 배경",
+                  "BASE": "anima",
+                  "tags": "(transparent background:1.5)",
+                  "enabled": true
+                }
+              ]
             },
             "STYLE_LORA_DATA": {
               "list": [
@@ -1981,7 +2021,7 @@
         },
         "v3_anima": {
           "fields": {
-            "workflow.sequential_offload": true,
+            "workflow.sequential_offload": false,
             "workflow.nag": {
               "enabled": false,
               "scale": 3.0,
@@ -2063,7 +2103,7 @@
         }
       },
       "id": "572f4285b61747dc8f5d46be2b81b598",
-      "name": "공방-초고속플랫스타일 (8GB)"
+      "name": "공방-ANIMA-초고속플랫스타일 (8GB)"
     }
   ]
 }

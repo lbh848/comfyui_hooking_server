@@ -76,7 +76,10 @@ def update(payload: Path, destination: Path) -> list[str]:
         if current is not None and current == incoming.get(name):
             continue
         locally_changed = target.exists() and (current is None or current != previous.get(name))
-        if locally_changed and not is_distribution_file(name):
+        # This runs at every launch: keep an edited prompt until its shipped version changes.
+        prompt_updated = (name.startswith(("src/prompts/", "src/defaults/emotion/prompts/"))
+                          and previous.get(name) != incoming.get(name))
+        if locally_changed and not is_distribution_file(name) and not prompt_updated:
             conflicts.append(name)
             print(f"[APP_UPDATE] Local change preserved: {name}")
             if name in incoming:

@@ -9,6 +9,17 @@ from pathlib import Path
 import re
 
 from llm_settings import LLM_SP_SLOTS
+from modes.decision_representative import (
+    DECISION_CHUNK_SIZE,
+    SELECTION_MODE_DECISION,
+    SELECTION_MODE_LEGACY,
+    balanced_chunks,
+    decision_transport_info,
+    ensure_decision_configured,
+    format_decision_reason,
+    normalize_selection_mode,
+    select_chunk_with_decision_model,
+)
 
 TASK_KEY = "asset_auto_representative"
 ASSET_WORKSPACE = "asset"
@@ -19,6 +30,10 @@ _PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
 _PROMPT_PATHS = {
     ASSET_WORKSPACE: _PROMPTS_DIR / "asset_auto_representative.txt",
     BG_ASSET_WORKSPACE: _PROMPTS_DIR / "bg_asset_auto_representative.txt",
+}
+_DECISION_PROMPT_PATHS = {
+    ASSET_WORKSPACE: _PROMPTS_DIR / "asset_auto_representative_decision.txt",
+    BG_ASSET_WORKSPACE: _PROMPTS_DIR / "bg_asset_auto_representative_decision.txt",
 }
 
 _MULTI_IMAGE_CHUNK_SIZE = 6
@@ -127,6 +142,7 @@ def plan_auto_representative(
         folders.append(_folder_entry(ws, clean_entity, item))
 
     transport = _routing_transport_info()
+    decision = decision_transport_info()
     existing_count = sum(1 for folder in folders if folder["has_representative"])
     missing_count = len(folders) - existing_count
 
@@ -140,27 +156,16 @@ def plan_auto_representative(
         "max_concurrency": transport["max_concurrency"],
         "llm_configured": transport["configured"],
         "use_comparison_sheet": transport["use_comparison_sheet"],
+        "decision_configured": bool(decision["configured"]),
+        "decision_reason": str(decision["reason"] or ""),
+        "decision_model": str(decision.get("alias") or decision.get("model") or ""),
+        "decision_max_concurrency": max(1, int(decision.get("max_concurrency") or 1)),
     }
     if ws == BG_ASSET_WORKSPACE:
         payload.update(theme=clean_entity, place=clean_level2, atmosphere=clean_level3)
     else:
         payload.update(character=clean_entity, outfit=clean_level2, expression=clean_level3)
     return payload
-
-
-def _balanced_chunks(items: list[dict], max_size: int) -> list[list[dict]]:
-    total = len(items)
-    if total <= max_size:
-        return [list(items)]
-    chunk_count = math.ceil(total / max_size)
-    base, remainder = divmod(total, chunk_count)
-    chunks: list[list[dict]] = []
-    start = 0
-    for index in range(chunk_count):
-        size = base + (1 if index < remainder else 0)
-        chunks.append(items[start : start + size])
-        start += size
-    return chunks
 
 
 def _load_normalized_rgb(path: Path):
@@ -398,6 +403,82 @@ async def _select_from_chunk(
     return accepted["candidate"], accepted["reason"]
 
 
+def _build_decision_state(
+    *,
+    workspace: str,
+    entity: str,
+    level2: str,
+    level3: str,
+    count: int,
+    round_index: int,
+) -> str:
+    keys = ", ".join(f"candidate_{index}" for index in range(1, count + 1))
+    if workspace == BG_ASSET_WORKSPACE:
+        context = f"Background folder labels (reference context only): theme={entity!r}, place={level2!r}, time_or_atmosphere={level3!r}."
+    else:
+        context = f"Character asset folder labels (reference context only): character={entity!r}, outfit={level2!r}, expression={level3!r}."
+    lines = [
+        f"The attached comparison sheet contains {count} numbered candidate panels (Candidate 1 to Candidate {count}).",
+        context,
+    ]
+    if round_index > 1:
+        lines.append(f"Comparison round: {round_index}.")
+    lines.append(
+        f"Candidate keys correspond directly to the panel labels above each image: {keys}. "
+        "Compare all panels directly, avoid glaring defects, and select exactly one cleanest representative."
+    )
+    return "\n".join(lines)
+
+
+async def _select_from_chunk_decision(
+    candidates: list[dict],
+    *,
+    workspace: str,
+    entity: str,
+    level2: str,
+    level3: str,
+    round_index: int,
+    metadata_sink: dict | None = None,
+) -> tuple[dict, str]:
+    valid_candidates, sheet_bytes = await asyncio.to_thread(_build_comparison_sheet, candidates, workspace)
+    if not valid_candidates:
+        raise ValueError("비교할 수 있는 유효한 이미지가 없습니다.")
+    if len(valid_candidates) == 1:
+        return valid_candidates[0], "읽을 수 있는 후보가 1장이므로 해당 이미지를 선택했습니다."
+
+    instructions = _DECISION_PROMPT_PATHS[workspace].read_text(encoding="utf-8").strip()
+    state = _build_decision_state(
+        workspace=workspace,
+        entity=entity,
+        level2=level2,
+        level3=level3,
+        count=len(valid_candidates),
+        round_index=round_index,
+    )
+    prefix = "배경 자동 대표 설정" if workspace == BG_ASSET_WORKSPACE else "에셋 자동 대표 설정"
+    call_name = f"{prefix} · {entity}/{level2}/{level3}"
+    selected_idx, prob, conf = await select_chunk_with_decision_model(
+        count=len(valid_candidates),
+        sheet_bytes=sheet_bytes,
+        state=state,
+        instructions=instructions,
+        task_key=TASK_KEY,
+        call_name=call_name,
+        metadata={
+            "workspace": workspace,
+            "entity": entity,
+            "level2": level2,
+            "level3": level3,
+            "candidate_count": len(valid_candidates),
+            "round": round_index,
+            "vision_image_count": 1,
+            "selection_mode": SELECTION_MODE_DECISION,
+        },
+        metadata_sink=metadata_sink,
+    )
+    return valid_candidates[selected_idx - 1], format_decision_reason(prob, conf, rounds=round_index)
+
+
 async def select_and_apply_folder_representative(
     mode,
     *,
@@ -406,9 +487,11 @@ async def select_and_apply_folder_representative(
     level2: str,
     level3: str,
     skip_existing: bool = True,
+    selection_mode: str = SELECTION_MODE_LEGACY,
 ) -> dict:
     """Select the cleanest representative image in one folder and save it immediately."""
     ws = _normalize_workspace(workspace)
+    mode_name = normalize_selection_mode(selection_mode)
     entity_label = "테마" if ws == BG_ASSET_WORKSPACE else "캐릭터"
     level2_label = "장소" if ws == BG_ASSET_WORKSPACE else "복장"
     level3_label = "시간대" if ws == BG_ASSET_WORKSPACE else "표정"
@@ -466,35 +549,50 @@ async def select_and_apply_folder_representative(
             "후보가 1장이므로 바로 대표 이미지로 설정했습니다.",
             automatic_single=True,
             rounds=0,
+            selection_mode=mode_name,
         )
 
-    transport = _routing_transport_info()
-    if not transport["configured"]:
-        raise ValueError(
-            "LLM API 관리 → 외부 LLM 분기 → 에셋 관리 → 에셋·배경 자동 대표 설정에서 사용할 비전 LLM을 먼저 설정하세요."
-        )
-
-    use_sheet = transport["use_comparison_sheet"]
-    chunk_size = _SHEET_CHUNK_SIZE if use_sheet else _MULTI_IMAGE_CHUNK_SIZE
+    if mode_name == SELECTION_MODE_DECISION:
+        ensure_decision_configured()
+        use_sheet = True
+        chunk_size = DECISION_CHUNK_SIZE
+    else:
+        transport = _routing_transport_info()
+        if not transport["configured"]:
+            raise ValueError(
+                "LLM API 관리 → 외부 LLM 분기 → 에셋 관리 → 에셋·배경 자동 대표 설정에서 사용할 비전 LLM을 먼저 설정하세요."
+            )
+        use_sheet = transport["use_comparison_sheet"]
+        chunk_size = _SHEET_CHUNK_SIZE if use_sheet else _MULTI_IMAGE_CHUNK_SIZE
 
     remaining = list(candidates)
     final_reason = ""
     rounds = 0
     while len(remaining) > 1:
         rounds += 1
-        chunks = _balanced_chunks(remaining, chunk_size)
+        chunks = balanced_chunks(remaining, chunk_size)
         next_round: list[dict] = []
         last_reason = ""
         for chunk in chunks:
-            winner, reason = await _select_from_chunk(
-                chunk,
-                workspace=ws,
-                entity=clean_entity,
-                level2=clean_level2,
-                level3=clean_level3,
-                use_sheet=use_sheet,
-                round_index=rounds,
-            )
+            if mode_name == SELECTION_MODE_DECISION:
+                winner, reason = await _select_from_chunk_decision(
+                    chunk,
+                    workspace=ws,
+                    entity=clean_entity,
+                    level2=clean_level2,
+                    level3=clean_level3,
+                    round_index=rounds,
+                )
+            else:
+                winner, reason = await _select_from_chunk(
+                    chunk,
+                    workspace=ws,
+                    entity=clean_entity,
+                    level2=clean_level2,
+                    level3=clean_level3,
+                    use_sheet=use_sheet,
+                    round_index=rounds,
+                )
             next_round.append(winner)
             last_reason = reason
         remaining = next_round
@@ -517,6 +615,7 @@ async def select_and_apply_folder_representative(
         final_reason or "비교 결과 가장 깔끔한 이미지를 대표로 설정했습니다.",
         automatic_single=False,
         rounds=rounds,
+        selection_mode=mode_name,
     )
 
 
@@ -564,6 +663,7 @@ def register_auto_representative_runtime(server, workspace: str, mode, *, prefix
                 raise ValueError("자동 대표 설정 요청 형식을 확인하세요.")
             entity, level2, level3 = _extract_scope(body)
             skip_existing = bool(body.get("skip_existing", True))
+            selection_mode = body.get("selection_mode", SELECTION_MODE_LEGACY)
             result = await select_and_apply_folder_representative(
                 mode,
                 workspace=ws,
@@ -571,6 +671,7 @@ def register_auto_representative_runtime(server, workspace: str, mode, *, prefix
                 level2=level2,
                 level3=level3,
                 skip_existing=skip_existing,
+                selection_mode=selection_mode,
             )
             return web.json_response(result, headers={"Cache-Control": "no-store"})
         except (ValueError, TypeError, OSError, RuntimeError) as exc:

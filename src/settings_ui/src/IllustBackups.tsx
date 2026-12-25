@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { CalendarClock, Check, ChevronLeft, ChevronRight, Clock3, Download, FileText, Flag, GitBranch, History, Images, LoaderCircle, PencilLine, Plus, RefreshCw, Search, Sparkles, Trash2, X, ZoomIn } from "lucide-react";
+import { BookOpen, CalendarClock, Check, ChevronLeft, ChevronRight, Clock3, Download, FileText, Flag, GitBranch, History, Images, LoaderCircle, PencilLine, Plus, RefreshCw, Search, Sparkles, Trash2, X, ZoomIn } from "lucide-react";
 import { Badge, Empty, Modal, Panel, Toggle } from "./components";
 import { IllustBackupEditor } from "./IllustBackupEditor";
 import { IllustImageAnalysis } from "./IllustImageAnalysis";
@@ -385,6 +385,23 @@ function BackupDetails({ item, initialView, onClose, onDelete }: { item: Illustr
   </Modal>;
 }
 
+type ManualDrawMangaPageSize = {
+  value: string;
+  width: number;
+  height: number;
+  scaled_width: number;
+  scaled_height: number;
+  bot_enabled?: boolean;
+};
+
+const defaultManualMangaPageSizes: ManualDrawMangaPageSize[] = [
+  { value: "1152x1728", width: 1152, height: 1728, scaled_width: 1152, scaled_height: 1728, bot_enabled: true },
+  { value: "1408x1408", width: 1408, height: 1408, scaled_width: 1408, scaled_height: 1408, bot_enabled: true },
+  { value: "1056x1888", width: 1056, height: 1888, scaled_width: 1056, scaled_height: 1888, bot_enabled: true },
+  { value: "1536x1152", width: 1536, height: 1152, scaled_width: 1536, scaled_height: 1152, bot_enabled: true },
+  { value: "1728x1152", width: 1728, height: 1152, scaled_width: 1728, scaled_height: 1152, bot_enabled: true },
+];
+
 type ManualDrawDraft = {
   characterCount: number;
   charNames: string[];
@@ -394,6 +411,9 @@ type ManualDrawDraft = {
   postprocessTest: boolean;
   postprocessTextMode: string;
   postprocessText: string;
+  outputMode: "illustration" | "manga";
+  mangaPageSize: string;
+  mangaDisableBubbles: boolean;
 };
 
 function ManualDraw({ botSelected, initialBackgrounded, onClose }: { botSelected: string; initialBackgrounded: boolean; onClose: () => void }) {
@@ -403,19 +423,28 @@ function ManualDraw({ botSelected, initialBackgrounded, onClose }: { botSelected
   const [draft, setDraft] = useWorkSession<ManualDrawDraft>(`manual-draw:${botSelected}`, {
     characterCount: 1, charNames: [], visualProfileIds: {}, situationMode: "llm", situation: "",
     postprocessTest: false, postprocessTextMode: "llm", postprocessText: "",
+    outputMode: "illustration", mangaPageSize: "auto", mangaDisableBubbles: false,
   });
   const { characterCount, charNames, visualProfileIds, situationMode, situation, postprocessTest, postprocessTextMode, postprocessText } = draft;
+  const outputMode: "illustration" | "manga" = draft.outputMode === "manga" ? "manga" : "illustration";
+  const mangaPageSize = typeof draft.mangaPageSize === "string" && draft.mangaPageSize.trim() ? draft.mangaPageSize : "auto";
+  const mangaDisableBubbles = !!draft.mangaDisableBubbles;
   const [preview, setPreview] = useState<{ url: string; label: string } | null>(null);
   const [failedImages, setFailedImages] = useState<string[]>([]);
   const characters: IllustrationData[] = catalog.data?.characters || [];
   const moss = !!catalog.data?.moss;
+  const mangaMode = moss && outputMode === "manga";
+  const mangaScale = Number.isFinite(Number(catalog.data?.manga_scale)) && Number(catalog.data?.manga_scale) > 0 ? Number(catalog.data?.manga_scale) : 1;
+  const mangaPageSizes: ManualDrawMangaPageSize[] = Array.isArray(catalog.data?.manga_page_sizes) && catalog.data.manga_page_sizes.length
+    ? catalog.data.manga_page_sizes
+    : defaultManualMangaPageSizes;
   const maxCount = moss ? Math.max(1, characters.length) : Math.min(3, Math.max(1, characters.length));
   const selectedNames = charNames.slice(0, characterCount);
   const selectedCharacters = selectedNames.map(name => characters.find(character => character.name === name));
   const selectedProfiles = selectedCharacters.map(character => character?.profiles.find((profile: IllustrationData) => profile.id === (visualProfileIds[character.name] || character.default_visual_profile_id)));
   const catalogMatches = catalog.data?.bot_name === botSelected;
   const ready = catalogMatches && selectedNames.length === characterCount && new Set(selectedNames).size === characterCount && selectedProfiles.every(Boolean);
-  const canDraw = ready && (situationMode !== "custom" || !!situation.trim()) && (!postprocessTest || postprocessTextMode !== "custom" || !!postprocessText.trim());
+  const canDraw = ready && (situationMode !== "custom" || !!situation.trim()) && (mangaMode || !postprocessTest || postprocessTextMode !== "custom" || !!postprocessText.trim());
 
   function selectCharacterCount(count: number) {
     const clamped = Math.min(maxCount, Math.max(1, Math.floor(count || 1)));
@@ -444,10 +473,22 @@ function ManualDraw({ botSelected, initialBackgrounded, onClose }: { botSelected
       const profiles = Object.fromEntries(characters.map(character => [character.name,
         character.profiles.some((profile: IllustrationData) => profile.id === current.visualProfileIds[character.name])
           ? current.visualProfileIds[character.name] : character.default_visual_profile_id]));
-      return { ...current, charNames: names, visualProfileIds: profiles, characterCount: nextCount };
+      const nextOutputMode: "illustration" | "manga" = moss && current.outputMode === "manga" ? "manga" : "illustration";
+      const nextMangaPageSize = current.mangaPageSize && current.mangaPageSize !== "auto" && mangaPageSizes.some(item => item.value === current.mangaPageSize)
+        ? current.mangaPageSize
+        : "auto";
+      return {
+        ...current,
+        charNames: names,
+        visualProfileIds: profiles,
+        characterCount: nextCount,
+        outputMode: nextOutputMode,
+        mangaPageSize: nextMangaPageSize,
+        mangaDisableBubbles: !!current.mangaDisableBubbles,
+      };
     });
     setFailedImages([]);
-  }, [catalog.data, catalogMatches, maxCount, setDraft]);
+  }, [catalog.data, catalogMatches, maxCount, moss, setDraft]);
 
   return <Modal title="수동 그리기" initialBackgrounded={initialBackgrounded} onClose={onClose} closeDisabled={action.busy} className="illust-manual-modal">
     <form className="illust-manual-form" onSubmit={event => {
@@ -463,9 +504,16 @@ function ManualDraw({ botSelected, initialBackgrounded, onClose }: { botSelected
           visual_profile_ids: Object.fromEntries(selectedNames.map((name, index) => [name, selectedProfiles[index].id])),
           situation_mode: situationMode,
           situation: situationMode === "custom" ? situation.trim() : "",
-          postprocess_test: postprocessTest,
-          postprocess_text_mode: postprocessTest ? postprocessTextMode : "llm",
-          postprocess_text: postprocessTest && postprocessTextMode === "custom" ? postprocessText.trim() : "",
+          output_mode: mangaMode ? "manga" : "illustration",
+          ...(mangaMode ? {
+            manga_page_size: mangaPageSize,
+            manga_disable_bubbles: mangaDisableBubbles,
+            postprocess_test: false,
+          } : {
+            postprocess_test: postprocessTest,
+            postprocess_text_mode: postprocessTest ? postprocessTextMode : "llm",
+            postprocess_text: postprocessTest && postprocessTextMode === "custom" ? postprocessText.trim() : "",
+          }),
         });
       }, "수동 그리기를 작업 큐에 등록했습니다. 완료된 이미지는 삽화 백업에서 확인하세요.");
     }}>
@@ -511,14 +559,35 @@ function ManualDraw({ botSelected, initialBackgrounded, onClose }: { botSelected
               </div>;
             })}</div>
           </section>
+          {moss && <fieldset className="illust-manual-section"><legend>출력 방식</legend>
+            <div className="illust-manual-options">{([["illustration", "일반 삽화"], ["manga", "만화"]] as const).map(([value, label]) => <label key={value}>
+              <input type="radio" name={`${id}-output-mode`} value={value} checked={outputMode === value} onChange={() => setDraft(current => ({ ...current, outputMode: value }))} /><span>{value === "illustration" ? <Images size={14} /> : <BookOpen size={14} />}{label}</span>
+            </label>)}</div>
+            <p className="field-help">{mangaMode ? "선택한 캐릭터와 상황으로 1페이지 만화 레이아웃을 바로 생성합니다." : "선택한 캐릭터와 상황으로 MOSS 일반 삽화를 바로 생성합니다."}</p>
+            {mangaMode && <div className="illust-manual-manga-options">
+              <fieldset className="illust-manual-size-group"><legend>만화 페이지 크기</legend>
+                <div className="illust-manual-options">
+                  <label>
+                    <input type="radio" name={`${id}-manga-size`} value="auto" checked={mangaPageSize === "auto"} onChange={() => setDraft(current => ({ ...current, mangaPageSize: "auto" }))} /><span>자동</span>
+                  </label>
+                  {mangaPageSizes.map(item => <label key={item.value}>
+                    <input type="radio" name={`${id}-manga-size`} value={item.value} checked={mangaPageSize === item.value} onChange={() => setDraft(current => ({ ...current, mangaPageSize: item.value }))} />
+                    <span>{item.width}×{item.height}{mangaScale !== 1 && <small className="illust-manual-size-scale"> → {item.scaled_width}×{item.scaled_height}</small>}</span>
+                  </label>)}
+                </div>
+                <p className="field-help">{mangaScale !== 1 ? `봇의 만화 확대 배율(×${mangaScale})이 적용됩니다. 자동을 고르면 봇에 체크된 해상도 중 상황에 맞는 크기를 LLM이 선택합니다.` : "자동을 고르면 봇에 체크된 해상도 중 상황에 맞는 크기를 LLM이 선택합니다."}</p>
+              </fieldset>
+              <div className="illust-manual-section-heading"><div><h3 id={`${id}-disable-bubbles`}>말풍선 끄기</h3><p className="field-help">만화 출력에서 말풍선·텍스트를 제외합니다.</p></div><Toggle label="말풍선 끄기" checked={mangaDisableBubbles} onChange={value => setDraft(current => ({ ...current, mangaDisableBubbles: value }))} /></div>
+            </div>}
+          </fieldset>}
           <fieldset className="illust-manual-section"><legend>상황</legend>
             <div className="illust-manual-options">{[["llm", "LLM에게 맡겨본다"], ["custom", "직접 입력"]].map(([value, label]) => <label key={value}>
               <input type="radio" name={`${id}-situation`} value={value} checked={situationMode === value} onChange={() => setDraft(current => ({ ...current, situationMode: value }))} /><span>{value === "llm" ? <Sparkles size={14} /> : <PencilLine size={14} />}{label}</span>
             </label>)}</div>
             <p className="field-help">선택한 카드의 외모와 복장을 바탕으로 장면과 구도를 구성합니다.</p>
-            {situationMode === "custom" && <label className="field">상황 입력<textarea rows={3} required value={situation} onChange={event => setDraft(current => ({ ...current, situation: event.target.value }))} placeholder="예: 카페 창가에 마주 앉아 이야기하는 장면" /></label>}
+            {situationMode === "custom" && <label className="field">상황 입력<textarea rows={3} required value={situation} onChange={event => setDraft(current => ({ ...current, situation: event.target.value }))} placeholder={mangaMode ? "예: 카페 창가에 마주 앉아 대화하다가 깜짝 놀라는 1페이지 만화" : "예: 카페 창가에 마주 앉아 이야기하는 장면"} /></label>}
           </fieldset>
-          <section className="illust-manual-section" aria-labelledby={`${id}-postprocess`}>
+          {!mangaMode && <section className="illust-manual-section" aria-labelledby={`${id}-postprocess`}>
             <div className="illust-manual-section-heading"><div><h3 id={`${id}-postprocess`}>후처리 테스트</h3><p className="field-help">현재 봇의 대사 합성 설정을 이번 그림에만 적용합니다.</p></div><Toggle label="후처리 테스트" checked={postprocessTest} onChange={value => setDraft(current => ({ ...current, postprocessTest: value }))} /></div>
             {postprocessTest && <fieldset className="illust-manual-dialogue"><legend>후처리 대사</legend>
               <div className="illust-manual-options">{[["llm", "LLM에게 맡겨본다"], ["custom", "직접 입력"]].map(([value, label]) => <label key={value}>
@@ -526,7 +595,7 @@ function ManualDraw({ botSelected, initialBackgrounded, onClose }: { botSelected
               </label>)}</div>
               {postprocessTextMode === "custom" && <label className="field">후처리 대사 입력<textarea rows={3} required value={postprocessText} onChange={event => setDraft(current => ({ ...current, postprocessText: event.target.value }))} placeholder={characterCount === 1 ? '대사를 입력하세요.' : selectedNames.map(name => `${name}: "대사"`).join("\n")} /><span className="field-help">{characterCount === 1 ? "1인일 때는 대사만 입력할 수 있습니다." : '캐릭터명: "대사" 형식으로 한 줄씩 입력하세요.'}</span></label>}
             </fieldset>}
-          </section>
+          </section>}
         </fieldset>}
       </div>
       <footer className="illust-manual-footer"><div className="illust-manual-feedback"><IllustrationFeedback {...action} />{action.busy && <p className="field-help" role="status">선택한 카드로 장면을 구성하고 있습니다.</p>}</div><div className="illust-actions"><button type="button" className="button" disabled={action.busy} onClick={onClose}>닫기</button><button type="submit" className="button primary" disabled={action.busy || !canDraw}>{action.busy ? <LoaderCircle size={16} className="illust-manual-spinner" /> : <Images size={16} />}{action.busy ? "장면 구성 중…" : "그리기"}</button></div></footer>

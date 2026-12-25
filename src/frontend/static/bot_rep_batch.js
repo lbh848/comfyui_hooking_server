@@ -9,6 +9,8 @@ globalThis.ComfyRepBatch = (() => {
                     clientKey: `saved:${profile.id}`,
                     profileId: profile.id,
                     profileLabel: profile.label || `카드 ${index + 1}`,
+                    selectionGuide: String(profile.selection_guide || '').trim(),
+                    imageMatchHints: Array.isArray(profile.image_match_hints) ? profile.image_match_hints.map(value => String(value || '').trim()).filter(Boolean) : [],
                     rep0: reps[0] || '',
                     isNew: false,
                     useOwnSearch: false,

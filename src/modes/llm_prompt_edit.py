@@ -32,7 +32,7 @@ BOT_JSON_PATH = os.path.join(ASSET_DATA_DIR, "bot.json")
 # ─── LLM 보조(시스템) 프롬프트 — 배포용 builtin + 사용자 custom ───
 # lb_extra_refine 패턴과 동일: builtin(배포용·읽기전용) / custom(이PC 전용·편집가능) /
 # meta(use_custom 토글). effective = (use_custom && custom) ? custom : builtin.
-LLM_EDIT_PROMPT_DIR = os.path.join(data_root(BASE_DIR), "prompts", "llm_prompt_edit")
+LLM_EDIT_PROMPT_DIR = os.path.join(BASE_DIR, "prompts", "llm_prompt_edit")
 
 # builtin(배포용·읽기전용) 템플릿 — system 역할 / user 지시 V3 / V1 / 챈섭 / MOSS
 LLM_EDIT_BUILTIN_FILE = os.path.join(LLM_EDIT_PROMPT_DIR, "system.txt")
@@ -1346,7 +1346,7 @@ def salvage_json_array_objects(raw: str, array_keys: tuple[str, ...]) -> tuple[l
             return [], 0
         start = bracket + 1
 
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(strict=False)
     recovered = []
     skipped = 0
     pos = start
@@ -1373,7 +1373,7 @@ def salvage_json_array_objects(raw: str, array_keys: tuple[str, ...]) -> tuple[l
             balanced = _repair_json_closing_brackets(candidate_slice)
             if balanced != candidate_slice:
                 try:
-                    repaired_obj = json.loads(balanced)
+                    repaired_obj = json.loads(balanced, strict=False)
                 except Exception:
                     repaired_obj = None
                 if isinstance(repaired_obj, dict):
@@ -1404,7 +1404,7 @@ def parse_llm_json(raw: str, *, repair_closing_brackets: bool = False):
 
     # 1차: 그대로 파싱
     try:
-        return json.loads(text)
+        return json.loads(text, strict=False)
     except Exception:
         pass
 
@@ -1417,14 +1417,14 @@ def parse_llm_json(raw: str, *, repair_closing_brackets: bool = False):
 
     slice_ = text[first:last + 1]
     try:
-        return json.loads(slice_)
+        return json.loads(slice_, strict=False)
     except Exception:
         pass
 
     # 3차: 잘못된 이스케이프 복구 후 재시도
     repaired = _repair_json_escapes(slice_)
     try:
-        return json.loads(repaired)
+        return json.loads(repaired, strict=False)
     except Exception as exc:
         error = exc
 
@@ -1432,7 +1432,7 @@ def parse_llm_json(raw: str, *, repair_closing_brackets: bool = False):
     syntax_repaired = _repair_json_syntax(repaired)
     if syntax_repaired != repaired:
         try:
-            parsed = json.loads(syntax_repaired)
+            parsed = json.loads(syntax_repaired, strict=False)
         except Exception as exc:
             error = exc
         else:
@@ -1444,7 +1444,7 @@ def parse_llm_json(raw: str, *, repair_closing_brackets: bool = False):
             balanced = _repair_json_closing_brackets(candidate)
             if balanced != candidate:
                 try:
-                    parsed = json.loads(balanced)
+                    parsed = json.loads(balanced, strict=False)
                 except Exception as exc:
                     error = exc
                 else:

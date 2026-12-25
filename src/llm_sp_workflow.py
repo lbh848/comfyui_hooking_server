@@ -22,6 +22,7 @@ from llm_settings import (
     LLM_SP,
     LLM_SP_DEFAULT_REASONING_EFFORT,
     LLM_SP_DEFAULT_THINKING_MODE,
+    LLM_SP_DEFAULT_VISION_DEVICE,
     LLM_SP_DEFAULT_WORKFLOW,
     LLM_SP_SLOTS,
     local_workflow_spec,
@@ -30,8 +31,37 @@ from llm_settings import (
     validate_context_size,
     validate_local_reasoning_effort,
     validate_local_thinking_mode,
+    validate_local_vision_device,
     validate_local_workflow,
 )
+
+
+def _parse_image_url_part(part: dict) -> tuple[str, str, str]:
+    image_url = part.get("image_url", {})
+    url = image_url.get("url", "") if isinstance(image_url, dict) else image_url
+    if not isinstance(url, str) or not url.startswith("data:image/") or ";base64," not in url:
+        raise ValueError("LLM_SP에는 Base64 이미지 데이터를 전달하세요.")
+    header, encoded = url.split(",", 1)
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError("LLM_SP 이미지의 Base64 형식이 올바르지 않습니다.") from None
+    if not raw:
+        raise ValueError("LLM_SP 이미지가 비어 있습니다.")
+    return url, header[5:].split(";")[0], encoded
+
+
+def extract_image_data_uris(messages: list) -> list[str]:
+    """Extract validated base64 data:image URIs from multimodal messages."""
+    uris: list[str] = []
+    for message in messages or []:
+        content = message.get("content", "")
+        parts = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        for part in parts or []:
+            if part.get("type") == "image_url":
+                url, _media_type, _encoded = _parse_image_url_part(part)
+                uris.append(url)
+    return uris
 
 
 def build_request(messages: list) -> dict:
@@ -52,18 +82,9 @@ def build_request(messages: list) -> dict:
                 text.append(str(value))
                 text_length += len(str(value)) + 1
             elif part.get("type") == "image_url":
-                image_url = part.get("image_url", {})
-                url = image_url.get("url", "") if isinstance(image_url, dict) else image_url
-                if not isinstance(url, str) or not url.startswith("data:image/") or ";base64," not in url:
-                    raise ValueError("LLM_SP에는 Base64 이미지 데이터를 전달하세요.")
-                header, encoded = url.split(",", 1)
-                try:
-                    raw = base64.b64decode(encoded, validate=True)
-                except (ValueError, binascii.Error):
-                    raise ValueError("LLM_SP 이미지의 Base64 형식이 올바르지 않습니다.") from None
-                if not raw:
-                    raise ValueError("LLM_SP 이미지가 비어 있습니다.")
-                images.append({"encoding": "base64", "media_type": header[5:].split(";")[0],
+                _url, media_type, encoded = _parse_image_url_part(part)
+                raw = base64.b64decode(encoded, validate=True)
+                images.append({"encoding": "base64", "media_type": media_type,
                                "sha256": hashlib.sha256(raw).hexdigest(), "data": encoded})
             else:
                 raise ValueError("LLM_SP는 텍스트와 이미지 입력만 지원합니다.")
@@ -96,12 +117,83 @@ def build_request(messages: list) -> dict:
     return payload
 
 
+async def _ensure_comfy_memory_freed_for_cold_start(
+    session: aiohttp.ClientSession,
+    base_url: str,
+    *,
+    backend: str,
+) -> None:
+    if backend != "strata":
+        return
+    from comfy_runtime import (
+        ComfyRuntimeApiError,
+        post_comfy_free,
+        read_comfy_memory_status,
+        wait_for_comfy_memory_cleanup,
+    )
+
+    try:
+        status = await read_comfy_memory_status(session, base_url)
+        if status is None or status.get("strata_alive"):
+            return
+        # ComfyUI would apply /free after that job and stop a Strata server it just
+        # started. The Strata node evicts ComfyUI models itself before loading.
+        if int(status.get("queue_running") or 0) or int(status.get("queue_pending") or 0):
+            return
+        ram_before = status.get("available_ram_mib")
+        await post_comfy_free(session, base_url)
+        _confirmed, current = await wait_for_comfy_memory_cleanup(session, base_url)
+    except (ComfyRuntimeApiError, aiohttp.ClientError, TimeoutError):
+        return
+    if current is None:
+        return
+    ram_after = current.get("available_ram_mib")
+
+    logging.getLogger(__name__).info(
+        "Comfy memory freed before Strata cold start: available_ram_mib %s -> %s",
+        f"{ram_before:.1f}" if isinstance(ram_before, (int, float)) else "unknown",
+        f"{ram_after:.1f}" if isinstance(ram_after, (int, float)) else "unknown",
+    )
+
+
+async def preencode_vision_images(
+    image_urls: list[str],
+    *,
+    local_workflow: str = LLM_SP_DEFAULT_WORKFLOW,
+    project_root: Path = SOURCE_DIR,
+) -> dict | None:
+    """Best-effort CPU Vision cache warm-up via ComfyUI's Strata bridge route."""
+    if not image_urls:
+        return None
+    try:
+        workflow_spec = local_workflow_spec(validate_local_workflow(local_workflow))
+        if workflow_spec.get("backend") != "strata":
+            return None
+        from configuration import config_path, read_config
+        from comfy_runtime import DEFAULT_COMFY_PORTS
+
+        config = await asyncio.to_thread(read_config, config_path(project_root))
+        port = int(config.get("comfyui_port", DEFAULT_COMFY_PORTS[1]))
+        host = os.environ.get("REAL_COMFY_HOST", "127.0.0.1")
+        url = f"http://{host}:{port}/soya/local_llm/vision/preencode"
+        timeout = aiohttp.ClientTimeout(total=120, connect=3)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, json={"images": list(image_urls[:10])}) as response:
+                if response.status != 200:
+                    return None
+                data = await response.json()
+                return data if isinstance(data, dict) else None
+    except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
+        return None
+
+
 async def analyze(messages: list, *, slot_id: str = LLM_SP["id"], reasoning_budget: int = 2048,
                   context_size: int = LLM_SP["context_size"],
                   vram_headroom_mib: int = LLM_SP["vram_headroom_mib"],
                   local_workflow: str = LLM_SP_DEFAULT_WORKFLOW,
                   local_thinking_mode: str = LLM_SP_DEFAULT_THINKING_MODE,
                   local_reasoning_effort: str = LLM_SP_DEFAULT_REASONING_EFFORT,
+                  local_vision_device: str = LLM_SP_DEFAULT_VISION_DEVICE,
                   project_root: Path = SOURCE_DIR, on_event=None, metadata=None, preload_only: bool = False) -> str:
     started = time.monotonic()
     metadata = metadata if metadata is not None else {}
@@ -111,6 +203,7 @@ async def analyze(messages: list, *, slot_id: str = LLM_SP["id"], reasoning_budg
     workflow_spec = local_workflow_spec(local_workflow)
     local_thinking_mode = validate_local_thinking_mode(local_thinking_mode)
     local_reasoning_effort = validate_local_reasoning_effort(local_reasoning_effort)
+    local_vision_device = validate_local_vision_device(local_vision_device)
     context_size = validate_context_size(context_size)
     if type(reasoning_budget) is not int or reasoning_budget not in LLM_SP["reasoning_budgets"]:
         raise ValueError("Local LLM reasoning budget must be 1024, 2048, or 4096 tokens")
@@ -263,17 +356,20 @@ async def analyze(messages: list, *, slot_id: str = LLM_SP["id"], reasoning_budg
                 else:
                     graph[node_id]["inputs"]["thinking_mode"] = local_thinking_mode
                     graph[node_id]["inputs"]["reasoning_budget"] = str(reasoning_budget)
+                if workflow_spec.get("supports_vision_device"):
+                    graph[node_id]["inputs"]["vision_device"] = local_vision_device
                 graph[node_id]["inputs"]["preload_only"] = preload_only
                 # API submissions do not run the UI's seed randomization widget.
                 seed = secrets.randbelow(2 ** 31)
                 graph[node_id]["inputs"]["seed"] = seed
                 metadata["seed"] = seed
                 logging.getLogger(__name__).info(
-                    "Local LLM request: slot=%s workflow=%s thinking=%s effort=%s seed=%s",
-                    slot_id, local_workflow, local_thinking_mode, local_reasoning_effort, seed,
+                    "Local LLM request: slot=%s workflow=%s thinking=%s effort=%s vision=%s seed=%s",
+                    slot_id, local_workflow, local_thinking_mode, local_reasoning_effort, local_vision_device, seed,
                 )
                 if on_event is not None:
                     websocket = await session.ws_connect(base_url + "/ws", params={"clientId": client_id}, heartbeat=20)
+                await _ensure_comfy_memory_freed_for_cold_start(session, base_url, backend=backend)
                 # Know the exact job ID even if the submit response is interrupted.
                 prompt_id = str(uuid.uuid4())
                 submitted = await request("POST", "/prompt", json={"prompt": graph, "client_id": client_id, "prompt_id": prompt_id})
@@ -397,6 +493,7 @@ async def stream(messages: list, *, slot_id: str = LLM_SP["id"], reasoning_budge
                  local_workflow: str = LLM_SP_DEFAULT_WORKFLOW,
                  local_thinking_mode: str = LLM_SP_DEFAULT_THINKING_MODE,
                  local_reasoning_effort: str = LLM_SP_DEFAULT_REASONING_EFFORT,
+                 local_vision_device: str = LLM_SP_DEFAULT_VISION_DEVICE,
                  project_root: Path = SOURCE_DIR):
     """Keep HTTP deadlines and cancellation in one task while callers consume deltas."""
     events = asyncio.Queue()
@@ -408,6 +505,7 @@ async def stream(messages: list, *, slot_id: str = LLM_SP["id"], reasoning_budge
                                  context_size=context_size, vram_headroom_mib=vram_headroom_mib,
                                  local_workflow=local_workflow, local_thinking_mode=local_thinking_mode,
                                  local_reasoning_effort=local_reasoning_effort,
+                                 local_vision_device=local_vision_device,
                                  project_root=project_root, on_event=events.put, metadata=metadata)
             await events.put({"type": "done", "text": text, **metadata})
         except Exception as exc:

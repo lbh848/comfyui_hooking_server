@@ -99,6 +99,8 @@ NON_SENSITIVE_TOGGLE_KEYS = (
     "outfit_enabled",
     "time_place_enabled",
     "npc_generation_enabled",
+    "npc_secondary_reference_image_enabled",
+    "npc_secondary_reference_decision_enabled",
     "npc_generation_deferred",
     "call2_plan_enabled",
     "call2_parallel_enabled",
@@ -373,17 +375,13 @@ def _prompt_matches_system(prompt_text: str, system_text: str) -> bool:
 
 def _read_detail_prompt_file(key: str, *, workshop: str | None = None) -> tuple[str, str]:
     filename = str(illustration_context_pipeline.PROMPT_FILES.get(key) or f"{key}.txt")
-    normalized = illustration_context_pipeline.normalize_workshop(workshop)
-    active_dir = illustration_context_pipeline.prompts_dir_for(normalized)
-    builtin_dir = os.path.join(illustration_context_pipeline.BASE_DIR, "prompts", "lighbd")
-    for directory in (active_dir, builtin_dir):
-        path = os.path.join(directory, filename)
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8") as fp:
-                    return filename, fp.read()
-            except OSError as exc:
-                print(f"[BACKUP:REPORT] 디테일 프롬프트 읽기 실패: path={path}, error={exc}")
+    path = illustration_context_pipeline.prompt_path(filename, workshop)
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fp:
+                return filename, fp.read()
+        except OSError as exc:
+            print(f"[BACKUP:REPORT] 디테일 프롬프트 읽기 실패: path={path}, error={exc}")
     return filename, ""
 
 
@@ -504,7 +502,7 @@ def _infer_flow_report_mode(
     if (
         "MANGA-CHARACTER-RESOLVE" in bases
         or "PLANNER-MANGA" in bases
-        or output_mode in {"manga", "manga_both", "manga_simple"}
+        or illustration_context_pipeline.is_manga_output_mode(output_mode)
     ):
         return "manga_moss" if model_family == "moss" else "manga_anima"
     if output_mode in {"composite", "composite_both"}:

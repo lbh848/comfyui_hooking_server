@@ -20,6 +20,7 @@ export type LlmStream = LlmStats & {
   call_name?: string; task_key?: string; llm_slot?: string; model?: string; llm_alias?: string;
   text?: string; reasoning?: string; reasoning_text?: string; status?: string; started_at?: number;
   race_id?: string; race_role?: string;
+  single_pass?: boolean;
   parallel_retry_supported?: boolean; parallel_retry_available?: boolean;
 };
 export type StreamAction = "cancel" | "retry" | "parallel_retry" | "use_partial";

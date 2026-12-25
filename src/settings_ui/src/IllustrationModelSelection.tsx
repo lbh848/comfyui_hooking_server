@@ -271,6 +271,9 @@ export function IllustrationModelSelectionProvider({ children }: { children: Rea
   const value = useModelSelectionState();
   return <ModelSelectionContext.Provider value={value}>{children}</ModelSelectionContext.Provider>;
 }
+export function useOptionalIllustrationModelSelection() {
+  return useContext(ModelSelectionContext);
+}
 export function useIllustrationModelSelection() {
   const value = useContext(ModelSelectionContext);
   if (!value) throw new Error("IllustrationModelSelectionProvider is required.");

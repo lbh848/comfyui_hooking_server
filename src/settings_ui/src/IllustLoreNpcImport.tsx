@@ -8,8 +8,9 @@ import { readCharacterArchives } from "./characterArchiveReader";
 import type { CharacterLoreEntry } from "./characterLore";
 import { saveBotArchives } from "./botArchives";
 import {
-  cancelLoreNpcOperation, classifySoftNameTagStatus, LORE_BATCH_CHAR_OPTIONS, mergeLoreNpcCandidates, requestLoreNpc,
-  type AnalysisWarning, type LoreNpc, type LoreNpcCard, type LoreOperation,
+  cancelLoreNpcOperation, classifySoftNameTagStatus, getLoreNpcProfiles, LORE_BATCH_CHAR_OPTIONS,
+  mergeLoreNpcCandidates, requestLoreNpc, updateLoreNpcProfileNameTag,
+  type AnalysisWarning, type LoreNpc, type LoreNpcCard, type LoreNpcProfile, type LoreOperation,
 } from "./loreNpcShared";
 
 export function LoreBatchCharsSelect({ value, disabled, onChange }: {
@@ -28,21 +29,64 @@ export function LoreBatchWarnings({ warnings }: { warnings: AnalysisWarning[] })
   </details>;
 }
 
-export function LoreNpcCardDetails({ card }: { card: LoreNpcCard }) {
+export function LoreNpcCardDetails({ card, profiles }: { card: LoreNpcCard; profiles?: LoreNpcProfile[] }) {
+  const hasVisualTags = (item: LoreNpcCard) =>
+    item.appearance.length > 0 || item.default_outfit.length > 0 || item.face_tags.length > 0 || item.eye_tags.length > 0;
+  if (profiles && profiles.length > 1) {
+    return <LazyDetails summary={`외형 카드 · 프로필 ${profiles.length}개`}>{() => (
+      <div className="illust-lore-profile-list">
+        {profiles.map((profile, index) => (
+          <div className="illust-lore-profile-item" key={profile.id || index}>
+            <div className="illust-lore-profile-head">
+              <Badge>{profile.label || `카드 ${index + 1}`}</Badge>
+              <span className="field-help">{profile.card.gender_tag}</span>
+            </div>
+            {profile.selection_guide && <p className="field-help">{profile.selection_guide}</p>}
+            {profile.aliases.length > 0 && <p className="field-help">별칭: {profile.aliases.join(" · ")}</p>}
+            {!!profile.image_match_hints?.length && <p className="field-help">매칭 힌트: {profile.image_match_hints.join(" · ")}</p>}
+            {hasVisualTags(profile.card) ? (
+              <p>{[profile.card.gender_tag, ...profile.card.appearance, ...profile.card.default_outfit,
+                ...profile.card.face_tags, ...profile.card.eye_tags].join(", ")}</p>
+            ) : (
+              <p className="field-help">외형 태그는 대표 이미지 선정 후 삽화 데이터 준비에서 로어북과 함께 추출됩니다.</p>
+            )}
+            {profile.card.visual_context && <p>{profile.card.visual_context}</p>}
+          </div>
+        ))}
+      </div>
+    )}</LazyDetails>;
+  }
+  const singleProfile = profiles?.[0];
   return <LazyDetails summary="외형 카드">{() => <>
-    <p>{[card.gender_tag, ...card.appearance, ...card.default_outfit,
-      ...card.face_tags, ...card.eye_tags].join(", ")}</p>
+    {!!singleProfile?.image_match_hints?.length && <p className="field-help">매칭 힌트: {singleProfile.image_match_hints.join(" · ")}</p>}
+    {hasVisualTags(card) ? (
+      <p>{[card.gender_tag, ...card.appearance, ...card.default_outfit,
+        ...card.face_tags, ...card.eye_tags].join(", ")}</p>
+    ) : (
+      <p className="field-help">외형 태그는 대표 이미지 선정 후 삽화 데이터 준비에서 로어북과 함께 추출됩니다.</p>
+    )}
     {card.visual_context && <p>{card.visual_context}</p>}
   </>}</LazyDetails>;
 }
 
-export function LoreNpcNameTagEditor({ candidate, disabled, onChange }: {
-  candidate: LoreNpc; disabled: boolean; onChange: (nextTag: string) => void;
+function LoreNpcNameTagProfileRow({
+  characterName,
+  profile,
+  profileIndex,
+  showProfileLabel,
+  disabled,
+  onChange,
+}: {
+  characterName: string;
+  profile: LoreNpcProfile;
+  profileIndex: number;
+  showProfileLabel: boolean;
+  disabled: boolean;
+  onChange: (nextTag: string, profileIndex: number) => void;
 }) {
   const inputId = useId();
-  if (candidate.card.name_tag === undefined && !candidate.name_tag_match) return null;
-  const tag = candidate.card.name_tag || "";
-  const candidates = candidate.name_tag_match?.candidates || [];
+  const tag = profile.card.name_tag || "";
+  const candidates = profile.name_tag_match?.candidates || [];
   const status = classifySoftNameTagStatus(tag, candidates);
   const statusLabel = status === "matched"
     ? "사전 확인됨"
@@ -51,11 +95,15 @@ export function LoreNpcNameTagEditor({ candidate, disabled, onChange }: {
       : status === "unlisted"
         ? "사전 미등록 · 직접 확인"
         : "미설정 · 오리지널/일반";
-  return <div className="illust-lore-nametag">
+  const profileLabel = profile.label || `카드 ${profileIndex + 1}`;
+  return <div className={showProfileLabel ? "illust-lore-nametag-profile" : undefined}>
     <div className="illust-lore-nametag-head">
-      <label className="illust-lore-nametag-label" htmlFor={inputId}>이미지 이름 태그</label>
       <div className="illust-actions">
-        {candidate.card.source_work && <Badge>원작 · {candidate.card.source_work}</Badge>}
+        {showProfileLabel && <Badge>{profileLabel}</Badge>}
+        <label className="illust-lore-nametag-label" htmlFor={inputId}>이미지 이름 태그</label>
+      </div>
+      <div className="illust-actions">
+        {profile.card.source_work && <Badge>원작 · {profile.card.source_work}</Badge>}
         <Badge tone={status === "review" ? "rose" : undefined}>{statusLabel}</Badge>
       </div>
     </div>
@@ -67,23 +115,45 @@ export function LoreNpcNameTagEditor({ candidate, disabled, onChange }: {
         autoComplete="off"
         spellCheck={false}
         placeholder="비워 두면 외형 태그만으로 생성 (오리지널 캐릭터)"
-        onChange={event => onChange(event.target.value)}
+        onChange={event => onChange(event.target.value, profileIndex)}
       />
-      {tag && <button type="button" className="button secondary small" disabled={disabled} onClick={() => onChange("")}>지우기</button>}
+      {tag && <button type="button" className="button secondary small" disabled={disabled} onClick={() => onChange("", profileIndex)}>지우기</button>}
     </div>
     {candidates.length > 0 && <details className="illust-lore-nametag-candidates" open={status === "review" || undefined}>
       <summary>단부루 사전 후보 {candidates.length}개 · 클릭해 반영</summary>
-      <div className="illust-lore-nametag-list" role="group" aria-label={`${candidate.name} 단부루 이름 태그 후보`}>
+      <div className="illust-lore-nametag-list" role="group" aria-label={`${characterName}${showProfileLabel ? ` (${profileLabel})` : ""} 단부루 이름 태그 후보`}>
         {candidates.map(item => <button
           key={item.id}
           type="button"
           className={`button small ${tag.trim() === item.tag ? "primary" : "secondary"}`}
           aria-pressed={tag.trim() === item.tag}
           disabled={disabled}
-          onClick={() => onChange(item.tag)}
+          onClick={() => onChange(item.tag, profileIndex)}
         ><strong>{item.tag}</strong><span>{item.description || "설명 없음"}</span></button>)}
       </div>
     </details>}
+  </div>;
+}
+
+export function LoreNpcNameTagEditor({ candidate, disabled, onChange }: {
+  candidate: LoreNpc; disabled: boolean; onChange: (nextTag: string, profileIndex: number) => void;
+}) {
+  const profiles = getLoreNpcProfiles(candidate);
+  const hasNameTagField = profiles.some(profile => profile.card.name_tag !== undefined || !!profile.name_tag_match);
+  if (!hasNameTagField) return null;
+  const multi = profiles.length > 1;
+  return <div className="illust-lore-nametag">
+    {profiles.map((profile, index) => (
+      <LoreNpcNameTagProfileRow
+        key={profile.id || index}
+        characterName={candidate.name}
+        profile={profile}
+        profileIndex={index}
+        showProfileLabel={multi}
+        disabled={disabled}
+        onChange={onChange}
+      />
+    ))}
   </div>;
 }
 
@@ -173,7 +243,13 @@ export function LoreNpcImport({ botName, botFiles, moduleFiles, batchChars, onBa
         setProgress(`${index + 1}/${pending.length} · ${candidate.name} 대표 이미지 생성 및 NPC 등록 중…`);
         try {
           const result = await request(operation, "register", {
-            candidate: { name: candidate.name, aliases: candidate.aliases, description: candidate.description, card: candidate.card },
+            candidate: {
+              name: candidate.name,
+              aliases: candidate.aliases,
+              description: candidate.description,
+              card: candidate.card,
+              ...(candidate.profiles?.length ? { profiles: candidate.profiles } : {}),
+            },
             entries: candidate.entry_indexes.map(index => entries[index]),
           });
           if (result.cancelled) { operation.controller.abort(); break; }
@@ -192,9 +268,9 @@ export function LoreNpcImport({ botName, botFiles, moduleFiles, batchChars, onBa
     } finally { finish(); onAdded(); }
   }
 
-  function updateCandidateNameTag(name: string, nextTag: string) {
+  function updateCandidateNameTag(name: string, nextTag: string, profileIndex = 0) {
     setCandidates(current => current.map(item => item.name === name
-      ? { ...item, card: { ...item.card, name_tag: nextTag } }
+      ? updateLoreNpcProfileNameTag(item, profileIndex, nextTag)
       : item));
   }
 
@@ -215,11 +291,11 @@ export function LoreNpcImport({ botName, botFiles, moduleFiles, batchChars, onBa
           return <div className="illust-lore-entry" key={name}>
             <label className="illust-check"><input type="checkbox" disabled={busy || !!status} checked={!status && selected.includes(name)}
               onChange={event => setSelected(names => event.target.checked ? [...names, name] : names.filter(value => value !== name))} />
-              <strong>{name}</strong>{status && <span>{status}</span>}</label>
+              <strong>{name}</strong>{(candidate.profiles?.length || 0) > 1 && <Badge>프로필 {candidate.profiles!.length}개</Badge>}{status && <span>{status}</span>}</label>
             {candidate.aliases.length > 0 && <p className="field-help">{candidate.aliases.join(" · ")}</p>}
             <p className="illust-lore-text">{candidate.description}</p>
-            <LoreNpcNameTagEditor candidate={candidate} disabled={busy || !!status} onChange={nextTag => updateCandidateNameTag(name, nextTag)} />
-            <LoreNpcCardDetails card={candidate.card} />
+            <LoreNpcNameTagEditor candidate={candidate} disabled={busy || !!status} onChange={(nextTag, profileIndex) => updateCandidateNameTag(name, nextTag, profileIndex)} />
+            <LoreNpcCardDetails card={candidate.card} profiles={candidate.profiles} />
             {!status && createErrors.has(name) && <IllustrationFeedback error={createErrors.get(name)} />}
             <CharacterImportedLore entries={candidate.entry_indexes.map(index => entries[index])} />
           </div>;

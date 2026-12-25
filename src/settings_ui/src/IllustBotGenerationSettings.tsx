@@ -31,12 +31,12 @@ const presetFields = Object.entries(families).flatMap(([family, label]) => Objec
 const changes = (value: IllustrationData, base: IllustrationData) => Object.fromEntries(Object.entries(value).filter(([key, item]) => item !== base[key]));
 const imageSizeSeed = ({ img_w, img_h, seed }: IllustrationData) => ({ img_w, img_h, seed });
 const settingFields = ({ generation_mode: _mode, ...settings }: IllustrationData) => settings;
-// 배율은 x2, x0.3처럼 표시하고, 계산된 픽셀 크기는 항상 정수·16배수로 맞춘다.
+// 배율은 x2, x0.3, x0.35처럼 표시하고, 계산된 픽셀 크기는 항상 정수·16배수로 맞춘다.
 const scaleValue = (value: unknown) => {
   const number = Number(value ?? 1);
   return Number.isFinite(number) ? Math.min(2, Math.max(0.2, number)) : 1;
 };
-const scaleLabel = (value: number) => `x${Number.isInteger(value) ? value : value.toFixed(1)}`;
+const scaleLabel = (value: number) => `x${Number(value.toFixed(2))}`;
 
 type LlmImageAspectRatio = { aspect: string; ratio_w: number; ratio_h: number; orientation?: string };
 type LlmImageSizeConfig = {
@@ -48,6 +48,7 @@ type LlmImageSizeConfig = {
   max_side: number;
   multiple: number;
   pixels_per_megapixel: number;
+  default_aspect_ratios?: string[];
   aspect_ratios: LlmImageAspectRatio[];
 };
 const defaultLlmImageSizeConfig: LlmImageSizeConfig = {
@@ -77,18 +78,32 @@ const llmMegapixelsLabel = (value: number) => `${Number(value.toFixed(2))} MP`;
 const llmCandidateSizes = (megapixels: number, cfg: LlmImageSizeConfig) => {
   const area = megapixels * cfg.pixels_per_megapixel;
   const snap = (raw: number) => Math.min(cfg.max_side, Math.max(cfg.min_side, Math.round(raw / cfg.multiple) * cfg.multiple));
-  const seen = new Set<string>();
-  const items: { aspect: string; width: number; height: number }[] = [];
-  for (const entry of cfg.aspect_ratios) {
+  return cfg.aspect_ratios.map(entry => {
     const ratio = entry.ratio_w / entry.ratio_h;
-    const width = snap(Math.sqrt(area * ratio));
-    const height = snap(Math.sqrt(area / ratio));
-    const key = `${width}x${height}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    items.push({ aspect: entry.aspect, width, height });
+    return {
+      aspect: entry.aspect,
+      ratio_w: entry.ratio_w,
+      ratio_h: entry.ratio_h,
+      width: snap(Math.sqrt(area * ratio)),
+      height: snap(Math.sqrt(area / ratio)),
+    };
+  });
+};
+const parseLlmAspectRatios = (value: unknown, allowed: string[]) => {
+  const rawItems = typeof value === "string"
+    ? value.split(",")
+    : Array.isArray(value)
+      ? value
+      : [];
+  const allowedByLower = new Map(allowed.map(token => [token.toLowerCase(), token]));
+  const wanted = new Set<string>();
+  for (const item of rawItems) {
+    if (typeof item !== "string") continue;
+    const normalized = item.trim().toLowerCase().replace(/：/g, ":").replace(/\s+/g, "");
+    const canonical = allowedByLower.get(normalized);
+    if (canonical) wanted.add(canonical);
   }
-  return items;
+  return allowed.filter(token => wanted.has(token));
 };
 
 export function IllustBotGenerationSettings({ botName, readOnly, onDirtyChange, onBusyChange, initialMode = "illustration" }: {
@@ -157,7 +172,7 @@ export function IllustBotGenerationSettings({ botName, readOnly, onDirtyChange, 
     ? config.data.llm_image_size_config
     : defaultLlmImageSizeConfig;
   const presetTags = tags.data;
-  const manga = ["manga", "manga_both", "manga_simple"].includes(toggles.data.toggles.illustration_output_mode);
+  const manga = ["manga", "manga_both", "manga_simple", "manga_secondary_simple"].includes(toggles.data.toggles.illustration_output_mode);
   const target = profile === "solo" ? "group" : "solo";
   const update = (generationMode: GenerationMode, key: Profile, field: string, value: unknown) => { if (!readOnly) setDraft(current => current && ({
     ...current, [generationMode]: { ...current[generationMode], [key]: { ...current[generationMode][key], [field]: value } },
@@ -188,6 +203,7 @@ export function IllustBotGenerationSettings({ botName, readOnly, onDirtyChange, 
             moss_ref_cache_max: SNAPREF_DEFAULT_CACHE_MAX,
             llm_image_size_enabled: false,
             llm_image_size_megapixels: llmImageSizeConfig.default_megapixels,
+            llm_image_size_aspect_ratios: llmImageSizeConfig.aspect_ratios.map(item => item.aspect).join(","),
             ...settings.solo,
           },
           group: mode === "character_auto" || groupLocked(mode) ? current[mode].group : { ...current[mode].group, ...settings.group },
@@ -275,6 +291,7 @@ function CommonGenerationFields({ value, tags, capabilities, readOnly, update, o
         {mossRefChecked && <div className="illust-form illust-bot-generation-dependent">
           {range("moss_ref_strength", "Strength · 레퍼런스 강도", 0, 2, .05, "", 1, "MOSS Strength · 레퍼런스 강도")}
           {range("moss_ref_fidelity", "Fidelity · 디테일 유지", 0, 1, .05, "", 1, "MOSS Fidelity · 디테일 유지")}
+          <div className="illust-bot-generation-columns"><label className="field">참조 방식<select aria-label="MOSS 참조 방식" value={value.snapref_mode || "char"} onChange={event => update("snapref_mode", event.target.value)}><option value="char">캐릭터 외형</option><option value="cs">외형 + 화풍</option></select></label></div>
           <div className="illust-bot-generation-columns">
             <label className="field">레퍼런스 전달<select aria-label="MOSS 레퍼런스 전달" value={mossReferenceDelivery(value)} onChange={event => update("moss_ref_primary_reference", event.target.value)}>
               {mossReferenceDeliveryOptions.map(([optionValue, label]) => <option key={optionValue} value={optionValue}>{label}</option>)}
@@ -307,7 +324,7 @@ function CommonGenerationFields({ value, tags, capabilities, readOnly, update, o
                 {referenceStageDeliveryOptions.map(([optionValue, label]) => <option key={optionValue} value={optionValue}>{label}</option>)}
               </select></label>)}
           </div>
-          <div className="illust-bot-generation-columns"><label className="field">참조 방식<select value={value.snapref_mode} onChange={event => update("snapref_mode", event.target.value)}><option value="char">캐릭터 외형</option><option value="cs">외형 + 화풍</option></select></label>
+          <div className="illust-bot-generation-columns"><label className="field">참조 방식<select value={value.snapref_mode || "char"} onChange={event => update("snapref_mode", event.target.value)}><option value="char">캐릭터 외형</option><option value="cs">외형 + 화풍</option></select></label>
             {range("snapref_megapixels", "레퍼런스 해상도", .25, 2, .25, " MP", 1, "ANIMA 레퍼런스 해상도")}</div>
           <GenerationNumberField
             label="레퍼런스 최대 캐시 개수"
@@ -365,6 +382,24 @@ function ImageSizeSeedFields({ value, capabilities, manga, llmImageSize = false,
 }) {
   const shownMp = llmMegapixelsValue(value.llm_image_size_megapixels, llmSizeConfig);
   const candidates = llmImageSize ? llmCandidateSizes(shownMp, llmSizeConfig) : [];
+  const allAspectTokens = candidates.map(item => item.aspect);
+  const parsedSelected = llmImageSize ? parseLlmAspectRatios(value.llm_image_size_aspect_ratios, allAspectTokens) : [];
+  const selected = new Set(parsedSelected.length ? parsedSelected : allAspectTokens);
+  const portraitTokens = candidates.filter(item => item.ratio_w < item.ratio_h).map(item => item.aspect);
+  const landscapeTokens = candidates.filter(item => item.ratio_w > item.ratio_h).map(item => item.aspect);
+  const matchesAspectGroup = (tokens: string[]) => tokens.length > 0 && tokens.length === selected.size && tokens.every(token => selected.has(token));
+  const applyAspectGroup = (tokens: string[]) => {
+    if (!tokens.length || matchesAspectGroup(tokens)) return;
+    const nextSet = new Set(tokens);
+    update("llm_image_size_aspect_ratios", allAspectTokens.filter(token => nextSet.has(token)).join(","));
+  };
+  const toggleAspectRatio = (aspect: string, checked: boolean) => {
+    const next = new Set(selected);
+    if (checked) next.add(aspect); else next.delete(aspect);
+    if (!next.size) return;
+    update("llm_image_size_aspect_ratios", allAspectTokens.filter(token => next.has(token)).join(","));
+  };
+  const onlySelected = selected.size === 1 ? candidates.find(item => selected.has(item.aspect)) : undefined;
   return <fieldset className={`illust-form${manga ? " illust-locked" : ""}`} disabled={readOnly || manga} aria-disabled={readOnly || manga || undefined}>
     {llmImageSize ? <div className="illust-form illust-bot-generation-dependent">
       <label className="field illust-bot-generation-range">
@@ -372,12 +407,28 @@ function ImageSizeSeedFields({ value, capabilities, manga, llmImageSize = false,
         <input type="range" aria-label="LLM 이미지 크기 목표 해상도" min={llmSizeConfig.min_megapixels} max={llmSizeConfig.max_megapixels} step={llmSizeConfig.step_megapixels} value={shownMp} onChange={event => update("llm_image_size_megapixels", Number(event.target.value))} />
       </label>
       <div className="illust-bot-generation-llm-sizes">
-        <span>선택 후보 해상도 ({llmMegapixelsLabel(shownMp)} 기준 · 16배수)</span>
-        <div className="illust-bot-generation-llm-size-list" role="list" aria-label="LLM 선택 후보 해상도 목록">
-          {candidates.map(item => <span key={`${item.aspect}-${item.width}x${item.height}`} className="illust-bot-generation-llm-size-chip" role="listitem"><strong>{item.aspect}</strong>{item.width}×{item.height}</span>)}
+        <div className="illust-bot-generation-llm-sizes-header">
+          <span>선택 가능 비율·해상도 ({selected.size}/{candidates.length} · {llmMegapixelsLabel(shownMp)} 기준 · 16배수)</span>
+          <div className="illust-bot-generation-llm-size-actions" role="group" aria-label="비율 빠른 선택">
+            <button type="button" className="button secondary small" aria-pressed={matchesAspectGroup(allAspectTokens)} onClick={() => applyAspectGroup(allAspectTokens)}>전체</button>
+            <button type="button" className="button secondary small" aria-pressed={matchesAspectGroup(portraitTokens)} onClick={() => applyAspectGroup(portraitTokens)}>세로</button>
+            <button type="button" className="button secondary small" aria-pressed={matchesAspectGroup(landscapeTokens)} onClick={() => applyAspectGroup(landscapeTokens)}>가로</button>
+          </div>
+        </div>
+        <div className="illust-bot-generation-llm-size-list" role="group" aria-label="LLM 선택 가능 비율 목록">
+          {candidates.map(item => {
+            const checked = selected.has(item.aspect);
+            return <label key={item.aspect} className="illust-bot-generation-llm-size-chip" data-selected={checked ? "true" : "false"}>
+              <input type="checkbox" checked={checked} onChange={event => toggleAspectRatio(item.aspect, event.target.checked)} />
+              <strong>{item.aspect}</strong>
+              <span>{item.width}×{item.height}</span>
+            </label>;
+          })}
         </div>
       </div>
-      {!manga && <p className="field-help">LLM이 장면 구도와 인물 배치에 맞춰 위 후보 중 가장 어울리는 비율·해상도를 자동 선택합니다. 참고 기준: 0.5 MP ≈ 720×720 · 0.75 MP ≈ 880×880 · 1.0 MP = 1024×1024 · 1.5 MP ≈ 1248×1248 · 2.0 MP ≈ 1456×1456 (사용 환경의 VRAM과 생성 속도에 맞게 조절하세요).</p>}
+      {!manga && <p className="field-help">{onlySelected
+        ? `선택한 비율(${onlySelected.aspect} · ${onlySelected.width}×${onlySelected.height}) 1개로 고정해 생성합니다. 여러 비율을 선택하면 LLM이 장면에 맞게 선택합니다.`
+        : "LLM이 체크한 비율·해상도 중에서 장면에 가장 어울리는 크기를 선택합니다(다중 선택 가능, 최소 1개 선택). 참고 기준: 0.5 MP ≈ 720×720 · 0.75 MP ≈ 880×880 · 1.0 MP = 1024×1024 · 1.5 MP ≈ 1248×1248 · 2.0 MP ≈ 1456×1456 (사용 환경의 VRAM과 생성 속도에 맞게 조절하세요)."}</p>}
     </div> : <>
       <fieldset className="illust-bot-generation-columns">
         <GenerationNumberField label="너비 (px)" value={value.img_w} min={256} max={4096} snapToStep={16} onChange={next => update("img_w", next)} />
@@ -426,8 +477,8 @@ function MangaSizeSeedFields({ value, pageSizes, readOnly, locked = false, updat
   return <fieldset className={`illust-bot-generation-section illust-form${locked ? " illust-locked" : ""}`} data-group="manga-image-size-seed" disabled={readOnly || locked} aria-disabled={readOnly || locked || undefined}>
     <legend>만화 이미지 크기·시드{locked && <span>일반 삽화에서는 잠김</span>}</legend>
     <label className="field illust-bot-generation-range"><span>확대 배율<output>{scaleLabel(shown)}</output></span>
-      <input type="range" aria-label="만화 확대 배율" min={0.2} max={2} step={0.1} value={shown} onChange={event => update("manga_scale", Number(event.target.value))} /></label>
-    <p className="field-help">x1이 원본(기본값)입니다. x0.2~x2 범위에서 0.1 단위로 조절하며, 모델이 고른 페이지 해상도에 배율을 곱한 뒤 16배수 정수로 맞춰 그립니다.</p>
+      <input type="range" aria-label="만화 확대 배율" min={0.2} max={2} step={0.05} value={shown} onChange={event => update("manga_scale", Number(event.target.value))} /></label>
+    <p className="field-help">x1이 원본(기본값)입니다. x0.2~x2 범위에서 0.05 단위로 조절하며, 모델이 고른 페이지 해상도에 배율을 곱한 뒤 16배수 정수로 맞춰 그립니다.</p>
     <fieldset className="illust-bot-generation-sizes">
       <legend>해상도 목록</legend>
       {sizes.map(item => <label className="illust-check" key={item.value}>

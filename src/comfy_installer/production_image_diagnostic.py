@@ -118,6 +118,7 @@ def _profile_with_memory_intervention(
         # pair supported by the runtime profile contract.
         profile["vram_mode"] = "auto"
         profile["disable_dynamic_vram"] = not dynamic_vram
+        profile["vram_management_mode"] = "dynamic" if dynamic_vram else "disabled"
 
     arguments = list(parse_comfy_extra_args(str(profile.get("extra_args") or "")))
 

@@ -103,7 +103,7 @@ const FlowNodePreview = memo(function FlowNodePreview({ node, flow, maskNode, ma
   const [showOverlay, setShowOverlay] = useState(() => !!node.moss_layout?.regions?.length);
   const [showRegions, setShowRegions] = useState(() => !!node.moss_layout?.regions?.length);
   if (node.kind === "reference") {
-    const heading = node.source_image_url ? "전처리 결과" : "레퍼런스 이미지";
+    const heading = node.layout_group === "secondary_reference_image" ? "참고 원화" : (node.source_image_url ? "전처리 결과" : "레퍼런스 이미지");
     return <div className="illust-flow-preview"><strong>{heading}</strong>
       {node.image_url ? <IllustrationPreviewImage thumbnail path={node.image_url} alt={`${node.label} ${heading}`} onOpen={() => onOpen(node.id)} /> : <span className="field-help">{node.error || "레퍼런스 준비 중…"}</span>}
     </div>;
@@ -216,7 +216,7 @@ const FlowNodeDetails = memo(function FlowNodeDetails({ runId, nodeId, initialNo
       {node.final_result?.blocks?.length ? <FinalResultPreview result={node.final_result} /> : null}
       {(node.image_url || node.mask_url) && <div className="illust-flow-detail-images">
         {node.source_image_url && <div><h3>원본 레퍼런스</h3><IllustrationPreviewImage path={node.source_image_url} alt="원본 레퍼런스" /></div>}
-        {node.image_url && <div>{node.kind === "reference" && <h3>{node.source_image_url ? "전처리 결과" : "레퍼런스 이미지"}</h3>}<IllustrationPreviewImage path={node.image_url} alt={node.kind === "reference" ? (node.source_image_url ? "전처리 결과" : "레퍼런스 이미지") : "생성 이미지"} layout={node.moss_layout} showMask={!!node.moss_layout?.regions?.length} /></div>}
+        {node.image_url && <div>{node.kind === "reference" && <h3>{node.layout_group === "secondary_reference_image" ? "참고 원화" : (node.source_image_url ? "전처리 결과" : "레퍼런스 이미지")}</h3>}<IllustrationPreviewImage path={node.image_url} alt={node.kind === "reference" ? (node.layout_group === "secondary_reference_image" ? "참고 원화" : (node.source_image_url ? "전처리 결과" : "레퍼런스 이미지")) : "생성 이미지"} layout={node.moss_layout} showMask={!!node.moss_layout?.regions?.length} /></div>}
         {node.mask_url && ((Array.isArray(node.moss_mask_entries) && node.moss_mask_entries.length > 0) || (Array.isArray(node.moss_mask_chars) && node.moss_mask_chars.length > 0)
           ? <div><IllustrationPreviewImage path={node.mask_url} alt="실루엣 어텐션" /><IllustrationMaskLegend layout={buildMossMaskLegend(node.moss_mask_chars, null, node.moss_mask_entries)} /><MossAttentionPaperLinks /></div>
           : <IllustrationPreviewImage path={node.mask_url} alt="생성 마스크" />)}
