@@ -36,6 +36,8 @@ export interface StudioAiReview {
   round: number;
   user_instruction_satisfied?: boolean;
   verified_instruction?: string;
+  anatomy_ok?: boolean;
+  anatomy_check?: string;
 }
 
 export interface StudioHistoryEntry {
@@ -51,7 +53,9 @@ export interface StudioHistoryEntry {
 export interface StudioItem {
   id: string;
   name: string;
+  emotion_name: string;
   label: string;
+  custom_label?: string;
   intent: string;
   source_kind: "image" | "text";
   original_image: { id: string; name: string; url: string } | null;
@@ -75,9 +79,34 @@ export interface StudioRunState {
   cancel_requested: boolean;
   stage: string;
   current_item_id: string;
+  active_item_ids?: string[];
   completed: number;
   total: number;
   error: string;
+}
+
+export interface StudioPendingMessage {
+  id: string;
+  kind?: "edit" | "regenerate" | null;
+  item_id: string;
+  instruction: string;
+  record_note: boolean;
+  created_at: string;
+  paused: boolean;
+}
+
+export interface StudioCommitOptions {
+  groupName: string;
+  namePrefix: string;
+  targetMode: "approved" | "selected" | "all";
+  itemIds?: string[];
+  overwrite: boolean;
+}
+
+export interface StudioCommitPreview {
+  example: string;
+  same_group: Array<{ name: string; group: string }>;
+  other_groups: Array<{ name: string; group: string }>;
 }
 
 export interface StudioSession {
@@ -98,9 +127,12 @@ export interface StudioSession {
   last_assistant_message: string;
   run_state: StudioRunState;
   items: StudioItem[];
+  common_name_prefix?: string;
+  pending_messages?: StudioPendingMessage[];
 }
 
 const STUDIO_URL = "asset/emotion-preset-studio";
+const SESSION_SCOPE = "session";
 const UPLOAD_CHUNK_MAX_FILES = 20;
 const UPLOAD_CHUNK_MAX_BYTES = 40 * 1024 * 1024;
 
@@ -138,6 +170,10 @@ async function uploadStudioImages(sessionId: string, files: File[]): Promise<{ s
   return { session: latestSession, created_ids: createdIds };
 }
 
+function itemScope(itemId: string) {
+  return `item:${itemId}`;
+}
+
 export function useAssetEmotionPresetStudio({
   active,
   onNotify,
@@ -154,10 +190,40 @@ export function useAssetEmotionPresetStudio({
   });
   const [session, setSession] = useState<StudioSession | null>(null);
   const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [pendingScopes, setPendingScopes] = useState<Record<string, number>>({});
   const [error, setError] = useState("");
   const mountedRef = useRef(true);
   useEffect(() => () => { mountedRef.current = false; }, []);
+  const busy = !!pendingScopes[SESSION_SCOPE];
+  const running = !!session?.run_state?.running;
+
+  function isItemBusy(itemId: string) {
+    return !!pendingScopes[itemScope(itemId)];
+  }
+
+  // Requests are counted per scope, so one finishing early cannot release another that is still open.
+  async function withScopes<T>(scopes: string[], run: () => Promise<T>): Promise<T> {
+    const shift = (delta: number) => setPendingScopes(prev => {
+      const next = { ...prev };
+      for (const scope of scopes) {
+        const count = (next[scope] || 0) + delta;
+        if (count > 0) next[scope] = count;
+        else delete next[scope];
+      }
+      return next;
+    });
+    shift(1);
+    try {
+      return await run();
+    } finally {
+      if (mountedRef.current) shift(-1);
+    }
+  }
+
+  // Overlapping responses can arrive out of order or after another session was opened.
+  function applySession(next: StudioSession) {
+    setSession(prev => prev && (prev.id !== next.id || next.revision < prev.revision) ? prev : next);
+  }
 
   useEffect(() => {
     try {
@@ -218,7 +284,7 @@ export function useAssetEmotionPresetStudio({
         .then(result => {
           const next = (result as { session: StudioSession }).session;
           if (!mountedRef.current || next.id !== targetId) return;
-          setSession(next);
+          applySession(next);
           setSessions(prev => prev.map(entry => entry.id === next.id ? {
             ...entry,
             item_count: next.items.length,
@@ -232,24 +298,23 @@ export function useAssetEmotionPresetStudio({
     return () => window.clearInterval(timer);
   }, [active, session?.id, session?.run_state?.running]);
 
-  async function postAction<T = Record<string, unknown>>(payload: Record<string, unknown>): Promise<T | null> {
-    setBusy(true);
-    setError("");
-    try {
-      const result = await assetRequest(STUDIO_URL, payload) as T & { session?: StudioSession; sessions?: StudioSessionSummary[] };
-      if (!mountedRef.current) return null;
-      if (result.sessions) setSessions(result.sessions);
-      if (result.session) {
-        setSession(result.session);
-        setSessionId(result.session.id);
+  async function postAction<T = Record<string, unknown>>(
+    payload: Record<string, unknown>,
+    scopes: string[] = [SESSION_SCOPE],
+  ): Promise<T | null> {
+    return withScopes(scopes, async () => {
+      setError("");
+      try {
+        const result = await assetRequest(STUDIO_URL, payload) as T & { session?: StudioSession; sessions?: StudioSessionSummary[] };
+        if (!mountedRef.current) return null;
+        if (result.sessions) setSessions(result.sessions);
+        if (result.session) applySession(result.session);
+        return result;
+      } catch (cause) {
+        if (mountedRef.current) setError(cause instanceof Error ? cause.message : "요청을 처리하지 못했습니다.");
+        return null;
       }
-      return result;
-    } catch (cause) {
-      if (mountedRef.current) setError(cause instanceof Error ? cause.message : "요청을 처리하지 못했습니다.");
-      return null;
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
+    });
   }
 
   async function buildTemplate(target: StudioSession): Promise<AssetRecord> {
@@ -293,7 +358,11 @@ export function useAssetEmotionPresetStudio({
       user_prompt: input.userPrompt,
       auto_refine_rounds: input.autoRefineRounds,
     });
-    if (res?.session) onNotify(`새 작업실 ‘${res.session.name}’을(를) 만들었습니다.`);
+    if (res?.session) {
+      setSession(res.session);
+      setSessionId(res.session.id);
+      onNotify(`새 작업실 ‘${res.session.name}’을(를) 만들었습니다.`);
+    }
     return res?.session || null;
   }
 
@@ -315,33 +384,37 @@ export function useAssetEmotionPresetStudio({
     }
   }
 
-  async function updateSession(patch: Record<string, unknown>) {
+  async function updateSession(patch: Record<string, unknown>, scopes?: string[]) {
     if (!session) return null;
     const res = await postAction<{ session: StudioSession }>({
       action: "update_session",
       session_id: session.id,
       ...patch,
-    });
+    }, scopes);
     return res?.session || null;
+  }
+
+  // Saved when the field loses focus; must not disable the control the user is clicking next.
+  function saveUserPrompt(userPrompt: string) {
+    return updateSession({ user_prompt: userPrompt }, ["prompt"]);
   }
 
   async function uploadOriginals(files: File[]) {
     if (!session) throw new Error("작업실을 먼저 만드세요.");
-    setBusy(true);
-    setError("");
-    try {
-      const res = await uploadStudioImages(session.id, files);
-      if (mountedRef.current) {
-        setSession(res.session);
-        onNotify(`원본 이미지 ${res.created_ids.length}장을 등록했습니다.`);
+    return withScopes([SESSION_SCOPE], async () => {
+      setError("");
+      try {
+        const res = await uploadStudioImages(session.id, files);
+        if (mountedRef.current) {
+          applySession(res.session);
+          onNotify(`원본 이미지 ${res.created_ids.length}장을 등록했습니다.`);
+        }
+        return res;
+      } catch (cause) {
+        if (mountedRef.current) setError(cause instanceof Error ? cause.message : "이미지 업로드 실패");
+        return null;
       }
-      return res;
-    } catch (cause) {
-      if (mountedRef.current) setError(cause instanceof Error ? cause.message : "이미지 업로드 실패");
-      return null;
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
+    });
   }
 
   async function addItem(input: { name: string; label?: string; intent?: string }) {
@@ -360,7 +433,7 @@ export function useAssetEmotionPresetStudio({
       session_id: session.id,
       item_id: itemId,
       ...patch,
-    });
+    }, [itemScope(itemId)]);
   }
 
   async function deleteItem(itemId: string) {
@@ -369,7 +442,7 @@ export function useAssetEmotionPresetStudio({
       action: "delete_item",
       session_id: session.id,
       item_id: itemId,
-    });
+    }, [itemScope(itemId)]);
   }
 
   async function setApproval(itemIds: string[], approval: StudioApproval) {
@@ -379,7 +452,7 @@ export function useAssetEmotionPresetStudio({
       session_id: session.id,
       item_ids: itemIds,
       approval,
-    });
+    }, itemIds.map(itemScope));
   }
 
   async function restoreHistory(itemId: string, historyId: string) {
@@ -389,7 +462,7 @@ export function useAssetEmotionPresetStudio({
       session_id: session.id,
       item_id: itemId,
       history_id: historyId,
-    });
+    }, [itemScope(itemId)]);
     if (res) onNotify("선택한 테스트 생성본으로 복원했습니다.");
     return res;
   }
@@ -416,8 +489,36 @@ export function useAssetEmotionPresetStudio({
       session_id: current.id,
       user_prompt: overridePrompt,
     }) as { session: StudioSession };
-    setSession(updated.session);
+    applySession(updated.session);
     return updated.session;
+  }
+
+  async function launch(
+    scopes: string[],
+    overridePrompt: string | undefined,
+    needsTemplate: boolean,
+    payload: Record<string, unknown>,
+    failureMessage: string,
+  ) {
+    if (!session) return null;
+    return withScopes(scopes, async () => {
+      setError("");
+      try {
+        // A running job keeps using the saved common prompt, so leave it alone.
+        const current = running ? session : await syncPromptIfNeeded(session, overridePrompt);
+        const template = needsTemplate ? await buildTemplate(current) : undefined;
+        const res = await assetRequest(STUDIO_URL, {
+          session_id: current.id,
+          ...payload,
+          ...(template ? { generation_job: template } : {}),
+        }) as { session: StudioSession };
+        if (mountedRef.current) applySession(res.session);
+        return res;
+      } catch (cause) {
+        if (mountedRef.current) setError(cause instanceof Error ? cause.message : failureMessage);
+        return null;
+      }
+    });
   }
 
   async function runGenerationAction(
@@ -426,54 +527,44 @@ export function useAssetEmotionPresetStudio({
     overridePrompt?: string,
     options?: { planRequest?: string; appendFromText?: boolean },
   ) {
-    if (!session) return null;
-    setBusy(true);
-    setError("");
-    try {
-      const current = await syncPromptIfNeeded(session, overridePrompt);
-      const template = action === "inspect" ? undefined : await buildTemplate(current);
-      const cleanPlan = options?.planRequest?.trim();
-      const res = await assetRequest(STUDIO_URL, {
-        action,
-        session_id: current.id,
-        ...(itemIds?.length ? { item_ids: itemIds } : {}),
-        ...(cleanPlan ? { plan_request: cleanPlan } : {}),
-        ...(options?.appendFromText ? { append_from_text: true } : {}),
-        ...(template ? { generation_job: template } : {}),
-      }) as { session: StudioSession };
-      if (mountedRef.current) setSession(res.session);
-      return res;
-    } catch (cause) {
-      if (mountedRef.current) setError(cause instanceof Error ? cause.message : "작업을 시작하지 못했습니다.");
-      return null;
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
+    const cleanPlan = options?.planRequest?.trim();
+    return launch([SESSION_SCOPE], overridePrompt, action !== "inspect", {
+      action,
+      ...(itemIds?.length ? { item_ids: itemIds } : {}),
+      ...(cleanPlan ? { plan_request: cleanPlan } : {}),
+      ...(options?.appendFromText ? { append_from_text: true } : {}),
+    }, "작업을 시작하지 못했습니다.");
   }
 
-  async function aiEditItem(itemId: string, instruction: string, regenerate = true, overridePrompt?: string) {
-    if (!session || !instruction.trim()) return null;
-    setBusy(true);
-    setError("");
-    try {
-      const current = await syncPromptIfNeeded(session, overridePrompt);
-      const template = regenerate ? await buildTemplate(current) : undefined;
-      const res = await assetRequest(STUDIO_URL, {
-        action: "ai_edit_item",
-        session_id: current.id,
-        item_id: itemId,
-        instruction: instruction.trim(),
-        regenerate,
-        ...(template ? { generation_job: template } : {}),
-      }) as { session: StudioSession };
-      if (mountedRef.current) setSession(res.session);
-      return res;
-    } catch (cause) {
-      if (mountedRef.current) setError(cause instanceof Error ? cause.message : "개별 수정을 요청하지 못했습니다.");
-      return null;
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
+  // During a run the server queues the request instead of starting one, so only the affected cards wait.
+  function editScopes(itemIds: string[]) {
+    return [...(running ? [] : [SESSION_SCOPE]), ...itemIds.map(itemScope)];
+  }
+
+  // Render the current prompt once more with a new seed; the prompt itself is left alone.
+  async function regenerateItem(itemId: string, overridePrompt?: string) {
+    return launch(editScopes([itemId]), overridePrompt, true, {
+      action: "generate",
+      item_ids: [itemId],
+      new_seed: true,
+    }, "이미지 생성을 요청하지 못했습니다.");
+  }
+
+  async function aiEditItem(
+    itemId: string,
+    instruction: string,
+    regenerate = true,
+    overridePrompt?: string,
+    options?: { recordNote?: boolean },
+  ) {
+    if (!instruction.trim()) return null;
+    return launch(editScopes([itemId]), overridePrompt, regenerate, {
+      action: "ai_edit_item",
+      item_id: itemId,
+      instruction: instruction.trim(),
+      regenerate,
+      record_note: options?.recordNote !== false,
+    }, "개별 수정을 요청하지 못했습니다.");
   }
 
   async function batchAiEdit(
@@ -481,31 +572,28 @@ export function useAssetEmotionPresetStudio({
     regenerate = true,
     overridePrompt?: string,
   ) {
-    if (!session) return null;
     const cleaned = edits
       .map(entry => ({ item_id: entry.item_id, instruction: entry.instruction.trim() }))
       .filter(entry => entry.item_id && entry.instruction);
     if (!cleaned.length) return null;
-    setBusy(true);
-    setError("");
-    try {
-      const current = await syncPromptIfNeeded(session, overridePrompt);
-      const template = regenerate ? await buildTemplate(current) : undefined;
-      const res = await assetRequest(STUDIO_URL, {
-        action: "batch_ai_edit",
-        session_id: current.id,
-        edits: cleaned,
-        regenerate,
-        ...(template ? { generation_job: template } : {}),
-      }) as { session: StudioSession };
-      if (mountedRef.current) setSession(res.session);
-      return res;
-    } catch (cause) {
-      if (mountedRef.current) setError(cause instanceof Error ? cause.message : "일괄 수정 요청을 처리하지 못했습니다.");
-      return null;
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
+    return launch(editScopes(cleaned.map(entry => entry.item_id)), overridePrompt, regenerate, {
+      action: "batch_ai_edit",
+      edits: cleaned,
+      regenerate,
+    }, "일괄 수정 요청을 처리하지 못했습니다.");
+  }
+
+  async function resumePending(overridePrompt?: string) {
+    return launch([SESSION_SCOPE], overridePrompt, true, { action: "resume_pending" }, "대기 요청을 다시 시작하지 못했습니다.");
+  }
+
+  async function cancelPendingMessage(message: StudioPendingMessage) {
+    if (!session) return null;
+    return await postAction<{ session: StudioSession }>({
+      action: "cancel_pending_message",
+      session_id: session.id,
+      message_id: message.id,
+    }, [itemScope(message.item_id)]);
   }
 
   async function cancelRun() {
@@ -513,7 +601,7 @@ export function useAssetEmotionPresetStudio({
     return await postAction<{ session: StudioSession }>({
       action: "cancel",
       session_id: session.id,
-    });
+    }, ["cancel"]);
   }
 
   async function resetItems(payload: {
@@ -539,12 +627,20 @@ export function useAssetEmotionPresetStudio({
     return res;
   }
 
-  async function commitPresets(payload: {
-    groupName: string;
-    namePrefix: string;
-    targetMode: "approved" | "selected" | "all";
-    itemIds?: string[];
-    overwrite: boolean;
+  // The server owns the naming rule, so names and overwrites are the ones a save would really produce.
+  async function previewCommit(options: StudioCommitOptions): Promise<StudioCommitPreview> {
+    return await assetRequest(STUDIO_URL, {
+      action: "preview_commit",
+      session_id: session?.id,
+      group_name: options.groupName,
+      name_prefix: options.namePrefix,
+      target_mode: options.targetMode,
+      item_ids: options.itemIds || [],
+      overwrite: options.overwrite,
+    }) as StudioCommitPreview;
+  }
+
+  async function commitPresets(payload: StudioCommitOptions & {
     createChainPreset: boolean;
     chainName: string;
   }) {
@@ -553,6 +649,12 @@ export function useAssetEmotionPresetStudio({
       saved_count: number;
       saved_names: string[];
       group: string;
+      asset_images?: {
+        added: number;
+        existing: number;
+        failed: Array<{ name: string; error: string }>;
+        representative_conflicts: string[];
+      };
       chain_preset?: { success: boolean; error?: string } | null;
       session: StudioSession;
     }>({
@@ -573,6 +675,8 @@ export function useAssetEmotionPresetStudio({
     session,
     loading,
     busy,
+    isItemBusy,
+    cancelling: !!pendingScopes.cancel,
     error,
     setError,
     loadSessions,
@@ -580,6 +684,7 @@ export function useAssetEmotionPresetStudio({
     createSession,
     deleteSession,
     updateSession,
+    saveUserPrompt,
     uploadOriginals,
     addItem,
     updateItem,
@@ -588,10 +693,14 @@ export function useAssetEmotionPresetStudio({
     restoreHistory,
     runDraft,
     runGenerationAction,
+    regenerateItem,
     aiEditItem,
     batchAiEdit,
+    resumePending,
+    cancelPendingMessage,
     cancelRun,
     resetItems,
+    previewCommit,
     commitPresets,
   };
 }

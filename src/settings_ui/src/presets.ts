@@ -17,7 +17,7 @@ export interface PresetCatalog {
   chains: Record<PresetState, { name: string; slot_count: number; repeat: number }[]> & { builtin?: { name: string; slot_count: number; repeat: number }[]; builtin_hidden?: { name: string; slot_count: number; repeat: number }[] };
   preset_groups?: PresetGroupsCatalog;
   revision: string;
-  capabilities?: { delete_presets?: boolean; replace_scope_conflicts?: boolean; preset_groups?: boolean };
+  capabilities?: { delete_presets?: boolean; replace_scope_conflicts?: boolean; preset_groups?: boolean; delete_group_presets?: boolean };
 }
 export const PRESET_DEFAULT_LOCAL_FILTER = "local:__default__";
 export const PRESET_CUSTOM_GROUP_PREFIX = "group:";
@@ -76,6 +76,9 @@ export function presetEntries(catalog: PresetCatalog): PresetEntry[] {
   for (const chain of catalog.chains.builtin_hidden || []) result.push({ category: "chain_presets", name: chain.name, value: chain, state: "hidden", scope: "builtin", group: "" });
   return result.sort((a, b) => a.name.localeCompare(b.name, "ko", { numeric: true }));
 }
+export class PresetRequestError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
 export async function presetRequest<T>(action = "", body?: unknown, revision?: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(`/api/setting/presets${action ? `/${action}` : ""}`, {
     method: body === undefined ? "GET" : "POST", cache: "no-store", signal,
@@ -85,7 +88,7 @@ export async function presetRequest<T>(action = "", body?: unknown, revision?: s
   if (response.status === 404) throw new Error("프리셋 기능을 사용하려면 설정 서버를 다시 시작하세요.");
   const result = await response.json().catch(() => null);
   if (!result) throw new Error("프리셋 서버 응답을 확인할 수 없습니다. 서버 상태를 확인하세요.");
-  if (!response.ok || result.success === false && action !== "validate") throw new Error(result.error || "프리셋 요청을 처리하지 못했습니다.");
+  if (!response.ok || result.success === false && action !== "validate") throw new PresetRequestError(result.error || "프리셋 요청을 처리하지 못했습니다.", response.status);
   return result as T;
 }
 export async function readPresetFile(file: File) {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -28,6 +28,8 @@ import {
   type StudioItem,
   type StudioMode,
   type StudioModelFamily,
+  type StudioCommitPreview,
+  type StudioPendingMessage,
 } from "./useAssetEmotionPresetStudio";
 import type { AssetRecord } from "./asset";
 import "./asset-emotion-studio.css";
@@ -166,44 +168,38 @@ function stripImageExtensions(text: string): string {
   return text.trim().replace(TRAILING_IMAGE_EXT_RE, "").trim();
 }
 
-function computeDisplayLabels(items: StudioItem[]): { commonPrefix: string; byId: Map<string, string> } {
-  const cleaned = new Map<string, string>();
-  for (const item of items) {
-    const base = stripImageExtensions(item.label || item.name) || item.name;
-    cleaned.set(item.id, base);
-  }
-  if (items.length < 2) {
-    return { commonPrefix: "", byId: cleaned };
-  }
-  const values = Array.from(cleaned.values());
-  let shared = values[0];
-  for (let i = 1; i < values.length && shared.length > 0; i += 1) {
-    const current = values[i];
-    let j = 0;
-    const limit = Math.min(shared.length, current.length);
-    while (j < limit && shared[j] === current[j]) j += 1;
-    shared = shared.slice(0, j);
-  }
-  let cut = -1;
-  for (let i = shared.length - 1; i >= 0; i -= 1) {
-    const ch = shared[i];
-    if (ch === "_" || ch === "-" || /\s/.test(ch)) {
-      cut = i + 1;
-      break;
-    }
-  }
-  if (cut < 4) {
-    return { commonPrefix: "", byId: cleaned };
-  }
-  const prefix = shared.slice(0, cut);
-  if (values.some(value => value.slice(prefix.length).trim().length === 0)) {
-    return { commonPrefix: "", byId: cleaned };
-  }
-  const byId = new Map<string, string>();
-  for (const [id, value] of cleaned.entries()) {
-    byId.set(id, value.slice(prefix.length).trim());
-  }
-  return { commonPrefix: prefix, byId };
+function presetNameSummary(entries: Array<{ name: string; group: string }>, withGroup: boolean): string {
+  const shown = entries.slice(0, 5).map(entry => withGroup ? `${entry.name} (${entry.group || "비배포"})` : entry.name);
+  return `${shown.join(", ")}${entries.length > shown.length ? ` 외 ${entries.length - shown.length}개` : ""}`;
+}
+
+function PendingMessages({ messages, label, className, disabled, onCancel }: {
+  messages: StudioPendingMessage[];
+  label: string;
+  className: string;
+  disabled: boolean;
+  onCancel: (message: StudioPendingMessage) => void;
+}) {
+  if (!messages.length) return null;
+  return <div className={className} role="group" aria-label={`${label} 대기 중인 요청`}>
+    {messages.map(message => {
+      const text = message.kind === "regenerate" ? "현재 프롬프트로 재생성" : message.instruction;
+      return <span key={message.id} className="emotion-studio-note-chip is-pending" title={text}>
+        <strong>{message.paused ? "대기 (일시 중지)" : "대기"}</strong>
+        <span>{text}</span>
+        <button
+          type="button"
+          className="emotion-studio-note-remove"
+          aria-label={`대기 요청 취소: ${text}`}
+          title="대기 요청 취소"
+          disabled={disabled}
+          onClick={() => onCancel(message)}
+        >
+          <X size={11} />
+        </button>
+      </span>;
+    })}
+  </div>;
 }
 
 export function AssetEmotionPresetStudio({
@@ -216,6 +212,7 @@ export function AssetEmotionPresetStudio({
   onNotify,
   onReloadTags,
   onReloadChains,
+  onReloadGallery,
   onOpenQueue,
   onFlushPendingPresets,
 }: {
@@ -228,6 +225,7 @@ export function AssetEmotionPresetStudio({
   onNotify: (message: string) => void;
   onReloadTags: () => void;
   onReloadChains: () => void;
+  onReloadGallery: () => void;
   onOpenQueue: () => void;
   onFlushPendingPresets?: (stylePresetId: string, character: string) => Promise<void>;
 }) {
@@ -241,7 +239,8 @@ export function AssetEmotionPresetStudio({
   const [promptDraft, setPromptDraft] = useState("");
   const [planRequestDraft, setPlanRequestDraft] = useState("");
   const [showBaselineCompare, setShowBaselineCompare] = useState(false);
-  const [slotPromptDraft, setSlotPromptDraft] = useState("");
+  const [slotTagsDraft, setSlotTagsDraft] = useState("");
+  const [slotTextDraft, setSlotTextDraft] = useState("");
   const [slotNameDraft, setSlotNameDraft] = useState("");
   const [slotLabelDraft, setSlotLabelDraft] = useState("");
   const [slotIntentDraft, setSlotIntentDraft] = useState("");
@@ -271,6 +270,7 @@ export function AssetEmotionPresetStudio({
   const [commitOpen, setCommitOpen] = useState(false);
   const [commitGroup, setCommitGroup] = useState("");
   const [commitPrefix, setCommitPrefix] = useState("");
+  const [commitPreview, setCommitPreview] = useState<{ key: string; data: StudioCommitPreview | null; error: string } | null>(null);
   const [commitMode, setCommitMode] = useState<"approved" | "selected" | "all">("approved");
   const [commitOverwrite, setCommitOverwrite] = useState(true);
   const [createChain, setCreateChain] = useState(false);
@@ -281,8 +281,33 @@ export function AssetEmotionPresetStudio({
   const [resetKeepApproved, setResetKeepApproved] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const nameListFileInputRef = useRef<HTMLInputElement>(null);
+  const stageRef = useRef<HTMLElement>(null);
+  const boardScroll = useRef<number | null>(null);
+  const shownView = useRef(view);
   const running = !!session?.run_state?.running;
+  const missingTarget = !!session && (!session.character || !session.style_preset_id);
+  // Only for starting another run and for settings the running job reads.
   const locked = studio.busy || running;
+  const hasExplicitActiveIds = Array.isArray(session?.run_state?.active_item_ids);
+  const activeRunIds = useMemo(
+    () => new Set(session?.run_state?.active_item_ids || []),
+    [session?.run_state?.active_item_ids],
+  );
+
+  function isItemLocked(item: StudioItem | null): boolean {
+    if (!item) return running;
+    if (studio.isItemBusy(item.id)) return true;
+    if (ACTIVE_STATUSES.has(item.status) || activeRunIds.has(item.id)) return true;
+    if (running && !hasExplicitActiveIds) {
+      return session?.run_state?.current_item_id ? session.run_state.current_item_id === item.id : true;
+    }
+    return false;
+  }
+
+  // While a run is active the request is queued on the server, so only this card's own request blocks it.
+  function isEditBlocked(itemId: string): boolean {
+    return missingTarget || studio.isItemBusy(itemId) || (!running && studio.busy);
+  }
 
   useEffect(() => {
     setPromptDraft(session?.user_prompt || "");
@@ -300,6 +325,18 @@ export function AssetEmotionPresetStudio({
     setCardInstructions({});
   }, [session?.id]);
 
+  useLayoutEffect(() => { boardScroll.current = null; }, [session?.id]);
+  // The board is unmounted in the compare view, so restore the page position in the frame it returns.
+  useLayoutEffect(() => {
+    if (shownView.current === view) return;
+    shownView.current = view;
+    if (view === "compare") stageRef.current?.scrollIntoView({ block: "start" });
+    else if (boardScroll.current !== null) window.scrollTo(0, boardScroll.current);
+  }, [view]);
+
+  const pendingMessages = session?.pending_messages || [];
+  const pausedMessageCount = pendingMessages.filter(message => message.paused).length;
+
   const studioMode: StudioMode = session?.studio_mode === "prompt" ? "prompt" : "reference";
   const isPromptMode = studioMode === "prompt";
   const compareViewLabel = isPromptMode ? "상세 검수" : "나란히 비교";
@@ -308,7 +345,6 @@ export function AssetEmotionPresetStudio({
   const canPlanFromPrompt = !!planRequestDraft.trim() || referenceImageNames.length > 0;
 
   const items = session?.items || [];
-  const displayLabels = useMemo(() => computeDisplayLabels(items), [items]);
   const imageCount = useMemo(() => items.filter(item => !!item.original_image).length, [items]);
   const approvedCount = useMemo(() => items.filter(item => item.approval === "approved").length, [items]);
   const rejectedCount = useMemo(() => items.filter(item => item.approval === "rejected").length, [items]);
@@ -328,10 +364,12 @@ export function AssetEmotionPresetStudio({
     [items, filteredItems, activeItemId],
   );
   const activeIndex = activeItem ? filteredItems.findIndex(item => item.id === activeItem.id) : -1;
+  const activeItemLocked = isItemLocked(activeItem);
 
   useEffect(() => {
     if (!activeItem) {
-      setSlotPromptDraft("");
+      setSlotTagsDraft("");
+      setSlotTextDraft("");
       setSlotNameDraft("");
       setSlotLabelDraft("");
       setSlotIntentDraft("");
@@ -339,7 +377,8 @@ export function AssetEmotionPresetStudio({
       return;
     }
     setActiveItemId(activeItem.id);
-    setSlotPromptDraft(session?.model_family === "moss" ? activeItem.text : activeItem.tags.join(", "));
+    setSlotTagsDraft(activeItem.tags.join(", "));
+    setSlotTextDraft(activeItem.text);
     setSlotNameDraft(activeItem.name);
     setSlotLabelDraft(activeItem.label);
     setSlotIntentDraft(activeItem.intent);
@@ -359,17 +398,17 @@ export function AssetEmotionPresetStudio({
       } else if (event.key === "ArrowRight" && activeIndex >= 0 && activeIndex < filteredItems.length - 1) {
         event.preventDefault();
         setActiveItemId(filteredItems[activeIndex + 1].id);
-      } else if ((event.key === "o" || event.key === "O") && !locked) {
+      } else if ((event.key === "o" || event.key === "O") && !activeItemLocked) {
         event.preventDefault();
         void studio.setApproval([activeItem.id], "approved");
-      } else if ((event.key === "x" || event.key === "X") && !locked) {
+      } else if ((event.key === "x" || event.key === "X") && !activeItemLocked) {
         event.preventDefault();
         void studio.setApproval([activeItem.id], "rejected");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, view, activeItem, activeIndex, filteredItems, locked, session, studio, zoomImage]);
+  }, [active, view, activeItem, activeIndex, filteredItems, activeItemLocked, session, studio, zoomImage]);
 
   function activeHistoryOf(item: StudioItem | null) {
     if (!item?.history?.length) return null;
@@ -384,16 +423,27 @@ export function AssetEmotionPresetStudio({
     || null;
   const fallbackBaselineImage = activeHistoryOf(fallbackBaseline)?.image_url || "";
 
-  const allFilteredSelected = filteredItems.length > 0 && filteredItems.every(item => selectedIds.includes(item.id));
-  const activeDisplayName = activeItem ? (displayLabels.byId.get(activeItem.id) || activeItem.label || activeItem.name) : "";
+  const selectableFilteredIds = filteredItems.filter(item => !isItemLocked(item)).map(item => item.id);
+  const selectedUnlockedIds = selectedIds.filter(id => {
+    const target = items.find(item => item.id === id);
+    return !!target && !isItemLocked(target);
+  });
+  const allFilteredSelected = selectableFilteredIds.length > 0 && selectableFilteredIds.every(id => selectedIds.includes(id));
+  const activeDisplayName = activeItem ? activeItem.emotion_name : "";
   const hasOriginalStageImage = !isPromptMode && !!activeItem?.original_image?.url;
   const leftStageImageUrl = hasOriginalStageImage ? activeItem!.original_image!.url : fallbackBaselineImage;
   const leftStageImageAlt = hasOriginalStageImage ? `${activeDisplayName} 원본` : "비교 기준 이미지";
   const leftStageZoomTitle = hasOriginalStageImage ? `${activeDisplayName} · 원본` : `${activeDisplayName} · 비교 기준`;
 
+  function changeView(next: "board" | "compare") {
+    if (next === view) return;
+    if (view === "board") boardScroll.current = window.scrollY;
+    setView(next);
+  }
+
   function openCompareView(itemId: string) {
     setActiveItemId(itemId);
-    setView("compare");
+    changeView("compare");
   }
 
   function openZoomImage(src: string, title: string) {
@@ -465,7 +515,7 @@ export function AssetEmotionPresetStudio({
   function handleDrop(event: React.DragEvent) {
     event.preventDefault();
     setDragging(false);
-    if (locked) return;
+    if (studio.busy) return;
     if (isPromptMode) {
       const pendingEntries = collectDroppedNameEntries(event.dataTransfer);
       void pendingEntries.then(entries => handleReferenceNameEntries(entries));
@@ -508,18 +558,23 @@ export function AssetEmotionPresetStudio({
     setCreateOpen(true);
   }
 
-  async function saveActiveItemDetails() {
-    if (!activeItem || !session) return;
+  async function saveActiveItemDetails(): Promise<boolean> {
+    if (!activeItem || !session) return false;
     const patch: Record<string, unknown> = {
       name: slotNameDraft,
       label: slotLabelDraft,
       intent: slotIntentDraft,
       framing: slotFramingDraft,
     };
-    if (session.model_family === "moss") patch.text = slotPromptDraft;
-    else patch.tags = slotPromptDraft.split(",").map(part => part.trim()).filter(Boolean);
+    if (session.model_family === "moss") {
+      patch.text = slotTextDraft;
+    } else {
+      patch.tags = slotTagsDraft.split(",").map(part => part.trim()).filter(Boolean);
+      patch.text = slotTextDraft;
+    }
     const res = await studio.updateItem(activeItem.id, patch);
     if (res) onNotify("슬롯 표정·구도 내용을 저장했습니다.");
+    return !!res;
   }
 
   function openCommitModal() {
@@ -534,13 +589,17 @@ export function AssetEmotionPresetStudio({
     setCommitOpen(true);
   }
 
+  const commitOptions = {
+    groupName: commitGroup.trim(),
+    namePrefix: commitPrefix,
+    targetMode: commitMode,
+    itemIds: selectedIds,
+    overwrite: commitOverwrite,
+  };
+
   async function handleCommit() {
     const result = await studio.commitPresets({
-      groupName: commitGroup.trim(),
-      namePrefix: commitPrefix.trim(),
-      targetMode: commitMode,
-      itemIds: selectedIds,
-      overwrite: commitOverwrite,
+      ...commitOptions,
       createChainPreset: createChain,
       chainName: chainName.trim() || commitGroup.trim(),
     });
@@ -548,10 +607,23 @@ export function AssetEmotionPresetStudio({
     setCommitOpen(false);
     onReloadTags();
     if (createChain) onReloadChains();
+    onReloadGallery();
+    const images = result.asset_images;
+    let imageNote = "";
+    if (images) {
+      imageNote = ` 에셋 이미지: 추가 ${images.added}장 · 이미 있음 ${images.existing}장 · 실패 ${images.failed.length}장.`;
+      if (images.representative_conflicts.length) {
+        imageNote += ` 같은 폴더를 쓰는 슬롯이 있어 대표 이미지는 앞 슬롯 것으로 유지했습니다: ${images.representative_conflicts.join(", ")}.`;
+      }
+      if (images.failed.length) {
+        const reasons = [...new Set(images.failed.map(entry => `${entry.name} — ${entry.error}`))];
+        studio.setError(`에셋에 넣지 못한 이미지 ${images.failed.length}장: ${reasons.slice(0, 3).join(" / ")}${reasons.length > 3 ? " 외" : ""}`);
+      }
+    }
     if (result.chain_preset && !result.chain_preset.success) {
-      onNotify(`표정·구도 ${result.saved_count}개를 저장했지만 체인 생성에 실패했습니다: ${result.chain_preset.error}`);
+      onNotify(`표정·구도 ${result.saved_count}개를 저장했지만 체인 생성에 실패했습니다: ${result.chain_preset.error}${imageNote}`);
     } else {
-      onNotify(`표정·구도 프리셋 ${result.saved_count}개를 ‘${result.group || "비배포 (기본)"}’ 그룹에 저장했습니다.`);
+      onNotify(`표정·구도 프리셋 ${result.saved_count}개를 ‘${result.group || "비배포 (기본)"}’ 그룹에 저장했습니다.${imageNote}`);
     }
   }
 
@@ -560,16 +632,43 @@ export function AssetEmotionPresetStudio({
     || slotLabelDraft !== activeItem.label
     || slotIntentDraft !== activeItem.intent
     || slotFramingDraft !== activeItem.framing
-    || slotPromptDraft !== (session.model_family === "moss" ? activeItem.text : activeItem.tags.join(", "))
+    || (session.model_family === "moss"
+      ? slotTextDraft !== activeItem.text
+      : (slotTagsDraft !== activeItem.tags.join(", ") || slotTextDraft !== activeItem.text))
   );
 
-  const commitCount = items.filter(item => {
-    const hasPrompt = session?.model_family === "moss" ? !!item.text.trim() : item.tags.length > 0;
+  const commitTargets = items.filter(item => {
+    const hasPrompt = session?.model_family === "moss"
+      ? !!item.text.trim()
+      : (item.tags.length > 0 || !!item.text.trim());
     if (!hasPrompt) return false;
     if (commitMode === "approved") return item.approval === "approved";
     if (commitMode === "selected") return selectedIds.includes(item.id);
     return true;
-  }).length;
+  });
+  const commitCount = commitTargets.length;
+  const conflictingPresets = commitPreview?.data ? [...commitPreview.data.other_groups, ...commitPreview.data.same_group] : [];
+  const commitPreviewKey = commitOpen && commitCount
+    ? JSON.stringify([commitOptions, commitTargets.map(item => [item.id, item.emotion_name])])
+    : "";
+  // Saving waits for the preview, so an overwrite warning cannot be missed by clicking quickly.
+  const commitPreviewPending = !!commitPreviewKey && commitPreview?.key !== commitPreviewKey;
+
+  useEffect(() => {
+    if (!commitPreviewKey) {
+      setCommitPreview(null);
+      return;
+    }
+    let current = true;
+    const timer = window.setTimeout(() => {
+      studio.previewCommit(commitOptions)
+        .then(data => { if (current) setCommitPreview({ key: commitPreviewKey, data, error: "" }); })
+        .catch(cause => {
+          if (current) setCommitPreview({ key: commitPreviewKey, data: null, error: cause instanceof Error ? cause.message : String(cause) });
+        });
+    }, 200);
+    return () => { current = false; window.clearTimeout(timer); };
+  }, [commitPreviewKey]);
 
   function openResetModal(targetIds: string[] | null) {
     if (!session) return;
@@ -609,19 +708,50 @@ export function AssetEmotionPresetStudio({
 
   async function submitCardInstruction(itemId: string) {
     const text = (cardInstructions[itemId] || "").trim();
-    if (!text || locked || missingTarget) return;
+    if (!text || isEditBlocked(itemId)) return;
     const res = await studio.aiEditItem(itemId, text, true, promptDraft);
-    if (res) setCardInstruction(itemId, "");
+    if (res) clearSubmittedInstructions([{ item_id: itemId, instruction: text }]);
+  }
+
+  // Keep anything typed after the request was sent.
+  function clearSubmittedInstructions(submitted: Array<{ item_id: string; instruction: string }>) {
+    setCardInstructions(prev => {
+      const next = { ...prev };
+      for (const entry of submitted) {
+        if ((next[entry.item_id] || "").trim() === entry.instruction) delete next[entry.item_id];
+      }
+      return next;
+    });
+  }
+
+  function clearSubmittedPlan(submitted: string) {
+    setPlanRequestDraft(current => current === submitted ? "" : current);
+  }
+
+  function reviewFixText(item: StudioItem): string {
+    if (!item.ai_review) return "";
+    return (item.ai_review.issues?.length ? item.ai_review.issues.join("; ") : item.ai_review.summary).trim();
+  }
+
+  function isRetryBlocked(item: StudioItem): boolean {
+    const fixText = reviewFixText(item);
+    return !fixText || isEditBlocked(item.id) || isItemLocked(item)
+      || pendingMessages.some(message => message.item_id === item.id && message.instruction === fixText);
   }
 
   function retryReviewIssues(item: StudioItem) {
-    if (!item.ai_review || locked || missingTarget) return;
-    const fixText = item.ai_review.issues?.length
-      ? item.ai_review.issues.join("; ")
-      : item.ai_review.summary;
-    if (fixText.trim()) {
-      void studio.aiEditItem(item.id, fixText, true, promptDraft);
-    }
+    if (isRetryBlocked(item)) return;
+    void studio.aiEditItem(item.id, reviewFixText(item), true, promptDraft, { recordNote: false });
+  }
+
+  function isRegenerateBlocked(item: StudioItem): boolean {
+    return isEditBlocked(item.id) || isItemLocked(item)
+      || pendingMessages.some(message => message.item_id === item.id && message.kind === "regenerate");
+  }
+
+  async function regenerateActiveItem(itemId: string) {
+    if (slotDirty && !await saveActiveItemDetails()) return;
+    await studio.regenerateItem(itemId, promptDraft);
   }
 
   const pendingCardEdits = useMemo(
@@ -631,21 +761,15 @@ export function AssetEmotionPresetStudio({
     [items, cardInstructions],
   );
 
+  const batchEditBlocked = pendingCardEdits.some(entry => isEditBlocked(entry.item_id));
+
   async function submitBatchCardInstructions() {
-    if (!pendingCardEdits.length || locked || missingTarget) return;
-    const submittedIds = new Set(pendingCardEdits.map(entry => entry.item_id));
+    if (!pendingCardEdits.length || batchEditBlocked) return;
     const res = await studio.batchAiEdit(pendingCardEdits, true, promptDraft);
-    if (res) {
-      setCardInstructions(prev => {
-        const next = { ...prev };
-        for (const id of submittedIds) delete next[id];
-        return next;
-      });
-    }
+    if (res) clearSubmittedInstructions(pendingCardEdits);
   }
 
   const activeAiInstruction = activeItem ? (cardInstructions[activeItem.id] || "") : "";
-  const missingTarget = !!session && (!session.character || !session.style_preset_id);
 
   const staleDirectiveCount = useMemo(() => {
     if (!session) return 0;
@@ -666,7 +790,7 @@ export function AssetEmotionPresetStudio({
     if (item.status === "error") return { label: "오류", tone: "rose" };
     if (ACTIVE_STATUSES.has(item.status)) return { label: statusLabels[item.status] || item.status, tone: "lavender" };
     if (item.approval === "approved") return { label: "승인", tone: "green" };
-    if (item.approval === "rejected") return { label: "재생성", tone: "rose" };
+    if (item.approval === "rejected") return { label: "재생성 필요", tone: "rose" };
     return null;
   }
 
@@ -797,7 +921,7 @@ export function AssetEmotionPresetStudio({
             <div className="emotion-studio-pair-fields">
               <label className="field">모델 모드
                 <select aria-label="모델 모드" value={session.model_family} disabled={locked} onChange={event => void studio.updateSession({ model_family: event.target.value })}>
-                  <option value="anima">Anima (태그)</option>
+                  <option value="anima">Anima (태그 + 자연어)</option>
                   <option value="moss">MOSS (영어 자연어)</option>
                 </select>
               </label>
@@ -836,7 +960,6 @@ export function AssetEmotionPresetStudio({
                 <label className="field">감정 세트 / 추가 요청
                   <textarea
                     rows={3}
-                    disabled={locked}
                     placeholder={
                       referenceImageNames.length > 0
                         ? (items.length === 0
@@ -853,9 +976,9 @@ export function AssetEmotionPresetStudio({
                 <button
                   type="button"
                   className={`emotion-studio-dropzone${referenceImageNames.length > 0 ? " is-compact" : ""}${dragging ? " is-dragging" : ""}`}
-                  disabled={locked}
+                  disabled={studio.busy}
                   onClick={() => nameListFileInputRef.current?.click()}
-                  onDragOver={event => { event.preventDefault(); if (!locked) setDragging(true); }}
+                  onDragOver={event => { event.preventDefault(); if (!studio.busy) setDragging(true); }}
                   onDragLeave={() => setDragging(false)}
                   onDrop={handleDrop}
                 >
@@ -873,7 +996,7 @@ export function AssetEmotionPresetStudio({
                       <button
                         type="button"
                         className="button secondary small"
-                        disabled={locked}
+                        disabled={studio.busy}
                         onClick={() => void handleClearReferenceNames()}
                       >
                         비우기
@@ -887,7 +1010,7 @@ export function AssetEmotionPresetStudio({
                             type="button"
                             className="emotion-studio-name-remove"
                             aria-label={`${name} 목록에서 제외`}
-                            disabled={locked}
+                            disabled={studio.busy}
                             onClick={() => void handleRemoveReferenceName(name)}
                           >
                             <X size={11} />
@@ -906,7 +1029,7 @@ export function AssetEmotionPresetStudio({
                       onClick={() => {
                         const req = planRequestDraft;
                         void studio.runDraft({ appendFromText: true, planRequest: req, userPrompt: promptDraft }).then(res => {
-                          if (res) setPlanRequestDraft("");
+                          if (res) clearSubmittedPlan(req);
                         });
                       }}
                     >
@@ -916,7 +1039,7 @@ export function AssetEmotionPresetStudio({
                   <button
                     type="button"
                     className="button secondary small"
-                    disabled={locked}
+                    disabled={studio.busy}
                     onClick={() => { setNewSlotName(""); setNewSlotLabel(""); setNewSlotIntent(""); setAddSlotOpen(true); }}
                   >
                     <Plus size={13} />빈 슬롯 추가
@@ -925,13 +1048,13 @@ export function AssetEmotionPresetStudio({
                 <label className="field">공통 구도·연출 지시 (선택)
                   <textarea
                     rows={2}
-                    disabled={locked}
+                    disabled={running}
                     placeholder="예: cowboy shot 구도로, 과장된 만화 이펙트 없이"
                     value={promptDraft}
                     onChange={event => setPromptDraft(event.target.value)}
                     onBlur={() => {
-                      if (!locked && promptDraft !== session.user_prompt) {
-                        void studio.updateSession({ user_prompt: promptDraft });
+                      if (!running && promptDraft !== session.user_prompt) {
+                        void studio.saveUserPrompt(promptDraft);
                       }
                     }}
                   />
@@ -958,9 +1081,9 @@ export function AssetEmotionPresetStudio({
                 <button
                   type="button"
                   className={`emotion-studio-dropzone${imageCount > 0 ? " is-compact" : ""}${dragging ? " is-dragging" : ""}`}
-                  disabled={locked}
+                  disabled={studio.busy}
                   onClick={() => fileInputRef.current?.click()}
-                  onDragOver={event => { event.preventDefault(); if (!locked) setDragging(true); }}
+                  onDragOver={event => { event.preventDefault(); if (!studio.busy) setDragging(true); }}
                   onDragLeave={() => setDragging(false)}
                   onDrop={handleDrop}
                 >
@@ -974,13 +1097,13 @@ export function AssetEmotionPresetStudio({
                 <label className="field">공통 추가 지시 (선택)
                   <textarea
                     rows={3}
-                    disabled={locked}
+                    disabled={running}
                     placeholder="올린 이미지에 공통으로 적용할 연출 방향이나 구도를 적으세요 (선택)"
                     value={promptDraft}
                     onChange={event => setPromptDraft(event.target.value)}
                     onBlur={() => {
-                      if (!locked && promptDraft !== session.user_prompt) {
-                        void studio.updateSession({ user_prompt: promptDraft });
+                      if (!running && promptDraft !== session.user_prompt) {
+                        void studio.saveUserPrompt(promptDraft);
                       }
                     }}
                   />
@@ -994,7 +1117,7 @@ export function AssetEmotionPresetStudio({
                   <button
                     type="button"
                     className="button secondary small"
-                    disabled={locked}
+                    disabled={studio.busy}
                     onClick={() => { setNewSlotName(""); setNewSlotLabel(""); setNewSlotIntent(""); setAddSlotOpen(true); }}
                   >
                     <Plus size={13} />빈 슬롯 추가
@@ -1022,7 +1145,7 @@ export function AssetEmotionPresetStudio({
                 )}
                 <div className="emotion-studio-progress-actions">
                   <button type="button" className="button secondary small" onClick={onOpenQueue}>작업 큐 보기</button>
-                  <button type="button" className="button danger small" onClick={() => void studio.cancelRun()}><Square size={12} />중지</button>
+                  <button type="button" className="button danger small" disabled={studio.cancelling || session.run_state.cancel_requested} onClick={() => void studio.cancelRun()}><Square size={12} />중지</button>
                 </div>
               </div>
             ) : (
@@ -1037,7 +1160,7 @@ export function AssetEmotionPresetStudio({
                         onClick={() => {
                           const req = planRequestDraft;
                           void studio.runGenerationAction("run_pipeline", undefined, promptDraft, { planRequest: req, appendFromText: true }).then(res => {
-                            if (res) setPlanRequestDraft("");
+                            if (res) clearSubmittedPlan(req);
                           });
                         }}
                       >
@@ -1050,7 +1173,7 @@ export function AssetEmotionPresetStudio({
                         onClick={() => {
                           const req = planRequestDraft;
                           void studio.runDraft({ appendFromText: true, planRequest: req, userPrompt: promptDraft }).then(res => {
-                            if (res) setPlanRequestDraft("");
+                            if (res) clearSubmittedPlan(req);
                           });
                         }}
                       >
@@ -1086,7 +1209,7 @@ export function AssetEmotionPresetStudio({
                           onClick={() => {
                             const req = planRequestDraft;
                             void studio.runGenerationAction("run_pipeline", undefined, promptDraft, { planRequest: req, appendFromText: true }).then(res => {
-                              if (res) setPlanRequestDraft("");
+                              if (res) clearSubmittedPlan(req);
                             });
                           }}
                         >
@@ -1137,6 +1260,22 @@ export function AssetEmotionPresetStudio({
               </>
             )}
 
+            {pendingMessages.length > 0 && (
+              <div className="emotion-studio-pending-summary" role="status">
+                <span>대기 요청 <strong>{pendingMessages.length}</strong>개{pausedMessageCount > 0 ? ` · 일시 중지 ${pausedMessageCount}개` : ""}</span>
+                {pausedMessageCount > 0 && (
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={studio.busy || missingTarget}
+                    onClick={() => void studio.resumePending(promptDraft)}
+                  >
+                    <Play size={12} />대기 요청 계속 반영
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="emotion-studio-save-footer">
               <div className="emotion-studio-save-summary">
                 <span>승인 <strong>{approvedCount}</strong> / {items.length}</span>
@@ -1145,7 +1284,7 @@ export function AssetEmotionPresetStudio({
               <button
                 type="button"
                 className="button secondary emotion-studio-full-btn"
-                disabled={locked || !items.length}
+                disabled={studio.busy || !items.length}
                 onClick={openCommitModal}
               >
                 <Save size={14} />프리셋 그룹으로 저장
@@ -1155,9 +1294,10 @@ export function AssetEmotionPresetStudio({
         </aside>
 
         <section
+          ref={stageRef}
           className={`emotion-studio-stage-col${dragging ? " is-dragging" : ""}`}
           aria-label="감정 슬롯 결과 및 비교"
-          onDragOver={event => { event.preventDefault(); if (!locked) setDragging(true); }}
+          onDragOver={event => { event.preventDefault(); if (!studio.busy) setDragging(true); }}
           onDragLeave={event => {
             if (event.currentTarget === event.target) setDragging(false);
           }}
@@ -1176,7 +1316,7 @@ export function AssetEmotionPresetStudio({
               </div>
             ) : (
               <div className="emotion-studio-compare-nav">
-                <button type="button" className="button secondary small" onClick={() => setView("board")}><ArrowLeft size={13} />보드</button>
+                <button type="button" className="button secondary small" onClick={() => changeView("board")}><ArrowLeft size={13} />보드</button>
                 {activeItem && <>
                   <button type="button" className="icon-button" aria-label="이전 슬롯" disabled={activeIndex <= 0} onClick={() => setActiveItemId(filteredItems[activeIndex - 1].id)}><ChevronLeft size={15} /></button>
                   <strong title={activeItem.name}>{activeDisplayName}</strong>
@@ -1194,15 +1334,15 @@ export function AssetEmotionPresetStudio({
                 <button
                   type="button"
                   className="button secondary small"
-                  disabled={locked || !filteredItems.length}
-                  onClick={() => setSelectedIds(allFilteredSelected ? [] : filteredItems.map(item => item.id))}
+                  disabled={!selectableFilteredIds.length}
+                  onClick={() => setSelectedIds(allFilteredSelected ? [] : selectableFilteredIds)}
                 >
                   {allFilteredSelected ? "선택 해제" : "전체 선택"}
                 </button>
               )}
               {view === "compare" && activeItem && <>
-                <button type="button" className={`button small ${activeItem.approval === "rejected" ? "danger" : "secondary"}`} disabled={locked} onClick={() => void studio.setApproval([activeItem.id], "rejected")}><X size={13} />재생성 필요 (X)</button>
-                <button type="button" className={`button small ${activeItem.approval === "approved" ? "primary" : "secondary"}`} disabled={locked} onClick={() => void studio.setApproval([activeItem.id], "approved")}><Check size={13} />통과 (O)</button>
+                <button type="button" className={`button small ${activeItem.approval === "rejected" ? "danger" : "secondary"}`} disabled={activeItemLocked} onClick={() => void studio.setApproval([activeItem.id], "rejected")}><X size={13} />재생성 필요 (X)</button>
+                <button type="button" className={`button small ${activeItem.approval === "approved" ? "primary" : "secondary"}`} disabled={activeItemLocked} onClick={() => void studio.setApproval([activeItem.id], "approved")}><Check size={13} />통과 (O)</button>
               </>}
               {items.length > 0 && (
                 <button
@@ -1227,7 +1367,7 @@ export function AssetEmotionPresetStudio({
                 label="검수 보기 방식"
                 values={{ board: "보드", compare: compareViewLabel }}
                 value={view}
-                onChange={next => setView(next as "board" | "compare")}
+                onChange={next => changeView(next as "board" | "compare")}
               />
             </div>
           </div>
@@ -1240,7 +1380,7 @@ export function AssetEmotionPresetStudio({
                 <button
                   type="button"
                   className="button primary small"
-                  disabled={locked || missingTarget}
+                  disabled={batchEditBlocked}
                   title="작성한 카드별 수정 요청을 순서대로/병렬로 AI 수정·재생성·검수합니다"
                   onClick={() => void submitBatchCardInstructions()}
                 >
@@ -1254,18 +1394,18 @@ export function AssetEmotionPresetStudio({
             <div className="emotion-studio-selection-bar" role="region" aria-label="선택 항목 일괄 작업">
               <strong>{selectedIds.length}개 선택됨</strong>
               <div className="asset-actions">
-                <button type="button" className="button secondary small" disabled={locked} onClick={() => setSelectedIds([])}>해제</button>
+                <button type="button" className="button secondary small" onClick={() => setSelectedIds([])}>해제</button>
                 <button type="button" className="button secondary small" disabled={locked || missingTarget} onClick={() => void studio.runGenerationAction("generate", selectedIds)}><RefreshCw size={12} />선택 재생성</button>
                 <button type="button" className="button secondary small" disabled={locked} onClick={() => void studio.runGenerationAction("inspect", selectedIds, promptDraft)}><Sparkles size={12} />선택 AI 검수</button>
-                <button type="button" className="button secondary small" disabled={locked} onClick={() => void studio.setApproval(selectedIds, "approved")}><Check size={12} />선택 승인</button>
-                <button type="button" className="button secondary small" disabled={locked} onClick={() => void studio.setApproval(selectedIds, "rejected")}><X size={12} />선택 보류</button>
+                <button type="button" className="button secondary small" disabled={!selectedUnlockedIds.length} onClick={() => void studio.setApproval(selectedUnlockedIds, "approved")}><Check size={12} />선택 승인</button>
+                <button type="button" className="button secondary small" disabled={!selectedUnlockedIds.length} onClick={() => void studio.setApproval(selectedUnlockedIds, "rejected")}><X size={12} />선택 보류</button>
                 <button type="button" className="button secondary small" disabled={locked} onClick={() => openResetModal(selectedIds)}><RotateCcw size={12} />선택 초기화</button>
               </div>
             </div>
           )}
 
-          {view === "board" && displayLabels.commonPrefix && (
-            <p className="emotion-studio-prefix-note">공통 접두어 생략: <span>{displayLabels.commonPrefix}</span></p>
+          {view === "board" && session.common_name_prefix && (
+            <p className="emotion-studio-prefix-note">공통 접두어 생략: <span>{session.common_name_prefix}</span></p>
           )}
 
           <div className="emotion-studio-stage-body">
@@ -1287,9 +1427,12 @@ export function AssetEmotionPresetStudio({
                   {filteredItems.map(item => {
                     const hist = activeHistoryOf(item);
                     const checked = selectedIds.includes(item.id);
-                    const promptPreview = session.model_family === "moss" ? item.text : item.tags.join(", ");
+                    const itemLocked = isItemLocked(item);
+                    const promptPreview = session.model_family === "moss"
+                      ? item.text
+                      : [...item.tags, item.text.trim()].filter(Boolean).join(", ");
                     const statusPill = cardStatusPill(item);
-                    const shortLabel = displayLabels.byId.get(item.id) || item.label || item.name;
+                    const shortLabel = item.emotion_name;
                     const cardDraft = cardInstructions[item.id] || "";
                     const scoreTone = item.ai_review
                       ? (item.ai_review.score >= 8 ? "is-high" : item.ai_review.score >= 6 ? "is-mid" : "is-low")
@@ -1309,7 +1452,7 @@ export function AssetEmotionPresetStudio({
                                 type="checkbox"
                                 aria-label={`${shortLabel} 선택`}
                                 checked={checked}
-                                disabled={locked}
+                                disabled={itemLocked}
                                 onChange={event => setSelectedIds(prev => event.target.checked ? [...prev, item.id] : prev.filter(id => id !== item.id))}
                               />
                             </label>
@@ -1340,7 +1483,7 @@ export function AssetEmotionPresetStudio({
                                 type="checkbox"
                                 aria-label={`${shortLabel} 선택`}
                                 checked={checked}
-                                disabled={locked}
+                                disabled={itemLocked}
                                 onChange={event => setSelectedIds(prev => event.target.checked ? [...prev, item.id] : prev.filter(id => id !== item.id))}
                               />
                             </label>
@@ -1380,14 +1523,19 @@ export function AssetEmotionPresetStudio({
 
                         <div className="emotion-studio-card-footer">
                           <div className="emotion-studio-card-label-group">
-                            <button
-                              type="button"
-                              className="emotion-studio-card-name"
-                              title={`${item.name} · ${compareViewLabel}`}
-                              onClick={() => openCompareView(item.id)}
-                            >
-                              {shortLabel}
-                            </button>
+                            <div className="emotion-studio-card-title">
+                              <button
+                                type="button"
+                                className="emotion-studio-card-name"
+                                title={`${item.name} · ${compareViewLabel}`}
+                                onClick={() => openCompareView(item.id)}
+                              >
+                                {shortLabel}
+                              </button>
+                              {item.custom_label && item.custom_label !== shortLabel && (
+                                <span title={item.custom_label}>{item.custom_label}</span>
+                              )}
+                            </div>
                             {item.ai_review && (
                               <span className={`emotion-studio-score ${scoreTone}`}>{item.ai_review.score}/10</span>
                             )}
@@ -1397,11 +1545,21 @@ export function AssetEmotionPresetStudio({
                           <div className="emotion-studio-card-icons">
                             <button
                               type="button"
+                              className="emotion-studio-card-action"
+                              aria-label={`${shortLabel} ${hist ? "재생성" : "생성"}`}
+                              title="현재 프롬프트 그대로 새 이미지 1장 생성"
+                              disabled={!promptPreview.trim() || isRegenerateBlocked(item)}
+                              onClick={() => void studio.regenerateItem(item.id, promptDraft)}
+                            >
+                              <RefreshCw size={12} aria-hidden="true" />{hist ? "재생성" : "생성"}
+                            </button>
+                            <button
+                              type="button"
                               className={`emotion-studio-card-action is-approve${item.approval === "approved" ? " is-active" : ""}`}
                               aria-label={`${shortLabel} 승인`}
                               aria-pressed={item.approval === "approved"}
                               title="승인"
-                              disabled={locked}
+                              disabled={itemLocked}
                               onClick={() => void studio.setApproval([item.id], item.approval === "approved" ? "pending" : "approved")}
                             >
                               승인
@@ -1412,7 +1570,7 @@ export function AssetEmotionPresetStudio({
                               aria-label={`${shortLabel} 보류`}
                               aria-pressed={item.approval === "rejected"}
                               title="보류"
-                              disabled={locked}
+                              disabled={itemLocked}
                               onClick={() => void studio.setApproval([item.id], item.approval === "rejected" ? "pending" : "rejected")}
                             >
                               보류
@@ -1431,9 +1589,9 @@ export function AssetEmotionPresetStudio({
                               className="emotion-studio-ghost-icon is-danger"
                               aria-label={`${shortLabel} 삭제`}
                               title="삭제"
-                              disabled={locked}
+                              disabled={itemLocked}
                               onClick={() => {
-                                if (window.confirm(`슬롯 ‘${item.name}’을(를) 삭제할까요?`)) void studio.deleteItem(item.id);
+                                if (window.confirm(`슬롯 ‘${shortLabel}’을(를) 삭제할까요?`)) void studio.deleteItem(item.id);
                               }}
                             >
                               <Trash2 size={13} />
@@ -1450,7 +1608,7 @@ export function AssetEmotionPresetStudio({
                                   type="button"
                                   className="emotion-studio-note-remove"
                                   aria-label={`슬롯 지시 삭제: ${note}`}
-                                  disabled={locked}
+                                  disabled={itemLocked}
                                   onClick={() => {
                                     const nextNotes = (item.user_notes || []).filter((_, i) => i !== idx);
                                     void studio.updateItem(item.id, { user_notes: nextNotes });
@@ -1472,7 +1630,7 @@ export function AssetEmotionPresetStudio({
                               <button
                                 type="button"
                                 className="button secondary small emotion-studio-card-retry"
-                                disabled={locked}
+                                disabled={isRetryBlocked(item)}
                                 title="AI 지적 사항을 반영해 재보정·재생성·검수합니다"
                                 onClick={() => retryReviewIssues(item)}
                               >
@@ -1484,6 +1642,14 @@ export function AssetEmotionPresetStudio({
                           <p className="emotion-studio-warning">{item.tag_warnings[0]}</p>
                         ) : null}
 
+                        <PendingMessages
+                          messages={pendingMessages.filter(message => message.item_id === item.id)}
+                          label={shortLabel}
+                          className="emotion-studio-card-notes"
+                          disabled={studio.isItemBusy(item.id)}
+                          onCancel={message => void studio.cancelPendingMessage(message)}
+                        />
+
                         <div className="emotion-studio-card-request">
                           <input
                             type="text"
@@ -1492,7 +1658,7 @@ export function AssetEmotionPresetStudio({
                             value={cardDraft}
                             onChange={event => setCardInstruction(item.id, event.target.value)}
                             onKeyDown={event => {
-                              if (event.key === "Enter" && cardDraft.trim() && !locked && !missingTarget) {
+                              if (event.key === "Enter" && cardDraft.trim() && !isEditBlocked(item.id)) {
                                 event.preventDefault();
                                 void submitCardInstruction(item.id);
                               }
@@ -1501,7 +1667,7 @@ export function AssetEmotionPresetStudio({
                           <button
                             type="button"
                             className="button primary small emotion-studio-card-send"
-                            disabled={locked || missingTarget || !cardDraft.trim()}
+                            disabled={isEditBlocked(item.id) || !cardDraft.trim()}
                             title="요청 반영 → AI 수정·재생성·검수"
                             onClick={() => void submitCardInstruction(item.id)}
                           >
@@ -1515,7 +1681,7 @@ export function AssetEmotionPresetStudio({
               )
             ) : !activeItem ? (
               <Empty title="필터 조건에 맞는 슬롯이 없습니다">
-                <button type="button" className="button secondary small" onClick={() => setView("board")}>보드로 돌아가기</button>
+                <button type="button" className="button secondary small" onClick={() => changeView("board")}>보드로 돌아가기</button>
               </Empty>
             ) : (
               <div className="emotion-studio-compare">
@@ -1527,7 +1693,7 @@ export function AssetEmotionPresetStudio({
                         <div className="emotion-studio-pane-actions">
                           {(isPromptMode || !activeItem.original_image) && baselineCandidates.length > 0 && (
                             <select aria-label="기준 이미지 선택" value={fallbackBaseline?.id || ""} onChange={event => setBaselineItemId(event.target.value)}>
-                              {baselineCandidates.map(cand => <option key={cand.id} value={cand.id}>{displayLabels.byId.get(cand.id) || cand.label || cand.name}</option>)}
+                              {baselineCandidates.map(cand => <option key={cand.id} value={cand.id}>{cand.emotion_name}</option>)}
                             </select>
                           )}
                           {leftStageImageUrl && (
@@ -1570,6 +1736,15 @@ export function AssetEmotionPresetStudio({
                           </button>
                         )}
                         {activeItem.prompt_dirty && <Badge tone="rose">수정됨</Badge>}
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          disabled={!(session.model_family === "moss" ? slotTextDraft.trim() : (slotTagsDraft.trim() || slotTextDraft.trim())) || isRegenerateBlocked(activeItem)}
+                          title={slotDirty ? "편집한 내용을 저장하고 새 이미지 1장 생성" : "현재 프롬프트 그대로 새 이미지 1장 생성"}
+                          onClick={() => void regenerateActiveItem(activeItem.id)}
+                        >
+                          <RefreshCw size={13} />{activeHistory ? "재생성" : "생성"}
+                        </button>
                         {activeHistory && <button type="button" className="icon-button" aria-label="생성 이미지 크게 보기" onClick={() => openZoomImage(activeHistory.image_url, `${activeDisplayName} · 생성본`)}><ZoomIn size={15} /></button>}
                       </div>
                     </div>
@@ -1592,7 +1767,8 @@ export function AssetEmotionPresetStudio({
                           <button
                             type="button"
                             key={hist.id}
-                            disabled={locked}
+                            disabled={activeItemLocked}
+                            title={activeItemLocked ? "현재 이 슬롯이 생성·검수 중입니다" : `${idx + 1}차 생성본으로 복원`}
                             className={`emotion-studio-history-thumb${hist.id === activeHistory?.id ? " is-active" : ""}`}
                             onClick={() => void studio.restoreHistory(activeItem.id, hist.id)}
                           >
@@ -1617,6 +1793,9 @@ export function AssetEmotionPresetStudio({
                       <Badge tone={activeItem.ai_review.verdict === "pass" ? "green" : "rose"}>
                         AI {activeItem.ai_review.verdict === "pass" ? "통과" : "보정 필요"} ({activeItem.ai_review.score}/10)
                       </Badge>
+                      {activeItem.ai_review.anatomy_ok === false && (
+                        <Badge tone="rose">신체/구도 이상</Badge>
+                      )}
                       {activeItem.ai_review.user_instruction_satisfied === false && (
                         <Badge tone="rose">지시 미반영</Badge>
                       )}
@@ -1624,7 +1803,7 @@ export function AssetEmotionPresetStudio({
                         <button
                           type="button"
                           className="button secondary small emotion-studio-retry-btn"
-                          disabled={locked}
+                          disabled={isRetryBlocked(activeItem)}
                           title="지적 사항을 반영해 재생성하고, 반영 여부를 비전 검수로 재확인합니다"
                           onClick={() => retryReviewIssues(activeItem)}
                         >
@@ -1637,6 +1816,7 @@ export function AssetEmotionPresetStudio({
                       ) : null}
                     </div>
                   )}
+                  {activeItem.error && <div className="emotion-studio-warning">{activeItem.error}</div>}
                   {activeItem.tag_warnings.length > 0 && (
                     <div className="emotion-studio-warning">{activeItem.tag_warnings.join(" / ")}</div>
                   )}
@@ -1648,7 +1828,7 @@ export function AssetEmotionPresetStudio({
                       value={activeAiInstruction}
                       onChange={event => setCardInstruction(activeItem.id, event.target.value)}
                       onKeyDown={event => {
-                        if (event.key === "Enter" && activeAiInstruction.trim() && !locked && !missingTarget) {
+                        if (event.key === "Enter" && activeAiInstruction.trim() && !isEditBlocked(activeItem.id)) {
                           event.preventDefault();
                           void submitCardInstruction(activeItem.id);
                         }
@@ -1657,13 +1837,21 @@ export function AssetEmotionPresetStudio({
                     <button
                       type="button"
                       className="button primary small"
-                      disabled={locked || !activeAiInstruction.trim() || missingTarget}
+                      disabled={isEditBlocked(activeItem.id) || !activeAiInstruction.trim()}
                       title="수정 지시 반영 → 이미지 생성 → AI 비전 확인 → 미반영 시 전략을 바꿔 자동 재시도"
                       onClick={() => void submitCardInstruction(activeItem.id)}
                     >
                       <WandSparkles size={13} />AI 수정 후 재생성
                     </button>
                   </div>
+
+                  <PendingMessages
+                    messages={pendingMessages.filter(message => message.item_id === activeItem.id)}
+                    label={activeDisplayName}
+                    className="emotion-studio-user-notes"
+                    disabled={studio.isItemBusy(activeItem.id)}
+                    onCancel={message => void studio.cancelPendingMessage(message)}
+                  />
 
                   {activeItem.user_notes && activeItem.user_notes.length > 0 && (
                     <div className="emotion-studio-user-notes" role="group" aria-label="적용 중인 슬롯 지시">
@@ -1675,7 +1863,7 @@ export function AssetEmotionPresetStudio({
                             type="button"
                             className="emotion-studio-note-remove"
                             aria-label={`슬롯 지시 삭제: ${note}`}
-                            disabled={locked}
+                            disabled={activeItemLocked}
                             onClick={() => {
                               const nextNotes = (activeItem.user_notes || []).filter((_, i) => i !== idx);
                               void studio.updateItem(activeItem.id, { user_notes: nextNotes });
@@ -1690,26 +1878,33 @@ export function AssetEmotionPresetStudio({
 
                   {session.model_family === "moss" ? (
                     <label className="field">표정·구도 프롬프트 (MOSS · 영어 자연어)
-                      <textarea rows={3} disabled={locked} value={slotPromptDraft} onChange={event => setSlotPromptDraft(event.target.value)} />
+                      <textarea rows={3} disabled={activeItemLocked} value={slotTextDraft} onChange={event => setSlotTextDraft(event.target.value)} />
                     </label>
                   ) : (
-                    <TagTextarea
-                      key={`${activeItem.id}:tags`}
-                      label="표정·구도 프롬프트 (Anima · 태그)"
-                      value={slotPromptDraft}
-                      onChange={setSlotPromptDraft}
-                      disabled={locked}
-                      enabled
-                      rows={3}
-                    />
+                    <>
+                      <TagTextarea
+                        key={`${activeItem.id}:tags`}
+                        label="표정·구도 태그 (Anima · Danbooru 태그)"
+                        value={slotTagsDraft}
+                        onChange={setSlotTagsDraft}
+                        disabled={activeItemLocked}
+                        enabled
+                        rows={2}
+                      />
+                      <label className="field">보조 자연어 묘사 (Anima · 영어 자연어)
+                        <textarea
+                          rows={2}
+                          placeholder="구도·팔 연결·표정·상호작용을 보강하는 짧은 영어 문장 (태그와 함께 전달)"
+                          disabled={activeItemLocked}
+                          value={slotTextDraft}
+                          onChange={event => setSlotTextDraft(event.target.value)}
+                        />
+                      </label>
+                    </>
                   )}
 
                   <div className="asset-actions">
-                    <button type="button" className="button secondary small" disabled={locked || !slotDirty} onClick={() => void saveActiveItemDetails()}><Save size={13} />편집 저장</button>
-                    <button type="button" className="button secondary small" disabled={locked || missingTarget} onClick={() => void (async () => {
-                      if (slotDirty) await saveActiveItemDetails();
-                      await studio.runGenerationAction("generate", [activeItem.id]);
-                    })()}><RefreshCw size={13} />현재 프롬프트로 재생성</button>
+                    <button type="button" className="button secondary small" disabled={activeItemLocked || !slotDirty} onClick={() => void saveActiveItemDetails()}><Save size={13} />편집 저장</button>
                     <button type="button" className="button secondary small" disabled={locked || !activeHistory} onClick={() => void studio.runGenerationAction("inspect", [activeItem.id], promptDraft)}><Sparkles size={13} />AI 재검수</button>
                   </div>
 
@@ -1717,16 +1912,17 @@ export function AssetEmotionPresetStudio({
                     <summary>슬롯 상세 편집 (프리셋 이름 · 표시명 · 구도 · 의도)</summary>
                     <div className="emotion-studio-meta-grid">
                       <label className="field">프리셋 이름
-                        <input value={slotNameDraft} disabled={locked} onChange={event => setSlotNameDraft(event.target.value)} />
+                        <input value={slotNameDraft} disabled={activeItemLocked} onChange={event => setSlotNameDraft(event.target.value)} />
+                        <small>현재 저장 이름: <strong>{activeDisplayName}</strong></small>
                       </label>
                       <label className="field">감정 표시명
-                        <input value={slotLabelDraft} disabled={locked} onChange={event => setSlotLabelDraft(event.target.value)} />
+                        <input value={slotLabelDraft} disabled={activeItemLocked} onChange={event => setSlotLabelDraft(event.target.value)} />
                       </label>
                       <label className="field">구도 (Framing)
-                        <input placeholder="예: upper body, close-up" value={slotFramingDraft} disabled={locked} onChange={event => setSlotFramingDraft(event.target.value)} />
+                        <input placeholder="예: upper body, close-up" value={slotFramingDraft} disabled={activeItemLocked} onChange={event => setSlotFramingDraft(event.target.value)} />
                       </label>
                       <label className="field">의도 메모
-                        <input value={slotIntentDraft} disabled={locked} onChange={event => setSlotIntentDraft(event.target.value)} />
+                        <input value={slotIntentDraft} disabled={activeItemLocked} onChange={event => setSlotIntentDraft(event.target.value)} />
                       </label>
                     </div>
                   </details>
@@ -1853,8 +2049,10 @@ export function AssetEmotionPresetStudio({
     {commitOpen && <Modal title="프리셋 그룹으로 저장" backgroundable={false} closeDisabled={studio.busy} onClose={() => setCommitOpen(false)}>
       <form className="asset-form" onSubmit={event => { event.preventDefault(); void handleCommit(); }}>
         <p className="field-help">외모·복장·화풍·배경이 차단된 순수 <strong>표정·구도</strong> 프리셋만 저장합니다.</p>
+        <p className="field-help">생성된 이미지는 모두 캐릭터의 에셋 폴더에도 저장됩니다.</p>
         <label className="field">프리셋 그룹명 (비어 있으면 비배포 기본)<input maxLength={60} placeholder="예: beyond despair" value={commitGroup} onChange={event => setCommitGroup(event.target.value)} /></label>
         <label className="field">프리셋 이름 접두사 (선택)<input maxLength={40} placeholder="예: BD_" value={commitPrefix} onChange={event => setCommitPrefix(event.target.value)} /></label>
+        {commitPreview?.data?.example && <p className="field-help" aria-live="polite">저장 이름 예: <strong>{commitPreview.data.example}</strong></p>}
         <label className="field">저장 대상
           <select value={commitMode} onChange={event => setCommitMode(event.target.value as "approved" | "selected" | "all")}>
             <option value="approved">승인된 항목만 ({approvedCount}개)</option>
@@ -1866,9 +2064,21 @@ export function AssetEmotionPresetStudio({
         <label className="asset-check"><input type="checkbox" checked={createChain} onChange={event => setCreateChain(event.target.checked)} />에셋 일괄 생성용 체인 프리셋도 함께 만들기</label>
         {createChain && <label className="field">체인 프리셋 이름<input required maxLength={120} value={chainName} onChange={event => setChainName(event.target.value)} /></label>}
         <p className="field-help">저장 예정: <strong>{commitCount}개</strong></p>
+        <div className="emotion-studio-commit-conflicts" aria-live="polite">
+          {commitPreview?.error && <p className="emotion-studio-warning">덮어쓸 프리셋을 확인하지 못했습니다: {commitPreview.error}</p>}
+          {commitPreview?.data && !commitOverwrite && conflictingPresets.length > 0 && (
+            <p className="emotion-studio-warning">같은 이름의 프리셋 <strong>{conflictingPresets.length}개</strong>가 이미 있어 저장할 수 없습니다: {presetNameSummary(conflictingPresets, true)}</p>
+          )}
+          {commitPreview?.data && commitOverwrite && commitPreview.data.other_groups.length > 0 && (
+            <p className="emotion-studio-warning"><strong>주의: 다른 그룹의 프리셋 {commitPreview.data.other_groups.length}개를 덮어쓰고 ‘{commitGroup.trim() || "비배포"}’ 그룹으로 옮깁니다.</strong> {presetNameSummary(commitPreview.data.other_groups, true)}</p>
+          )}
+          {commitPreview?.data && commitOverwrite && commitPreview.data.same_group.length > 0 && (
+            <p className="field-help">같은 그룹의 프리셋 <strong>{commitPreview.data.same_group.length}개</strong>를 덮어씁니다: {presetNameSummary(commitPreview.data.same_group, false)}</p>
+          )}
+        </div>
         <div className="asset-actions">
           <button type="button" className="button secondary" disabled={studio.busy} onClick={() => setCommitOpen(false)}>취소</button>
-          <button type="submit" className="button primary" disabled={studio.busy || !commitCount}><Save size={14} />{commitCount}개 저장</button>
+          <button type="submit" className="button primary" disabled={studio.busy || !commitCount || commitPreviewPending}><Save size={14} />{commitCount}개 저장</button>
         </div>
       </form>
     </Modal>}

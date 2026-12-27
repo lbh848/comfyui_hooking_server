@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import copy
+import filecmp
 import time
 import uuid
 import hashlib
@@ -58,6 +59,21 @@ _UNCOMPRESSED_ZIP_EXTENSIONS = {
 }
 EXPORT_CONVERSION_MAX_WORKERS = max(1, min(8, os.cpu_count() or 1))
 _INVALID_EXPORT_TOKEN_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def character_output_labels(character_entry: dict) -> dict[str, str]:
+    """Folder labels normal generation uses for a saved character.
+
+    Mirrors loadAssetCharacterSettings + assetOutputLabels in settings_ui/src/asset.ts:
+    applied values win over the top-level preset name, and a blank label becomes "기본".
+    """
+    settings = character_entry.get("settings")
+    values = settings.get("values") if isinstance(settings, dict) else None
+    source = {**character_entry, **(values if isinstance(values, dict) else {})}
+    return {
+        key: source[key] if isinstance(source.get(key), str) and source[key].strip() else "기본"
+        for key in ("appearance", "outfit")
+    }
 
 
 class AssetExportCancelledError(Exception):
@@ -2499,6 +2515,8 @@ class AssetMode:
                         "stable_model_reuse": stable_model_reuse,
                         "generation_time": generation_time,
                         "created_at": created_at,
+                        # Tells a real "기본" outfit apart from studio images made before labels were recorded.
+                        **({"labels_recorded": True} if (preset_selections or {}).get("labels_recorded") is True else {}),
                         **({"tracked_region_mask": tracked_region_mask} if tracked_region_mask else {}),
                     }, f, ensure_ascii=False, indent=2)
             except Exception as e:
@@ -3451,6 +3469,7 @@ class AssetMode:
         filename: str,
         *,
         toggle: bool = True,
+        studio_session_id: str = "",
     ) -> dict:
         img_dir = os.path.join(
             self.asset_dir,
@@ -3486,8 +3505,10 @@ class AssetMode:
                 return {"success": True, "action": "unset"}
             return {"success": True, "action": "kept"}
 
+        # Only an AI emotion studio save passes the session; a gallery pick rewrites the file without it.
+        payload = {"filename": filename, **({"studio_session_id": studio_session_id} if studio_session_id else {})}
         with open(rep_path, "w", encoding="utf-8") as f:
-            json.dump({"filename": filename}, f, ensure_ascii=False)
+            json.dump(payload, f, ensure_ascii=False)
         return {"success": True, "action": "set"}
 
     def get_image_path(self, character: str, outfit: str, expression: str, filename: str) -> Optional[str]:
@@ -3763,6 +3784,15 @@ class AssetMode:
             return rep_file
         return ""
 
+    @staticmethod
+    def _representative_studio_session(expr_dir: Path | str) -> str:
+        """Return the studio session whose save set the representative, or "" for any other choice."""
+        try:
+            data = json.loads(Path(expr_dir, "_representative.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return ""
+        return str(data.get("studio_session_id") or "") if isinstance(data, dict) else ""
+
     def delete_non_representative_images(
         self,
         character: str,
@@ -4004,6 +4034,109 @@ class AssetMode:
             "outfit": outfit,
             "expression": expression,
             "created_at": created_at,
+        }
+
+    def import_studio_images(self, images: list[dict], studio_session_id: str, characters: dict) -> dict:
+        """Copy AI emotion studio renders into the folders normal generation would use.
+
+        Each image has source_path, history_id, expression, label and is_active. Originals stay untouched.
+        """
+        added = existing = 0
+        failed: list[dict] = []
+        representative_conflicts: list[str] = []
+        claimed_folders: set[str] = set()
+        for image in images:
+            try:
+                source = Path(image["source_path"])
+                if not source.is_file():
+                    raise ValueError("생성 이미지 파일을 찾을 수 없습니다.")
+                metadata = self._load_asset_prompt_metadata(str(source.parent), source.name)
+                character = metadata.get("character")
+                if not isinstance(character, str) or not character.strip():
+                    raise ValueError("생성 기록에서 캐릭터를 확인할 수 없습니다.")
+                if not isinstance(characters.get(character), dict):
+                    raise ValueError(f"캐릭터 ‘{character}’ 설정이 없습니다.")
+                labels = (
+                    {key: metadata[key] for key in ("appearance", "outfit")}
+                    if metadata.get("labels_recorded") is True
+                    else character_output_labels(characters[character])
+                )
+                expression = image["expression"]
+                folder = Path(
+                    self.asset_dir,
+                    self._safe_dirname(character),
+                    self._safe_dirname(labels["outfit"]),
+                    self._safe_dirname(expression),
+                )
+                target = folder / source.name
+                prompt_path = Path(self._asset_prompt_path(str(folder), source.name))
+                already_present = target.exists()
+                if already_present and not filecmp.cmp(source, target, shallow=False):
+                    raise ValueError(f"같은 이름의 다른 파일이 이미 있습니다: {source.name}")
+                if not prompt_path.exists():
+                    folder.mkdir(parents=True, exist_ok=True)
+                    # The .part extension keeps an unfinished copy out of every media listing.
+                    temporary = folder / f".{source.name}.{uuid.uuid4().hex}.part"
+                    created = False
+                    try:
+                        if not already_present:
+                            shutil.copyfile(source, temporary)
+                            # os.rename refuses an existing target on Windows but replaces it elsewhere.
+                            if target.exists():
+                                raise FileExistsError(f"같은 이름의 파일이 이미 있습니다: {target.name}")
+                            os.rename(temporary, target)
+                            created = True
+                        write_json_atomic(prompt_path, {
+                            **metadata,
+                            **labels,
+                            "expression": expression,
+                            "storage_group": "",
+                            "storage_outfit": labels["outfit"],
+                            "studio_session_id": studio_session_id,
+                            "studio_history_id": image["history_id"],
+                        })
+                    except Exception:
+                        if created:
+                            target.unlink(missing_ok=True)
+                        raise
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                elif not already_present:
+                    raise ValueError(f"같은 이름의 생성 기록이 이미 있습니다: {prompt_path.name}")
+                if already_present:
+                    existing += 1
+                else:
+                    added += 1
+            except Exception as exc:
+                print(f"[ASSET] 감정 제작소 이미지 복사 실패: source={image.get('source_path')!r}, error={exc}")
+                failed.append({"name": image["label"], "error": str(exc)})
+                continue
+
+            if not image["is_active"]:
+                continue
+            folder_key = os.path.normcase(str(folder))
+            if folder_key in claimed_folders:
+                representative_conflicts.append(image["label"])
+                continue
+            claimed_folders.add(folder_key)
+            if (
+                self._read_valid_representative(folder)
+                and self._representative_studio_session(folder) != studio_session_id
+            ):
+                continue
+            try:
+                self.set_representative(
+                    character, labels["outfit"], expression, target.name,
+                    toggle=False, studio_session_id=studio_session_id,
+                )
+            except OSError as exc:
+                print(f"[ASSET] 감정 제작소 대표 이미지 설정 실패: path={str(target)!r}, error={exc}")
+                failed.append({"name": image["label"], "error": f"대표 이미지 설정 실패: {exc}"})
+        return {
+            "added": added,
+            "existing": existing,
+            "failed": failed,
+            "representative_conflicts": representative_conflicts,
         }
 
     def list_character_gallery(self, character: str) -> list[dict]:

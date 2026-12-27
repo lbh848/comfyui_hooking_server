@@ -1017,6 +1017,7 @@ function AssetAppContent() {
           onNotify={setToast}
           onReloadTags={tags.reload}
           onReloadChains={presets.reload}
+          onReloadGallery={() => setGalleryRefreshToken(token => token + 1)}
           onOpenQueue={() => changePage("work-queue")}
           onFlushPendingPresets={async (targetStyleId, targetCharacter) => {
             if (targetStyleId && targetStyleId === draft.slot.asset_style_preset_id && !await stylePresets.flush()) {

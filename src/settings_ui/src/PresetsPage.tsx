@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Copy, FolderKanban, LockKeyhole, LockKeyholeOpen, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { Badge, Empty, Modal, Panel } from "./components";
 import { PresetImport } from "./PresetImport";
@@ -7,6 +7,7 @@ import { TagTextarea } from "./TagTextarea";
 import {
   PRESET_CUSTOM_GROUP_PREFIX,
   PRESET_DEFAULT_LOCAL_FILTER,
+  PresetRequestError,
   listCustomPresetGroups,
   matchesPresetScopeFilter,
   presetCategories,
@@ -27,6 +28,8 @@ import { useWorkshopScreen } from "./WorkshopNavigation";
 
 const NEW_GROUP_SENTINEL = "__new_group__";
 type View = "edit" | "hide" | "import";
+type GroupDeleteMode = "move" | "delete_presets";
+type GroupDeleteResult = { deleted_count?: number; moved_count?: number };
 type TraceMatch = { character: string; outfit: string; expression: string; image_file: string; match_count: number; prompt_data: unknown };
 export function PresetsPage({ notify, llms, isSaved }: { notify: (message: string) => void; llms: LlmSlot[]; isSaved: boolean }) {
   const { active, search, replaceSearch } = useWorkshopScreen();
@@ -45,6 +48,7 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
   const [groupDialog, setGroupDialog] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
   const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
+  const [groupDeleteDialog, setGroupDeleteDialog] = useState<{ name: string; mode: GroupDeleteMode } | null>(null);
   const [builtinUnlockToken, setBuiltinUnlockToken] = useState("");
   const [unlockDialog, setUnlockDialog] = useState(false);
   const [deleteDialog, setDeleteDialog] = useState<{ entries: PresetEntry[]; revision: string } | null>(null);
@@ -201,25 +205,61 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
     } catch (err) { setError((err as Error).message); }
     finally { setBusy(false); }
   }
-  async function mutateGroup(body: Record<string, unknown>, message: string): Promise<boolean> {
+  function clearEditor() {
+    setSelected(null); setName(""); setText(""); setTargetScope("local"); setTargetGroup(""); setCreatingInlineGroup(false);
+  }
+  // Follow a group change in the open editor without depending on a catalog reload.
+  function replaceEditorGroup(from: string, to: string) {
+    setSelected(current => current?.group === from ? { ...current, group: to } : current);
+    setTargetGroup(current => current === from ? to : current);
+  }
+  function draftIsOutdated(next: PresetCatalog) {
+    if (!dirty) return false;
+    // Saving with a group that no longer exists would create it again; a newly typed name is intended.
+    if (targetScope === "local" && targetGroup && !creatingInlineGroup && !listCustomPresetGroups(next).includes(targetGroup)) return true;
+    if (!selected) return false;
+    const selectedKey = presetKey(selected);
+    const latest = presetEntries(next).find(entry => presetKey(entry) === selectedKey);
+    return !latest || latest.group !== selected.group || valueText(latest.value) !== valueText(selected.value);
+  }
+  function applyCatalog(next: PresetCatalog) {
+    setCatalog(next);
+    const nextEntries = presetEntries(next);
+    const nextKeys = new Set(nextEntries.map(presetKey));
+    if (selected) {
+      const selectedKey = presetKey(selected);
+      const refreshed = nextEntries.find(entry => presetKey(entry) === selectedKey);
+      if (refreshed) {
+        setSelected(refreshed);
+        // Unsaved choices stay; replaceEditorGroup follows a renamed or deleted group.
+        if (!dirty) { setTargetGroup(refreshed.group || ""); setText(valueText(refreshed.value)); }
+      } else clearEditor();
+    }
+    if (compareKey && !nextKeys.has(compareKey)) { setCompareKey(""); setTrace(null); }
+    setChecked(current => current.filter(key => nextKeys.has(key)));
+  }
+  async function mutateGroup(body: Record<string, unknown>, message: string | ((result: GroupDeleteResult) => string), onConflict?: (next: PresetCatalog | null) => void): Promise<boolean> {
     if (!catalog) return false;
     setBusy(true); setError("");
     try {
-      await presetRequest("group", body, catalog.revision);
-      const next = await presetRequest<PresetCatalog>();
-      setCatalog(next);
-      const selectedKey = selected ? presetKey(selected) : "";
-      if (selectedKey) {
-        const refreshed = presetEntries(next).find(entry => presetKey(entry) === selectedKey);
-        if (refreshed) {
-          setSelected(refreshed);
-          setTargetGroup(refreshed.group || "");
+      let result: GroupDeleteResult;
+      try { result = await presetRequest<GroupDeleteResult>("group", body, catalog.revision); }
+      catch (err) {
+        setError((err as Error).message);
+        if (onConflict && err instanceof PresetRequestError && err.status === 409) {
+          const next = await presetRequest<PresetCatalog>().catch(() => null);
+          // Keeping the old revision makes the server reject a save based on outdated values.
+          if (next && draftIsOutdated(next)) onConflict(null);
+          else if (next) { applyCatalog(next); onConflict(next); }
         }
+        return false;
       }
-      notify(message);
+      // The change is already saved here; a failed reload must not look like a failed change.
+      notify(typeof message === "string" ? message : message(result));
+      try { applyCatalog(await presetRequest<PresetCatalog>()); }
+      catch (err) { setError(`변경 사항은 저장했지만 프리셋 목록을 다시 불러오지 못했습니다. 새로고침을 눌러 목록을 확인하세요. (${(err as Error).message})`); }
       return true;
-    } catch (err) { setError((err as Error).message); return false; }
-    finally { setBusy(false); }
+    } finally { setBusy(false); }
   }
   async function createGroupFromModal() {
     const trimmed = newGroupName.trim();
@@ -234,18 +274,49 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
     if (ok) {
       setRenameDrafts(current => { const copy = { ...current }; delete copy[oldName]; return copy; });
       if (scope === `${PRESET_CUSTOM_GROUP_PREFIX}${oldName}`) setScope(`${PRESET_CUSTOM_GROUP_PREFIX}${nextName}`);
-      if (targetGroup === oldName) setTargetGroup(nextName);
+      replaceEditorGroup(oldName, nextName);
     }
   }
-  async function deleteGroupFromModal(groupName: string) {
-    const count = totalGroupCounts[groupName] || 0;
-    const note = count > 0 ? `소속 프리셋 ${count}개는 삭제되지 않고 비배포 (기본)으로 이동합니다.` : "";
-    if (!window.confirm(`그룹 ‘${groupName}’을(를) 삭제할까요?\n${note}`)) return;
-    const ok = await mutateGroup({ operation: "delete", name: groupName }, `그룹 ‘${groupName}’을(를) 삭제했습니다.`);
-    if (ok) {
-      if (scope === `${PRESET_CUSTOM_GROUP_PREFIX}${groupName}`) setScope("all");
-      if (targetGroup === groupName) setTargetGroup("");
-    }
+  const groupDeleteEntries = useMemo(() => groupDeleteDialog ? entries.filter(entry => entry.scope === "local" && entry.group === groupDeleteDialog.name) : [], [entries, groupDeleteDialog]);
+  const groupDeleteCount = groupDeleteEntries.length;
+  const groupDeleteHiddenCount = groupDeleteEntries.filter(entry => entry.state === "hidden").length;
+  const groupDeleteCountText = `${groupDeleteCount}개${groupDeleteHiddenCount ? `(숨김 ${groupDeleteHiddenCount}개 포함)` : ""}`;
+  const groupDeleteCategories = Object.entries(visibilityCategories)
+    .map(([key, label]) => ({ key, label, entries: groupDeleteEntries.filter(entry => entry.category === key) }))
+    .filter(item => item.entries.length);
+  const deletesGroupPresets = groupDeleteDialog?.mode === "delete_presets" && groupDeleteCount > 0;
+  function closeGroupDelete() { setError(""); setGroupDeleteDialog(null); }
+  async function deleteGroupFromModal() {
+    if (!groupDeleteDialog) return;
+    const groupName = groupDeleteDialog.name;
+    const deletesSelected = deletesGroupPresets && selected?.group === groupName;
+    if (deletesSelected && !canLeave()) return;
+    const ok = await mutateGroup({ operation: "delete", name: groupName, ...(deletesGroupPresets ? { mode: "delete_presets", confirmed: true } : { mode: "move" }) }, result =>
+      result.deleted_count ? `그룹 ‘${groupName}’과(와) 프리셋 ${result.deleted_count}개를 삭제했습니다.`
+        : result.moved_count ? `그룹 ‘${groupName}’을(를) 삭제하고 프리셋 ${result.moved_count}개를 비배포 (기본)으로 이동했습니다.`
+        : `그룹 ‘${groupName}’을(를) 삭제했습니다.`, next => {
+      if (!next) {
+        // The old counts stay on screen, so leave both dialogs instead of allowing another confirmation.
+        setGroupDeleteDialog(null); setGroupDialog(false);
+        setError("편집 중인 프리셋이나 선택한 그룹이 다른 곳에서 변경되어 그룹을 삭제하지 않았습니다. 저장하지 않은 내용은 지금 저장할 수 없으니, 필요하면 따로 복사한 뒤 새로고침을 누르세요.");
+      } else if (listCustomPresetGroups(next).includes(groupName)) {
+        // Back to the safe choice so the refreshed targets need a new confirmation.
+        setGroupDeleteDialog({ name: groupName, mode: "move" });
+        setError("다른 곳에서 프리셋이 변경되어 삭제하지 않았습니다. 프리셋 수와 목록을 새로 불러왔으니 확인한 뒤 다시 선택하세요.");
+      } else {
+        closeDeletedGroup(groupName);
+        setError(`그룹 ‘${groupName}’이(가) 이미 삭제되었거나 이름이 변경되어 이번 요청은 처리하지 않았습니다.`);
+      }
+    });
+    if (!ok) return;
+    if (deletesSelected) clearEditor();
+    if (deletesGroupPresets && compare?.group === groupName) { setCompareKey(""); setTrace(null); }
+    closeDeletedGroup(groupName);
+  }
+  function closeDeletedGroup(groupName: string) {
+    setGroupDeleteDialog(null);
+    if (scope === `${PRESET_CUSTOM_GROUP_PREFIX}${groupName}`) setScope("all");
+    replaceEditorGroup(groupName, selected && selected.group !== groupName ? selected.group : "");
   }
   async function assignGroupBatch(targets: PresetEntry[], group: string) {
     const names = targets.filter(entry => entry.scope === "local").map(entry => entry.name);
@@ -426,7 +497,7 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
     </Modal>}
     {groupDialog && <Modal title="사용자 그룹 관리" onClose={() => setGroupDialog(false)} closeDisabled={busy} backgroundable={false}>
       <div className="preset-group-modal">
-        <p className="muted">비배포 프리셋을 원하는 그룹 이름으로 묶어 관리할 수 있습니다. 그룹을 삭제해도 프리셋은 삭제되지 않고 비배포 (기본)으로 돌아갑니다.</p>
+        <p className="muted">비배포 프리셋을 원하는 그룹 이름으로 묶어 관리할 수 있습니다. 그룹을 삭제할 때 소속 프리셋을 비배포 (기본)으로 이동하거나 함께 삭제할 수 있습니다.</p>
         <form className="preset-group-create" onSubmit={event => { event.preventDefault(); void createGroupFromModal(); }}>
           <input aria-label="새 사용자 그룹 이름" maxLength={60} placeholder="새 그룹 이름 (예: beyond despair)" disabled={busy} value={newGroupName} onChange={event => setNewGroupName(event.target.value)} />
           <button type="submit" className="button primary" disabled={busy || !newGroupName.trim()}><Plus size={14} />그룹 추가</button>
@@ -439,12 +510,40 @@ export function PresetsPage({ notify, llms, isSaved }: { notify: (message: strin
               <input aria-label={`${groupName} 이름`} maxLength={60} disabled={busy} value={draftName} onChange={event => setRenameDrafts(current => ({ ...current, [groupName]: event.target.value }))} />
               <Badge tone="neutral">{total}개</Badge>
               <button type="button" className="button secondary small" disabled={busy || !draftName.trim() || draftName.trim() === groupName} onClick={() => void renameGroupFromModal(groupName)}>이름 변경</button>
-              <button type="button" className="button danger small" disabled={busy} onClick={() => void deleteGroupFromModal(groupName)}><Trash2 size={13} />삭제</button>
+              <button type="button" className="button danger small" disabled={busy} onClick={() => { setError(""); setGroupDeleteDialog({ name: groupName, mode: "move" }); }}><Trash2 size={13} />삭제</button>
             </li>;
           })}
         </ul> : <Empty title="등록된 사용자 그룹이 없습니다">위 입력창에서 그룹을 만들거나, 프리셋 편집·AI 감정 제작소에서 저장할 때 자동으로 만들어집니다.</Empty>}
         {error && <p className="preset-error" role="alert">{error}</p>}
         <div className="preset-actions"><button type="button" className="button secondary" disabled={busy} onClick={() => setGroupDialog(false)}>닫기</button></div>
+      </div>
+    </Modal>}
+    {groupDeleteDialog && <Modal title="그룹 삭제" onClose={closeGroupDelete} closeDisabled={busy} backgroundable={false}>
+      <div className="preset-group-modal">
+        <p className="preset-group-delete-target">그룹 <strong>‘{groupDeleteDialog.name}’</strong> · 프리셋 <strong>{groupDeleteCount}개</strong></p>
+        {groupDeleteCount > 0 ? <>
+          <p className="muted">{groupDeleteCategories.map(item => `${item.label} ${item.entries.length}개`).join(" · ")}</p>
+          <fieldset className="preset-group-delete-options" disabled={busy}>
+            <legend>소속 프리셋 처리</legend>
+            <label className="preset-group-delete-option">
+              <input type="radio" name="preset-group-delete-mode" value="move" checked={groupDeleteDialog.mode === "move"} onChange={() => setGroupDeleteDialog({ ...groupDeleteDialog, mode: "move" })} />
+              <span><strong>비배포로 이동</strong><small>그룹만 삭제하고 프리셋 {groupDeleteCount}개는 비배포 (기본)으로 이동합니다.</small></span>
+            </label>
+            <label className="preset-group-delete-option">
+              <input type="radio" name="preset-group-delete-mode" value="delete_presets" checked={groupDeleteDialog.mode === "delete_presets"} disabled={!catalog?.capabilities?.delete_group_presets} onChange={() => setGroupDeleteDialog({ ...groupDeleteDialog, mode: "delete_presets" })} />
+              <span><strong>프리셋까지 모두 삭제</strong><small>{catalog?.capabilities?.delete_group_presets ? `그룹과 프리셋 ${groupDeleteCountText}를 모두 삭제합니다.` : "프로그램을 다시 시작한 뒤 프리셋 목록을 새로고침하면 사용할 수 있습니다."}</small></span>
+            </label>
+          </fieldset>
+          {deletesGroupPresets && <>
+            <p className="preset-error" role="alert">프리셋 {groupDeleteCountText}가 영구 삭제되며 숨김 관리에서 복원할 수 없습니다. 이 프리셋을 사용하는 설정은 다시 선택해야 할 수 있습니다. 생성된 에셋 이미지는 삭제되지 않습니다.</p>
+            <ul className="preset-delete-targets" aria-label="삭제할 프리셋" tabIndex={0}>{groupDeleteCategories.map(item => <Fragment key={item.key}>
+              <li className="preset-delete-category">{item.label} {item.entries.length}개</li>
+              {item.entries.map(entry => <li key={presetKey(entry)}><strong>{entry.name}</strong><Badge tone="neutral">{entry.state === "hidden" ? "숨김" : "활성"}</Badge></li>)}
+            </Fragment>)}</ul>
+          </>}
+        </> : <p>소속 프리셋이 없는 그룹입니다. 그룹을 삭제할까요?</p>}
+        {error && <p className="preset-error" role="alert">{error}</p>}
+        <div className="preset-actions"><button type="button" className="button secondary" disabled={busy} onClick={closeGroupDelete}>취소</button><button type="button" className={`button ${deletesGroupPresets ? "danger" : "primary"}`} disabled={busy} onClick={() => void deleteGroupFromModal()}>{busy ? "삭제 중…" : deletesGroupPresets ? `그룹과 프리셋 ${groupDeleteCount}개 삭제` : "그룹 삭제"}</button></div>
       </div>
     </Modal>}
     {deleteDialog && <Modal title="프리셋 삭제" onClose={() => setDeleteDialog(null)} closeDisabled={busy} backgroundable={false}>

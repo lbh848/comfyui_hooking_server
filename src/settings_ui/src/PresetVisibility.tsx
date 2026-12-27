@@ -41,7 +41,9 @@ export function PresetVisibility({
   onDelete: (entries: PresetEntry[]) => void;
   onAssignGroup: (entries: PresetEntry[], group: string) => void;
 }) {
-  const [targetGroup, setTargetGroup] = useState("");
+  const [chosenGroup, setTargetGroup] = useState("");
+  // Assigning to a deleted group would create it again.
+  const targetGroup = customGroups.includes(chosenGroup) ? chosenGroup : "";
   const needle = query.trim().toLocaleLowerCase();
   const matching = entries.filter(entry =>
     matchesPresetScopeFilter(entry, scopeFilter)

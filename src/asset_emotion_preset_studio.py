@@ -13,6 +13,7 @@ import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
+import random
 import re
 import shutil
 import threading
@@ -32,10 +33,10 @@ from asset_character_maker import (
 from json_store import write_json_atomic
 from llm_settings import LLM_SP, LLM_SP_SLOTS
 from modes import autocomplete_service, llm_prompt_edit, llm_service, tag_classifier
-from modes.asset_mode import EMOTION_PRESET_STUDIO_DIR
+from modes.asset_mode import AUTOMATCH_DEFAULT_OUTFIT_DIR, EMOTION_PRESET_STUDIO_DIR, AssetMode, character_output_labels
 from modes.chain_preset_mode import ChainPresetMode
 from preset_catalog import normalize_preset_name
-from preset_groups import normalize_preset_group_name
+from preset_groups import get_preset_group, normalize_preset_group_name
 from settings_presets import SettingsPresets
 
 STUDIO_SESSION_RE = re.compile(r"^studio-[0-9a-f]{16}$")
@@ -46,6 +47,12 @@ MAX_REFERENCE_IMAGE_NAME_LEN = 160
 MAX_AUTO_REFINE_ROUNDS = 3
 PROMPT_TEMPLATE_DIR = Path(SOURCE_DIR) / "prompts" / "emotion_preset_studio"
 STUDIO_LLM_TASK_KEY = "emotion_preset_studio"
+ACTIVE_ITEM_STATUSES = frozenset({"drafting", "generating", "inspecting", "refining"})
+# Settings a running job keeps reading; changing them midway would mix two configurations.
+RUN_LOCKED_SETTINGS = (
+    "character", "style_preset_id", "model_family", "studio_mode", "user_prompt", "auto_refine_rounds",
+)
+PENDING_MESSAGE_PUBLIC_KEYS = ("id", "kind", "item_id", "instruction", "record_note", "created_at", "paused")
 
 BLOCKED_TOP_CATEGORIES = frozenset({
     "캐릭터",
@@ -318,7 +325,13 @@ _SIDE_PARTNER_STAGING_TAGS = frozenset({
     "1boy",
     "faceless male",
     "faceless",
+    "faceless man",
     "bald",
+    "bald male",
+    "bald man",
+    "nude male",
+    "naked male",
+    "male nudity",
     "male partner",
     "hetero",
     "pov",
@@ -328,10 +341,21 @@ _SIDE_PARTNER_STAGING_TAGS = frozenset({
 _TRAILING_IMG_EXT_RE = re.compile(r"(?:\.(?:png|jpe?g|webp|avif|gif|bmp))+$", re.I)
 _DYNAMIC_NSFW_FLUID_RE = re.compile(
     r"^(?:cum(?:\s+(?:on|in|from)\s+[a-z ]+)?|cumdrip|facial|saliva(?:\s+trail)?|drooling|"
-    r"paizuri|breast press|between breasts|fellatio|oral|cowgirl position|reverse cowgirl|"
-    r"doggystyle|missionary|sex(?:\s+from\s+behind)?|ahegao|orgasm|after sex|straddling|"
-    r"all fours|spread legs|kneeling|lying|on back|bent over|panting|heavy breathing|"
-    r"nude|topless|clothes lift|clothing aside)$",
+    r"paizuri|breast press|between breasts|breast grab|penis in mouth|fellatio|oral|"
+    r"cowgirl position|reverse cowgirl|doggystyle|missionary|sex(?:\s+from\s+behind)?|"
+    r"ahegao|orgasm|after sex|straddling|all fours|spread legs|kneeling|lying|on back|"
+    r"bent over|panting|heavy breathing|nude|topless|clothes lift|clothing aside)$",
+    re.I,
+)
+_DYNAMIC_POSE_GESTURE_RE = re.compile(
+    r"^(?:open hand|open hands|clenched fist|raised fist|raised arm|raised arms|arm at side|arms at sides|"
+    r"other arm down|arm down|arms down|hands up|arms up|hand up|arms crossed|arms behind back|arms akimbo|"
+    r"hand on (?:own )?(?:hip|hips|cheek|cheeks|chin|chest|mouth|neck|face|breast|breasts|thigh|thighs|waist|stomach|shoulder|head|another's hip)|"
+    r"hands on (?:own )?(?:hips|cheeks|chin|chest|mouth|neck|face|breasts|thighs|waist|stomach|shoulders|head)|"
+    r"hand to (?:mouth|cheek|chest|chin|face)|hand over (?:mouth|chest|face|eyes)|"
+    r"finger(?:s|tip)? (?:to|on|near|against) (?:mouth|lips|chin|cheek|face)|spread fingers|"
+    r"leaning (?:forward|back|side|to the side)|contrapposto|upper body focus|face focus|"
+    r"question mark|shy smile|nervous smile|small frown|gentle frown|droopy eyes|pleading|tired|excited|nervous)$",
     re.I,
 )
 _STUDIO_PREFIX_WARM_TTL_SEC = 240.0
@@ -478,6 +502,8 @@ def _extract_test_rig_context(
     width = 0
     height = 0
     snapref_active = False
+    snapref_strength = 0.0
+    snapref_fidelity = 0.0
     if isinstance(template, dict):
         pj = template.get("prompt_json") if isinstance(template.get("prompt_json"), dict) else {}
         wf = pj.get("workflow") if isinstance(pj.get("workflow"), dict) else {}
@@ -490,6 +516,14 @@ def _extract_test_rig_context(
             ref = wf.get("reference")
             if isinstance(ref, dict):
                 snapref_active = bool(ref.get("activate"))
+                try:
+                    snapref_strength = float(ref.get("strength") or 0.0)
+                except (TypeError, ValueError):
+                    snapref_strength = 0.0
+                try:
+                    snapref_fidelity = float(ref.get("fidelity") or 0.0)
+                except (TypeError, ValueError):
+                    snapref_fidelity = 0.0
         if width <= 0 or height <= 0:
             try:
                 width = int(template.get("img_w") or 0)
@@ -522,6 +556,16 @@ def _extract_test_rig_context(
     if not snapref_active and vals.get("snapref_enabled"):
         if vals.get("snapref_images") or vals.get("snapref_face_images"):
             snapref_active = True
+    if snapref_strength <= 0.0:
+        try:
+            snapref_strength = float(vals.get("snapref_strength") or 0.0)
+        except (TypeError, ValueError):
+            snapref_strength = 0.0
+    if snapref_fidelity <= 0.0:
+        try:
+            snapref_fidelity = float(vals.get("snapref_fidelity") or 0.0)
+        except (TypeError, ValueError):
+            snapref_fidelity = 0.0
 
     text_parts: list[str] = []
     for key in ("raw_appearance_tags", "raw_outfit_tags"):
@@ -545,6 +589,8 @@ def _extract_test_rig_context(
         "width": width,
         "height": height,
         "snapref_active": snapref_active,
+        "snapref_strength": snapref_strength,
+        "snapref_fidelity": snapref_fidelity,
         "fixed_sprite_framing": fixed_sprite_framing,
         "eye_occlusions": eye_occlusions,
         "mouth_occlusions": mouth_occlusions,
@@ -555,17 +601,6 @@ def _format_test_rig_context(rig: dict | None) -> str:
     if not isinstance(rig, dict):
         return ""
     notes: list[str] = []
-    if rig.get("fixed_sprite_framing"):
-        w = int(rig.get("width") or 0)
-        h = int(rig.get("height") or 0)
-        notes.append(
-            f"- Fixed tall vertical standing sprite canvas ({w}x{h}) with reference/full-length outfit anchoring standing framing. "
-            "Unless MANDATORY SESSION USER DIRECTIVES or ACTIVE SLOT USER INSTRUCTIONS explicitly demand a tight crop, "
-            "DRAFT_SLOTS should prefer sprite-compatible framing (`cowboy shot`, `upper body`, `upper-body three-quarter view`, or `medium shot`) "
-            "instead of `close-up portrait` or `extreme close-up`. "
-            "During INSPECT_AND_REFINE, do NOT fail or heavily penalize a test render merely for retaining standing cowboy/upper-body framing — "
-            "align `revised_framing` to sprite framing and spend the refinement budget on unmistakable visible facial, hand, posture, and emotion-effect cues."
-        )
     eye_occlusions = rig.get("eye_occlusions") or []
     if eye_occlusions:
         joined = ", ".join(eye_occlusions)
@@ -595,20 +630,34 @@ def _format_test_rig_context(rig: dict | None) -> str:
     )
 
 
+def _item_prompt_parts(item: dict, model_family: str) -> list[str]:
+    """Return the prompt content rendered for an item, or an empty list when nothing is drafted yet."""
+    text = str(item.get("text") or "").strip()
+    if model_family == "moss":
+        return [text] if text else []
+    parts = [str(t).strip() for t in (item.get("tags") or []) if isinstance(t, str) and str(t).strip()]
+    if text:
+        parts.append(text)
+    return parts
+
+
+def _format_item_prompt(source: dict, model_family: str) -> str:
+    """Format an item or history snapshot as a single prompt string for display and LLM context."""
+    if model_family == "moss":
+        return str(source.get("text") or "").strip()
+    return ", ".join(_item_prompt_parts(source, "anima"))
+
+
 def _recent_failed_attempts_for_item(item: dict, model_family: str, limit: int = 2) -> list[dict]:
     results: list[dict] = []
     for hist in reversed(item.get("history") or []):
         rev = hist.get("ai_review")
         if not isinstance(rev, dict):
             continue
-        if rev.get("verdict") != "refine" and rev.get("user_instruction_satisfied") is not False:
+        if rev.get("verdict") != "refine" and rev.get("user_instruction_satisfied") is not False and rev.get("anatomy_ok") is not False:
             continue
         snap = hist.get("prompt_snapshot") or {}
-        prompt_str = (
-            str(snap.get("text") or "").strip()
-            if model_family == "moss"
-            else ", ".join(str(t).strip() for t in (snap.get("tags") or []) if str(t).strip())
-        )
+        prompt_str = _format_item_prompt(snap, model_family)
         if not prompt_str:
             continue
         results.append({
@@ -622,8 +671,175 @@ def _recent_failed_attempts_for_item(item: dict, model_family: str, limit: int =
     return results
 
 
+def _item_prompt_snapshot(source: dict) -> dict:
+    """Normalize the prompt fields of an item or a stored history snapshot for storage and comparison."""
+    return {
+        "tags": list(source.get("tags") or []),
+        "text": str(source.get("text") or ""),
+        "framing": str(source.get("framing") or ""),
+    }
+
+
+def _reset_active_item_statuses(session: dict) -> None:
+    for item in session.get("items") or []:
+        if item.get("status") in ACTIVE_ITEM_STATUSES:
+            item["status"] = "ready" if item.get("history") else "draft"
+
+
+def _release_pending_messages(session: dict) -> None:
+    """Messages left behind by a run, including the one being applied, wait for an explicit resume."""
+    for message in session.get("pending_messages") or []:
+        message["paused"] = True
+        message.pop("applying", None)
+
+
+def _history_quality_key(hist: dict) -> tuple[int, int, int, int, int]:
+    rev = hist.get("ai_review") if isinstance(hist.get("ai_review"), dict) else {}
+    return (
+        int(bool(rev.get("anatomy_ok", True))),
+        int(rev.get("verdict") == "pass"),
+        int(bool(rev.get("user_instruction_satisfied", True))),
+        int(rev.get("score", 0)),
+        int(hist.get("round", 0)),
+    )
+
+
+def _best_history_attempt_summary(
+    item: dict | None,
+    history_ids: list[str],
+    model_family: str,
+) -> dict | None:
+    if not isinstance(item, dict) or not history_ids:
+        return None
+    id_set = set(history_ids)
+    candidates = [
+        hist for hist in (item.get("history") or [])
+        if hist.get("id") in id_set and isinstance(hist.get("ai_review"), dict)
+    ]
+    if not candidates:
+        return None
+    best = max(candidates, key=_history_quality_key)
+    rev = best.get("ai_review") or {}
+    snap = best.get("prompt_snapshot") or {}
+    prompt_str = _format_item_prompt(snap, model_family)
+    return {
+        "prompt": prompt_str,
+        "score": int(rev.get("score", 0)),
+        "satisfied": bool(rev.get("user_instruction_satisfied", True)),
+        "summary": str(rev.get("summary") or "").strip(),
+        "issues": [str(x).strip() for x in (rev.get("issues") or []) if isinstance(x, str) and x.strip()],
+        "round": int(best.get("round", 0)),
+        "quality_key": _history_quality_key(best),
+    }
+
+
 def _directive_allows_side_partner(user_prompt: str) -> bool:
     return bool(user_prompt and _SIDE_PARTNER_DIRECTIVE_RE.search(user_prompt))
+
+
+def _shared_name_prefix(values: list[str], *, spaces_last: bool = False) -> str:
+    """Return the filename prefix shared by every value, cut after its last separator.
+
+    With spaces_last a space only counts when there is no "_" or "-", so that multi-word
+    emotions such as "crazy smile" and "crazy laugh" stay whole.
+    """
+    if len(values) < 2:
+        return ""
+    shared = values[0]
+    for current in values[1:]:
+        limit = min(len(shared), len(current))
+        j = 0
+        while j < limit and shared[j] == current[j]:
+            j += 1
+        shared = shared[:j]
+        if not shared:
+            break
+    symbol_cut = max(shared.rfind("_"), shared.rfind("-")) + 1
+    space_cut = max((i + 1 for i, ch in enumerate(shared) if ch.isspace()), default=0)
+    cut = symbol_cut if spaces_last and symbol_cut else max(symbol_cut, space_cut)
+    return shared[:cut] if cut >= 4 else ""
+
+
+def _has_filename_name(item: dict) -> bool:
+    """Whether the item still carries the name derived from its uploaded file."""
+    original = item.get("original_image")
+    if not isinstance(original, dict) or not original.get("name"):
+        return False
+    _, base = _clean_label_from_filename(original["name"], set())
+    return re.fullmatch(rf"{re.escape(base)}(?:_\d+)?", item["name"]) is not None
+
+
+def _emotion_names(session: dict) -> tuple[list[str], dict[str, str]]:
+    """Return the omitted filename prefixes and the emotion name shown and saved for each item.
+
+    A name that was already saved stays fixed until the slot itself is renamed. Otherwise only names
+    still derived from an uploaded file lose the prefix they share. An item keeps its full name when
+    the short one could not name a folder or would share one with another item.
+    """
+    items = session.get("items") or []
+    saved_prefix = session.get("saved_name_prefix") or ""
+    names = {item["id"]: _saved_emotion_name(item) or item["name"] for item in items}
+    full_names = {
+        item["id"]: item["name"] for item in items if not _saved_emotion_name(item) and _has_filename_name(item)
+    }
+    others = {iid: name for iid, name in full_names.items() if not saved_prefix or not name.startswith(saved_prefix)}
+    other_prefix = _shared_name_prefix(list(others.values()), spaces_last=True)
+    stripped = {
+        iid: name[len(other_prefix if iid in others else saved_prefix):].strip() for iid, name in full_names.items()
+    }
+    names.update(stripped)
+    while stripped:
+        used = [_folder_key(name) for name in names.values()]
+        rejected = [
+            iid for iid, name in stripped.items()
+            if name != full_names[iid]
+            and (not any(ch.isalnum() for ch in name) or used.count(_folder_key(name)) > 1)
+        ]
+        if not rejected:
+            break
+        for iid in rejected:
+            names[iid] = full_names[iid]
+            del stripped[iid]
+    prefixes = [
+        prefix for prefix in dict.fromkeys((saved_prefix, other_prefix))
+        if prefix and any(names[item["id"]] != item["name"] and item["name"].startswith(prefix) for item in items)
+    ]
+    return prefixes, names
+
+
+def _saved_emotion_name(item: dict) -> str:
+    """Return the name this slot was last saved under, unless the slot was renamed since."""
+    saved = item.get("saved_name") or {}
+    return saved["emotion_name"] if saved.get("slot_name") == item["name"] else ""
+
+
+def _folder_key(name: str) -> str:
+    # Windows folders ignore case and trailing dots.
+    return AssetMode._safe_dirname(name).rstrip(". ").casefold()
+
+
+def _reserved_slot_names(session: dict, exclude_id: str = "") -> set[str]:
+    """Names a new or renamed slot must avoid, including short names that were already saved."""
+    items = [item for item in session.get("items") or [] if item["id"] != exclude_id]
+    return {item["name"] for item in items} | {name for item in items if (name := _saved_emotion_name(item))}
+
+
+def _custom_label(item: dict) -> str:
+    """Return the display label when someone set one, not when it merely repeats the slot or file name."""
+    label = str(item.get("label") or "").strip()
+    original = item.get("original_image")
+    if isinstance(original, dict) and original.get("name"):
+        if label == _clean_label_from_filename(original["name"], set())[0]:
+            return ""
+    return label if label != item["name"] else ""
+
+
+def _preset_save_name(prefix: str, emotion_name: str) -> str:
+    """Join the save prefix and the emotion name, separating them when the prefix does not."""
+    prefix = prefix.lstrip()
+    if prefix and not re.search(r"[\s_\-./\\]$", prefix):
+        prefix += "_"
+    return normalize_preset_name(f"{prefix}{emotion_name}")
 
 
 def _extract_clean_pose_hints(items: list[dict]) -> dict[str, str]:
@@ -636,28 +852,9 @@ def _extract_clean_pose_hints(items: list[dict]) -> dict[str, str]:
         raw = str(item.get("label") or item.get("name") or "").strip()
         base = _TRAILING_IMG_EXT_RE.sub("", raw).strip() or str(item.get("name") or "").strip()
         cleaned[iid] = base
-    if len(cleaned) < 2:
-        return cleaned
     values = list(cleaned.values())
-    shared = values[0]
-    for current in values[1:]:
-        limit = min(len(shared), len(current))
-        j = 0
-        while j < limit and shared[j] == current[j]:
-            j += 1
-        shared = shared[:j]
-        if not shared:
-            break
-    cut = -1
-    for i in range(len(shared) - 1, -1, -1):
-        ch = shared[i]
-        if ch in ("_", "-") or ch.isspace():
-            cut = i + 1
-            break
-    if cut < 4:
-        return cleaned
-    prefix = shared[:cut]
-    if any(not val[len(prefix):].strip() for val in values):
+    prefix = _shared_name_prefix(values)
+    if not prefix or any(not val[len(prefix):].strip() for val in values):
         return cleaned
     return {iid: val[len(prefix):].strip() for iid, val in cleaned.items()}
 
@@ -807,7 +1004,7 @@ def sanitize_expression_tags(
 
     Returns (kept_tags, stripped_reasons, warnings).
     """
-    known_tags, top_cats = _ensure_tag_indexes()
+    _, top_cats = _ensure_tag_indexes()
     char_blocked = _character_forbidden_tokens(character_context)
     allow_partner = _directive_allows_side_partner(user_prompt)
     kept: list[str] = []
@@ -836,6 +1033,7 @@ def sanitize_expression_tags(
         is_dynamic_allowed = (
             norm in ALLOWED_DYNAMIC_EXPRESSION_TAGS
             or bool(_DYNAMIC_NSFW_FLUID_RE.match(norm))
+            or bool(_DYNAMIC_POSE_GESTURE_RE.match(norm))
             or (allow_partner and norm in _SIDE_PARTNER_STAGING_TAGS)
         )
         if not is_dynamic_allowed:
@@ -857,8 +1055,6 @@ def sanitize_expression_tags(
                 continue
         seen.add(norm)
         kept.append(raw.replace("_", " ").strip() if ":" not in raw else raw.strip())
-        if known_tags and norm not in known_tags and not is_dynamic_allowed and ":" not in norm:
-            warnings.append(f"미등록 태그 확인 필요: {raw}")
 
     if stripped:
         warnings.insert(0, "자동 제외됨: " + ", ".join(stripped[:12]) + (" …" if len(stripped) > 12 else ""))
@@ -967,7 +1163,7 @@ def _build_session_system_prompt(
         "## SESSION CONTEXT (STATIC FOR ALL SLOTS IN THIS RUN)\n"
         f"Set name: {session.get('name') or 'Emotion Set'}\n"
         f"Target main character (context only — NEVER mention this name or their appearance/outfit): {session.get('character') or '(unspecified)'}\n"
-        f"Model mode: {'MOSS (English natural language)' if model_family == 'moss' else 'Anima (Danbooru tags)'}",
+        f"Model mode: {'MOSS (English natural language)' if model_family == 'moss' else 'Anima (Danbooru tags + concise English natural language)'}",
         "## MANDATORY SESSION USER DIRECTIVES (HIGHEST PRIORITY — APPLIES TO DRAFT, INSPECT, AND REFINE)\n"
         f"{directives_block}",
     ]
@@ -1046,18 +1242,27 @@ def _parse_draft_json(raw: str, model_family: str) -> tuple[dict | None, str]:
             })
         else:
             tags = _extract_tags_list(item.get("tags"))
-            if not tags:
-                return None, f"items[{index}].tags 가 비어 있습니다."
+            text = str(item.get("text") or "").strip()
+            if not tags and not text:
+                return None, f"items[{index}].tags / text 가 모두 비어 있습니다."
             parsed_items.append({
                 "id": str(item.get("id") or "").strip(),
                 "name": name,
                 "label": label,
                 "intent": intent,
                 "tags": tags,
+                "text": text,
                 "framing": framing,
             })
+    raw_drop_notes = data.get("drop_conflicting_notes")
+    drop_conflicting_notes = (
+        [str(x).strip() for x in raw_drop_notes if isinstance(x, str) and str(x).strip()]
+        if isinstance(raw_drop_notes, list)
+        else []
+    )
     return {
         "assistant_message": str(data.get("assistant_message") or "").strip(),
+        "drop_conflicting_notes": drop_conflicting_notes,
         "items": parsed_items,
     }, ""
 
@@ -1076,6 +1281,19 @@ def _parse_inspect_json(raw: str, model_family: str, *, has_user_instructions: b
         score = max(1, min(10, int(round(float(data.get("score", 5))))))
     except (TypeError, ValueError):
         score = 5
+    anatomy_check = str(data.get("anatomy_check") or "").strip()
+    raw_anatomy_ok = data.get("anatomy_ok")
+    if isinstance(raw_anatomy_ok, bool):
+        anatomy_ok = raw_anatomy_ok
+    elif isinstance(raw_anatomy_ok, str):
+        anatomy_ok = raw_anatomy_ok.strip().lower() not in {"false", "no", "0", "n"}
+    elif raw_anatomy_ok is None:
+        anatomy_ok = True
+    else:
+        anatomy_ok = bool(raw_anatomy_ok)
+    if not anatomy_ok:
+        verdict = "refine"
+        score = min(score, 4)
     raw_satisfied = data.get("user_instruction_satisfied")
     if isinstance(raw_satisfied, bool):
         user_instruction_satisfied = raw_satisfied
@@ -1100,6 +1318,8 @@ def _parse_inspect_json(raw: str, model_family: str, *, has_user_instructions: b
         return {
             "verdict": verdict,
             "score": score,
+            "anatomy_ok": anatomy_ok,
+            "anatomy_check": anatomy_check,
             "user_instruction_satisfied": user_instruction_satisfied,
             "review_summary": summary,
             "issues": issues,
@@ -1107,15 +1327,19 @@ def _parse_inspect_json(raw: str, model_family: str, *, has_user_instructions: b
             "revised_framing": framing,
         }, ""
     revised_tags = _extract_tags_list(data.get("revised_tags"))
-    if verdict == "refine" and not revised_tags:
-        return None, "refine 판정 시 revised_tags가 필요합니다."
+    revised_text = str(data.get("revised_text") or "").strip()
+    if verdict == "refine" and not revised_tags and not revised_text:
+        return None, "refine 판정 시 revised_tags 또는 revised_text가 필요합니다."
     return {
         "verdict": verdict,
         "score": score,
+        "anatomy_ok": anatomy_ok,
+        "anatomy_check": anatomy_check,
         "user_instruction_satisfied": user_instruction_satisfied,
         "review_summary": summary,
         "issues": issues,
         "revised_tags": revised_tags,
+        "revised_text": revised_text,
         "revised_framing": framing,
     }, ""
 
@@ -1162,6 +1386,13 @@ class EmotionPresetStudioStore:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
             raise ValueError("세션 파일 형식을 확인하세요.")
+        if data.get("id") not in self.active_runs:
+            # No run in this process owns the session (finished, stopped, or the server restarted).
+            run_state = data.get("run_state")
+            if isinstance(run_state, dict) and run_state.get("running"):
+                run_state.update(running=False, cancel_requested=False, stage="", current_item_id="")
+            _reset_active_item_statuses(data)
+            _release_pending_messages(data)
         return data
 
     def _save_raw_session(self, session: dict) -> dict:
@@ -1204,9 +1435,17 @@ class EmotionPresetStudioStore:
         sid = session["id"]
         result = copy.deepcopy(session)
         run_state = result.setdefault("run_state", {"running": False, "cancel_requested": False, "stage": "", "current_item_id": "", "completed": 0, "total": 0, "error": ""})
-        if sid not in self.active_runs and run_state.get("running"):
-            run_state["running"] = False
-            run_state["stage"] = ""
+        active_run = self.active_runs.get(sid)
+        if active_run is not None:
+            active_ids = active_run.get("active_item_ids") or set()
+            run_state["active_item_ids"] = sorted(str(x) for x in active_ids if x)
+        else:
+            if run_state.get("running"):
+                run_state["running"] = False
+                run_state["stage"] = ""
+            run_state["active_item_ids"] = []
+        name_prefixes, emotion_names = _emotion_names(session)
+        result["common_name_prefix"] = ", ".join(name_prefixes)
         public_items = []
         for item in result.get("items") or []:
             orig = item.get("original_image")
@@ -1232,7 +1471,9 @@ class EmotionPresetStudioStore:
             public_items.append({
                 "id": item["id"],
                 "name": item.get("name", ""),
+                "emotion_name": emotion_names[item["id"]],
                 "label": item.get("label", ""),
+                "custom_label": _custom_label(item),
                 "intent": item.get("intent", ""),
                 "source_kind": item.get("source_kind", "text"),
                 "original_image": orig,
@@ -1254,6 +1495,11 @@ class EmotionPresetStudioStore:
         result["reference_image_names"] = _normalize_reference_image_names(result.get("reference_image_names") or [])
         result["user_prompt_hash"] = _user_prompt_hash(result.get("user_prompt") or "")
         result["items"] = public_items
+        result["pending_messages"] = [
+            {key: message.get(key) for key in PENDING_MESSAGE_PUBLIC_KEYS}
+            for message in session.get("pending_messages") or []
+            if not message.get("applying")
+        ]
         return result
 
     def list_sessions(self) -> list[dict]:
@@ -1313,6 +1559,7 @@ class EmotionPresetStudioStore:
                     "error": "",
                 },
                 "items": [],
+                "pending_messages": [],
             }
             self._save_raw_session(session)
             return self._public_session(session)
@@ -1332,6 +1579,11 @@ class EmotionPresetStudioStore:
     def update_session(self, session_id: str, body: dict) -> dict:
         with self.lock:
             session = self._read_raw_session(session_id)
+            if session["id"] in self.active_runs and any(
+                key in body and str(body.get(key) or "").strip() != str(session.get(key) or "").strip()
+                for key in RUN_LOCKED_SETTINGS
+            ):
+                raise ValueError("실행 중에는 테스트 대상·모드·공통 지시를 변경할 수 없습니다. 완료되거나 중지한 뒤 변경하세요.")
             if "name" in body:
                 name = str(body.get("name") or "").strip()
                 if not name:
@@ -1399,7 +1651,7 @@ class EmotionPresetStudioStore:
             session = self._read_raw_session(session_id)
             originals_dir = self._originals_dir(session_id)
             originals_dir.mkdir(parents=True, exist_ok=True)
-            existing_names = {item.get("name", "") for item in session["items"]}
+            existing_names = _reserved_slot_names(session)
             created_ids = []
             for clean_name, ext, raw in validated:
                 img_id = uuid.uuid4().hex[:16]
@@ -1436,7 +1688,7 @@ class EmotionPresetStudioStore:
     def add_item(self, session_id: str, body: dict) -> dict:
         with self.lock:
             session = self._read_raw_session(session_id)
-            existing_names = {item.get("name", "") for item in session["items"]}
+            existing_names = _reserved_slot_names(session)
             raw_name = str(body.get("name") or "").strip() or f"emotion_{len(session['items']) + 1}"
             name = normalize_preset_name(raw_name)
             if name in existing_names:
@@ -1466,10 +1718,19 @@ class EmotionPresetStudioStore:
             self._save_raw_session(session)
             return {"session": self._public_session(session), "item_id": item_id}
 
+    def _assert_item_not_active(self, session_id: str, item_id: str) -> None:
+        active_run = self.active_runs.get(session_id)
+        if active_run is None:
+            return
+        active_ids = active_run.get("active_item_ids") or set()
+        if item_id in active_ids:
+            raise ValueError("현재 생성·검수 중인 슬롯은 완료 후 변경할 수 있습니다.")
+
     def update_item(self, session_id: str, body: dict, character_context: dict | None = None) -> dict:
         with self.lock:
             session = self._read_raw_session(session_id)
             item_id = str(body.get("item_id") or "")
+            self._assert_item_not_active(session["id"], item_id)
             item = next((entry for entry in session["items"] if entry["id"] == item_id), None)
             if not item:
                 raise ValueError("수정할 슬롯을 찾을 수 없습니다.")
@@ -1477,7 +1738,7 @@ class EmotionPresetStudioStore:
                 new_name = normalize_preset_name(str(body.get("name") or ""))
                 if not new_name:
                     raise ValueError("프리셋 이름을 입력하세요.")
-                if any(other["id"] != item_id and other["name"] == new_name for other in session["items"]):
+                if new_name != item["name"] and new_name in _reserved_slot_names(session, item_id):
                     raise ValueError(f"이미 같은 이름의 슬롯이 있습니다: {new_name}")
                 item["name"] = new_name
             if "label" in body:
@@ -1490,22 +1751,32 @@ class EmotionPresetStudioStore:
                 item["user_notes"] = _normalize_user_notes(body.get("user_notes"), limit=8)
             prompt_changed = False
             session_user_prompt = str(session.get("user_prompt") or "")
+            model_family = session.get("model_family", "anima")
             if "tags" in body:
                 raw_tags = _extract_tags_list(body.get("tags"))
                 if raw_tags != item.get("tags"):
                     item["tags"] = raw_tags
                     prompt_changed = True
-                    _, _, warnings = sanitize_expression_tags(raw_tags, character_context, user_prompt=session_user_prompt)
-                    item["tag_warnings"] = warnings
             if "text" in body:
                 new_text = str(body.get("text") or "").strip()
                 if new_text != item.get("text"):
                     item["text"] = new_text
                     prompt_changed = True
-                    hits = detect_forbidden_moss_appearance(new_text, character_context, user_prompt=session_user_prompt)
+            if "tags" in body or "text" in body:
+                if model_family == "moss":
+                    hits = detect_forbidden_moss_appearance(item.get("text") or "", character_context, user_prompt=session_user_prompt)
                     item["tag_warnings"] = (
                         [f"외형·복장·배경 포함 주의: {', '.join(hits[:8])}"] if hits else []
                     )
+                else:
+                    _, _, tag_warnings = sanitize_expression_tags(
+                        item.get("tags") or [], character_context, user_prompt=session_user_prompt,
+                    )
+                    hits = detect_forbidden_moss_appearance(item.get("text") or "", character_context, user_prompt=session_user_prompt)
+                    merged_warnings = list(tag_warnings)
+                    if hits:
+                        merged_warnings.append(f"자연어 외형·복장·배경 포함 주의: {', '.join(hits[:8])}")
+                    item["tag_warnings"] = merged_warnings
             if prompt_changed and item.get("history"):
                 item["prompt_dirty"] = True
             self._save_raw_session(session)
@@ -1514,6 +1785,7 @@ class EmotionPresetStudioStore:
     def delete_item(self, session_id: str, item_id: str) -> dict:
         with self.lock:
             session = self._read_raw_session(session_id)
+            self._assert_item_not_active(session["id"], item_id)
             target = next((entry for entry in session["items"] if entry["id"] == item_id), None)
             if not target:
                 raise ValueError("삭제할 슬롯을 찾을 수 없습니다.")
@@ -1521,6 +1793,24 @@ class EmotionPresetStudioStore:
             if isinstance(orig, dict) and orig.get("path"):
                 Path(orig["path"]).unlink(missing_ok=True)
             session["items"] = [entry for entry in session["items"] if entry["id"] != item_id]
+            self._drop_pending_messages(session, {item_id})
+            self._save_raw_session(session)
+            return self._public_session(session)
+
+    @staticmethod
+    def _drop_pending_messages(session: dict, item_ids: set[str]) -> None:
+        session["pending_messages"] = [
+            message for message in session.get("pending_messages") or [] if message["item_id"] not in item_ids
+        ]
+
+    def cancel_pending_message(self, session_id: str, message_id: str) -> dict:
+        with self.lock:
+            session = self._read_raw_session(session_id)
+            messages = session.get("pending_messages") or []
+            remaining = [message for message in messages if message["id"] != message_id or message.get("applying")]
+            if len(remaining) == len(messages):
+                raise ValueError("이미 반영을 시작했거나 취소된 요청입니다.")
+            session["pending_messages"] = remaining
             self._save_raw_session(session)
             return self._public_session(session)
 
@@ -1539,6 +1829,7 @@ class EmotionPresetStudioStore:
     def restore_history(self, session_id: str, item_id: str, history_id: str) -> dict:
         with self.lock:
             session = self._read_raw_session(session_id)
+            self._assert_item_not_active(session["id"], item_id)
             item = next((entry for entry in session["items"] if entry["id"] == item_id), None)
             if not item:
                 raise ValueError("슬롯을 찾을 수 없습니다.")
@@ -1590,11 +1881,6 @@ class EmotionPresetStudioStore:
             run_info = self.active_runs.get(sid)
             if run_info:
                 run_info["cancel_requested"] = True
-                for queue_item in list(run_info.get("queue_items") or []):
-                    try:
-                        queue_item.cancel()
-                    except Exception:
-                        pass
                 for task in list(run_info.get("tasks") or ()):
                     try:
                         task.cancel()
@@ -1625,7 +1911,7 @@ class EmotionPresetStudioStore:
             session_root = self._session_dir(sid).resolve()
             originals_root = self._originals_dir(sid).resolve()
             wanted = {str(x) for x in item_ids} if item_ids else None
-            reset_count = 0
+            reset_ids: set[str] = set()
             for item in session.get("items") or []:
                 if wanted is not None and item["id"] not in wanted:
                     continue
@@ -1666,7 +1952,8 @@ class EmotionPresetStudioStore:
                     item["user_notes"] = []
                     item["drafted_user_prompt_hash"] = ""
                     item["tag_warnings"] = []
-                reset_count += 1
+                reset_ids.add(item["id"])
+            self._drop_pending_messages(session, reset_ids)
             session.setdefault("run_state", {}).update(
                 running=False,
                 cancel_requested=False,
@@ -1682,7 +1969,7 @@ class EmotionPresetStudioStore:
             return {
                 "session": self._public_session(session),
                 "sessions": self.list_sessions(),
-                "reset_count": reset_count,
+                "reset_count": len(reset_ids),
             }
 
 
@@ -1703,7 +1990,11 @@ def _character_context_for_prompt(server, character_name: str) -> dict:
             outfit_tags = (tags.get("outfits") or {}).get(outfit_name) if outfit_name else None
             if isinstance(outfit_tags, list) and outfit_tags:
                 values["raw_outfit_tags"] = list(outfit_tags)
-    return {"character": character_name, "values": values}
+    return {
+        "character": character_name,
+        "values": values,
+        "labels": character_output_labels(char_entry) if isinstance(char_entry, dict) and char_entry else None,
+    }
 
 
 def _baseline_image_path_for_character(server, character_name: str) -> str | None:
@@ -1713,20 +2004,20 @@ def _baseline_image_path_for_character(server, character_name: str) -> str | Non
         char_dir = Path(server.asset_mode.asset_dir) / server.asset_mode._safe_dirname(character_name)
         if not char_dir.is_dir():
             return None
-        for rep_file in char_dir.rglob("representative.json"):
-            try:
-                data = json.loads(rep_file.read_text(encoding="utf-8-sig"))
-                filename = str(data.get("filename") or "").strip()
-                if filename:
-                    candidate = rep_file.parent / filename
-                    if candidate.is_file():
-                        return str(candidate)
-            except (OSError, ValueError):
+        # Studio renders are what gets compared with the baseline, so only a user-picked one may serve as it.
+        for rep_file in char_dir.glob("*/*/_representative.json"):
+            folder = rep_file.parent
+            if folder.parent.name in ("Lora", AUTOMATCH_DEFAULT_OUTFIT_DIR):
                 continue
+            filename = server.asset_mode._read_valid_representative(folder)
+            if filename and not server.asset_mode._representative_studio_session(folder):
+                return str(folder / filename)
         for ext in ("*.webp", "*.png", "*.jpg", "*.jpeg"):
-            first = next(char_dir.rglob(ext), None)
-            if first and first.is_file():
-                return str(first)
+            for image in char_dir.rglob(ext):
+                if image.is_file() and not server.asset_mode._load_asset_prompt_metadata(
+                    str(image.parent), image.name,
+                ).get("studio_session_id"):
+                    return str(image)
     except Exception:
         return None
     return None
@@ -1799,27 +2090,40 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
 
     async def _sanitize_or_retry_anima(
         raw_tags: list[str],
+        raw_text: str,
         char_ctx: dict,
         context_label: str,
         *,
         system_content: str,
         prefix_key: str = "",
         user_prompt: str = "",
-    ) -> tuple[list[str], list[str]]:
+    ) -> tuple[list[str], str, list[str]]:
         kept, stripped, warnings = sanitize_expression_tags(raw_tags, char_ctx, user_prompt=user_prompt)
-        if len(kept) >= 2 or not stripped:
-            return kept, warnings
+        clean_text = str(raw_text or "").strip()
+        text_hits = detect_forbidden_moss_appearance(clean_text, char_ctx, user_prompt=user_prompt) if clean_text else []
+        merged_warnings = list(warnings)
+        if text_hits:
+            merged_warnings.append(f"자연어 외형·복장·배경 포함 주의: {', '.join(text_hits[:8])}")
+        if (len(kept) >= 2 or not stripped) and not text_hits:
+            return kept, clean_text, merged_warnings
+        issues_parts = []
+        if stripped:
+            issues_parts.append(f"forbidden tags: {', '.join(stripped)}")
+        if text_hits:
+            issues_parts.append(f"forbidden natural-language phrases: {', '.join(text_hits[:12])}")
         retry_messages = [
             {"role": "system", "content": system_content},
             {
                 "role": "user",
                 "content": (
                     "MODE: REWRITE_COMPLIANT\n"
-                    f"Your previous tags for '{context_label}' were rejected because they contained forbidden "
-                    f"main-character appearance, outfit, identity, style, quality, or background tags: {', '.join(stripped)}.\n"
+                    f"Your previous Anima hybrid output for '{context_label}' was rejected because it contained forbidden "
+                    f"main-character appearance, outfit, identity, style, quality, or background references ({'; '.join(issues_parts)}).\n"
                     "Return ONLY valid transferable expression, gaze, eyebrow/eyelid, mouth, gesture, posture, "
-                    "emotion effect, camera framing, and any MANDATORY SESSION USER DIRECTIVES-permitted staging tags "
-                    "in JSON items[0].tags."
+                    "emotion effect, camera framing, and any MANDATORY SESSION USER DIRECTIVES-permitted staging cues "
+                    "in JSON items[0].tags (6-12 canonical Danbooru tags) AND items[0].text (1-2 concise natural-language English sentences). "
+                    "Use neutral 'the character' and avoid the word 'wearing' for expressions.\n"
+                    f"Original tags: {', '.join(raw_tags or [])}\nOriginal text:\n{clean_text}"
                 ),
             },
         ]
@@ -1832,13 +2136,20 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                 call_label="AI 감정 프리셋 · 표정/구도 전용 재작성(Anima)",
                 prefix_key=prefix_key,
             )
-            retry_tags = retry_parsed["items"][0]["tags"]
-            kept2, _, warnings2 = sanitize_expression_tags(retry_tags, char_ctx, user_prompt=user_prompt)
-            if kept2:
-                return kept2, [*warnings, *warnings2]
+            retry_item = retry_parsed["items"][0]
+            kept2, _, warnings2 = sanitize_expression_tags(retry_item["tags"], char_ctx, user_prompt=user_prompt)
+            rewritten_text = str(retry_item.get("text") or "").strip()
+            hits2 = detect_forbidden_moss_appearance(rewritten_text, char_ctx, user_prompt=user_prompt) if rewritten_text else []
+            out_warnings = [*warnings, *warnings2]
+            if text_hits:
+                out_warnings.append(f"자연어 자동 정제됨 (제거 대상: {', '.join(text_hits[:6])})")
+            if hits2:
+                out_warnings.append(f"자연어 잔여 외형·복장·배경 표현 확인 필요: {', '.join(hits2[:6])}")
+            if kept2 or rewritten_text:
+                return kept2 or kept, rewritten_text if rewritten_text else clean_text, out_warnings
         except Exception:
             pass
-        return kept, warnings
+        return kept, clean_text, merged_warnings
 
     async def _sanitize_or_retry_moss(
         raw_text: str,
@@ -1903,18 +2214,31 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                 params={"studio_session": session_id},
                 runtime_handler=handler,
             )
-            run_info["queue_items"].append(qitem)
-            try:
-                return await qitem.completion_future
-            finally:
-                if qitem in run_info["queue_items"]:
-                    run_info["queue_items"].remove(qitem)
+            return await qitem.completion_future
 
         if prefix_key:
             # Acquire cold-start prefix guard OUTSIDE the LLM queue worker slot to avoid deadlocking a 1-worker pool.
             async with _studio_prefix_warm_guard(prefix_key):
                 return await _submit()
         return await _submit()
+
+    async def _cancel_run(session_id: str) -> dict:
+        # Snapshot first: this also covers a job whose add_item call is still in flight.
+        queue_items = [
+            item for item in server.queue_manager.items
+            if (item.params or {}).get("studio_session") == session_id
+            and item.status in {"pending", "waiting", "processing"}
+        ]
+        session = store.cancel_run(session_id)
+        # Pending jobs go first so stopping a running one cannot start the next.
+        for item in sorted(queue_items, key=lambda entry: entry.status != "pending"):
+            try:
+                await server.queue_manager.cancel_item(
+                    item.id, allow_running=True, reason="사용자가 AI 감정 제작소 작업을 중지했습니다.",
+                )
+            except Exception as exc:
+                print(f"[EMOTION_STUDIO] 큐 항목 취소 실패: item={item.id}, error={exc}")
+        return session
 
     def _track_task(run_info: dict, task: asyncio.Task) -> asyncio.Task:
         with store.lock:
@@ -1944,6 +2268,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
         update_stage: bool = True,
         progress_cb=None,
         template: dict | None = None,
+        hold_active: bool = False,
     ):
         session = store._read_raw_session(session_id)
         model_family = session.get("model_family", "anima")
@@ -1986,8 +2311,9 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                 "Create distinct transferable expression/composition preset slots matching USER EMOTION SET REQUEST below "
                 "while obeying MANDATORY SESSION USER DIRECTIVES (when present).\n"
                 "Honor the exact requested count and variety of distinct emotions, angles, and hand gestures.\n"
-                "Keep each slot's `intent` to 1 short Korean phrase and each MOSS `text` to 1–2 concise visual sentences "
-                "(or concise canonical tags in Anima mode) so large sets (e.g., 20+ slots) fit cleanly in valid JSON without truncation.\n"
+                "Keep each slot's `intent` to 1 short Korean phrase, each MOSS `text` to 1–2 concise visual sentences, "
+                "and each Anima slot to BOTH 6–12 canonical Danbooru `tags` AND 1–2 concise English sentences in `text` "
+                "so large sets (e.g., 20+ slots) fit cleanly in valid JSON without truncation.\n"
                 "Return ONLY the DRAFT_SLOTS JSON schema.\n\n"
                 f"USER EMOTION SET REQUEST:\n{request_block}"
             )
@@ -2033,16 +2359,16 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     )
                     created_items.append((entry, [], cleaned_text, warnings))
                 else:
-                    cleaned_tags, warnings = await _sanitize_or_retry_anima(
-                        entry["tags"], char_ctx, entry["name"],
+                    cleaned_tags, cleaned_text, warnings = await _sanitize_or_retry_anima(
+                        entry["tags"], entry.get("text", ""), char_ctx, entry["name"],
                         system_content=system_content, prefix_key=prefix_key, user_prompt=user_prompt,
                     )
-                    created_items.append((entry, cleaned_tags, "", warnings))
+                    created_items.append((entry, cleaned_tags, cleaned_text, warnings))
 
             created_ids: list[str] = []
 
             def apply_created(s: dict):
-                used_names = {it["name"].casefold() for it in s["items"]}
+                used_names = {name.casefold() for name in _reserved_slot_names(s)}
                 for entry, cleaned_tags, cleaned_text, warnings in created_items:
                     base_name = normalize_preset_name(entry["name"]) or "emotion"
                     final_name = base_name
@@ -2091,6 +2417,8 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
             for it in existing_items
             if (it.get("tags") or it.get("text")) and it["id"] not in {t["id"] for t in targets}
         ]
+        with store.lock:
+            run_info.setdefault("active_item_ids", set()).update(t["id"] for t in targets)
         draft_sem = asyncio.Semaphore(effective_concurrency)
         draft_progress = {"done": 0, "total": len(targets)}
         total_targets = len(targets)
@@ -2117,153 +2445,163 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
             async with draft_sem:
                 if run_info.get("cancel_requested"):
                     raise asyncio.CancelledError("사용자가 중지했습니다.")
-                store._mutate_session(
-                    session_id,
-                    lambda s, bids=batch_ids, first_id=batch_ids[0]: (
-                        s["run_state"].update(current_item_id=first_id) if update_stage else None,
-                        [it.update(status="drafting", error="") for it in s["items"] if it["id"] in bids],
-                    ),
-                )
-                if update_stage and effective_concurrency == 1:
+                try:
                     store._mutate_session(
                         session_id,
-                        lambda s, end=end_num: s["run_state"].update(
-                            stage=f"{stage_prefix} ({end}/{total_targets})…"
+                        lambda s, bids=batch_ids, first_id=batch_ids[0]: (
+                            s["run_state"].update(current_item_id=first_id) if update_stage else None,
+                            [it.update(status="drafting", error="") for it in s["items"] if it["id"] in bids],
                         ),
                     )
-                try:
-                    vision_images = []
-                    slot_descriptions = []
-                    has_ref_images = False
-                    for idx, item in enumerate(batch, start=1):
-                        orig = item.get("original_image")
-                        img_note = "no original image (text slot)"
-                        if isinstance(orig, dict) and orig.get("path") and Path(orig["path"]).is_file():
-                            ref_id = f"ORIGINAL_REF_{idx}"
-                            encoded = _encode_banner(
-                                orig["path"],
-                                banner_text=f"{ref_id} | {item.get('label') or item['name']} (expression/pose ref only)",
-                                short_banner=ref_id,
-                                banner_color="#be123c",
-                            )
-                            if encoded is not None:
-                                has_ref_images = True
-                                pos = len(vision_images) + 1
-                                vision_images.append((
-                                    encoded[0],
-                                    encoded[1],
-                                    f"Image {pos} [{ref_id}] (red top banner): Reference for slot id='{item['id']}', name='{item['name']}'. "
-                                    "Extract expression, gaze, pose, gesture, emotion effects, and framing (overriding crop/staging if MANDATORY SESSION USER DIRECTIVES specify).",
-                                ))
-                                img_note = f"attached as Image {pos} [{ref_id}]"
-                        hint = pose_hints.get(item["id"], item["name"])
-                        notes = _normalize_user_notes(item.get("user_notes") or [])
-                        notes_suffix = f" | slot_notes=\"{'; '.join(notes)}\"" if notes else ""
-                        slot_descriptions.append(
-                            f"- id={item['id']} | name={item['name']} | pose_hint=\"{hint}\" | "
-                            f"intent={item.get('intent') or '(match reference emotion and pose_hint)'}{notes_suffix} | image={img_note}"
+                    if update_stage and effective_concurrency == 1:
+                        store._mutate_session(
+                            session_id,
+                            lambda s, end=end_num: s["run_state"].update(
+                                stage=f"{stage_prefix} ({end}/{total_targets})…"
+                            ),
                         )
-                    prompt_text = (
-                        "MODE: DRAFT_SLOTS\n"
-                        "Follow MANDATORY SESSION USER DIRECTIVES with highest priority (including framing/crop overrides and permitted partner integration in NSFW slots).\n"
-                        "Treat each slot's `pose_hint` (extracted from the filename) as an authoritative pose, action, emotion, and aftermath specification alongside its reference image; "
-                        "for NSFW `pose_hint` values, write direct explicit pose/act/fluid descriptions without euphemism or meta-jargon (never write 'staging element').\n"
-                        "Draft strictly transferable expression/composition presets for ONLY the exact slot IDs below, preserving each slot's exact `id` and `name`.\n"
-                        "Return ONLY the DRAFT_SLOTS JSON schema.\n\n"
-                        + "\n".join(slot_descriptions)
-                    )
-                    if not has_ref_images and text_only_existing_names:
-                        prompt_text += "\n\nExisting slots in this set (keep poses distinct):\n" + "\n".join(text_only_existing_names[-20:])
+                    try:
+                        vision_images = []
+                        slot_descriptions = []
+                        has_ref_images = False
+                        for idx, item in enumerate(batch, start=1):
+                            orig = item.get("original_image")
+                            img_note = "no original image (text slot)"
+                            if isinstance(orig, dict) and orig.get("path") and Path(orig["path"]).is_file():
+                                ref_id = f"ORIGINAL_REF_{idx}"
+                                encoded = _encode_banner(
+                                    orig["path"],
+                                    banner_text=f"{ref_id} | {item.get('label') or item['name']} (expression/pose ref only)",
+                                    short_banner=ref_id,
+                                    banner_color="#be123c",
+                                )
+                                if encoded is not None:
+                                    has_ref_images = True
+                                    pos = len(vision_images) + 1
+                                    vision_images.append((
+                                        encoded[0],
+                                        encoded[1],
+                                        f"Image {pos} [{ref_id}] (red top banner): Reference for slot id='{item['id']}', name='{item['name']}'. "
+                                        "Extract expression, gaze, pose, gesture, emotion effects, and framing (overriding crop/staging only within the stated scope of MANDATORY SESSION USER DIRECTIVES).",
+                                    ))
+                                    img_note = f"attached as Image {pos} [{ref_id}]"
+                            hint = pose_hints.get(item["id"], item["name"])
+                            notes = _normalize_user_notes(item.get("user_notes") or [])
+                            notes_suffix = f" | slot_notes=\"{'; '.join(notes)}\"" if notes else ""
+                            slot_descriptions.append(
+                                f"- id={item['id']} | name={item['name']} | pose_hint=\"{hint}\" | "
+                                f"intent={item.get('intent') or '(match reference emotion and pose_hint)'}{notes_suffix} | image={img_note}"
+                            )
+                        prompt_text = (
+                            "MODE: DRAFT_SLOTS\n"
+                            "Follow the single unified priority hierarchy and strictly honor conditional scope in MANDATORY SESSION USER DIRECTIVES "
+                            "(for example, apply SFW-only framing like cowboy shot ONLY to SFW slots, NEVER to NSFW sex/kneeling/doggystyle/missionary/paizuri slots).\n"
+                            "Treat each slot's `pose_hint` (extracted from the filename) as an authoritative pose, action, emotion, and aftermath specification alongside its reference image; "
+                            "for NSFW `pose_hint` values, write direct explicit pose/act/fluid descriptions with action-appropriate framing and zero meta-jargon (never write 'staging element').\n"
+                            "Keep `intent` to 1 short natural anime-grounded phrase (no hyperbole).\n"
+                            "Draft strictly transferable expression/composition presets for ONLY the exact slot IDs below, preserving each slot's exact `id` and `name`.\n"
+                            "Return ONLY the DRAFT_SLOTS JSON schema.\n\n"
+                            + "\n".join(slot_descriptions)
+                        )
+                        if not has_ref_images and text_only_existing_names:
+                            prompt_text += "\n\nExisting slots in this set (keep poses distinct):\n" + "\n".join(text_only_existing_names[-20:])
 
-                    parsed = await _run_in_queue(
-                        session_id,
-                        run_info,
-                        f"AI 감정 프리셋 초안 ({start_num}~{end_num})",
-                        lambda pt=prompt_text, imgs=(vision_images or None): _call_studio_llm(
-                            STUDIO_LLM_TASK_KEY,
-                            [{"role": "system", "content": system_content}, {"role": "user", "content": pt}],
-                            imgs,
-                            parser=lambda raw: _parse_draft_json(raw, model_family),
-                            call_label=f"AI 감정 프리셋 · 슬롯 초안({model_family.upper()})",
+                        parsed = await _run_in_queue(
+                            session_id,
+                            run_info,
+                            f"AI 감정 프리셋 초안 ({start_num}~{end_num})",
+                            lambda pt=prompt_text, imgs=(vision_images or None): _call_studio_llm(
+                                STUDIO_LLM_TASK_KEY,
+                                [{"role": "system", "content": system_content}, {"role": "user", "content": pt}],
+                                imgs,
+                                parser=lambda raw: _parse_draft_json(raw, model_family),
+                                call_label=f"AI 감정 프리셋 · 슬롯 초안({model_family.upper()})",
+                                prefix_key=prefix_key,
+                                use_prefix_guard=False,
+                            ),
                             prefix_key=prefix_key,
-                            use_prefix_guard=False,
-                        ),
-                        prefix_key=prefix_key,
-                    )
-                    by_id = {entry["id"]: entry for entry in parsed["items"] if entry.get("id")}
-                    by_name = {entry["name"].casefold(): entry for entry in parsed["items"] if entry.get("name")}
-                    resolved_updates = []
-                    ready_ids: list[str] = []
-                    empty_ids: list[str] = []
-                    for item in batch:
-                        entry = by_id.get(item["id"]) or by_name.get(item["name"].casefold())
-                        if not entry:
-                            continue
-                        if model_family == "moss":
-                            cleaned_text, warnings = await _sanitize_or_retry_moss(
-                                entry["text"], char_ctx, item["name"],
-                                system_content=system_content, prefix_key=prefix_key, user_prompt=user_prompt,
-                            )
-                            resolved_updates.append((item["id"], entry, [], cleaned_text, warnings))
-                            if cleaned_text.strip():
-                                ready_ids.append(item["id"])
-                            else:
-                                empty_ids.append(item["id"])
-                        else:
-                            cleaned_tags, warnings = await _sanitize_or_retry_anima(
-                                entry["tags"], char_ctx, item["name"],
-                                system_content=system_content, prefix_key=prefix_key, user_prompt=user_prompt,
-                            )
-                            resolved_updates.append((item["id"], entry, cleaned_tags, "", warnings))
-                            if cleaned_tags:
-                                ready_ids.append(item["id"])
-                            else:
-                                empty_ids.append(item["id"])
-
-                    def apply_batch(s: dict, ru=resolved_updates, bids=batch_ids, eids=set(empty_ids), pmsg=parsed.get("assistant_message"), ph=prompt_hash):
-                        item_map = {it["id"]: it for it in s["items"]}
-                        for item_id, entry, cleaned_tags, cleaned_text, warnings in ru:
-                            target = item_map.get(item_id)
-                            if not target:
+                        )
+                        by_id = {entry["id"]: entry for entry in parsed["items"] if entry.get("id")}
+                        by_name = {entry["name"].casefold(): entry for entry in parsed["items"] if entry.get("name")}
+                        resolved_updates = []
+                        ready_ids: list[str] = []
+                        empty_ids: list[str] = []
+                        for item in batch:
+                            entry = by_id.get(item["id"]) or by_name.get(item["name"].casefold())
+                            if not entry:
                                 continue
                             if model_family == "moss":
-                                target["text"] = cleaned_text
+                                cleaned_text, warnings = await _sanitize_or_retry_moss(
+                                    entry["text"], char_ctx, item["name"],
+                                    system_content=system_content, prefix_key=prefix_key, user_prompt=user_prompt,
+                                )
+                                resolved_updates.append((item["id"], entry, [], cleaned_text, warnings))
+                                if cleaned_text.strip():
+                                    ready_ids.append(item["id"])
+                                else:
+                                    empty_ids.append(item["id"])
                             else:
-                                target["tags"] = cleaned_tags
-                            target["framing"] = entry["framing"] or target.get("framing", "")
-                            if entry.get("intent"):
-                                target["intent"] = entry["intent"]
-                            target["drafted_user_prompt_hash"] = ph
-                            target["tag_warnings"] = warnings
-                            target["prompt_dirty"] = bool(target.get("history"))
-                            if item_id in eids:
-                                target["status"] = "error"
-                                target["error"] = "표정·구도 전용 정제 후 남은 내용이 없습니다."
-                            else:
-                                target["status"] = "draft"
-                                target["error"] = ""
-                        for batch_id in bids:
-                            if batch_id in item_map and item_map[batch_id]["status"] == "drafting":
-                                item_map[batch_id]["status"] = "draft"
-                        if pmsg:
-                            s["last_assistant_message"] = pmsg
+                                cleaned_tags, cleaned_text, warnings = await _sanitize_or_retry_anima(
+                                    entry["tags"], entry.get("text", ""), char_ctx, item["name"],
+                                    system_content=system_content, prefix_key=prefix_key, user_prompt=user_prompt,
+                                )
+                                resolved_updates.append((item["id"], entry, cleaned_tags, cleaned_text, warnings))
+                                if cleaned_tags or cleaned_text.strip():
+                                    ready_ids.append(item["id"])
+                                else:
+                                    empty_ids.append(item["id"])
 
-                    store._mutate_session(session_id, apply_batch)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as batch_exc:
-                    if effective_concurrency <= 1 and len(batches) <= 1 and on_batch_ready is None:
+                        def apply_batch(s: dict, ru=resolved_updates, bids=batch_ids, eids=set(empty_ids), pmsg=parsed.get("assistant_message"), ph=prompt_hash):
+                            item_map = {it["id"]: it for it in s["items"]}
+                            for item_id, entry, cleaned_tags, cleaned_text, warnings in ru:
+                                target = item_map.get(item_id)
+                                if not target:
+                                    continue
+                                if model_family == "moss":
+                                    target["text"] = cleaned_text
+                                else:
+                                    target["tags"] = cleaned_tags
+                                    target["text"] = cleaned_text
+                                target["framing"] = entry["framing"] or target.get("framing", "")
+                                if entry.get("intent"):
+                                    target["intent"] = entry["intent"]
+                                target["drafted_user_prompt_hash"] = ph
+                                target["tag_warnings"] = warnings
+                                target["prompt_dirty"] = bool(target.get("history"))
+                                if item_id in eids:
+                                    target["status"] = "error"
+                                    target["error"] = "표정·구도 전용 정제 후 남은 내용이 없습니다."
+                                else:
+                                    target["status"] = "draft"
+                                    target["error"] = ""
+                            for batch_id in bids:
+                                if batch_id in item_map and item_map[batch_id]["status"] == "drafting":
+                                    item_map[batch_id]["status"] = "draft"
+                            if pmsg:
+                                s["last_assistant_message"] = pmsg
+
+                        store._mutate_session(session_id, apply_batch)
+                    except asyncio.CancelledError:
                         raise
-                    err_msg = str(batch_exc) or "초안 배치 작성 중 오류가 발생했습니다."
-                    store._mutate_session(
-                        session_id,
-                        lambda s, bids=batch_ids, msg=err_msg: [
-                            it.update(status="error", error=msg) for it in s["items"] if it["id"] in bids
-                        ],
-                    )
-                    draft_progress["done"] += len(batch)
-                    _update_draft_stage()
-                    return []
+                    except Exception as batch_exc:
+                        if effective_concurrency <= 1 and len(batches) <= 1 and on_batch_ready is None:
+                            raise
+                        err_msg = str(batch_exc) or "초안 배치 작성 중 오류가 발생했습니다."
+                        store._mutate_session(
+                            session_id,
+                            lambda s, bids=batch_ids, msg=err_msg: [
+                                it.update(status="error", error=msg) for it in s["items"] if it["id"] in bids
+                            ],
+                        )
+                        draft_progress["done"] += len(batch)
+                        _update_draft_stage()
+                        return []
+                finally:
+                    if not hold_active:
+                        with store.lock:
+                            active_set = run_info.get("active_item_ids")
+                            if isinstance(active_set, set):
+                                active_set.difference_update(batch_ids)
 
                 draft_progress["done"] += len(batch)
                 _update_draft_stage()
@@ -2301,15 +2639,17 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
         round_no: int,
         kind: str,
         update_stage: bool = True,
+        seed: int | None = None,
     ) -> str:
         session = store._read_raw_session(session_id)
         item = next((it for it in session["items"] if it["id"] == item_id), None)
         if not item:
             raise ValueError("생성할 슬롯을 찾을 수 없습니다.")
+        display_name = _emotion_names(session)[1][item_id]
         model_family = session.get("model_family", "anima")
         char_ctx = _character_context_for_prompt(server, session.get("character", ""))
         char_values = copy.deepcopy(char_ctx.get("values") or {})
-        expr_tags = [item["text"]] if model_family == "moss" and item.get("text") else list(item.get("tags") or [])
+        expr_tags = _item_prompt_parts(item, model_family)
         if not expr_tags:
             raise ValueError(f"{item['name']}: 표정·구도 프롬프트가 비어 있습니다. 먼저 AI 초안을 작성하세요.")
         # Strictly inject AI content into raw_expression_tags only; keep character values untouched.
@@ -2317,12 +2657,15 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
         char_values["raw_composition_tags"] = []
         job_template = copy.deepcopy(template)
         job_template["expression"] = item["name"]
-        built_job = generation_job(job_template, char_values)
+        built_job = generation_job(job_template, char_values, seed=seed)
+        # The prompt is already built above; these only name the output the injected tags belong to.
+        if char_ctx.get("labels"):
+            built_job.update(char_ctx["labels"], labels_recorded=True)
 
         def mark_generating(s: dict):
             if update_stage:
                 s["run_state"].update(
-                    stage=f"테스트 이미지 생성 중 · {item.get('label') or item['name']} ({round_no + 1}차)",
+                    stage=f"테스트 이미지 생성 중 · {display_name} ({round_no + 1}차)",
                     current_item_id=item_id,
                 )
             for it in s["items"]:
@@ -2332,25 +2675,16 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
         store._mutate_session(session_id, mark_generating)
         qitem = await server.queue_manager.add_item(
             "asset_generation",
-            label=f"AI 감정 프리셋 테스트 · {item.get('label') or item['name']}",
-            params={"body": built_job, "asset_model_preset": snapshot},
+            label=f"AI 감정 프리셋 테스트 · {display_name}",
+            params={"body": built_job, "asset_model_preset": snapshot, "studio_session": session_id},
         )
-        run_info["queue_items"].append(qitem)
-        try:
-            gen_result = await qitem.completion_future
-        finally:
-            if qitem in run_info["queue_items"]:
-                run_info["queue_items"].remove(qitem)
+        gen_result = await qitem.completion_future
         local_path = gen_result.get("local_path") if isinstance(gen_result, dict) and gen_result.get("success") else None
         if not local_path or not Path(local_path).is_file():
             raise ValueError((gen_result.get("error") if isinstance(gen_result, dict) else "") or "테스트 이미지를 저장하지 못했습니다.")
 
         hist_id = uuid.uuid4().hex[:14]
-        prompt_snap = {
-            "tags": list(item.get("tags") or []),
-            "text": str(item.get("text") or ""),
-            "framing": str(item.get("framing") or ""),
-        }
+        prompt_snap = _item_prompt_snapshot(item)
 
         def record_history(s: dict):
             target = next((it for it in s["items"] if it["id"] == item_id), None)
@@ -2366,7 +2700,9 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                 "ai_review": None,
             })
             target["active_history_id"] = hist_id
-            target["prompt_dirty"] = False
+            # The previous review belongs to the previous image, which keeps it in the history.
+            target["ai_review"] = None
+            target["prompt_dirty"] = _item_prompt_snapshot(target) != prompt_snap
             target["status"] = "ready"
             target["error"] = ""
 
@@ -2382,14 +2718,17 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
         baseline_path: str | None,
         update_stage: bool = True,
         focus_instruction: str = "",
+        retry_critique: str = "",
         slot_user_instructions: list[str] | None = None,
         failed_attempts: list[dict] | None = None,
+        best_attempt: dict | None = None,
         template: dict | None = None,
     ) -> dict:
         session = store._read_raw_session(session_id)
         item = next((it for it in session["items"] if it["id"] == item_id), None)
         if not item:
             raise ValueError("검수할 슬롯을 찾을 수 없습니다.")
+        display_name = _emotion_names(session)[1][item_id]
         active_hist = next((h for h in item.get("history") or [] if h["id"] == item.get("active_history_id")), None)
         if not active_hist or not Path(active_hist.get("image_path") or "").is_file():
             raise ValueError(f"{item['name']}: 검수할 생성 이미지가 없습니다.")
@@ -2405,7 +2744,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
         def mark_inspecting(s: dict):
             if update_stage:
                 s["run_state"].update(
-                    stage=f"AI 비전 검수 중 · {item.get('label') or item['name']}",
+                    stage=f"AI 비전 검수 중 · {display_name}",
                     current_item_id=item_id,
                 )
             for it in s["items"]:
@@ -2451,14 +2790,34 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
         )
         if gen_enc is None:
             raise ValueError("생성 이미지를 비전 검수용으로 읽지 못했습니다.")
-        current_prompt = item["text"] if model_family == "moss" else ", ".join(item.get("tags") or [])
+        snap = active_hist.get("prompt_snapshot") if isinstance(active_hist.get("prompt_snapshot"), dict) else {}
+        if model_family == "moss":
+            current_prompt = str(snap.get("text") if "text" in snap else (item.get("text") or ""))
+        else:
+            snap_source = {
+                "tags": snap.get("tags") if "tags" in snap else (item.get("tags") or []),
+                "text": snap.get("text") if "text" in snap else (item.get("text") or ""),
+            }
+            current_prompt = _format_item_prompt(snap_source, "anima")
         gen_pos = len(vision_images) + 1
         gen_label = (
             f"Image {gen_pos} [GENERATED_CURRENT] (blue top banner): Generated test asset to evaluate.\n"
-            f"Current framing hint: {item.get('framing') or '(unspecified)'}\n"
+            f"Current framing hint: {snap.get('framing') or item.get('framing') or '(unspecified)'}\n"
             f"Current expression/composition prompt:\n{current_prompt}\n"
-            "Remember: revised output must preserve MANDATORY SESSION USER DIRECTIVES, stay free of forbidden main-character appearance, outfit, style, or background, and use positive visible-only phrasing (never name hidden/unwanted parts)."
+            "Remember: revised output must honor scoped MANDATORY SESSION USER DIRECTIVES, stay free of forbidden main-character appearance, outfit, style, or background, use positive visible-only phrasing (never name hidden/unwanted parts), and avoid grotesque caricature wording."
         )
+        if best_attempt and str(best_attempt.get("prompt") or "").strip():
+            best_p_snip = str(best_attempt.get("prompt") or "").replace("\n", " ").strip()[:320]
+            best_score = int(best_attempt.get("score", 0))
+            best_round = int(best_attempt.get("round", 0)) + 1
+            best_issues = "; ".join(str(x).strip() for x in (best_attempt.get("issues") or [])[:3] if str(x).strip())
+            gen_label += (
+                "\n\nBEST PRIOR ATTEMPT SO FAR (REGRESSION ANCHOR):\n"
+                f"- Attempt round {best_round} (score {best_score}/10): prompt=\"{best_p_snip}\""
+                + (f" | remaining issues: {best_issues}" if best_issues else "")
+                + "\nIf GENERATED_CURRENT regressed below this best prior attempt (worse distortion, lost emotion, or lower fidelity), "
+                "pivot `revised_text`/`revised_tags` back to this best prior attempt's clean foundation and simplify instead of building on the regressed wording."
+            )
         if failed_attempts:
             fail_lines = [
                 "PRIOR ATTEMPT HISTORY (FOR REWRITE STRATEGY ONLY — FIRST SCORE GENERATED_CURRENT OBJECTIVELY ON ITS OWN PIXELS; "
@@ -2470,8 +2829,8 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                 reason = issues_snip or str(fa.get("summary") or "").strip()[:200]
                 fail_lines.append(f"- Attempt {idx}: prompt=\"{p_snip}\" | failed because: {reason}")
             fail_lines.append(
-                "If verdict='refine', REPLACE failed/bloated clauses with a concise high-impact visual pivot "
-                "(MOSS: 2-3 punchy sentences, 25-55 words; Anima: 8-16 high-signal tags, light `(tag:1.2)` emphasis allowed on a key missed cue)."
+                "If verdict='refine', REPLACE weak or bloated clauses with clean, natural anime visual wording (no 'mask'/'solid black'/'grin'/'ear-to-ear' traps and no grotesque caricature exaggeration) "
+                "(MOSS: 2-3 concise sentences, 25-50 words; Anima: 6-12 high-signal canonical tags + 1-2 concise English sentences in `revised_text`, ~15-40 words, light `(tag:1.2)` emphasis only if needed)."
             )
             gen_label += "\n\n" + "\n".join(fail_lines)
         vision_images.append((gen_enc[0], gen_enc[1], gen_label))
@@ -2482,46 +2841,75 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
             slot_user_instructions if slot_user_instructions is not None else item.get("user_notes") or []
         )
         clean_focus = re.sub(r"\s+", " ", str(focus_instruction or "")).strip()[:240]
-        has_user_instructions = bool(clean_focus or active_notes or user_prompt)
+        clean_retry_critique = re.sub(r"\s+", " ", str(retry_critique or "")).strip()[:360]
+        has_slot_user_instructions = bool(clean_focus or active_notes)
+        has_session_directives = bool(user_prompt)
+        has_user_instructions = bool(has_slot_user_instructions or has_session_directives)
         user_content = (
             "MODE: INSPECT_AND_REFINE\n"
-            "Evaluate GENERATED_CURRENT against Image 1 (when present), Pose/Emotion Keyword (from filename), AND MANDATORY SESSION USER DIRECTIVES.\n"
-            "If MANDATORY SESSION USER DIRECTIVES override framing (e.g., cowboy shot) or permit a secondary partner in NSFW scenes, "
-            "enforce those directives and NEVER revert them to ORIGINAL_REF's crop or solo default.\n"
+            "ANATOMY AUDIT FIRST (MANDATORY BEFORE PASSING): Trace each upper arm from shoulder past the chest, waist, and hip FIRST — if an upper arm runs straight down toward the waist, hip, or behind the body, that arm is DOWN, not bending up to the face. "
+            "Then check both sides for a continuous bent elbow->forearm->wrist cuff->hand connection. Count total visible main-character arms and hands (must be <= 2 each). "
+            "Actively check cheeks, chin, mouth, neck, collarbone, chest, waist, and hips for ANY floating, severed, or 3rd extra hand/arm — including (a) both arms hanging down while a 3rd hand appears near the face, AND (b) one arm going straight down behind the waist/hip while a separate hand floats against that same side's cheek with a stubbed/missing wrist or no visible bent forearm below it. "
+            "Do NOT hallucinate or assume a hidden forearm 'behind the hair' when the visible arm runs straight down or the wrist ends abruptly. "
+            "Also check joints, fingers, head/neck, torso/hips/legs, and (for NSFW) partner limb integrity. Record this trace in `anatomy_check`. "
+            "If ANY structural anatomy collapse is visible, you MUST set anatomy_ok=false, verdict='refine', score <= 4, explain the exact defect in Korean (`review_summary`/`issues`), and rewrite with clear connected full-arm bends using positive visible-only phrasing (never write 'three arms', 'extra hand', or 'only two arms').\n"
+            "Evaluate GENERATED_CURRENT against the PRIMARY CORE TARGET — Image 1 [ORIGINAL_REF] (when present) and Pose/Emotion Keyword (from filename) — plus scoped MANDATORY SESSION USER DIRECTIVES and any active user fix instructions (which surgically override only the conflicting aspect requested by the user).\n"
+            "Maintain full pose, gesture, head-tilt, and gaze faithfulness against ORIGINAL_REF and Pose/Emotion Keyword. "
+            "Ground anime intensity and subtlety directly in Image 1 [ORIGINAL_REF] (when present) — do NOT demand horror extremes from an inflated Target intent, and do NOT grade against AI-invented micro-details from `Current prompt` (extra sweatdrops, floating marks, or invented head/shoulder poses absent from ORIGINAL_REF and user instructions).\n"
+            "If GENERATED_CURRENT passes the anatomy/limb-continuity audit (anatomy_ok=true), faithfully captures ORIGINAL_REF's anime expression, gaze, pose, and satisfies any active user fixes cleanly, pass it (score >= 8, verdict='pass', anatomy_ok=true, user_instruction_satisfied=true).\n"
+            "Strictly honor conditional scope in MANDATORY SESSION USER DIRECTIVES (e.g., SFW-only framing applies ONLY to SFW slots, NEVER to explicit NSFW poses).\n"
             "If Pose/Emotion Keyword indicates an explicit/NSFW act and GENERATED_CURRENT rendered as a safe standing pose, omitted fluids, or spawned detached/duplicate figures, "
-            "score <= 4, set verdict='refine', and rewrite with direct explicit anatomical pose/act phrasing (no meta-jargon).\n"
+            "score <= 4, set verdict='refine', and rewrite with direct explicit anatomical pose/act phrasing and action-appropriate framing (no meta-jargon).\n"
             "Return ONLY the INSPECT_AND_REFINE JSON schema.\n\n"
             f"Slot name: {item['name']}\n"
             f"Pose/Emotion Keyword (from filename): {pose_hint}\n"
-            f"Target intent: {item.get('intent') or '(match ORIGINAL_REF emotion, Pose/Emotion Keyword, and MANDATORY SESSION USER DIRECTIVES)'}"
+            f"Target intent (reference note only — defer to ORIGINAL_REF, Pose/Emotion Keyword, and user instructions): {item.get('intent') or '(match ORIGINAL_REF emotion, Pose/Emotion Keyword, and scoped MANDATORY SESSION USER DIRECTIVES)'}"
         )
         if active_notes:
             user_content += (
                 "\n\nACTIVE SLOT USER INSTRUCTIONS (MUST BE VISIBLY VERIFIED IN GENERATED_CURRENT):\n"
                 + "\n".join(f"- {note}" for note in active_notes)
             )
+        if has_slot_user_instructions:
+            user_content += (
+                "\n\nOVERRIDE & INTERPRETATION RULE:\n"
+                "User slot instructions OVERRIDE conflicting parts of ORIGINAL_REF and Pose/Emotion Keyword. "
+                "Interpret complaint/removal phrasing (e.g. 'creepy, remove teeth', 'too exaggerated', 'looks weird') as defects to eliminate, NOT desired traits to add."
+            )
         if clean_focus:
             if _is_generic_redo_instruction(clean_focus):
                 user_content += (
                     "\n\nLATEST USER REDO FEEDBACK (GENERAL QUALITY COMPLAINT — NOT A LITERAL SINGLE OBJECT):\n"
                     f"{clean_focus}\n"
-                    "Judge GENERATED_CURRENT on whether it clearly improves and strongly expresses the target emotion/pose. "
+                    "Judge GENERATED_CURRENT on whether it clearly improves and naturally expresses the target emotion/pose. "
                     "Set user_instruction_satisfied=true once the rendered image achieves a clear, expressive match (score >= 7); "
-                    "if it still looks weak or off-target, set verdict='refine' and rewrite with bolder, concise macro visual cues."
+                    "if it still looks weak or off-target, set verdict='refine' and rewrite with cleaner, concise visual cues."
                 )
             else:
                 user_content += (
                     "\n\nLATEST USER FIX INSTRUCTION (MUST BE VISIBLY VERIFIED IN GENERATED_CURRENT):\n"
                     f"{clean_focus}\n"
-                    "Do NOT give credit for prompt intent alone. If the rendered pixels of GENERATED_CURRENT do not clearly show this fix, "
-                    "set user_instruction_satisfied=false, verdict='refine', score <= 5, and rewrite using a different positive visible-only strategy."
+                    "Do NOT give credit for prompt intent alone. If the rendered pixels of GENERATED_CURRENT do not satisfy this fix (treating complaints/removals as defects to remove), "
+                    "set user_instruction_satisfied=false, verdict='refine', score <= 5, and rewrite using clean, natural anime positive visible-only phrasing."
                 )
-        if not has_user_instructions:
+        elif clean_retry_critique:
+            user_content += (
+                "\n\nAI RETRY IMPROVEMENT FOCUS (ADVISORY — NOT A MANDATORY USER FIX; DO NOT FORCE user_instruction_satisfied=false FOR THIS ALONE):\n"
+                f"{clean_retry_critique}\n"
+                "Evaluate GENERATED_CURRENT objectively on its own pixels against the true target."
+            )
+        if not has_slot_user_instructions and has_session_directives:
+            user_content += (
+                "\n\nNo per-slot user fix instructions are active. "
+                "Set user_instruction_satisfied=false ONLY if GENERATED_CURRENT directly violates an explicit rule in MANDATORY SESSION USER DIRECTIVES "
+                "(within its stated scope, such as a banned effect or wrong framing on an SFW slot); NEVER set user_instruction_satisfied=false for ordinary expression/pose quality or minor intensity issues."
+            )
+        elif not has_user_instructions:
             user_content += "\n\nNo slot or session user fix instructions are active; set user_instruction_satisfied=true."
         parsed = await _run_in_queue(
             session_id,
             run_info,
-            f"AI 감정 프리셋 검수 · {item.get('label') or item['name']}",
+            f"AI 감정 프리셋 검수 · {display_name}",
             lambda: _call_studio_llm(
                 STUDIO_LLM_TASK_KEY,
                 [{"role": "system", "content": system_content}, {"role": "user", "content": user_content}],
@@ -2536,6 +2924,8 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
         review_payload = {
             "verdict": parsed["verdict"],
             "score": parsed["score"],
+            "anatomy_ok": bool(parsed.get("anatomy_ok", True)),
+            "anatomy_check": str(parsed.get("anatomy_check") or ""),
             "user_instruction_satisfied": bool(parsed.get("user_instruction_satisfied", True)),
             "summary": parsed["review_summary"],
             "issues": parsed["issues"],
@@ -2553,8 +2943,8 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     system_content=system_content, prefix_key=prefix_key, user_prompt=user_prompt,
                 )
             else:
-                cleaned_tags, warnings = await _sanitize_or_retry_anima(
-                    parsed["revised_tags"], char_ctx, item["name"],
+                cleaned_tags, cleaned_text, warnings = await _sanitize_or_retry_anima(
+                    parsed["revised_tags"], parsed.get("revised_text", ""), char_ctx, item["name"],
                     system_content=system_content, prefix_key=prefix_key, user_prompt=user_prompt,
                 )
 
@@ -2566,7 +2956,12 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
             for hist in target.get("history") or []:
                 if hist["id"] == active_hist["id"]:
                     hist["ai_review"] = review_payload
-            if parsed["verdict"] == "pass" and review_payload["user_instruction_satisfied"]:
+            if (
+                parsed["verdict"] == "pass"
+                and review_payload["user_instruction_satisfied"]
+                and review_payload["anatomy_ok"]
+                and _item_prompt_snapshot(target) == _item_prompt_snapshot(item)
+            ):
                 target["approval"] = "approved" if target.get("approval") == "pending" else target["approval"]
             target["status"] = "ready"
             target["error"] = ""
@@ -2581,13 +2976,124 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
             "warnings": warnings,
         }
 
+    def _collect_edits(body: dict) -> list[tuple[str, str, bool]]:
+        raw_edits = body.get("edits")
+        if not isinstance(raw_edits, list):
+            raise ValueError("반영할 수정 요청 목록을 확인하세요.")
+        default_record_note = bool(body.get("record_note", True))
+        dedup_edits: dict[str, tuple[str, bool]] = {}
+        for entry in raw_edits:
+            if not isinstance(entry, dict):
+                continue
+            eid = str(entry.get("item_id") or "").strip()
+            einst = str(entry.get("instruction") or "").strip()
+            erec = bool(entry.get("record_note", default_record_note))
+            if eid and einst:
+                dedup_edits[eid] = (einst, erec)
+        if not dedup_edits:
+            raise ValueError("반영할 수정 요청이 없습니다.")
+        return [(eid, einst, erec) for eid, (einst, erec) in dedup_edits.items()]
+
+    def _prepare_template(session: dict, raw_template) -> tuple[dict, dict]:
+        if not isinstance(raw_template, dict) or prepare_generation is None:
+            raise ValueError("이미지 생성 설정을 확인하세요.")
+        template = copy.deepcopy(raw_template)
+        template["character"] = session.get("character") or template.get("character")
+        snapshot = prepare_generation(template)
+        template.update(storage_group="emotion_preset_studio", storage_session=session["id"])
+        return template, snapshot
+
+    def _enqueue_messages(session: dict, mode: str, body: dict) -> dict:
+        """Persist edit requests for the active run to pick up. Caller holds store.lock."""
+        edits = _collect_edits(body if mode == "batch_ai_edit" else {"edits": [body]})
+        known_ids = {item["id"] for item in session["items"]}
+        if any(item_id not in known_ids for item_id, _, _ in edits):
+            raise ValueError("수정할 슬롯을 찾을 수 없습니다.")
+        raw_template = body.get("generation_job")
+        regenerate = bool(body.get("regenerate", True))
+        if raw_template is not None:
+            # Reject unusable settings now, while the user still has the text in front of them.
+            _prepare_template(session, raw_template)
+        elif regenerate and mode == "batch_ai_edit":
+            raise ValueError("그림체와 캐릭터, 그림 모델을 먼저 선택하세요.")
+        session.setdefault("pending_messages", []).extend(
+            {
+                "id": uuid.uuid4().hex[:12],
+                "kind": "edit",
+                "item_id": item_id,
+                "instruction": instruction,
+                "record_note": record_note,
+                "regenerate": regenerate,
+                "generation_job": raw_template,
+                "created_at": _now_iso(),
+                "paused": False,
+            }
+            for item_id, instruction, record_note in edits
+        )
+        store._save_raw_session(session)
+        return store._public_session(session)
+
+    def _enqueue_regenerations(session: dict, body: dict) -> dict:
+        """Persist plain re-renders for the active run to pick up. Caller holds store.lock."""
+        raw_template = body.get("generation_job")
+        if raw_template is None:
+            raise ValueError("그림체와 캐릭터, 그림 모델을 먼저 선택하세요.")
+        item_ids = body.get("item_ids")
+        if not isinstance(item_ids, list) or not item_ids:
+            raise ValueError("재생성할 슬롯을 선택하세요.")
+        items = {item["id"]: item for item in session["items"]}
+        messages = session.setdefault("pending_messages", [])
+        waiting_ids = {m["item_id"] for m in messages if m.get("kind") == "regenerate"}
+        for item_id in item_ids:
+            item = items.get(item_id)
+            if item is None:
+                raise ValueError("재생성할 슬롯을 찾을 수 없습니다.")
+            store._assert_item_not_active(session["id"], item_id)
+            if item_id in waiting_ids:
+                raise ValueError("이 슬롯은 이미 재생성 대기 중입니다.")
+            if not _item_prompt_parts(item, session.get("model_family", "anima")):
+                raise ValueError(f"{item['name']}: 표정·구도 프롬프트가 비어 있습니다. 먼저 AI 초안을 작성하세요.")
+            waiting_ids.add(item_id)
+            messages.append({
+                "id": uuid.uuid4().hex[:12],
+                "kind": "regenerate",
+                "item_id": item_id,
+                "instruction": "",
+                "generation_job": raw_template,
+                "created_at": _now_iso(),
+                "paused": False,
+            })
+        _prepare_template(session, raw_template)
+        store._save_raw_session(session)
+        return store._public_session(session)
+
+    def _resume_messages(session: dict, raw_template: dict) -> None:
+        # The test target may have changed while the messages were paused.
+        for message in session["pending_messages"]:
+            if not message.get("applying"):
+                message.update(paused=False, generation_job=raw_template)
+
     async def _launch_task(session_id: str, mode: str, body: dict):
+        raw_template = body.get("generation_job")
         with store.lock:
             sid = store._validate_session_id(session_id)
-            if sid in store.active_runs:
-                raise ValueError("이미 이 작업실에서 작업이 실행 중입니다.")
             session = store._read_raw_session(sid)
-            run_info = {"cancel_requested": False, "queue_items": [], "tasks": set()}
+            if mode == "resume_pending" and all(m.get("applying") for m in session.get("pending_messages") or []):
+                raise ValueError("대기 중인 요청이 없습니다.")
+            if sid in store.active_runs:
+                if mode in {"ai_edit_item", "batch_ai_edit"}:
+                    return _enqueue_messages(session, mode, body)
+                if mode == "generate" and body.get("new_seed"):
+                    return _enqueue_regenerations(session, body)
+                if mode == "resume_pending":
+                    if raw_template is None:
+                        raise ValueError("그림체와 캐릭터, 그림 모델을 먼저 선택하세요.")
+                    _prepare_template(session, raw_template)
+                    _resume_messages(session, raw_template)
+                    store._save_raw_session(session)
+                    return store._public_session(session)
+                raise ValueError("이미 이 작업실에서 작업이 실행 중입니다.")
+            run_info = {"cancel_requested": False, "tasks": set(), "active_item_ids": set()}
             store.active_runs[sid] = run_info
             session["run_state"] = {
                 "running": True,
@@ -2602,31 +3108,24 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
 
         template = None
         snapshot = None
-        if mode in {"run_pipeline", "generate", "ai_edit_item", "batch_ai_edit"}:
-            raw_template = body.get("generation_job")
-            if raw_template is not None:
-                if not isinstance(raw_template, dict) or prepare_generation is None:
-                    with store.lock:
-                        store.active_runs.pop(sid, None)
-                    store._mutate_session(sid, lambda s: s["run_state"].update(running=False, error="이미지 생성 설정을 확인하세요."))
-                    raise ValueError("이미지 생성 설정을 확인하세요.")
-                template = copy.deepcopy(raw_template)
-                template["character"] = session.get("character") or template.get("character")
-                try:
-                    snapshot = prepare_generation(template)
-                except Exception as exc:
-                    with store.lock:
-                        store.active_runs.pop(sid, None)
-                    store._mutate_session(sid, lambda s: s["run_state"].update(running=False, error=str(exc)))
-                    raise
-                template.update(storage_group="emotion_preset_studio", storage_session=sid)
-            elif mode in {"run_pipeline", "generate"} or (mode == "batch_ai_edit" and body.get("regenerate", True)):
-                with store.lock:
-                    store.active_runs.pop(sid, None)
-                store._mutate_session(sid, lambda s: s["run_state"].update(running=False, error="그림체와 캐릭터, 그림 모델을 먼저 선택하세요."))
-                raise ValueError("그림체와 캐릭터, 그림 모델을 먼저 선택하세요.")
+        try:
+            if mode in {"run_pipeline", "generate", "ai_edit_item", "batch_ai_edit", "resume_pending"}:
+                if raw_template is not None:
+                    template, snapshot = _prepare_template(session, raw_template)
+                elif mode in {"run_pipeline", "generate", "resume_pending"} or (
+                    mode == "batch_ai_edit" and body.get("regenerate", True)
+                ):
+                    raise ValueError("그림체와 캐릭터, 그림 모델을 먼저 선택하세요.")
+        except Exception as exc:
+            with store.lock:
+                store.active_runs.pop(sid, None)
+            err_msg = str(exc)
+            store._mutate_session(sid, lambda s: s["run_state"].update(running=False, error=err_msg))
+            raise
+        if mode == "resume_pending":
+            store._mutate_session(sid, lambda s: _resume_messages(s, raw_template))
 
-        async def runner():
+        async def _execute(mode: str, body: dict, template: dict | None, snapshot: dict | None):
             child_tasks: list[asyncio.Task] = []
             try:
                 cur_session = store._read_raw_session(sid)
@@ -2642,21 +3141,54 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                 baseline_path = _baseline_image_path_for_character(server, cur_session.get("character", ""))
                 uses_local_llm, llm_concurrency, draft_batch_size = _studio_llm_execution_policy()
 
-                def _apply_refinement(item_id: str, review: dict, model_family: str):
+                def _mark_active_items(item_ids):
+                    ids = [str(x) for x in (item_ids or []) if x]
+                    if not ids:
+                        return
+                    with store.lock:
+                        run_info.setdefault("active_item_ids", set()).update(ids)
+
+                def _unmark_active_items(item_ids):
+                    ids = [str(x) for x in (item_ids or []) if x]
+                    if not ids:
+                        return
+                    with store.lock:
+                        active_set = run_info.get("active_item_ids")
+                        if isinstance(active_set, set):
+                            active_set.difference_update(ids)
+
+                def _prompt_changed_since(item: dict, history_id: str) -> bool:
+                    rendered = next((h for h in item.get("history") or [] if h["id"] == history_id), None)
+                    return rendered is not None and (
+                        _item_prompt_snapshot(item) != _item_prompt_snapshot(rendered.get("prompt_snapshot") or {})
+                    )
+
+                def _apply_refinement(item_id: str, review: dict, model_family: str) -> bool:
+                    """Apply a reviewed rewrite unless the prompt was changed after the reviewed render."""
+                    applied = False
+
                     def _mutate(s: dict):
+                        nonlocal applied
                         t = next((it for it in s["items"] if it["id"] == item_id), None)
                         if not t:
                             return
+                        if _prompt_changed_since(t, review["active_history_id"]):
+                            t["prompt_dirty"] = True
+                            return
+                        applied = True
                         if model_family == "moss":
                             t["text"] = review["cleaned_text"]
                         else:
                             t["tags"] = review["cleaned_tags"]
+                            t["text"] = review["cleaned_text"]
                         if review.get("revised_framing"):
                             t["framing"] = review["revised_framing"]
                         t["tag_warnings"] = review["warnings"]
+                        t["prompt_dirty"] = True
                         t["status"] = "refining"
 
                     store._mutate_session(sid, _mutate)
+                    return applied
 
                 def _finalize_best_attempt(
                     item_id: str,
@@ -2671,6 +3203,14 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                         t = next((it for it in s["items"] if it["id"] == item_id), None)
                         if not t:
                             return
+                        if _prompt_changed_since(
+                            t, run_history_ids[-1] if run_history_ids else t.get("active_history_id", ""),
+                        ):
+                            t["prompt_dirty"] = True
+                            t["status"] = "ready"
+                            if assistant_message:
+                                s["last_assistant_message"] = assistant_message
+                            return
                         history = t.get("history") or []
                         id_set = set(run_history_ids or [])
                         candidates = [
@@ -2683,15 +3223,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                             if assistant_message:
                                 s["last_assistant_message"] = assistant_message
                             return
-                        best = max(
-                            candidates,
-                            key=lambda h: (
-                                int((h.get("ai_review") or {}).get("verdict") == "pass"),
-                                int(bool((h.get("ai_review") or {}).get("user_instruction_satisfied", True))),
-                                int((h.get("ai_review") or {}).get("score", 0)),
-                                int(h.get("round", 0)),
-                            ),
-                        )
+                        best = max(candidates, key=_history_quality_key)
                         best_rev = copy.deepcopy(best["ai_review"])
                         snap = best.get("prompt_snapshot") or {}
                         t["active_history_id"] = best["id"]
@@ -2702,11 +3234,14 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                         else:
                             if "tags" in snap:
                                 t["tags"] = list(snap.get("tags") or [])
+                            if "text" in snap:
+                                t["text"] = str(snap.get("text") or "")
                         if snap.get("framing"):
                             t["framing"] = str(snap["framing"])
                         if (
                             best_rev.get("verdict") == "pass"
                             and best_rev.get("user_instruction_satisfied", True)
+                            and best_rev.get("anatomy_ok", True)
                             and t.get("approval") == "pending"
                         ):
                             t["approval"] = "approved"
@@ -2731,6 +3266,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     *,
                     regenerate: bool,
                     update_stage: bool,
+                    record_note: bool = True,
                 ) -> dict:
                     cur = store._read_raw_session(sid)
                     target = next((it for it in cur["items"] if it["id"] == item_id), None)
@@ -2739,14 +3275,16 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     model_family = cur.get("model_family", "anima")
                     char_ctx = _character_context_for_prompt(server, cur.get("character", ""))
                     test_rig_context = _extract_test_rig_context(server, cur, char_ctx, template=template)
-                    short_label = _extract_clean_pose_hints(cur.get("items") or []).get(
+                    pose_keyword = _extract_clean_pose_hints(cur.get("items") or []).get(
                         item_id, target.get("label") or target["name"]
                     )
+                    short_label = _emotion_names(cur)[1][item_id]
                     is_generic = _is_generic_redo_instruction(instruction)
+                    existing_notes = _normalize_user_notes(target.get("user_notes"), limit=8)
                     updated_notes = (
-                        _normalize_user_notes(target.get("user_notes"), limit=8)
-                        if is_generic
-                        else _merge_slot_user_notes(target.get("user_notes"), instruction)
+                        _merge_slot_user_notes(existing_notes, instruction, limit=4)
+                        if (record_note and not is_generic)
+                        else list(existing_notes)
                     )
                     prior_failures = _recent_failed_attempts_for_item(target, model_family, limit=2)
                     store._mutate_session(
@@ -2767,7 +3305,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                         enc = _encode_banner(active_hist["image_path"], banner_text="GENERATED_CURRENT | Current generated image", short_banner="GENERATED_CURRENT", banner_color="#1d4ed8")
                         if enc:
                             vision_images.append((enc[0], enc[1], f"Image {len(vision_images) + 1} [GENERATED_CURRENT] (blue top banner): Current test asset to refine."))
-                    current_prompt = target["text"] if model_family == "moss" else ", ".join(target.get("tags") or [])
+                    current_prompt = _format_item_prompt(target, model_family)
                     user_prompt_text = str(cur.get("user_prompt") or "").strip()
                     prompt_hash = _user_prompt_hash(user_prompt_text)
                     anima_candidates = _session_anima_candidates(cur)
@@ -2776,24 +3314,34 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     )
                     notes_block = "\n".join(f"- {note}" for note in updated_notes) if updated_notes else "(none)"
                     length_rule = (
-                        "Keep `text` concise (2-3 punchy sentences, 25-55 words; replace weak clauses instead of bloating) and pivot visual strategy away from any failed attempts."
+                        "Keep `text` concise (2-3 natural anime sentences, 25-50 words; replace weak or conflicting clauses; avoid 'mask'/'solid black'/'grin'/'ear-to-ear' traps and caricature exaggeration)."
                         if model_family == "moss"
-                        else "Keep `tags` concise (8-16 high-signal canonical tags; front-load key cues, light `(tag:1.2)` emphasis allowed) and pivot away from any failed attempts."
+                        else "Keep `tags` concise (6-12 high-signal canonical tags; front-load key cues, avoid conflicting tags or heavy weights) AND `text` concise (1-2 natural-language English sentences, ~15-40 words, reinforcing framing, connected arm bends, gaze/expression subtlety, and contact)."
+                    )
+                    drop_notes_rule = (
+                        "\nIf the latest instruction supersedes or contradicts any earlier note in ACTIVE SLOT USER INSTRUCTIONS, "
+                        "list those exact earlier note strings in top-level `\"drop_conflicting_notes\"` (otherwise `[]`)."
+                        if (record_note and existing_notes)
+                        else ""
                     )
                     user_content = (
                         "MODE: EDIT_SLOT\n"
-                        "Modify this single expression/composition slot according to the user's adjustment instruction, ACTIVE SLOT USER INSTRUCTIONS, and MANDATORY SESSION USER DIRECTIVES.\n"
+                        "ANCHORED FRESH REWRITE: Keep `ORIGINAL_REF` and `Pose/Emotion Keyword` as your PRIMARY core baseline target for untouched aspects, and apply the user's adjustment cleanly on top — "
+                        "either fixing drift back toward `ORIGINAL_REF`/`Pose/Emotion Keyword`, OR surgically replacing ONLY the conflicting expression/pose aspect the user asked to change. "
+                        "Rewrite `text`/`tags` freshly instead of additively bolting clauses onto a bloated `Current prompt`, and NEVER combine contradictory expressions or poses into one prompt. "
+                        "Interpret complaint/removal words (e.g., 'creepy, remove teeth', 'too exaggerated', 'looks weird') as defects in `GENERATED_CURRENT` to eliminate, NOT traits to add. "
+                        "Discard leftover AI-invented details from prior rounds that are absent from `ORIGINAL_REF` and user instructions, and update `intent` to 1 short natural anime-grounded phrase matching the single coherent expression/pose (no hyperbole).\n"
                         "Use POSITIVE VISIBLE-ONLY phrasing: NEVER name occluded, removed, or unwanted parts just to say they are hidden or absent, and front-load the requested fix/core pose in the first sentence/first 5 tags.\n"
-                        f"{length_rule}\n"
+                        f"{length_rule}{drop_notes_rule}\n"
                         "Return ONLY the DRAFT_SLOTS JSON schema.\n\n"
                         f"Slot: id={target['id']}, name={target['name']}, label={target.get('label') or target['name']}\n"
-                        f"Pose/Emotion Keyword (from filename): {short_label}\n"
+                        f"Pose/Emotion Keyword (from filename): {pose_keyword}\n"
                         f"Current prompt:\n{current_prompt}\n\n"
                         f"ACTIVE SLOT USER INSTRUCTIONS:\n{notes_block}"
                         f"\n\nLATEST USER ADJUSTMENT INSTRUCTION:\n{instruction}"
                     )
                     if prior_failures:
-                        fail_lines = ["PREVIOUS FAILED ATTEMPTS (DO NOT REPEAT THIS PHRASING — CHANGE VISUAL STRATEGY):"]
+                        fail_lines = ["PREVIOUS FAILED ATTEMPTS (DO NOT REPEAT THIS PHRASING — REPLACE WEAK/CONFLICTING CUES WITHOUT CARICATURE):"]
                         for idx, fa in enumerate(prior_failures, start=1):
                             p_snip = str(fa.get("prompt") or "").replace("\n", " ").strip()[:320]
                             issues_snip = "; ".join(str(x).strip() for x in (fa.get("issues") or [])[:4] if str(x).strip())
@@ -2815,6 +3363,15 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                         ),
                         prefix_key=prefix_key,
                     )
+                    dropped_notes = parsed.get("drop_conflicting_notes") or []
+                    if record_note and dropped_notes:
+                        dropped_keys = {re.sub(r"\s+", " ", n).strip().casefold() for n in dropped_notes if isinstance(n, str) and n.strip()}
+                        keep_key = re.sub(r"\s+", " ", instruction).strip()[:240].casefold()
+                        dropped_keys.discard(keep_key)
+                        updated_notes = [
+                            n for n in updated_notes
+                            if re.sub(r"\s+", " ", n).strip().casefold() not in dropped_keys
+                        ]
                     entry = parsed["items"][0]
                     if model_family == "moss":
                         cleaned_text, warnings = await _sanitize_or_retry_moss(
@@ -2823,11 +3380,10 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                         )
                         cleaned_tags = []
                     else:
-                        cleaned_tags, warnings = await _sanitize_or_retry_anima(
-                            entry["tags"], char_ctx, target["name"],
+                        cleaned_tags, cleaned_text, warnings = await _sanitize_or_retry_anima(
+                            entry["tags"], entry.get("text", ""), char_ctx, target["name"],
                             system_content=system_content, prefix_key=prefix_key, user_prompt=user_prompt_text,
                         )
-                        cleaned_text = ""
 
                     def apply_edit(s: dict):
                         t = next((it for it in s["items"] if it["id"] == item_id), None)
@@ -2837,6 +3393,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                             t["text"] = cleaned_text
                         else:
                             t["tags"] = cleaned_tags
+                            t["text"] = cleaned_text
                         if entry.get("framing"):
                             t["framing"] = entry["framing"]
                         if entry.get("intent"):
@@ -2899,6 +3456,11 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                     current_item_id=item_id,
                                 ),
                             )
+                        best_so_far = None
+                        if attempt >= 2 and run_history_ids:
+                            sess_before_inspect = store._read_raw_session(sid)
+                            it_before_inspect = next((it for it in sess_before_inspect["items"] if it["id"] == item_id), None)
+                            best_so_far = _best_history_attempt_summary(it_before_inspect, run_history_ids, model_family)
                         review = await _inspect_one(
                             sid,
                             run_info,
@@ -2906,9 +3468,11 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                             round_no=next_round,
                             baseline_path=baseline_path,
                             update_stage=False,
-                            focus_instruction=instruction,
+                            focus_instruction=instruction if record_note else "",
+                            retry_critique="" if record_note else instruction,
                             slot_user_instructions=updated_notes,
                             failed_attempts=failed_attempts,
+                            best_attempt=best_so_far,
                             template=template,
                         )
                         if review.get("active_history_id"):
@@ -2916,14 +3480,18 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                         latest_sess = store._read_raw_session(sid)
                         latest_it = next((it for it in latest_sess["items"] if it["id"] == item_id), None)
                         rev_payload = review["review"]
-                        satisfied = bool(rev_payload.get("user_instruction_satisfied", True)) and (
-                            rev_payload["verdict"] == "pass" or rev_payload["score"] >= 7
+                        satisfied = (
+                            bool(rev_payload.get("anatomy_ok", True))
+                            and bool(rev_payload.get("user_instruction_satisfied", True))
+                            and (rev_payload["verdict"] == "pass" or rev_payload["score"] >= 7)
                         )
                         used_text = str(latest_it.get("text") or "") if latest_it else ""
                         used_tags = list(latest_it.get("tags") or []) if latest_it else []
                         attempt_results.append({
                             "attempt": attempt,
+                            "verdict": rev_payload["verdict"],
                             "score": int(rev_payload["score"]),
+                            "anatomy_ok": bool(rev_payload.get("anatomy_ok", True)),
                             "satisfied": satisfied,
                             "issues": list(rev_payload.get("issues") or []),
                             "summary": rev_payload["summary"],
@@ -2932,7 +3500,11 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                             store._mutate_session(sid, lambda s, a=attempt: s["run_state"].update(completed=a))
                         if satisfied:
                             verified_ok = True
-                            msg = f"[{short_label}] {attempt}차 생성 이미지 확인 완료 — ‘{short_inst}’ 지시가 반영되었습니다 ({rev_payload['score']}/10)."
+                            msg = (
+                                f"[{short_label}] {attempt}차 생성 이미지 확인 완료 — ‘{short_inst}’ 지시가 반영되었습니다 ({rev_payload['score']}/10)."
+                                if record_note
+                                else f"[{short_label}] {attempt}차 재보정 완료 ({rev_payload['score']}/10)."
+                            )
                             if update_stage:
                                 store._mutate_session(sid, lambda s, m=msg: s.__setitem__("last_assistant_message", m))
                             return {
@@ -2942,7 +3514,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                 "score": int(rev_payload["score"]),
                                 "attempts": attempt,
                             }
-                        failed_prompt = used_text if model_family == "moss" else ", ".join(used_tags)
+                        failed_prompt = _format_item_prompt({"tags": used_tags, "text": used_text}, model_family)
                         failed_attempts.append({
                             "prompt": failed_prompt,
                             "summary": rev_payload["summary"],
@@ -2958,17 +3530,31 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                         current_item_id=item_id,
                                     ),
                                 )
-                            _apply_refinement(item_id, review, model_family)
+                            if not _apply_refinement(item_id, review, model_family):
+                                break
                             next_round += 1
 
                     if not verified_ok and attempt_results:
-                        best_entry = max(attempt_results, key=lambda r: (int(r["satisfied"]), r["score"], r["attempt"]))
+                        best_entry = max(
+                            attempt_results,
+                            key=lambda r: (
+                                int(r.get("anatomy_ok", True)),
+                                int(r["verdict"] == "pass"),
+                                int(r["satisfied"]),
+                                r["score"],
+                                r["attempt"],
+                            ),
+                        )
                         top_issue = (best_entry["issues"][0] if best_entry["issues"] else best_entry["summary"]) or "세부 반영 부족"
                         if len(top_issue) > 80:
                             top_issue = top_issue[:79] + "…"
                         fail_msg = (
                             f"[{short_label}] {len(attempt_results)}회 생성·검수 재시도 후에도 ‘{short_inst}’ 지시가 완전히 반영되지 않았습니다 "
                             f"(최고 {best_entry['score']}/10 · 미반영: {top_issue}). "
+                            "이력에서 가장 가까운 결과를 선택하거나 프롬프트를 직접 다듬어 주세요."
+                            if record_note
+                            else f"[{short_label}] {len(attempt_results)}회 재보정 후에도 개선이 제한적이었습니다 "
+                            f"(최고 {best_entry['score']}/10 · 남은 항목: {top_issue}). "
                             "이력에서 가장 가까운 결과를 선택하거나 프롬프트를 직접 다듬어 주세요."
                         )
                         _finalize_best_attempt(
@@ -3014,32 +3600,26 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     instruction = str(body.get("instruction") or "").strip()
                     if not instruction:
                         raise ValueError("수정 지시를 입력하세요.")
-                    await _run_single_ai_edit(
-                        item_id,
-                        instruction,
-                        regenerate=bool(body.get("regenerate", True)),
-                        update_stage=True,
-                    )
+                    record_note = bool(body.get("record_note", True))
+                    _mark_active_items([item_id])
+                    try:
+                        await _run_single_ai_edit(
+                            item_id,
+                            instruction,
+                            regenerate=bool(body.get("regenerate", True)),
+                            update_stage=True,
+                            record_note=record_note,
+                        )
+                    finally:
+                        _unmark_active_items([item_id])
                 elif mode == "batch_ai_edit":
-                    raw_edits = body.get("edits")
-                    if not isinstance(raw_edits, list):
-                        raise ValueError("반영할 수정 요청 목록을 확인하세요.")
-                    dedup_edits: dict[str, str] = {}
-                    for entry in raw_edits:
-                        if not isinstance(entry, dict):
-                            continue
-                        eid = str(entry.get("item_id") or "").strip()
-                        einst = str(entry.get("instruction") or "").strip()
-                        if eid and einst:
-                            dedup_edits[eid] = einst
-                    edits = list(dedup_edits.items())
-                    if not edits:
-                        raise ValueError("반영할 수정 요청이 없습니다.")
+                    edits = _collect_edits(body)
                     regenerate_flag = bool(body.get("regenerate", True))
                     total = len(edits)
                     eff_concurrency = 1 if uses_local_llm else max(1, min(llm_concurrency, 3))
                     edit_sem = asyncio.Semaphore(eff_concurrency)
                     progress = {"done": 0, "ok": 0, "failed": 0}
+                    _mark_active_items([eid for eid, _, _ in edits])
                     store._mutate_session(
                         sid,
                         lambda s: s["run_state"].update(
@@ -3047,13 +3627,13 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                         ),
                     )
 
-                    async def _do_edit(eid: str, einst: str):
+                    async def _do_edit(eid: str, einst: str, erec: bool):
                         try:
                             async with edit_sem:
                                 if run_info.get("cancel_requested"):
                                     raise asyncio.CancelledError("사용자가 중지했습니다.")
                                 await _run_single_ai_edit(
-                                    eid, einst, regenerate=regenerate_flag, update_stage=False,
+                                    eid, einst, regenerate=regenerate_flag, update_stage=False, record_note=erec,
                                 )
                             progress["ok"] += 1
                         except asyncio.CancelledError:
@@ -3068,6 +3648,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                 ],
                             )
                         finally:
+                            _unmark_active_items([eid])
                             if not run_info.get("cancel_requested"):
                                 progress["done"] += 1
                                 done = progress["done"]
@@ -3079,12 +3660,12 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                 )
 
                     if eff_concurrency == 1:
-                        for eid, einst in edits:
+                        for eid, einst, erec in edits:
                             if run_info.get("cancel_requested"):
                                 raise asyncio.CancelledError("사용자가 중지했습니다.")
-                            await _do_edit(eid, einst)
+                            await _do_edit(eid, einst, erec)
                     else:
-                        child_tasks = [_track_task(run_info, asyncio.create_task(_do_edit(eid, einst))) for eid, einst in edits]
+                        child_tasks = [_track_task(run_info, asyncio.create_task(_do_edit(eid, einst, erec))) for eid, einst, erec in edits]
                         await _drain_tasks(child_tasks)
                     summary_msg = f"일괄 요청 {total}개 처리 완료 (성공 {progress['ok']} · 실패 {progress['failed']})."
                     store._mutate_session(sid, lambda s, m=summary_msg: s.__setitem__("last_assistant_message", m))
@@ -3098,6 +3679,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     total = len(items_to_process)
                     progress = {"done": 0}
                     gen_sem = asyncio.Semaphore(4)
+                    _mark_active_items([it["id"] for it in items_to_process])
                     store._mutate_session(
                         sid,
                         lambda s: s["run_state"].update(total=total, completed=0, stage=f"일괄 생성 중 (0/{total})…"),
@@ -3114,10 +3696,14 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                 await _generate_one(
                                     sid, run_info, item_id, template, snapshot,
                                     round_no=next_round, kind="manual_regen", update_stage=False,
+                                    # A style preset may fix the seed, which would render the same image again.
+                                    seed=random.SystemRandom().randint(0, 2**32 - 1) if body.get("new_seed") else None,
                                 )
                         except asyncio.CancelledError:
                             raise
                         except Exception as item_exc:
+                            if run_info.get("cancel_requested"):
+                                raise asyncio.CancelledError("사용자가 중지했습니다.") from item_exc
                             err_msg = str(item_exc) or "슬롯 생성 중 오류가 발생했습니다."
                             store._mutate_session(
                                 sid,
@@ -3126,6 +3712,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                 ],
                             )
                         finally:
+                            _unmark_active_items([item_id])
                             if not run_info.get("cancel_requested"):
                                 progress["done"] += 1
                                 done = progress["done"]
@@ -3150,6 +3737,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     progress = {"done": 0}
                     inspect_sem = asyncio.Semaphore(eff_concurrency)
                     suffix = f", LLM 동시 {eff_concurrency}" if eff_concurrency > 1 else ""
+                    _mark_active_items([it["id"] for it in items_to_process])
                     store._mutate_session(
                         sid,
                         lambda s: s["run_state"].update(total=total, completed=0, stage=f"일괄 AI 검수 중 (0/{total}{suffix})…"),
@@ -3178,6 +3766,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                 ],
                             )
                         finally:
+                            _unmark_active_items([item_id])
                             if not run_info.get("cancel_requested"):
                                 progress["done"] += 1
                                 done = progress["done"]
@@ -3247,6 +3836,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                         if it["id"] not in needs_draft_set
                     ]
                     total = len(items_to_process)
+                    _mark_active_items([it["id"] for it in items_to_process])
 
                     if not uses_local_llm:
                         gen_sem = asyncio.Semaphore(4)
@@ -3300,14 +3890,16 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                         if run_info.get("cancel_requested"):
                                             raise asyncio.CancelledError("사용자가 중지했습니다.")
                                         failed_ctx = None
+                                        best_so_far = None
                                         if refine_step >= 1:
                                             latest_it = next((it for it in store._read_raw_session(sid)["items"] if it["id"] == item_id), None)
                                             if latest_it:
                                                 failed_ctx = _recent_failed_attempts_for_item(latest_it, model_family, limit=2)
+                                                best_so_far = _best_history_attempt_summary(latest_it, run_history_ids, model_family)
                                         review = await _inspect_one(
                                             sid, run_info, item_id,
                                             round_no=round_no, baseline_path=baseline_path, update_stage=False,
-                                            failed_attempts=failed_ctx, template=template,
+                                            failed_attempts=failed_ctx, best_attempt=best_so_far, template=template,
                                         )
                                     if review.get("active_history_id"):
                                         run_history_ids.append(review["active_history_id"])
@@ -3315,10 +3907,11 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                     _sync_parallel_stage()
                                     if review["verdict"] != "refine" or refine_step >= max_refine:
                                         break
+                                    if not _apply_refinement(item_id, review, model_family):
+                                        break
                                     round_no += 1
                                     refine_step += 1
                                     kind = "auto_refine"
-                                    _apply_refinement(item_id, review, model_family)
                                 if run_history_ids:
                                     _finalize_best_attempt(item_id, run_history_ids, model_family)
                             except asyncio.CancelledError:
@@ -3332,6 +3925,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                     ],
                                 )
                             finally:
+                                _unmark_active_items([item_id])
                                 if not run_info.get("cancel_requested"):
                                     progress["completed"] += 1
                                     _sync_parallel_stage()
@@ -3365,6 +3959,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                 update_stage=False,
                                 progress_cb=_on_draft_progress,
                                 template=template,
+                                hold_active=True,
                             )
                             unscheduled = [iid for iid in needs_draft if iid not in scheduled_ids]
                             if unscheduled and not run_info.get("cancel_requested"):
@@ -3374,6 +3969,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                             it["status"] = "error"
                                             it["error"] = "AI 초안 응답에 해당 슬롯이 포함되지 않았습니다."
                                 store._mutate_session(sid, _mark_missing)
+                                _unmark_active_items(unscheduled)
                                 progress["completed"] += len(unscheduled)
                                 _sync_parallel_stage()
 
@@ -3393,6 +3989,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                 stage_prefix="1단계 일괄 초안",
                                 update_stage=True,
                                 template=template,
+                                hold_active=True,
                             )
                         cur_session = store._read_raw_session(sid)
                         drafted_map = {it["id"]: it for it in cur_session["items"]}
@@ -3410,6 +4007,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                             for x in s["items"] if x["id"] == iid
                                         ],
                                     )
+                                _unmark_active_items([it["id"]])
                                 completed += 1
                         store._mutate_session(sid, lambda s, d=completed: s["run_state"].update(completed=d))
 
@@ -3465,6 +4063,7 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                             it.update(status="error", error=msg) for it in s["items"] if it["id"] == iid
                                         ],
                                     )
+                                    _unmark_active_items([item_id])
                                     if not run_info.get("cancel_requested"):
                                         completed += 1
                                 finally:
@@ -3499,25 +4098,31 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                 )
                                 try:
                                     failed_ctx = None
+                                    best_so_far = None
                                     if refine_step >= 1:
                                         latest_it = next((it for it in store._read_raw_session(sid)["items"] if it["id"] == item_id), None)
                                         if latest_it:
                                             failed_ctx = _recent_failed_attempts_for_item(latest_it, model_family, limit=2)
+                                            best_so_far = _best_history_attempt_summary(latest_it, local_run_histories.get(item_id, []), model_family)
                                     cur_round_no = local_next_round.get(item_id, 0)
                                     review = await _inspect_one(
                                         sid, run_info, item_id,
                                         round_no=cur_round_no, baseline_path=baseline_path, update_stage=False,
-                                        failed_attempts=failed_ctx, template=template,
+                                        failed_attempts=failed_ctx, best_attempt=best_so_far, template=template,
                                     )
                                     if review.get("active_history_id"):
                                         local_run_histories.setdefault(item_id, []).append(review["active_history_id"])
-                                    if review["verdict"] == "refine" and refine_step < max_refine:
-                                        _apply_refinement(item_id, review, model_family)
+                                    if (
+                                        review["verdict"] == "refine"
+                                        and refine_step < max_refine
+                                        and _apply_refinement(item_id, review, model_family)
+                                    ):
                                         local_next_round[item_id] = cur_round_no + 1
                                         next_round_ids.append(item_id)
                                     else:
                                         if local_run_histories.get(item_id):
                                             _finalize_best_attempt(item_id, local_run_histories[item_id], model_family)
+                                        _unmark_active_items([item_id])
                                         completed += 1
                                 except asyncio.CancelledError:
                                     raise
@@ -3529,41 +4134,104 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                                             it.update(status="error", error=msg) for it in s["items"] if it["id"] == iid
                                         ],
                                     )
+                                    _unmark_active_items([item_id])
                                     completed += 1
                                 store._mutate_session(sid, lambda s, c=completed: s["run_state"].update(completed=c))
 
                             round_ids = next_round_ids
                             refine_step += 1
+            except BaseException:
+                for t in child_tasks:
+                    if not t.done():
+                        t.cancel()
+                if child_tasks:
+                    await asyncio.gather(*child_tasks, return_exceptions=True)
+                raise
 
-                store._mutate_session(
-                    sid,
-                    lambda s: s["run_state"].update(running=False, cancel_requested=False, stage="", current_item_id="", error=""),
+        def _take_pending_or_finish(run_error: str) -> dict | None:
+            """Take the oldest waiting message, or finish the run in the same locked step.
+
+            Finding no message and ending the run must not be separable: a message accepted
+            in between would never be picked up. The taken message stays stored as "applying"
+            until it is finished, so stopping or a restart puts it back on hold.
+            """
+            with store.lock:
+                current = store._read_raw_session(sid)
+                _reset_active_item_statuses(current)
+                run_info["active_item_ids"].clear()
+                message = None
+                if run_info["cancel_requested"]:
+                    run_error = "작업이 중지되었습니다."
+                else:
+                    message = next((m for m in current.get("pending_messages") or [] if not m.get("paused")), None)
+                if message is None:
+                    _release_pending_messages(current)
+                    current["run_state"].update(
+                        running=False, cancel_requested=False, stage="", current_item_id="", error=run_error,
+                    )
+                    store._save_raw_session(current)
+                    store.active_runs.pop(sid, None)
+                    return None
+                message["applying"] = True
+                run_info["active_item_ids"].add(message["item_id"])
+                current["run_state"].update(
+                    stage="대기 요청 반영 중…", current_item_id=message["item_id"], completed=0, total=0,
                 )
-            except asyncio.CancelledError:
-                for t in child_tasks:
-                    if not t.done():
-                        t.cancel()
-                if child_tasks:
-                    await asyncio.gather(*child_tasks, return_exceptions=True)
+                store._save_raw_session(current)
+                return message
+
+        def _finish_message(message: dict, error: str = "") -> None:
+            def _mutate(s: dict):
+                s["pending_messages"] = [m for m in s["pending_messages"] if m["id"] != message["id"]]
+                if error:
+                    for it in s["items"]:
+                        if it["id"] == message["item_id"]:
+                            it.update(status="error", error=error)
+
+            store._mutate_session(sid, _mutate)
+
+        async def runner():
+            run_error = ""
+            try:
+                if mode != "resume_pending":
+                    try:
+                        await _execute(mode, body, template, snapshot)
+                    except Exception as exc:
+                        run_error = str(exc) or "작업 실행 중 오류가 발생했습니다."
+                while (message := _take_pending_or_finish(run_error)) is not None:
+                    is_regeneration = message.get("kind") == "regenerate"
+                    try:
+                        job, job_snapshot = None, None
+                        if message.get("generation_job") is not None:
+                            job, job_snapshot = _prepare_template(
+                                store._read_raw_session(sid), message["generation_job"],
+                            )
+                        if is_regeneration:
+                            await _execute(
+                                "generate", {"item_ids": [message["item_id"]], "new_seed": True}, job, job_snapshot,
+                            )
+                        else:
+                            await _execute("ai_edit_item", message, job, job_snapshot)
+                    except Exception as exc:
+                        if run_info["cancel_requested"]:
+                            # A job stopped by the user can surface as an ordinary error; keep the message.
+                            raise asyncio.CancelledError("사용자가 중지했습니다.") from exc
+                        request_label = "재생성" if is_regeneration else f"‘{message['instruction'][:60]}’"
+                        _finish_message(message, f"{request_label} 요청 반영 실패: {exc}")
+                    else:
+                        _finish_message(message)
+            except (asyncio.CancelledError, Exception) as exc:
+                stop_msg = (
+                    "작업이 중지되었습니다."
+                    if isinstance(exc, asyncio.CancelledError)
+                    else str(exc) or "작업 실행 중 오류가 발생했습니다."
+                )
                 store._mutate_session(
                     sid,
                     lambda s: (
-                        s["run_state"].update(running=False, cancel_requested=False, stage="", current_item_id="", error="작업이 중지되었습니다."),
-                        [it.update(status="ready" if it.get("history") else "draft") for it in s["items"] if it.get("status") in {"drafting", "generating", "inspecting", "refining"}],
-                    ),
-                )
-            except Exception as exc:
-                for t in child_tasks:
-                    if not t.done():
-                        t.cancel()
-                if child_tasks:
-                    await asyncio.gather(*child_tasks, return_exceptions=True)
-                err_msg = str(exc) or "작업 실행 중 오류가 발생했습니다."
-                store._mutate_session(
-                    sid,
-                    lambda s: (
-                        s["run_state"].update(running=False, cancel_requested=False, stage="", current_item_id="", error=err_msg),
-                        [it.update(status="ready" if it.get("history") else "draft") for it in s["items"] if it.get("status") in {"drafting", "generating", "inspecting", "refining"}],
+                        s["run_state"].update(running=False, cancel_requested=False, stage="", current_item_id="", error=stop_msg),
+                        _reset_active_item_statuses(s),
+                        _release_pending_messages(s),
                     ),
                 )
             finally:
@@ -3571,7 +4239,60 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     store.active_runs.pop(sid, None)
 
         _track_task(run_info, asyncio.create_task(runner()))
+        # Let the runner take its first step, which marks the items it works on, before answering.
+        await asyncio.sleep(0)
         return store.get_session(sid)
+
+    def _plan_commit(session: dict, body: dict) -> tuple[dict[str, str], list[dict]]:
+        """Return the preset name of every item and the presets a save with these options writes."""
+        scope_mode = str(body.get("target_mode") or "approved")
+        selected_ids = set(body.get("item_ids") or [])
+        model_family = session.get("model_family", "anima")
+        char_ctx = _character_context_for_prompt(server, session.get("character", ""))
+        prefix = str(body.get("name_prefix") or "")
+        preset_names = {iid: _preset_save_name(prefix, name) for iid, name in _emotion_names(session)[1].items()}
+        to_commit = []
+        for item in session.get("items") or []:
+            if scope_mode == "approved" and item.get("approval") != "approved":
+                continue
+            if scope_mode == "selected" and item["id"] not in selected_ids:
+                continue
+            if model_family == "moss":
+                text = str(item.get("text") or "").strip()
+                if not text:
+                    continue
+                tags_text = text
+            else:
+                kept, _, _ = sanitize_expression_tags(
+                    item.get("tags") or [], char_ctx, user_prompt=str(session.get("user_prompt") or ""),
+                )
+                clean_text = str(item.get("text") or "").strip()
+                parts = [*kept, *([clean_text] if clean_text else [])]
+                if not parts:
+                    continue
+                tags_text = ", ".join(parts)
+            to_commit.append({"name": preset_names[item["id"]], "tags_text": tags_text})
+        return preset_names, to_commit
+
+    def _preview_commit(session: dict, body: dict) -> dict:
+        """Describe what a save would write and which existing presets share those names."""
+        target_group = normalize_preset_group_name(body.get("group_name"))
+        names = [entry["name"] for entry in _plan_commit(session, body)[1]]
+        preset_store = SettingsPresets(Path(SOURCE_DIR))
+        preset_store.load()
+        existing = set(preset_store.get_tags().get("expressions") or {})
+        if not body.get("overwrite", True):
+            # Without overwriting, a hidden preset of the same name blocks the save as well.
+            existing |= set(preset_store.load_hidden_tags().get("expressions") or {})
+        conflicts = [
+            {"name": name, "group": get_preset_group(preset_store.preset_groups, "expressions", name)}
+            for name in names if name in existing
+        ]
+        return {
+            "example": names[0] if names else "",
+            "same_group": [entry for entry in conflicts if entry["group"] == target_group],
+            "other_groups": [entry for entry in conflicts if entry["group"] != target_group],
+        }
 
     async def endpoint(request: web.Request) -> web.Response:
         try:
@@ -3607,7 +4328,9 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
             if action == "restore_history":
                 return web.json_response({"session": store.restore_history(session_id, str(body.get("item_id") or ""), str(body.get("history_id") or ""))}, headers={"Cache-Control": "no-store"})
             if action == "cancel":
-                return web.json_response({"session": store.cancel_run(session_id)}, headers={"Cache-Control": "no-store"})
+                return web.json_response({"session": await _cancel_run(session_id)}, headers={"Cache-Control": "no-store"})
+            if action == "cancel_pending_message":
+                return web.json_response({"session": store.cancel_pending_message(session_id, str(body.get("message_id") or ""))}, headers={"Cache-Control": "no-store"})
             if action == "reset_items":
                 raw_ids = body.get("item_ids")
                 target_ids = [str(x) for x in raw_ids] if isinstance(raw_ids, list) and raw_ids else None
@@ -3618,38 +4341,20 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     keep_approved=bool(body.get("keep_approved", False)),
                 )
                 return web.json_response(result, headers={"Cache-Control": "no-store"})
-            if action in {"draft", "run_pipeline", "generate", "inspect", "ai_edit_item", "batch_ai_edit"}:
+            if action in {"draft", "run_pipeline", "generate", "inspect", "ai_edit_item", "batch_ai_edit", "resume_pending"}:
                 session = await _launch_task(session_id, action, body)
                 return web.json_response({"session": session}, headers={"Cache-Control": "no-store"})
+            if action == "preview_commit":
+                session = store._read_raw_session(session_id)
+                preview = await asyncio.to_thread(_preview_commit, session, body)
+                return web.json_response(preview, headers={"Cache-Control": "no-store"})
             if action == "commit":
                 session = store._read_raw_session(session_id)
                 target_group = normalize_preset_group_name(body.get("group_name") if "group_name" in body else session.get("group_name"))
-                prefix = str(body.get("name_prefix") or "").strip()
                 overwrite = bool(body.get("overwrite", True))
-                scope_mode = str(body.get("target_mode") or "approved")
-                selected_ids = set(body.get("item_ids") or [])
-                model_family = session.get("model_family", "anima")
                 char_ctx = _character_context_for_prompt(server, session.get("character", ""))
-                to_commit = []
-                for item in session.get("items") or []:
-                    if scope_mode == "approved" and item.get("approval") != "approved":
-                        continue
-                    if scope_mode == "selected" and item["id"] not in selected_ids:
-                        continue
-                    if model_family == "moss":
-                        text = str(item.get("text") or "").strip()
-                        if not text:
-                            continue
-                        tags_text = text
-                    else:
-                        kept, _, _ = sanitize_expression_tags(
-                            item.get("tags") or [], char_ctx, user_prompt=str(session.get("user_prompt") or ""),
-                        )
-                        if not kept:
-                            continue
-                        tags_text = ", ".join(kept)
-                    raw_name = f"{prefix}{item['name']}" if prefix else item["name"]
-                    to_commit.append({"name": normalize_preset_name(raw_name), "tags_text": tags_text})
+                name_prefixes, emotion_names = _emotion_names(session)
+                preset_names, to_commit = _plan_commit(session, body)
                 if not to_commit:
                     raise ValueError("저장할 표정·구도 프리셋이 없습니다. 승인하거나 슬롯을 선택하세요.")
                 preset_store = SettingsPresets(Path(SOURCE_DIR))
@@ -3660,8 +4365,37 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     target_group,
                     overwrite=overwrite,
                 )
+                slot_names = {item["id"]: item["name"] for item in session["items"]}
+
+                def record_save(s: dict):
+                    s["group_name"] = target_group
+                    if name_prefixes and not s.get("saved_name_prefix"):
+                        s["saved_name_prefix"] = name_prefixes[0]
+                    for it in s["items"]:
+                        if it["id"] in slot_names:
+                            it["saved_name"] = {
+                                "slot_name": slot_names[it["id"]], "emotion_name": emotion_names[it["id"]],
+                            }
+
+                store._mutate_session(session_id, record_save)
                 if getattr(server, "asset_mode", None) is not None:
                     server.asset_mode.load_tags()
+                image_result = await asyncio.to_thread(
+                    server.asset_mode.import_studio_images,
+                    [
+                        {
+                            "source_path": hist.get("image_path") or "",
+                            "history_id": hist["id"],
+                            "expression": preset_names[item["id"]],
+                            "label": emotion_names[item["id"]],
+                            "is_active": hist["id"] == item.get("active_history_id"),
+                        }
+                        for item in session.get("items") or []
+                        for hist in item.get("history") or []
+                    ],
+                    session["id"],
+                    server.asset_mode.get_tags().get("characters") or {},
+                )
                 chain_result = None
                 if body.get("create_chain_preset"):
                     chain_name = str(body.get("chain_name") or target_group or session.get("name") or "").strip()
@@ -3669,9 +4403,15 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                         raise ValueError("체인 프리셋 이름을 입력하세요.")
                     all_tags = server.asset_mode.get_tags() if getattr(server, "asset_mode", None) else {}
                     expr_map = all_tags.get("expressions") or {}
+                    # Applied tags travel with the label, so the outfit is added once and never looked up again.
+                    outfit_fields = {
+                        "outfit": char_ctx["labels"]["outfit"],
+                        "raw_outfit_tags": list(char_ctx["values"].get("raw_outfit_tags") or []),
+                    } if char_ctx.get("labels") else {}
                     chain_slots = []
                     for preset_name in commit_result["saved_names"]:
                         chain_slots.append({
+                            **outfit_fields,
                             "character": session.get("character", ""),
                             "asset_style_preset_id": session.get("style_preset_id", ""),
                             "expression": preset_name,
@@ -3684,10 +4424,10 @@ def register_emotion_preset_studio_runtime(server, prepare_generation=None):
                     chain_result = await asyncio.to_thread(
                         chain_store.save_preset, chain_name, chain_slots, 1, overwrite=overwrite,
                     )
-                store._mutate_session(session_id, lambda s: s.update(group_name=target_group))
                 return web.json_response(
                     {
                         **commit_result,
+                        "asset_images": image_result,
                         "chain_preset": chain_result,
                         "session": store.get_session(session_id),
                     },

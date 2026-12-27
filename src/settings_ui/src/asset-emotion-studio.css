@@ -432,6 +432,20 @@
   overflow-wrap: anywhere;
 }
 
+.emotion-studio-pending-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--lavender);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--secondary);
+}
+
 .emotion-studio-save-footer {
   display: flex;
   flex-direction: column;
@@ -460,6 +474,7 @@
   border: 1px solid var(--line);
   border-radius: 12px;
   overflow: hidden;
+  scroll-margin-top: calc(var(--header-height, 56px) + 12px);
   transition: border-color 0.15s ease;
 }
 
@@ -837,6 +852,35 @@
   min-width: 0;
 }
 
+.emotion-studio-card-title {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.emotion-studio-card-title > .emotion-studio-card-name,
+.emotion-studio-card-title > span {
+  max-width: 100%;
+}
+
+.emotion-studio-card-title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.emotion-studio-commit-conflicts {
+  display: grid;
+  gap: 6px;
+}
+
+.emotion-studio-commit-conflicts:empty {
+  display: none;
+}
+
 .emotion-studio-card-name {
   border: 0;
   background: transparent;
@@ -913,9 +957,11 @@
 
 .emotion-studio-card-icons {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   margin-left: auto;
 }
 
@@ -923,6 +969,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 3px;
   height: 26px;
   padding: 0 7px;
   border: 1px solid var(--line);
@@ -1391,6 +1438,16 @@
   box-sizing: border-box;
 }
 
+.emotion-studio-note-chip.is-pending {
+  border-color: var(--line);
+  background: var(--lavender);
+  color: var(--secondary);
+}
+
+.emotion-studio-note-chip.is-pending > strong {
+  flex: 0 0 auto;
+}
+
 .emotion-studio-note-chip > span {
   flex: 1 1 auto;
   min-width: 0;
@@ -1620,6 +1677,13 @@
   }
   .emotion-studio-card-check {
     opacity: 1;
+  }
+  .emotion-studio-pane-head {
+    flex-wrap: wrap;
+  }
+  .emotion-studio-pane-actions {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
   }
   .emotion-studio-meta-grid {
     grid-template-columns: minmax(0, 1fr);

@@ -195,6 +195,13 @@ def rename_preset_group(doc: dict, old_group: str, new_group: str) -> dict:
     return result
 
 
+def preset_group_members(doc: dict, group: str) -> list[tuple[str, str]]:
+    """List the (category, preset name) pairs assigned to a custom group."""
+    target = normalize_preset_group_name(group)
+    return [(category, name) for category, mapping in doc.get("assignments", {}).items()
+            for name, assigned in mapping.items() if target and assigned == target]
+
+
 def delete_preset_group(doc: dict, group: str) -> dict:
     """Remove a custom group and return its presets to default ungrouped local."""
     target = normalize_preset_group_name(group)

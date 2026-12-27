@@ -26,6 +26,7 @@ from preset_groups import (
     get_preset_group,
     load_preset_groups,
     normalize_preset_group_name,
+    preset_group_members,
     prune_preset_groups,
     public_preset_groups,
     remove_preset_group_assignment,
@@ -106,7 +107,7 @@ class SettingsPresets(AssetMode):
             self.load()
             return {**self.get_hidden_tags(), "builtin": self.builtin(), "builtin_hidden": self.builtin_hidden, "chains": self.chains.get_management_presets(),
                     "preset_groups": public_preset_groups(self.preset_groups),
-                    "revision": self.revision(), "capabilities": {"delete_presets": True, "replace_scope_conflicts": True, "preset_groups": True}}
+                    "revision": self.revision(), "capabilities": {"delete_presets": True, "replace_scope_conflicts": True, "preset_groups": True, "delete_group_presets": True}}
 
     def load_hidden_tags(self):
         return copy.deepcopy(self.hidden)
@@ -179,6 +180,16 @@ class SettingsPresets(AssetMode):
             storage_dir=str(self.storage_dir),
             additional_documents=additional_documents or None)
 
+    def _remove_catalog_presets(self, category: str, targets: list[tuple[str, str]], builtin: dict | None = None):
+        """Stage removal of validated (name, state) targets; the caller persists it."""
+        for name, state in targets:
+            store = (self.builtin_hidden if state == "hidden" else builtin) if builtin is not None else self.hidden if state == "hidden" else self._tags
+            del store[category][name]
+            if builtin is None and get_preset_group(self.preset_groups, category, name):
+                other_store = self.hidden if state == "active" else self._tags
+                if name not in other_store.get(category, {}):
+                    self.preset_groups = remove_preset_group_assignment(self.preset_groups, category, name)
+
     def _delete_editor(self, body: dict) -> dict:
         if body.get("confirmed") is not True:
             raise ValueError("프리셋 삭제를 먼저 확인하세요.")
@@ -230,13 +241,7 @@ class SettingsPresets(AssetMode):
                     shutil.copy2(backups[path], path)
                 raise
         else:
-            for name, state in targets:
-                store = (self.builtin_hidden if state == "hidden" else builtin) if builtin is not None else self.hidden if state == "hidden" else self._tags
-                del store[category][name]
-                if builtin is None:
-                    other_store = self.hidden if state == "active" else self._tags
-                    if name not in other_store.get(category, {}):
-                        self.preset_groups = remove_preset_group_assignment(self.preset_groups, category, name)
+            self._remove_catalog_presets(category, targets, builtin)
             self._persist_editor(builtin)
         return {"success": True, "deleted_count": len(targets), "scope": scope, "revision": self.revision()}
 
@@ -315,9 +320,27 @@ class SettingsPresets(AssetMode):
             self._persist_editor()
             return {"success": True, "preset_groups": public_preset_groups(self.preset_groups), "revision": self.revision()}
         if operation == "delete":
+            mode = body.get("mode", "move")
+            if mode not in ("move", "delete_presets"):
+                raise ValueError("그룹 삭제 방식을 확인하세요.")
+            if mode == "delete_presets" and body.get("confirmed") is not True:
+                raise ValueError("프리셋 삭제를 먼저 확인하세요.")
+            # Members come from the catalog loaded under the lock, never from the client.
+            targets: dict[str, list[tuple[str, str]]] = {}
+            for category, name in preset_group_members(self.preset_groups, body.get("name")):
+                if category in PRESET_VISIBILITY_CATEGORIES:
+                    targets.setdefault(category, []).extend(
+                        (name, state) for state, store in (("active", self._tags), ("hidden", self.hidden))
+                        if name in store.get(category, {}))
+            count = sum(len(items) for items in targets.values())
             self.preset_groups = delete_preset_group(self.preset_groups, body.get("name"))
+            if mode == "delete_presets":
+                for category, items in targets.items():
+                    self._remove_catalog_presets(category, items)
             self._persist_editor()
-            return {"success": True, "preset_groups": public_preset_groups(self.preset_groups), "revision": self.revision()}
+            deleted_count = count if mode == "delete_presets" else 0
+            return {"success": True, "deleted_count": deleted_count, "moved_count": count - deleted_count,
+                    "preset_groups": public_preset_groups(self.preset_groups), "revision": self.revision()}
         if operation == "assign":
             category = body.get("category")
             names = body.get("names")
