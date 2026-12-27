@@ -164,6 +164,32 @@ const statusLabels: Record<string, string> = {
 
 const ACTIVE_STATUSES = new Set(["drafting", "generating", "inspecting", "refining"]);
 
+const modelFamilyLabels: Record<StudioModelFamily, string> = {
+  anima: "Anima (태그 + 자연어)",
+  moss: "MOSS (영어 자연어)",
+};
+
+type SlotField = "name" | "label" | "intent" | "framing" | "tags" | "text";
+type SlotDrafts = Record<string, Partial<Record<SlotField, string>>>;
+
+function slotDraftKey(sessionId: string, itemId: string): string {
+  return `${sessionId}:${itemId}`;
+}
+
+function slotFieldValue(item: StudioItem, field: SlotField): string {
+  return field === "tags" ? item.tags.join(", ") : item[field];
+}
+
+
+function dropSlotFieldDrafts(drafts: SlotDrafts, key: string, fields: SlotField[]): SlotDrafts {
+  if (!fields.some(field => drafts[key]?.[field] !== undefined)) return drafts;
+  const slot = { ...drafts[key] };
+  for (const field of fields) delete slot[field];
+  const next = { ...drafts, [key]: slot };
+  if (!Object.keys(slot).length) delete next[key];
+  return next;
+}
+
 function stripImageExtensions(text: string): string {
   return text.trim().replace(TRAILING_IMAGE_EXT_RE, "").trim();
 }
@@ -239,12 +265,8 @@ export function AssetEmotionPresetStudio({
   const [promptDraft, setPromptDraft] = useState("");
   const [planRequestDraft, setPlanRequestDraft] = useState("");
   const [showBaselineCompare, setShowBaselineCompare] = useState(false);
-  const [slotTagsDraft, setSlotTagsDraft] = useState("");
-  const [slotTextDraft, setSlotTextDraft] = useState("");
-  const [slotNameDraft, setSlotNameDraft] = useState("");
-  const [slotLabelDraft, setSlotLabelDraft] = useState("");
-  const [slotIntentDraft, setSlotIntentDraft] = useState("");
-  const [slotFramingDraft, setSlotFramingDraft] = useState("");
+  const [slotDrafts, setSlotDrafts] = useState<SlotDrafts>({});
+  const [modelFamilyTarget, setModelFamilyTarget] = useState<StudioModelFamily | null>(null);
   const [cardSize, setCardSize] = useState<"compact" | "large" | "xlarge">(() => {
     try {
       const saved = localStorage.getItem("comfy-emotion-studio-card-size");
@@ -367,26 +389,49 @@ export function AssetEmotionPresetStudio({
   const activeItemLocked = isItemLocked(activeItem);
 
   useEffect(() => {
-    if (!activeItem) {
-      setSlotTagsDraft("");
-      setSlotTextDraft("");
-      setSlotNameDraft("");
-      setSlotLabelDraft("");
-      setSlotIntentDraft("");
-      setSlotFramingDraft("");
-      return;
-    }
-    setActiveItemId(activeItem.id);
-    setSlotTagsDraft(activeItem.tags.join(", "));
-    setSlotTextDraft(activeItem.text);
-    setSlotNameDraft(activeItem.name);
-    setSlotLabelDraft(activeItem.label);
-    setSlotIntentDraft(activeItem.intent);
-    setSlotFramingDraft(activeItem.framing);
-  }, [activeItem?.id, session?.model_family, activeItem?.tags.join(","), activeItem?.text, activeItem?.name, activeItem?.label, activeItem?.intent, activeItem?.framing]);
+    if (activeItem) setActiveItemId(activeItem.id);
+  }, [activeItem?.id]);
+
+  // Forget drafts of deleted slots and workrooms, and drafts the server value has caught up with.
+  useEffect(() => {
+    if (!session) return;
+    const sessionIds = new Set([session.id, ...studio.sessions.map(entry => entry.id)]);
+    setSlotDrafts(prev => {
+      let next = prev;
+      for (const [key, slot] of Object.entries(prev)) {
+        const [sessionId, itemId] = key.split(":");
+        const fields = Object.keys(slot) as SlotField[];
+        if (!sessionIds.has(sessionId)) {
+          next = dropSlotFieldDrafts(next, key, fields);
+        } else if (sessionId === session.id) {
+          const item = session.items.find(entry => entry.id === itemId);
+          next = dropSlotFieldDrafts(next, key, fields.filter(field => !item || slot[field] === slotFieldValue(item, field)));
+        }
+      }
+      return next;
+    });
+  }, [session, studio.sessions]);
+
+  function slotValue(field: SlotField, item: StudioItem | null = activeItem): string {
+    if (!item || !session) return "";
+    return slotDrafts[slotDraftKey(session.id, item.id)]?.[field] ?? slotFieldValue(item, field);
+  }
+
+  function editSlotField(field: SlotField, value: string) {
+    if (!activeItem || !session) return;
+    const key = slotDraftKey(session.id, activeItem.id);
+    const serverValue = slotFieldValue(activeItem, field);
+    setSlotDrafts(prev => value === serverValue
+      ? dropSlotFieldDrafts(prev, key, [field])
+      : { ...prev, [key]: { ...prev[key], [field]: value } });
+  }
+
+  function clearSlotDrafts(sessionId: string, itemIds: string[], fields: SlotField[]) {
+    setSlotDrafts(prev => itemIds.reduce((next, itemId) => dropSlotFieldDrafts(next, slotDraftKey(sessionId, itemId), fields), prev));
+  }
 
   useEffect(() => {
-    if (!active || view !== "compare" || !activeItem || !session || zoomImage) return;
+    if (!active || view !== "compare" || !activeItem || !session || zoomImage || modelFamilyTarget) return;
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
@@ -408,7 +453,7 @@ export function AssetEmotionPresetStudio({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, view, activeItem, activeIndex, filteredItems, activeItemLocked, session, studio, zoomImage]);
+  }, [active, view, activeItem, activeIndex, filteredItems, activeItemLocked, session, studio, zoomImage, modelFamilyTarget]);
 
   function activeHistoryOf(item: StudioItem | null) {
     if (!item?.history?.length) return null;
@@ -558,23 +603,50 @@ export function AssetEmotionPresetStudio({
     setCreateOpen(true);
   }
 
-  async function saveActiveItemDetails(): Promise<boolean> {
-    if (!activeItem || !session) return false;
-    const patch: Record<string, unknown> = {
-      name: slotNameDraft,
-      label: slotLabelDraft,
-      intent: slotIntentDraft,
-      framing: slotFramingDraft,
-    };
-    if (session.model_family === "moss") {
-      patch.text = slotTextDraft;
-    } else {
-      patch.tags = slotTagsDraft.split(",").map(part => part.trim()).filter(Boolean);
-      patch.text = slotTextDraft;
-    }
-    const res = await studio.updateItem(activeItem.id, patch);
-    if (res) onNotify("슬롯 표정·구도 내용을 저장했습니다.");
-    return !!res;
+  // Returns false only when unsaved edits could not be saved.
+  async function saveSlotEdits(item: StudioItem): Promise<boolean> {
+    if (!session) return false;
+    const key = slotDraftKey(session.id, item.id);
+    // Send edited fields only, so values changed on the server meanwhile are not overwritten.
+    const submitted = dirtySlotFields(item).map(field => ({ field, value: slotValue(field, item) }));
+    if (!submitted.length) return true;
+    const res = await studio.updateItem(item.id, Object.fromEntries(submitted.map(({ field, value }) => [
+      field,
+      field === "tags" ? value.split(",").map(part => part.trim()).filter(Boolean) : value,
+    ])));
+    if (!res) return false;
+    // Keep anything typed after the save was sent.
+    setSlotDrafts(prev => dropSlotFieldDrafts(prev, key, submitted
+      .filter(({ field, value }) => prev[key]?.[field] === value)
+      .map(({ field }) => field)));
+    onNotify("슬롯 표정·구도 내용을 저장했습니다.");
+    return true;
+  }
+
+  async function restoreActiveItemHistory(historyId: string) {
+    if (!activeItem || !session) return;
+    const res = await studio.restoreHistory(activeItem.id, historyId);
+    if (res) clearSlotDrafts(session.id, [activeItem.id], ["tags", "text", "framing"]);
+  }
+
+  async function redraftSlots() {
+    if (!session) return;
+    const res = await studio.runDraft({
+      itemIds: selectedIds.length ? selectedIds : undefined,
+      appendFromText: false,
+      userPrompt: promptDraft,
+    });
+    if (!res) return;
+    clearSlotDrafts(
+      session.id,
+      selectedIds.length ? selectedIds : items.map(item => item.id),
+      session.model_family === "moss" ? ["text", "framing", "intent"] : ["tags", "text", "framing", "intent"],
+    );
+  }
+
+  function changeModelFamily(next: StudioModelFamily) {
+    if (items.some(item => item.tags.length > 0 || item.text.trim())) setModelFamilyTarget(next);
+    else void studio.updateSession({ model_family: next });
   }
 
   function openCommitModal() {
@@ -627,15 +699,14 @@ export function AssetEmotionPresetStudio({
     }
   }
 
-  const slotDirty = !!activeItem && !!session && (
-    slotNameDraft !== activeItem.name
-    || slotLabelDraft !== activeItem.label
-    || slotIntentDraft !== activeItem.intent
-    || slotFramingDraft !== activeItem.framing
-    || (session.model_family === "moss"
-      ? slotTextDraft !== activeItem.text
-      : (slotTagsDraft !== activeItem.tags.join(", ") || slotTextDraft !== activeItem.text))
-  );
+  const editableSlotFields: SlotField[] = session?.model_family === "moss"
+    ? ["name", "label", "intent", "framing", "text"]
+    : ["name", "label", "intent", "framing", "tags", "text"];
+  const slotDirty = !!activeItem && dirtySlotFields(activeItem).length > 0;
+
+  function dirtySlotFields(item: StudioItem): SlotField[] {
+    return editableSlotFields.filter(field => slotValue(field, item) !== slotFieldValue(item, field));
+  }
 
   const commitTargets = items.filter(item => {
     const hasPrompt = session?.model_family === "moss"
@@ -678,18 +749,21 @@ export function AssetEmotionPresetStudio({
     setResetOpen(true);
   }
 
-  const resetTargetCount = useMemo(() => {
+  const resetTargets = useMemo(() => {
     const pool = resetTargetIds ? items.filter(item => resetTargetIds.includes(item.id)) : items;
-    return resetKeepApproved ? pool.filter(item => item.approval !== "approved").length : pool.length;
+    return resetKeepApproved ? pool.filter(item => item.approval !== "approved") : pool;
   }, [items, resetTargetIds, resetKeepApproved]);
+  const resetTargetCount = resetTargets.length;
 
   async function handleReset() {
+    if (!session) return;
     const res = await studio.resetItems({
       scope: resetScope,
       itemIds: resetTargetIds || undefined,
       keepApproved: resetKeepApproved,
     });
     if (!res) return;
+    if (resetScope === "results_and_drafts") clearSlotDrafts(session.id, resetTargets.map(item => item.id), ["tags", "text", "framing"]);
     setResetOpen(false);
     if (resetTargetIds) setSelectedIds([]);
   }
@@ -706,11 +780,16 @@ export function AssetEmotionPresetStudio({
     });
   }
 
-  async function submitCardInstruction(itemId: string) {
-    const text = (cardInstructions[itemId] || "").trim();
-    if (!text || isEditBlocked(itemId)) return;
-    const res = await studio.aiEditItem(itemId, text, true, promptDraft);
-    if (res) clearSubmittedInstructions([{ item_id: itemId, instruction: text }]);
+  // The AI rewrites the saved prompt, so unsaved edits of the slot are saved first.
+  function requestAiEdit(item: StudioItem, instruction: string, options?: { recordNote?: boolean }) {
+    return studio.aiEditItem(item.id, instruction, true, promptDraft, { ...options, beforeSend: () => saveSlotEdits(item) });
+  }
+
+  async function submitCardInstruction(item: StudioItem) {
+    const text = (cardInstructions[item.id] || "").trim();
+    if (!text || isEditBlocked(item.id)) return;
+    const res = await requestAiEdit(item, text);
+    if (res) clearSubmittedInstructions([{ item_id: item.id, instruction: text }]);
   }
 
   // Keep anything typed after the request was sent.
@@ -741,7 +820,7 @@ export function AssetEmotionPresetStudio({
 
   function retryReviewIssues(item: StudioItem) {
     if (isRetryBlocked(item)) return;
-    void studio.aiEditItem(item.id, reviewFixText(item), true, promptDraft, { recordNote: false });
+    void requestAiEdit(item, reviewFixText(item), { recordNote: false });
   }
 
   function isRegenerateBlocked(item: StudioItem): boolean {
@@ -749,9 +828,9 @@ export function AssetEmotionPresetStudio({
       || pendingMessages.some(message => message.item_id === item.id && message.kind === "regenerate");
   }
 
-  async function regenerateActiveItem(itemId: string) {
-    if (slotDirty && !await saveActiveItemDetails()) return;
-    await studio.regenerateItem(itemId, promptDraft);
+  async function regenerateActiveItem(item: StudioItem) {
+    if (!await saveSlotEdits(item)) return;
+    await studio.regenerateItem(item.id, promptDraft);
   }
 
   const pendingCardEdits = useMemo(
@@ -920,9 +999,9 @@ export function AssetEmotionPresetStudio({
             </label>
             <div className="emotion-studio-pair-fields">
               <label className="field">모델 모드
-                <select aria-label="모델 모드" value={session.model_family} disabled={locked} onChange={event => void studio.updateSession({ model_family: event.target.value })}>
-                  <option value="anima">Anima (태그 + 자연어)</option>
-                  <option value="moss">MOSS (영어 자연어)</option>
+                <select aria-label="모델 모드" value={session.model_family} disabled={locked} onChange={event => changeModelFamily(event.target.value as StudioModelFamily)}>
+                  <option value="anima">{modelFamilyLabels.anima}</option>
+                  <option value="moss">{modelFamilyLabels.moss}</option>
                 </select>
               </label>
               <label className="field">자동 보정
@@ -1221,11 +1300,7 @@ export function AssetEmotionPresetStudio({
                           type="button"
                           className="button secondary small"
                           disabled={locked}
-                          onClick={() => void studio.runDraft({
-                            itemIds: selectedIds.length ? selectedIds : undefined,
-                            appendFromText: false,
-                            userPrompt: promptDraft,
-                          })}
+                          onClick={() => void redraftSlots()}
                         >
                           <Sparkles size={13} />{staleDirectiveCount > 0 ? "초안 다시 작성" : "초안만 작성"}
                         </button>
@@ -1660,7 +1735,7 @@ export function AssetEmotionPresetStudio({
                             onKeyDown={event => {
                               if (event.key === "Enter" && cardDraft.trim() && !isEditBlocked(item.id)) {
                                 event.preventDefault();
-                                void submitCardInstruction(item.id);
+                                void submitCardInstruction(item);
                               }
                             }}
                           />
@@ -1669,7 +1744,7 @@ export function AssetEmotionPresetStudio({
                             className="button primary small emotion-studio-card-send"
                             disabled={isEditBlocked(item.id) || !cardDraft.trim()}
                             title="요청 반영 → AI 수정·재생성·검수"
-                            onClick={() => void submitCardInstruction(item.id)}
+                            onClick={() => void submitCardInstruction(item)}
                           >
                             <WandSparkles size={13} />반영
                           </button>
@@ -1739,9 +1814,9 @@ export function AssetEmotionPresetStudio({
                         <button
                           type="button"
                           className="button secondary small"
-                          disabled={!(session.model_family === "moss" ? slotTextDraft.trim() : (slotTagsDraft.trim() || slotTextDraft.trim())) || isRegenerateBlocked(activeItem)}
+                          disabled={!(session.model_family === "moss" ? slotValue("text").trim() : (slotValue("tags").trim() || slotValue("text").trim())) || isRegenerateBlocked(activeItem)}
                           title={slotDirty ? "편집한 내용을 저장하고 새 이미지 1장 생성" : "현재 프롬프트 그대로 새 이미지 1장 생성"}
-                          onClick={() => void regenerateActiveItem(activeItem.id)}
+                          onClick={() => void regenerateActiveItem(activeItem)}
                         >
                           <RefreshCw size={13} />{activeHistory ? "재생성" : "생성"}
                         </button>
@@ -1770,7 +1845,7 @@ export function AssetEmotionPresetStudio({
                             disabled={activeItemLocked}
                             title={activeItemLocked ? "현재 이 슬롯이 생성·검수 중입니다" : `${idx + 1}차 생성본으로 복원`}
                             className={`emotion-studio-history-thumb${hist.id === activeHistory?.id ? " is-active" : ""}`}
-                            onClick={() => void studio.restoreHistory(activeItem.id, hist.id)}
+                            onClick={() => void restoreActiveItemHistory(hist.id)}
                           >
                             <img src={hist.image_url} alt={`테스트 ${idx + 1}`} />
                             <span>{idx + 1}차{hist.ai_review ? ` · ${hist.ai_review.score}` : ""}</span>
@@ -1830,7 +1905,7 @@ export function AssetEmotionPresetStudio({
                       onKeyDown={event => {
                         if (event.key === "Enter" && activeAiInstruction.trim() && !isEditBlocked(activeItem.id)) {
                           event.preventDefault();
-                          void submitCardInstruction(activeItem.id);
+                          void submitCardInstruction(activeItem);
                         }
                       }}
                     />
@@ -1839,7 +1914,7 @@ export function AssetEmotionPresetStudio({
                       className="button primary small"
                       disabled={isEditBlocked(activeItem.id) || !activeAiInstruction.trim()}
                       title="수정 지시 반영 → 이미지 생성 → AI 비전 확인 → 미반영 시 전략을 바꿔 자동 재시도"
-                      onClick={() => void submitCardInstruction(activeItem.id)}
+                      onClick={() => void submitCardInstruction(activeItem)}
                     >
                       <WandSparkles size={13} />AI 수정 후 재생성
                     </button>
@@ -1878,15 +1953,15 @@ export function AssetEmotionPresetStudio({
 
                   {session.model_family === "moss" ? (
                     <label className="field">표정·구도 프롬프트 (MOSS · 영어 자연어)
-                      <textarea rows={3} disabled={activeItemLocked} value={slotTextDraft} onChange={event => setSlotTextDraft(event.target.value)} />
+                      <textarea rows={3} disabled={activeItemLocked} value={slotValue("text")} onChange={event => editSlotField("text", event.target.value)} />
                     </label>
                   ) : (
                     <>
                       <TagTextarea
                         key={`${activeItem.id}:tags`}
                         label="표정·구도 태그 (Anima · Danbooru 태그)"
-                        value={slotTagsDraft}
-                        onChange={setSlotTagsDraft}
+                        value={slotValue("tags")}
+                        onChange={value => editSlotField("tags", value)}
                         disabled={activeItemLocked}
                         enabled
                         rows={2}
@@ -1896,15 +1971,15 @@ export function AssetEmotionPresetStudio({
                           rows={2}
                           placeholder="구도·팔 연결·표정·상호작용을 보강하는 짧은 영어 문장 (태그와 함께 전달)"
                           disabled={activeItemLocked}
-                          value={slotTextDraft}
-                          onChange={event => setSlotTextDraft(event.target.value)}
+                          value={slotValue("text")}
+                          onChange={event => editSlotField("text", event.target.value)}
                         />
                       </label>
                     </>
                   )}
 
                   <div className="asset-actions">
-                    <button type="button" className="button secondary small" disabled={activeItemLocked || !slotDirty} onClick={() => void saveActiveItemDetails()}><Save size={13} />편집 저장</button>
+                    <button type="button" className="button secondary small" disabled={activeItemLocked || !slotDirty} onClick={() => void saveSlotEdits(activeItem)}><Save size={13} />편집 저장</button>
                     <button type="button" className="button secondary small" disabled={locked || !activeHistory} onClick={() => void studio.runGenerationAction("inspect", [activeItem.id], promptDraft)}><Sparkles size={13} />AI 재검수</button>
                   </div>
 
@@ -1912,17 +1987,17 @@ export function AssetEmotionPresetStudio({
                     <summary>슬롯 상세 편집 (프리셋 이름 · 표시명 · 구도 · 의도)</summary>
                     <div className="emotion-studio-meta-grid">
                       <label className="field">프리셋 이름
-                        <input value={slotNameDraft} disabled={activeItemLocked} onChange={event => setSlotNameDraft(event.target.value)} />
+                        <input value={slotValue("name")} disabled={activeItemLocked} onChange={event => editSlotField("name", event.target.value)} />
                         <small>현재 저장 이름: <strong>{activeDisplayName}</strong></small>
                       </label>
                       <label className="field">감정 표시명
-                        <input value={slotLabelDraft} disabled={activeItemLocked} onChange={event => setSlotLabelDraft(event.target.value)} />
+                        <input value={slotValue("label")} disabled={activeItemLocked} onChange={event => editSlotField("label", event.target.value)} />
                       </label>
                       <label className="field">구도 (Framing)
-                        <input placeholder="예: upper body, close-up" value={slotFramingDraft} disabled={activeItemLocked} onChange={event => setSlotFramingDraft(event.target.value)} />
+                        <input placeholder="예: upper body, close-up" value={slotValue("framing")} disabled={activeItemLocked} onChange={event => editSlotField("framing", event.target.value)} />
                       </label>
                       <label className="field">의도 메모
-                        <input value={slotIntentDraft} disabled={activeItemLocked} onChange={event => setSlotIntentDraft(event.target.value)} />
+                        <input value={slotValue("intent")} disabled={activeItemLocked} onChange={event => editSlotField("intent", event.target.value)} />
                       </label>
                     </div>
                   </details>
@@ -2126,6 +2201,19 @@ export function AssetEmotionPresetStudio({
           <button type="submit" className="button danger" disabled={studio.busy || !resetTargetCount}><RotateCcw size={14} />{resetTargetCount}개 초기화</button>
         </div>
       </form>
+    </Modal>}
+
+    {modelFamilyTarget && <Modal title="모델 모드 변경" backgroundable={false} onClose={() => setModelFamilyTarget(null)}>
+      <p>모델 모드를 <strong>{modelFamilyLabels[modelFamilyTarget]}</strong>로 바꿀까요?</p>
+      <p className="field-help">
+        기존 슬롯 프롬프트는 그대로 유지되며, 바꾼 모드에 맞지 않을 수 있습니다. {modelFamilyTarget === "moss"
+          ? "MOSS에서는 Anima 태그를 사용하지 않습니다."
+          : "Anima에서는 MOSS 문장을 그대로 사용합니다."}
+      </p>
+      <div className="modal-actions">
+        <button type="button" className="button secondary" onClick={() => setModelFamilyTarget(null)}>취소</button>
+        <button type="button" className="button primary" disabled={locked} onClick={() => { setModelFamilyTarget(null); void studio.updateSession({ model_family: modelFamilyTarget }); }}>변경</button>
+      </div>
     </Modal>}
 
     {zoomImage && <Modal title={zoomImage.title} className="asset-modal" backgroundable={false} onClose={() => setZoomImage(null)}>

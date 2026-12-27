@@ -499,11 +499,14 @@ export function useAssetEmotionPresetStudio({
     needsTemplate: boolean,
     payload: Record<string, unknown>,
     failureMessage: string,
+    beforeSend?: () => Promise<boolean>,
   ) {
     if (!session) return null;
     return withScopes(scopes, async () => {
       setError("");
       try {
+        // Runs inside the same scopes, so the slot stays busy between the two requests.
+        if (beforeSend && !await beforeSend()) return null;
         // A running job keeps using the saved common prompt, so leave it alone.
         const current = running ? session : await syncPromptIfNeeded(session, overridePrompt);
         const template = needsTemplate ? await buildTemplate(current) : undefined;
@@ -555,7 +558,7 @@ export function useAssetEmotionPresetStudio({
     instruction: string,
     regenerate = true,
     overridePrompt?: string,
-    options?: { recordNote?: boolean },
+    options?: { recordNote?: boolean; beforeSend?: () => Promise<boolean> },
   ) {
     if (!instruction.trim()) return null;
     return launch(editScopes([itemId]), overridePrompt, regenerate, {
@@ -564,7 +567,7 @@ export function useAssetEmotionPresetStudio({
       instruction: instruction.trim(),
       regenerate,
       record_note: options?.recordNote !== false,
-    }, "개별 수정을 요청하지 못했습니다.");
+    }, "개별 수정을 요청하지 못했습니다.", options?.beforeSend);
   }
 
   async function batchAiEdit(
