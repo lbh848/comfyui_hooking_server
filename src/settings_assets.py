@@ -18,7 +18,7 @@ READ_PATHS = {
 }
 WRITE_PATHS = {
     "asset/character-maker", "asset/emotion-preset-studio", "asset/emotion-preset-studio/upload", "asset/character-upload", "asset/postprocess", "asset/postprocess/preview",
-    "asset/auto-representative/plan", "asset/auto-representative/select",
+    "asset/auto-representative/plan", "asset/auto-representative/transport", "asset/auto-representative/select",
     "asset/presets", "asset/style-presets", "asset/character-presets", "asset/workflow", "asset/style-ref/upload", "asset/style-ref/import", "asset/preview",
     "asset/config", "asset/enqueue", "asset_mode/tags", "asset_mode/upload_reference",
     "asset_mode/compute_ref_hash", "asset_mode/set_representative", "asset_mode/delete_image", "asset_mode/delete_combination",

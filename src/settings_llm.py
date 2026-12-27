@@ -161,6 +161,8 @@ class LlmTestService:
                             "ttft": usage.get("ttft", elapsed),
                             "completion_tokens": tokens,
                             "prompt_tokens": usage.get("prompt_tokens"),
+                            **({"cached_tokens": usage["cached_tokens"]} if usage.get("cached_tokens") is not None else {}),
+                            **({"cached_tokens_estimated": True} if usage.get("cached_tokens_estimated") else {}),
                             "tps": tokens / elapsed if tokens is not None and elapsed else None,
                         })
                     else:
@@ -188,6 +190,7 @@ class LlmTestService:
                             await queue.put({"type": "done", "text": text, "elapsed": elapsed, "ttft": usage.get("ttft"),
                                 "completion_tokens": tokens, "prompt_tokens": usage.get("prompt_tokens"),
                                 **({"cached_tokens": usage["cached_tokens"]} if usage.get("cached_tokens") is not None else {}),
+                                **({"cached_tokens_estimated": True} if usage.get("cached_tokens_estimated") else {}),
                                 "tps": tokens / elapsed if tokens is not None and elapsed else None})
                 except asyncio.CancelledError:
                     raise

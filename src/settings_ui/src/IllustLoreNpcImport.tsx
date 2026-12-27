@@ -240,7 +240,8 @@ export function LoreNpcImport({ botName, botFiles, moduleFiles, batchChars, onBa
       }
       for (const [index, candidate] of pending.entries()) {
         if (operation.controller.signal.aborted) break;
-        setProgress(`${index + 1}/${pending.length} · ${candidate.name} 대표 이미지 생성 및 NPC 등록 중…`);
+        const profileCount = candidate.profiles?.length || 1;
+        setProgress(`${index + 1}/${pending.length} · ${candidate.name} ${profileCount > 1 ? `프로필 ${profileCount}개 ` : ""}대표 이미지 생성 및 NPC 등록 중…`);
         try {
           const result = await request(operation, "register", {
             candidate: {

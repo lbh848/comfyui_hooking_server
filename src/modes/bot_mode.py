@@ -2835,27 +2835,36 @@ class BotMode:
         )
         from modes.decision_representative import decision_transport_info, normalize_selection_mode
         try:
+            def _transport_info() -> dict:
+                from modes.llm_service import routing_primary_max_concurrency
+                try:
+                    max_concurrency = max(1, int(routing_primary_max_concurrency(TASK_KEY) or 1))
+                    llm_configured = True
+                except ValueError:
+                    max_concurrency = 1
+                    llm_configured = False
+                decision = decision_transport_info()
+                return {
+                    "max_concurrency": max_concurrency,
+                    "llm_configured": llm_configured,
+                    "decision_configured": bool(decision["configured"]),
+                    "decision_reason": str(decision["reason"] or ""),
+                    "decision_model": str(decision.get("alias") or decision.get("model") or ""),
+                    "decision_max_concurrency": max(1, int(decision.get("max_concurrency") or 1)),
+                }
+
             body = await request.json()
             bot_dir = Path(str(BOT_DIR))
+            if body.get("operation") == "transport":
+                return web.json_response(_transport_info(), headers={"Cache-Control": "no-store"})
             if body.get("operation", "preview") == "preview":
-                from modes.llm_service import routing_primary_max_concurrency
                 bot_name = str(body.get("bot_name") or "")
                 data = _load_bot_data_readonly()
                 result = await asyncio.to_thread(
                     preview, data, bot_name, bot_dir,
                     body.get("indices"), body.get("characters"), body.get("exclude_indices"),
                 )
-                try:
-                    result["max_concurrency"] = max(1, int(routing_primary_max_concurrency(TASK_KEY) or 1))
-                    result["llm_configured"] = True
-                except ValueError:
-                    result["max_concurrency"] = 1
-                    result["llm_configured"] = False
-                decision = decision_transport_info()
-                result["decision_configured"] = bool(decision["configured"])
-                result["decision_reason"] = str(decision["reason"] or "")
-                result["decision_model"] = str(decision.get("alias") or decision.get("model") or "")
-                result["decision_max_concurrency"] = max(1, int(decision.get("max_concurrency") or 1))
+                result.update(_transport_info())
                 return _json_ok(result)
             if body.get("operation") != "select":
                 raise ValueError("자동 대표 설정 작업을 확인하세요.")

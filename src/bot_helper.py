@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
@@ -28,9 +29,11 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import threading
+import time
 import traceback
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -44,9 +47,22 @@ from json_store import write_json_atomic
 from llm_settings import LLM_DECISION_SLOTS, SLOT_IDS
 
 BOT_HELPER_TASK_KEY = "bot_helper"
-MAX_AGENT_STEPS = 10
+VALID_TAG_MODES = ("auto", "anima", "moss")
+
+
+def _normalize_tag_mode(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    return val if val in VALID_TAG_MODES else "auto"
+
+
+MAX_AGENT_STEPS = 12
 MAX_HISTORY_TURNS = 40
 MAX_CONTEXT_TURNS = 14
+MAX_CONTEXT_MESSAGES_HIGH = 24
+MAX_CONTEXT_MESSAGES_LOW = 16
+MAX_TEST_GENERATIONS_PER_RUN = 3
+MAX_SAVED_PREVIEWS_PER_BOT = 40
+_ENCODED_IMAGE_CACHE_MAX = 64
 MAX_SNAPSHOTS = 20
 MAX_UPLOAD_IMAGES = 6
 MAX_FOCUS_BACKUPS = 6
@@ -83,6 +99,9 @@ SKILL_LABELS = {
     "inspect_backup": "삽화 백업 이미지·프롬프트 열람",
     "get_bot_instructions": "봇 지침 참고 조회",
     "get_tracked_states": "최근 추적 상태 조회",
+    "get_moss_natural_tag_guide": "MOSS 자연어 태그 작성 스킬",
+    "test_generate_character": "캐릭터 테스트 이미지 생성",
+    "inspect_test_preview": "이전 테스트 이미지 열람",
 }
 
 CARD_POSITIVE_TAG_FIELDS = (
@@ -156,6 +175,8 @@ META_FIELD_LABELS = {
 }
 
 _HELPER_LOCK = threading.RLock()
+_ENCODED_IMAGE_CACHE_LOCK = threading.Lock()
+_ENCODED_IMAGE_CACHE: OrderedDict[tuple[str, int, int, int, str], tuple[str, str]] = OrderedDict()
 
 
 def _now_iso() -> str:
@@ -176,6 +197,10 @@ def _session_path(bot_name: str) -> Path:
 
 def _uploads_dir(bot_name: str) -> Path:
     return _helper_root() / "uploads" / _bot_hash(bot_name)
+
+
+def _previews_dir(bot_name: str) -> Path:
+    return _helper_root() / "previews" / _bot_hash(bot_name)
 
 
 # ─── Tag Normalization & Sync (Mirrors IllustTagEditing.tsx) ──────────────
@@ -1334,6 +1359,7 @@ def _compute_tracked_state_change(
     op: dict,
     *,
     op_overrides: dict | None = None,
+    excluded_meta: set[str] | None = None,
 ) -> dict[str, Any]:
     """Shared preview & apply calculation for update_tracked_state."""
     target = _normalize_tracked_target(op.get("target"))
@@ -1394,6 +1420,7 @@ def _compute_tracked_state_change(
     orig_before = bef_match[1] if bef_match else None
 
     overrides = op_overrides if isinstance(op_overrides, dict) else {}
+    excluded_meta_set = excluded_meta if isinstance(excluded_meta, set) else set()
 
     def _side_ov_sets(side_key: str, field_name: str) -> tuple[set[str], set[str]]:
         ex_add: set[str] = set()
@@ -1414,7 +1441,11 @@ def _compute_tracked_state_change(
     def _compute_side(orig_side: dict | None, side_key: str) -> dict[str, Any]:
         parsed = _parse_tracked_status_tags(orig_side)
         old_pid = str((orig_side or {}).get("active_visual_profile_id") or "").strip()
-        new_pid = target_profile_id if has_profile_spec else old_pid
+        profile_excluded = (
+            "profile_id" in excluded_meta_set
+            or f"{side_key}_profile_id" in excluded_meta_set
+        )
+        new_pid = target_profile_id if (has_profile_spec and not profile_excluded) else old_pid
         old_outfit = _normalize_tag_list(parsed["outfit"], known_tags) if parsed["is_json"] else []
         old_hair = _normalize_tag_list(parsed["hair"], known_tags) if parsed["is_json"] else []
 
@@ -1528,12 +1559,14 @@ def _compute_tracked_state_change(
                     "label": "적용 프로필 카드 · 다음 대화·리롤 공통",
                     "before": _profile_display(cur_res["old_pid"]),
                     "after": _profile_display(cur_res["new_pid"]),
+                    "excludable": True,
                 })
             meta_diffs.append({
                 "field": "state_before_init",
                 "label": TRACKED_SIDE_LABELS["before"],
                 "before": "기록 없음 (첫 등장)",
                 "after": "다음 대화에 적용할 저장 상태와 동일하게 생성",
+                "excludable": False,
             })
         else:
             cur_pid_changed = cur_res["new_pid"] != cur_res["old_pid"]
@@ -1549,6 +1582,7 @@ def _compute_tracked_state_change(
                     "label": "적용 프로필 카드 · 다음 대화·리롤 공통",
                     "before": _profile_display(cur_res["old_pid"]),
                     "after": _profile_display(cur_res["new_pid"]),
+                    "excludable": True,
                 })
             else:
                 if cur_pid_changed:
@@ -1557,6 +1591,7 @@ def _compute_tracked_state_change(
                         "label": f"적용 프로필 카드 · {TRACKED_SIDE_LABELS['current']}",
                         "before": _profile_display(cur_res["old_pid"]),
                         "after": _profile_display(cur_res["new_pid"]),
+                        "excludable": True,
                     })
                 if bef_pid_changed:
                     meta_diffs.append({
@@ -1564,6 +1599,7 @@ def _compute_tracked_state_change(
                         "label": f"적용 프로필 카드 · {TRACKED_SIDE_LABELS['before']}",
                         "before": _profile_display(bef_res["old_pid"]),
                         "after": _profile_display(bef_res["new_pid"]),
+                        "excludable": True,
                     })
     else:
         res = cur_res if target == "current" else bef_res
@@ -1574,6 +1610,7 @@ def _compute_tracked_state_change(
                 "label": f"적용 프로필 카드 · {TRACKED_SIDE_LABELS[target]}",
                 "before": _profile_display(res["old_pid"]),
                 "after": _profile_display(res["new_pid"]),
+                "excludable": True,
             })
 
     for side_key, res in (("current", cur_res), ("before", bef_res)):
@@ -1583,6 +1620,7 @@ def _compute_tracked_state_change(
                 "label": f"저장된 상태 원문 · {TRACKED_SIDE_LABELS[side_key]}",
                 "before": res["parsed"]["raw"],
                 "after": "구조화 복장·머리 태그로 전환",
+                "excludable": False,
             })
 
     return {
@@ -1602,15 +1640,691 @@ def _compute_tracked_state_change(
     }
 
 
-def _encode_image_file(path: Path, max_dim: int = 1024) -> tuple[str, str]:
-    """Read an image file, downscale if huge, and return (base64_str, mime)."""
-    with Image.open(path) as img:
-        img = img.convert("RGB")
+def _resolve_slot_vision_format(slot_override: str = "") -> tuple[bool, str]:
+    """Return (supports_vision, preferred_encode_fmt) for the active Helper LLM slot."""
+    try:
+        from modes import llm_service
+        slot = slot_override if slot_override in SLOT_IDS else ""
+        if not slot:
+            primary, _fallback = llm_service._routing_for(BOT_HELPER_TASK_KEY)
+            slot = primary if primary in SLOT_IDS else ""
+        if not slot:
+            return True, "PNG"
+        suffix = llm_service._slot_suffix(slot)
+        service = str(llm_service._base_config_get(f"llm_service{suffix}") or "openai")
+        can_vision = bool(llm_service.supports_vision(service))
+        compress_webp = bool(llm_service._base_config_get(f"llm_vision_compress{suffix}", False))
+        return can_vision, ("WEBP" if compress_webp else "PNG")
+    except Exception:
+        return True, "PNG"
+
+
+def _encode_image_file(path: Path, max_dim: int = 1024, *, fmt: str = "PNG") -> tuple[str, str]:
+    """Read, optionally downscale, and cache an encoded image as (base64_str, mime)."""
+    norm_fmt = "WEBP" if str(fmt or "").strip().upper() == "WEBP" else "PNG"
+    mime = "image/webp" if norm_fmt == "WEBP" else "image/png"
+    resolved_path = path.resolve()
+    cache_key: tuple[str, int, int, int, str] | None = None
+    try:
+        st = resolved_path.stat()
+        cache_key = (str(resolved_path), int(st.st_mtime_ns), int(st.st_size), int(max_dim), norm_fmt)
+        with _ENCODED_IMAGE_CACHE_LOCK:
+            cached = _ENCODED_IMAGE_CACHE.get(cache_key)
+            if cached is not None:
+                _ENCODED_IMAGE_CACHE.move_to_end(cache_key)
+                return cached
+    except OSError:
+        cache_key = None
+
+    with Image.open(resolved_path) as img:
+        img = img.convert("RGBA" if img.mode in ("RGBA", "LA") else "RGB")
         if max(img.size) > max_dim:
             img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format="WEBP", quality=85)
-        return base64.b64encode(buf.getvalue()).decode("ascii"), "image/webp"
+        if norm_fmt == "WEBP":
+            img.save(buf, format="WEBP", quality=85, method=4)
+        else:
+            img.save(buf, format="PNG")
+        encoded = (base64.b64encode(buf.getvalue()).decode("ascii"), mime)
+
+    if cache_key is not None:
+        with _ENCODED_IMAGE_CACHE_LOCK:
+            _ENCODED_IMAGE_CACHE[cache_key] = encoded
+            _ENCODED_IMAGE_CACHE.move_to_end(cache_key)
+            while len(_ENCODED_IMAGE_CACHE) > _ENCODED_IMAGE_CACHE_MAX:
+                _ENCODED_IMAGE_CACHE.popitem(last=False)
+    return encoded
+
+
+# ─── MOSS Natural-Language Tag Skill & Deterministic Linter ──────────────
+
+MOSS_NATURAL_TAG_SKILL_GUIDE = """MOSS NATURAL-LANGUAGE CHARACTER CARD TAG SKILL (Qwen3.5 Text Encoder)
+
+1. COMMA-FREE ATOMIC PHRASE CONTRACT (CRITICAL FOR CHARACTER CARDS)
+- Character cards store `appearance`, `default_outfit`, `face_tags`, `eye_tags`, and `absolute_tags` as comma-delimited entries. The tag editor and appearance sync split strictly on top-level commas (`,`).
+- Therefore, EVERY individual item in the array (or each comma-separated entry) MUST be a self-contained, COMMA-FREE concise English natural-language phrase describing one coherent visual zone or feature.
+- Join modifiers inside one phrase using prepositions and conjunctions (`with`, `and`, `over`, `reaching to`, `trimmed with`, `paired with`) instead of internal commas.
+- Never paste a multi-sentence, multi-comma paragraph as a single tag entry.
+
+2. ZERO DANBOORU SHORTHAND, WEIGHTS, OR METADATA
+- Omit subject/count tags (`1girl`, `1boy`, `1male`, `solo`, `multiple girls`) from `appearance` and `face_tags`; `gender_tag` stores those separately.
+- No underscore-joined booru tags (`long_hair`, `blue_eyes`, `school_uniform`).
+- No emphasis weights (`(tag:1.2)`, `[tag]`, `{tag}`) or outer parentheses around entire phrases.
+- No quality/score/year/artist/copyright tags (`masterpiece`, `best quality`, `highres`, `absurdres`, `2024`).
+- No character proper names or LoRA trigger words inside positive phrases; the server injects name/trigger metadata separately.
+
+3. POSITIVE-ONLY LITERAL VISUALS (OMISSION-EQUALS-ABSENCE)
+- MOSS draws whatever concrete nouns appear in positive fields. Never write negated, exclusion, or comparative diff phrasing (`no hat`, `without glasses`, `no wings`, `blush-free`, `not pleated`, `rather than centered`, `instead of black`).
+- Express only the positive visible form. Put recurring unwanted artifacts in `character_negative` or `shared_character_negative`.
+
+4. NO ART STYLE, VIBE, MOOD, OR FIGURATIVE COMPARISONS
+- Drop style/medium/rendering words (`anime style`, `cel shading`, `glossy rendering`, `soft shading`, `digital illustration`, `line art`).
+- Drop abstract mood/vibe/aura words and animal/object similes (`fox-like vibe`, `cat-like gaze`, `doll-like face`, `mysterious aura`, `ethereal presence`). Mentioning `fox-like` causes MOSS to render an actual fox; describe literal visible anatomy instead (e.g., `sharp upturned amber eyes`).
+
+5. REUSABLE CARD PURITY (NO POSE, EXPRESSION, FRAMING, OR BACKGROUND)
+- Keep cards neutral and reusable across every scene. Omit transient pose/action (`standing`, `sitting`, `walking`, `arms crossed`, `hand on hip`, `gripping`), facial expression (`smiling`, `smirk`, `angry`, `crying`, `blush`, `open mouth`, `winking`), camera/framing/gaze (`cowboy shot`, `full body`, `upper body`, `portrait`, `close-up`, `looking at viewer`, `from below`), and lighting/background (`simple background`, `white background`, `sunlight`, `dramatic lighting`, `outdoors`).
+
+6. STRICT FIELD BOUNDARIES
+- `appearance` (target 2-5 atomic phrases, <=420 chars total): Permanent biological/physical identity ONLY. Include hair color + explicit length + style + bangs (never omit hair length for human/humanoid characters; for two-tone/inner hair list outer color first), stature/build, and for female humanoid cards include one literal breast-size tier (`flat chest`, `small breasts`, `medium breasts`, `large breasts`, `huge breasts`, `gigantic breasts`). Include skin tone ONLY when distinctive/canonical. Include facial marks and species/nonhuman anatomy (ears, wings, tails, horns, fangs, halo). NEVER include clothing, headwear, eyewear, hair ribbons, jewelry, held props, occupation/uniform labels (`maid`, `military officer`), the verb `wearing`, or numeric heights (`174cm tall`).
+- `default_outfit` (target 3-8 atomic phrases, <=900 chars total): Wearable clothing, headwear, eyewear, hair ribbons/hairpins, jewelry, footwear, and static physical design of signature held props ONLY. Always state concrete colors, materials, and vertical garment ending lengths (`short elbow-length mantle`, `mid-thigh pleated skirt`, `mid-calf dark brown lace-up boots`) to prevent length drift. For asymmetric items, pair anatomical side with viewer side assuming front view: character's LEFT = `(viewer's right)`, character's RIGHT = `(viewer's left)` (e.g., `a glossy red hair ribbon pinned on her left side (viewer's right)`). Keep static prop shape/color/motif only (no grip pose).
+- `face_tags` (target 1-3 atomic phrases): Stable face-region features ONLY (repeat the exact hair color/length/bangs phrase from `appearance` verbatim so sync deduplicates cleanly, plus face shape, ears, glasses-free facial marks). NO `gender_tag`, NO eye color/pupils, NO clothing.
+- `eye_tags` (target 1-2 atomic phrases): Fixed eye color, pupil shape, heterochromia, sclera, and lash style ONLY (e.g., `bright cerulean eyes with pale lower gradients and crisp dark lashes`).
+- `absolute_tags` (optional 1-2 concise phrases): Always-keep signature traits that must never be dropped.
+- `character_negative` / `shared_character_negative`: Concise excluded traits/artifacts (e.g., `twintails`, `glasses`, `extra hat`, `wrong hair color`). Used by DETAIL as omission constraints.
+
+7. NON-HUMAN / ANIMAL / POKEMON CARDS
+- Use `gender_tag: "animal"` or `"pokemon \\(creature\\)"` regardless of biological sex. Describe actual species anatomy, markings, and fur/feather/scale colors in `appearance` and `face_tags`; omit human stature or human hair-length wording. Leave `default_outfit` empty unless source-established clothing/accessories exist.
+
+8. BEFORE / AFTER EXAMPLES
+- Human hair: `long_hair, black_hair, colored_inner_hair, pink_hair, blunt_bangs` -> `long straight jet-black hair with bright pink inner hair and blunt bangs`
+- Human build: `petite, flat_chest, pale_skin` -> `slender petite build with a flat chest and fair skin`
+- Eyes: `yellow_eyes, slit_pupils` -> `sharp golden-yellow eyes with thin vertical slit pupils`
+- Outfit (asymmetric): `navy_jacket, pleated_skirt, red_ribbon` -> `fitted dark navy cropped jacket with gold cuff buttons`, `mid-thigh dark navy pleated skirt with thin white hem trim`, `glossy red satin ribbon pinned to the left chest (viewer's right)`
+- Prop (static): `wand, crystal` -> `short slender silver forearm-length wand topped with a translucent blue butterfly crystal`
+
+9. MIGRATING OR FIXING EXISTING DANBOORU CARDS IN MOSS NATURAL MODE
+- Do NOT bolt long MOSS natural-language phrases onto an uncleaned pile of fragmented or redundant Danbooru tags (e.g., keeping `red gem` alongside `gem`, `black choker` alongside `high neck collar`, or `black highleg leotard` alongside `highleg`) or leave contradicting tags (e.g., `garter straps` when the reference shows thigh bands only) behind.
+- When fixing structural visual mismatches on a MOSS-active card, consolidate the edited field cleanly (using `set`, or removing every superseded, redundant, and conflicting fragment) into coherent, non-overlapping MOSS natural-language phrases that accurately cover every visible detail in the reference image.
+"""
+
+_MOSS_UNDERSCORE_TAG_RE = re.compile(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b")
+_MOSS_WEIGHT_RE = re.compile(r"\([^()]*:\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*\)|\[[^\[\]]+\]|\{[^{}]+\}")
+_MOSS_RAW_COUNT_RE = re.compile(r"\b(?:1girl|2girls|3girls|1boy|2boys|3boys|1male|1female|1other|solo|multiple girls|multiple boys)\b", re.IGNORECASE)
+_MOSS_META_TAG_RE = re.compile(r"\b(?:masterpiece|best quality|highres|absurdres|newest|oldest|score_\d+|sfw|nsfw|safe|explicit|questionable|sensitive|watermark|signature)\b", re.IGNORECASE)
+_MOSS_NEGATION_RE = re.compile(
+    r"\b(?:no\s+(?:hat|cap|glasses|sunglasses|wings|horns|tail|ponytail|bangs|boots|shoes|socks|stockings|legwear|underwear|panties|bra|blush|ribbons|accessories|jacket|coat|skirt)|"
+    r"without\s+\w+|instead of\s+\w+|rather than\s+\w+|blush-free|not visible|out of frame|cropped above)\b",
+    re.IGNORECASE,
+)
+_MOSS_TRANSIENT_RE = re.compile(
+    r"\b(?:cowboy shot|upper body|lower body|full body|close-up|bust shot|head-and-shoulders|looking at viewer|looking away|looking back|"
+    r"from below|from above|from behind|standing|sitting|kneeling|lying|walking|running|smiling|smirk|frowning|crying|winking|angry|blush|open mouth|"
+    r"simple background|white background|transparent background|sunlight|dramatic lighting|cinematic lighting|soft lighting)\b",
+    re.IGNORECASE,
+)
+_MOSS_STYLE_VIBE_RE = re.compile(
+    r"\b(?:anime style|manga style|cel shading|soft shading|gradient shading|digital illustration|oil painting|watercolor|line art|sketch|"
+    r"pixel art|3d render|semi-realistic|chibi|pastel palette|muted colors|vibrant colors|"
+    r"[a-z]+-like\s+(?:vibe|aura|gaze|energy|presence|feel|atmosphere)|mysterious atmosphere|dreamy vibe|cozy mood|ethereal aura)\b",
+    re.IGNORECASE,
+)
+_MOSS_NUMERIC_HEIGHT_RE = re.compile(r"\b\d{2,3}\s*(?:cm|mm|in|inches)\b|\b\d'\s*\d{1,2}\"", re.IGNORECASE)
+_MOSS_APPEARANCE_WEAR_RE = re.compile(
+    r"\b(?:wearing|sunglasses|eyewear|peaked cap|military officer|military commander|hair ribbon|hair bow|hairpin|necklace|earrings|choker|bracelet|blazer|cardigan|sweater|skirt|trousers|boots|shoes|loafers|socks|pantyhose|thighhighs)\b",
+    re.IGNORECASE,
+)
+_MOSS_LR_BODY_NOUNS = r"(?:arm|hand|shoulder|hip|thigh|leg|knee|foot|ankle|boot|side|cheek|chest|eye|ear|ribbon|bow|sleeve)"
+_MOSS_LEFT_VIEWER_LEFT_RE = re.compile(
+    rf"\bleft\s+(?:\w+\s+){{0,2}}{_MOSS_LR_BODY_NOUNS}\b(?:(?!\bright\b)[^.;,]){{0,24}}\(viewer'?s\s+left\)",
+    re.IGNORECASE,
+)
+_MOSS_RIGHT_VIEWER_RIGHT_RE = re.compile(
+    rf"\bright\s+(?:\w+\s+){{0,2}}{_MOSS_LR_BODY_NOUNS}\b(?:(?!\bleft\b)[^.;,]){{0,24}}\(viewer'?s\s+right\)",
+    re.IGNORECASE,
+)
+
+
+def _get_active_moss_runtime_status() -> tuple[bool, str]:
+    """Return (is_moss_active, moss_detail_prompt_mode) from live server config + active model preset."""
+    try:
+        import server as srv
+        cfg = deepcopy(getattr(srv, "app_config", None) or {})
+        cfg_file = getattr(srv, "CONFIG_FILE", None)
+        if cfg_file:
+            try:
+                from illustration_model_presets import IllustrationModelPresets
+                model_preset = IllustrationModelPresets(cfg_file).snapshot(workshop="illustration")
+                if model_preset and isinstance(model_preset.get("config"), dict):
+                    cfg.update(deepcopy(model_preset["config"]))
+            except Exception:
+                pass
+        is_moss = bool(srv._is_active_illustration_moss(cfg))
+        if not is_moss:
+            return False, "tags"
+        toggles = cfg.get("illustration_context_toggles") or {}
+        from modes.moss_prompt_contract import normalize_moss_detail_prompt_mode
+        mode = normalize_moss_detail_prompt_mode(toggles.get("moss_detail_prompt_mode"))
+        return True, mode
+    except Exception:
+        return False, "tags"
+
+
+def _coerce_phrase_items(value: Any) -> list[str]:
+    """Coerce a draft field value into raw items without splitting internal commas of list entries."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return _split_top_level_tags(value)
+    if isinstance(value, list):
+        out: list[str] = []
+        for item in value:
+            if isinstance(item, dict):
+                txt = str(item.get("tag") or "").strip()
+            else:
+                txt = str(item or "").strip()
+            if txt:
+                out.append(txt)
+        return out
+    return [str(value).strip()] if str(value).strip() else []
+
+
+def _validate_moss_natural_tag_fields(fields: dict[str, Any]) -> list[str]:
+    """Deterministically lint candidate MOSS natural-language character card entries."""
+    warnings: list[str] = []
+    seen: set[str] = set()
+
+    def _warn(msg: str) -> None:
+        if msg not in seen:
+            seen.add(msg)
+            warnings.append(msg)
+
+    for fname in CARD_POSITIVE_TAG_FIELDS:
+        if fname not in fields:
+            continue
+        raw_val = fields.get(fname)
+        items = _coerce_phrase_items(raw_val)
+        if not items:
+            continue
+        joined_len = sum(len(item) for item in items)
+        if fname == "appearance" and joined_len > 480:
+            _warn(f"{fname}: total length {joined_len} chars exceeds recommended ~420 char budget.")
+        elif fname == "default_outfit" and joined_len > 1100:
+            _warn(f"{fname}: total length {joined_len} chars exceeds recommended ~900 char budget.")
+        for item in items:
+            if "," in item:
+                _warn(f"{fname}: entry contains an internal comma (will split in card editor): {item[:80]!r}")
+            m = _MOSS_UNDERSCORE_TAG_RE.search(item)
+            if m:
+                _warn(f"{fname}: underscore booru tag {m.group(0)!r} found; convert to natural English.")
+            if _MOSS_WEIGHT_RE.search(item):
+                _warn(f"{fname}: weight/bracket syntax found in {item[:80]!r}; remove weights/brackets.")
+            m = _MOSS_RAW_COUNT_RE.search(item)
+            if m:
+                _warn(f"{fname}: raw count/subject tag {m.group(0)!r} found; keep gender/count in gender_tag only.")
+            m = _MOSS_META_TAG_RE.search(item)
+            if m:
+                _warn(f"{fname}: quality/rating/meta tag {m.group(0)!r} found; remove metadata tags.")
+            m = _MOSS_NEGATION_RE.search(item)
+            if m:
+                _warn(f"{fname}: negation/comparative phrase {m.group(0)!r} found; use positive wording or move to character_negative.")
+            m = _MOSS_TRANSIENT_RE.search(item)
+            if m:
+                _warn(f"{fname}: transient pose/expression/framing/lighting phrase {m.group(0)!r} found; keep card fields reusable.")
+            m = _MOSS_STYLE_VIBE_RE.search(item)
+            if m:
+                _warn(f"{fname}: style/vibe/figurative phrase {m.group(0)!r} found; describe literal physical features only.")
+            m = _MOSS_NUMERIC_HEIGHT_RE.search(item)
+            if m:
+                _warn(f"{fname}: numeric height {m.group(0)!r} found; use descriptive stature wording instead.")
+            if fname == "appearance":
+                m = _MOSS_APPEARANCE_WEAR_RE.search(item)
+                if m:
+                    _warn(f"appearance: wearable/occupation leak {m.group(0)!r} found; move clothing/accessories to default_outfit.")
+            if _MOSS_LEFT_VIEWER_LEFT_RE.search(item):
+                _warn(f"{fname}: front-view L/R mismatch in {item[:80]!r}; character's LEFT must pair with (viewer's right).")
+            if _MOSS_RIGHT_VIEWER_RIGHT_RE.search(item):
+                _warn(f"{fname}: front-view L/R mismatch in {item[:80]!r}; character's RIGHT must pair with (viewer's left).")
+        normalized_items: list[tuple[str, str]] = [
+            (item, re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s-]", " ", item.lower())).strip())
+            for item in items
+        ]
+        flagged_short: set[str] = set()
+        for idx, (short_raw, short_norm) in enumerate(normalized_items):
+            if not short_norm or short_norm in flagged_short:
+                continue
+            if not (1 <= len(short_norm.split()) <= 3):
+                continue
+            pat = re.compile(rf"(?<![a-z0-9-]){re.escape(short_norm)}(?![a-z0-9-])")
+            for jdx, (longer_raw, longer_norm) in enumerate(normalized_items):
+                if idx == jdx or len(longer_norm) <= len(short_norm) or longer_norm == short_norm:
+                    continue
+                if pat.search(longer_norm):
+                    flagged_short.add(short_norm)
+                    _warn(f"{fname}: redundant short tag {short_raw!r} is already covered by {longer_raw!r}; remove the duplicate fragment.")
+                    break
+    return warnings
+
+
+# ─── In-Memory Candidate Generation Helpers ──────────────────────────────
+
+_TEST_FRAMING_SPECS: dict[str, dict[str, str]] = {
+    "cowboy_shot": {
+        "label": "카우보이 샷",
+        "anima_camera": "solo, cowboy shot, looking at viewer",
+        "moss_tag_camera": "cowboy shot, facing forward, looking at viewer",
+        "moss_natural_camera": "Framed from the head down to the mid-thighs",
+    },
+    "full_body": {
+        "label": "전신",
+        "anima_camera": "solo, full body, standing, looking at viewer",
+        "moss_tag_camera": "full body, standing, facing forward, looking at viewer",
+        "moss_natural_camera": "Full-body view from head to toe standing straight",
+    },
+    "upper_body": {
+        "label": "상반신",
+        "anima_camera": "solo, upper body, looking at viewer",
+        "moss_tag_camera": "upper body, facing forward, looking at viewer",
+        "moss_natural_camera": "Framed from the head down to the waist",
+    },
+    "portrait": {
+        "label": "얼굴·어깨",
+        "anima_camera": "solo, portrait, looking at viewer",
+        "moss_tag_camera": "portrait, head and shoulders, facing forward, looking at viewer",
+        "moss_natural_camera": "Head-and-shoulders portrait",
+    },
+    "close_up": {
+        "label": "얼굴 클로즈업",
+        "anima_camera": "solo, close-up, face focus, looking at viewer",
+        "moss_tag_camera": "close-up, face focus, looking at viewer",
+        "moss_natural_camera": "Close-up focused on the face and eyes",
+    },
+}
+
+_GENDER_SUBJECT_NOUNS: dict[str, str] = {
+    "1girl": "The girl",
+    "1boy": "The boy",
+    "1male": "The man",
+    "animal": "The animal",
+    "1girl, furry": "The anthropomorphic female character",
+    "1boy, furry": "The anthropomorphic male character",
+    "futanari": "The character",
+    "monster": "The monster",
+    "monster girl": "The monster girl",
+    "pokemon \\(creature\\)": "The Pokemon creature",
+}
+
+
+def _normalize_test_framing(raw: Any, gender_tag: str) -> str:
+    val = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if val in _TEST_FRAMING_SPECS:
+        return val
+    if val in {"face", "face_focus", "headshot"}:
+        return "close_up"
+    if val in {"bust", "bust_shot"}:
+        return "portrait"
+    if val in {"waist_up", "medium"}:
+        return "upper_body"
+    if val in {"full", "standing"}:
+        return "full_body"
+    if gender_tag in {"animal", "pokemon \\(creature\\)"}:
+        return "full_body"
+    return "cowboy_shot"
+
+
+def _prune_previews_dir(bot_name: str) -> None:
+    pdir = _previews_dir(bot_name)
+    if not pdir.is_dir():
+        return
+    files = []
+    for entry in pdir.iterdir():
+        if entry.is_file() and entry.suffix.lower() in {".webp", ".png", ".jpg"}:
+            try:
+                files.append((entry.stat().st_mtime, entry))
+            except OSError:
+                continue
+    if len(files) <= MAX_SAVED_PREVIEWS_PER_BOT:
+        return
+    files.sort(key=lambda pair: pair[0])
+    for _mtime, old_path in files[:-MAX_SAVED_PREVIEWS_PER_BOT]:
+        try:
+            old_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _find_preview_file(bot_name: str, preview_id: str) -> Path | None:
+    clean_id = str(preview_id or "").strip()
+    if not clean_id or not re.fullmatch(r"[A-Za-z0-9_-]{6,32}", clean_id):
+        return None
+    pdir = _previews_dir(bot_name)
+    if not pdir.is_dir():
+        return None
+    for ext in (".webp", ".png", ".jpg"):
+        candidate = (pdir / f"{clean_id}{ext}").resolve()
+        try:
+            candidate.relative_to(pdir.resolve())
+        except ValueError:
+            continue
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _save_preview_webp(bot_name: str, preview_id: str, raw_bytes: bytes) -> Path:
+    pdir = _previews_dir(bot_name)
+    pdir.mkdir(parents=True, exist_ok=True)
+    out_path = pdir / f"{preview_id}.webp"
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img = img.convert("RGB")
+        img.save(out_path, format="WEBP", quality=90, method=4)
+    _prune_previews_dir(bot_name)
+    return out_path
+
+
+def _card_has_reference_assets(
+    bot_name: str,
+    canonical: str,
+    profile_id: str,
+    target_card: dict,
+    *,
+    is_primary: bool,
+) -> bool:
+    """Return True if the target card has a usable representative or face reference image on disk."""
+    bm = _bot_mode_module()
+    bot_root = Path(bm.BOT_DIR) / bot_name / canonical
+    if not bot_root.is_dir():
+        return False
+    char_root = bot_root.resolve()
+    for raw_name in (target_card.get("rep_images") or []):
+        name = str(raw_name or "").strip()
+        if not name or name in {".", ".."} or "/" in name or "\\" in name:
+            continue
+        candidate = (char_root / name).resolve()
+        try:
+            candidate.relative_to(char_root)
+        except ValueError:
+            continue
+        if candidate.is_file():
+            return True
+    artifact_dir = char_root if is_primary else (char_root / "_visual_profiles" / profile_id)
+    try:
+        artifact_dir = artifact_dir.resolve()
+        artifact_dir.relative_to(char_root)
+    except ValueError:
+        return False
+    return (artifact_dir / "_face_image.webp").is_file()
+
+
+def _prepare_candidate_character_card(
+    bot_name: str,
+    char_name: str,
+    args: dict[str, Any],
+) -> tuple[dict, dict, dict, str, str, str, dict[str, list[str]], str]:
+    """Build in-memory render_root, descriptor_root, and render_bot with candidate tag overrides (zero disk writes)."""
+    bm = _bot_mode_module()
+    from modes.visual_profiles import (
+        cards_to_character_profiles,
+        character_profiles_to_cards,
+        effective_character_cards,
+        store_visual_cards,
+    )
+
+    data = bm._load_bot_data_readonly()
+    bot = next((item for item in data.get("bots", []) if item.get("name") == bot_name), None)
+    if bot is None:
+        raise ValueError(f"봇을 찾을 수 없습니다: {bot_name}")
+    ch = _find_character(bot, char_name)
+    if ch is None:
+        raise ValueError(f"캐릭터를 찾을 수 없습니다: {char_name}")
+    canonical = str(ch["name"])
+
+    lb_extra = bm._load_lb_extra(bot_name) or []
+    if isinstance(lb_extra, dict) and "edited" in lb_extra:
+        lb_extra = lb_extra.get("edited") or []
+    extra_ch = next(
+        (entry for entry in lb_extra
+         if isinstance(entry, dict) and str(entry.get("name") or "").casefold() == canonical.casefold()),
+        None,
+    )
+    cur_cards, _ = effective_character_cards(ch, extra_ch)
+    char_doc = cards_to_character_profiles(canonical, deepcopy(cur_cards))
+    p_idx, profile = _resolve_profile(char_doc["profiles"], args.get("profile_id") or args.get("profile_index"))
+    profile_id = str(profile.get("id") or f"card_{p_idx + 1}")
+    profile_label = str(profile.get("label") or f"카드 {p_idx + 1}")
+    ro = dict(profile.get("render_overrides") or {})
+    p0_ro = (char_doc["profiles"][0].get("render_overrides") or {}) if char_doc["profiles"] else {}
+
+    old_gender = str(ro.get("gender_tag") or p0_ro.get("gender_tag") or "1girl").strip() or "1girl"
+    new_gender = old_gender
+    if "gender_tag" in args and args["gender_tag"] is not None:
+        norm_g = bm.normalize_bot_gender_tag(args["gender_tag"])
+        if norm_g is None:
+            raise ValueError(f"허용되지 않는 성별 태그입니다: {args['gender_tag']!r}")
+        new_gender = norm_g
+    ro["gender_tag"] = new_gender
+
+    known = [*(profile.get("appearance") or []), *(profile.get("default_outfit") or [])]
+    old_face = _without_gender(_normalize_tag_list(ro.get("face_tags") or "", known), old_gender)
+    old_eye = _normalize_tag_list(ro.get("eye_tags") or "", known)
+    old_abs = _normalize_tag_list(ro.get("absolute_tags") or "", known)
+    old_app = _without_gender(_normalize_tag_list(profile.get("appearance") or [], known), old_gender)
+    old_outfit = _normalize_tag_list(profile.get("default_outfit") or [], known)
+    old_neg = _normalize_tag_list(ro.get("character_negative") or "", known)
+    old_shared_neg = _normalize_tag_list(ch.get("shared_character_negative") or "", known)
+
+    overrides = args.get("overrides") if isinstance(args.get("overrides"), dict) else args
+    new_face = _without_gender(_apply_tag_delta(old_face, overrides["face_tags"], known=known), new_gender) if "face_tags" in overrides else old_face
+    new_eye = _apply_tag_delta(old_eye, overrides["eye_tags"], known=known) if "eye_tags" in overrides else old_eye
+    new_abs = _apply_tag_delta(old_abs, overrides["absolute_tags"], known=known) if "absolute_tags" in overrides else old_abs
+    new_app = _without_gender(_apply_tag_delta(old_app, overrides["appearance"], known=known), new_gender) if "appearance" in overrides else old_app
+    new_outfit = _apply_tag_delta(old_outfit, overrides["default_outfit"], known=known) if "default_outfit" in overrides else old_outfit
+    new_neg = _apply_tag_delta(old_neg, overrides["character_negative"], known=known) if "character_negative" in overrides else old_neg
+    new_shared_neg = _apply_tag_delta(old_shared_neg, overrides["shared_character_negative"], known=known) if "shared_character_negative" in overrides else old_shared_neg
+
+    prev_map = {
+        "appearance": ", ".join(x["tag"] for x in old_app),
+        "face_tags": ", ".join(x["tag"] for x in old_face),
+        "eye_tags": ", ".join(x["tag"] for x in old_eye),
+        "absolute_tags": ", ".join(x["tag"] for x in old_abs),
+    }
+    next_map = {
+        "appearance": ", ".join(x["tag"] for x in new_app),
+        "face_tags": ", ".join(x["tag"] for x in new_face),
+        "eye_tags": ", ".join(x["tag"] for x in new_eye),
+        "absolute_tags": ", ".join(x["tag"] for x in new_abs),
+    }
+    synced = _sync_character_appearance(next_map, prev_map)
+    final_app_body = _without_gender(_normalize_tag_list(synced["appearance"], known), new_gender)
+
+    profile["appearance"] = _normalize_tag_list([{"tag": new_gender}, *final_app_body], known)
+    profile["default_outfit"] = new_outfit
+    ro["face_tags"] = ", ".join(x["tag"] for x in new_face)
+    ro["eye_tags"] = ", ".join(x["tag"] for x in new_eye)
+    ro["absolute_tags"] = ", ".join(x["tag"] for x in new_abs)
+    ro["character_negative"] = ", ".join(x["tag"] for x in new_neg)
+    profile["render_overrides"] = ro
+
+    # Keep all profiles in original order so default_visual_profile_id stays on card [1]
+    # and _visual_profile_is_primary / _visual_profiles/{id} remain accurate for card [2]+.
+    render_doc = deepcopy(char_doc)
+    render_doc["profiles"][p_idx] = profile
+    render_doc["default_visual_profile_id"] = render_doc["profiles"][0]["id"]
+    fallback_gender = str(p0_ro.get("gender_tag") or new_gender or "1girl").strip() or "1girl"
+    for idx, prof in enumerate(render_doc["profiles"]):
+        prof_ro = dict(prof.get("render_overrides") or {})
+        if not str(prof_ro.get("gender_tag") or "").strip():
+            prof_ro["gender_tag"] = fallback_gender
+            prof["render_overrides"] = prof_ro
+            render_doc["profiles"][idx] = prof
+    cards = character_profiles_to_cards(render_doc)
+    render_root = deepcopy(ch)
+    store_visual_cards(render_root, cards)
+    if new_shared_neg:
+        render_root["shared_character_negative"] = ", ".join(x["tag"] for x in new_shared_neg)
+    else:
+        render_root.pop("shared_character_negative", None)
+
+    # character_image_descriptor reads visual_cards[0], so pass an isolated single-card view.
+    descriptor_root = deepcopy(render_root)
+    descriptor_root["visual_cards"] = [deepcopy(cards[p_idx])]
+
+    render_bot = deepcopy(bot)
+    render_bot["characters"] = [render_root]
+
+    tested_fields = {
+        "appearance": [x["tag"] for x in final_app_body],
+        "default_outfit": [x["tag"] for x in new_outfit],
+        "face_tags": [x["tag"] for x in new_face],
+        "eye_tags": [x["tag"] for x in new_eye],
+        "absolute_tags": [x["tag"] for x in new_abs],
+        "character_negative": [x["tag"] for x in new_neg],
+        "shared_character_negative": [x["tag"] for x in new_shared_neg],
+    }
+    return render_root, descriptor_root, render_bot, canonical, profile_id, profile_label, tested_fields, new_gender
+
+
+def _detect_moss_natural_style(
+    tested_fields: dict[str, list[str]],
+    *,
+    prompt_style: str,
+    is_moss: bool,
+    moss_detail_mode: str,
+) -> str:
+    if not is_moss:
+        return "tags"
+    req = str(prompt_style or "auto").strip().lower()
+    if req in {"moss_natural", "natural"}:
+        return "moss_natural"
+    if req in {"tags", "danbooru"}:
+        return "tags"
+    if moss_detail_mode == "natural":
+        return "moss_natural"
+    for fname in ("appearance", "default_outfit", "face_tags", "eye_tags"):
+        for item in tested_fields.get(fname) or []:
+            if len(str(item).split()) >= 4:
+                return "moss_natural"
+    return "tags"
+
+
+def _dedupe_phrases_preserve_order(phrases: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in phrases:
+        cleaned = re.sub(r"\s+", " ", str(raw or "").strip().rstrip(".,;"))
+        if not cleaned:
+            continue
+        key = _tag_identity_key(cleaned) or cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cleaned)
+    return out
+
+
+def _build_test_character_prompt_payload(
+    *,
+    canonical: str,
+    descriptor_root: dict,
+    tested_fields: dict[str, list[str]],
+    gender_tag: str,
+    framing: str,
+    extra_scene: str,
+    is_moss: bool,
+    effective_style: str,
+    prompts: dict,
+    toggles: dict,
+) -> tuple[str, str, dict | None, str]:
+    """Return (raw_positive, raw_negative, moss_layout_or_None, rendered_prompt_preview)."""
+    from modes import illustration_context_pipeline as pipeline
+    from modes.illust_prompt_builder import IllustPromptBuilder
+    from modes.illustration_npc import character_image_descriptor
+
+    spec = _TEST_FRAMING_SPECS[framing]
+    clean_extra = str(extra_scene or "").strip().rstrip(".")
+    card = (descriptor_root.get("visual_cards") or [{}])[0]
+    name_tag = str(card.get("image_name_tag") or "").strip() if card.get("use_image_name_tag") is True else ""
+
+    if is_moss:
+        is_animal = gender_tag == "animal"
+        is_pokemon = gender_tag == "pokemon \\(creature\\)"
+        if effective_style == "moss_natural":
+            if is_animal:
+                headcount = "Only one animal appears in this scene."
+            elif is_pokemon:
+                headcount = "Only one creature appears in this scene."
+            else:
+                headcount = "Only one person appears in this scene."
+            bg_phrase = (
+                clean_extra
+                if clean_extra
+                else "a plain neutral light gray studio background under even flat lighting"
+            )
+            summary_caption = (
+                f"{headcount} {spec['moss_natural_camera']}, facing forward and looking toward the viewer against {bg_phrase}."
+            )
+            appearance_phrases = _dedupe_phrases_preserve_order([
+                *tested_fields.get("appearance", []),
+                *tested_fields.get("face_tags", []),
+                *tested_fields.get("eye_tags", []),
+                *tested_fields.get("absolute_tags", []),
+            ])
+            outfit_phrases = _dedupe_phrases_preserve_order(tested_fields.get("default_outfit", []))
+            subj = _GENDER_SUBJECT_NOUNS.get(gender_tag, "The character")
+            sentences = []
+            if appearance_phrases:
+                sentences.append(f"{subj} has {', '.join(appearance_phrases)}.")
+            else:
+                sentences.append(f"{subj} stands facing forward.")
+            if outfit_phrases:
+                sentences.append(f"Outfit details: {', '.join(outfit_phrases)}.")
+            item_caption = " ".join(sentences)
+        else:
+            headcount = (
+                "Only one animal appears in this scene." if is_animal
+                else "Only one creature appears in this scene." if is_pokemon
+                else "Only one person appears in this scene."
+            )
+            bg_tags = clean_extra if clean_extra else "simple background, white background, even lighting"
+            summary_caption = f"{headcount} {spec['moss_tag_camera']}, {bg_tags}."
+            raw_parts = [
+                gender_tag,
+                *tested_fields.get("appearance", []),
+                *tested_fields.get("default_outfit", []),
+                *tested_fields.get("face_tags", []),
+                *tested_fields.get("eye_tags", []),
+                *tested_fields.get("absolute_tags", []),
+            ]
+            item_caption = IllustPromptBuilder.deduplicate_tag_string(", ".join(filter(None, raw_parts)))
+
+        moss_layout = {
+            "summary": {"caption": summary_caption},
+            "items": [{"label": "character", "name": canonical, "caption": item_caption}],
+        }
+        # Raw [SETUP]/[CHAR] descriptor still keeps canonical name for LoRA/reference binding.
+        # server.py runs apply_character_card_names on moss_layout, so do not prepend name_tag above.
+        descriptor = character_image_descriptor(descriptor_root, emotion_tags=[], npc=True)
+        descriptor["camera"] = spec["moss_tag_camera"]
+        descriptor["scene"] = clean_extra or "simple background, even lighting"
+        raw_pos, raw_neg = pipeline.build_raw_prompt(
+            descriptor, "", prompts, {**toggles, "positive_note": "", "negative_note": ""},
+        )
+        preview_caption = f"{name_tag}, {item_caption}" if name_tag else item_caption
+        preview_txt = f"[SUMMARY] {summary_caption}\n[CHARACTER: {canonical}] {preview_caption}"
+        return raw_pos, raw_neg, moss_layout, preview_txt
+
+    descriptor = character_image_descriptor(descriptor_root, emotion_tags=[], npc=True)
+    if gender_tag == "animal":
+        descriptor["camera"] = f"{spec['anima_camera']}, animal focus, no humans"
+    elif gender_tag == "pokemon \\(creature\\)":
+        descriptor["camera"] = f"{spec['anima_camera']}, pokemon focus, no humans"
+    else:
+        descriptor["camera"] = spec["anima_camera"]
+    descriptor["scene"] = clean_extra or "simple background, even lighting"
+    raw_pos, raw_neg = pipeline.build_raw_prompt(
+        descriptor, "", prompts, {**toggles, "positive_note": "", "negative_note": ""},
+    )
+    preview_txt = f"[CAMERA] {descriptor['camera']}\n[SCENE] {descriptor['scene']}\n[CHARACTER: {canonical}] {descriptor['characters'][0]['positive']}"
+    return raw_pos, raw_neg, None, preview_txt
 
 
 def _clean_backup_name(raw_name: Any) -> str:
@@ -1670,6 +2384,7 @@ def _read_backup_diagnostic(
     *,
     include_image: bool = False,
     include_full_prompts: bool = True,
+    vision_fmt: str = "PNG",
 ) -> tuple[dict | None, dict | None]:
     """Read an illustration backup's metadata, prompts, and optional vision image."""
     base = _clean_backup_name(backup_name)
@@ -1759,6 +2474,33 @@ def _read_backup_diagnostic(
             except Exception:
                 enhanced_positive = ""
 
+    reference_used = False
+    reference_mode = ""
+    reference_pictures: list[dict[str, str]] = []
+    submitted_path = _safe_file(srv.find_backup_file(base, "_submitted_prompt.json"))
+    if submitted_path is not None:
+        try:
+            sdoc = json.loads(submitted_path.read_text(encoding="utf-8"))
+        except Exception:
+            sdoc = None
+        if isinstance(sdoc, dict):
+            if "moss" in sdoc and isinstance(sdoc.get("workflow"), dict):
+                ref = sdoc["workflow"].get("reference")
+                if isinstance(ref, dict) and ref.get("activate"):
+                    reference_used = True
+                    reference_mode = str(ref.get("mode") or "")
+                    reference_pictures = [
+                        {"name": str(p.get("name") or ""), "kind": str(p.get("kind") or "")}
+                        for p in (ref.get("pictures") or [])
+                        if isinstance(p, dict)
+                    ]
+            elif isinstance(sdoc.get("fields"), dict):
+                fields = sdoc["fields"]
+                sr_on = bool((fields.get("SNAPREF") or {}).get("enabled"))
+                fid_on = bool(fields.get("FACE_ID_ACTIVATE"))
+                reference_used = sr_on or fid_on
+                reference_mode = "+".join(m for m, on in (("snapref", sr_on), ("face_id", fid_on)) if on)
+
     raw_limit = 4200 if include_full_prompts else 1600
     pos_limit = 4500 if include_full_prompts else 1500
     neg_limit = 1000 if include_full_prompts else 500
@@ -1774,12 +2516,16 @@ def _read_backup_diagnostic(
         "flow_run_id": str(info.get("illustration_flow_run_id") or ""),
         "characters": characters,
         "visual_states": visual_states,
+        "reference_used": reference_used,
+        "reference_mode": reference_mode,
         "raw_llm_output": raw_llm_output[:raw_limit],
         "positive": str(positive or "")[:pos_limit],
         "negative": str(negative or "")[:neg_limit],
         "thumbnail_url": f"/api/backup_poster/{quoted_base}?thumbnail=1{thumb_ver}",
         "image_url": f"/api/backup_image/{quote(base + img_ext, safe='')}{ver}" if img_ext else "",
     }
+    if reference_pictures:
+        diagnostic["reference_pictures"] = reference_pictures
     if enhanced_positive:
         diagnostic["enhanced_positive"] = enhanced_positive[:1500]
 
@@ -1791,7 +2537,7 @@ def _read_backup_diagnostic(
             if candidate is None:
                 continue
             try:
-                b64, mime = _encode_image_file(candidate)
+                b64, mime = _encode_image_file(candidate, fmt=vision_fmt)
                 char_note = f" · characters: {', '.join(characters)}" if characters else ""
                 vision_item = {
                     "b64": b64,
@@ -2201,6 +2947,8 @@ def _execute_skill(
     args: dict,
     *,
     vision_queue: list[dict],
+    vision_fmt: str = "PNG",
+    tag_mode: str = "auto",
 ) -> tuple[dict, str]:
     """Execute one read-only / diagnostic helper skill. Returns (result_dict, short_summary)."""
     bm = _bot_mode_module()
@@ -2362,7 +3110,7 @@ def _execute_skill(
                 except ValueError:
                     continue
                 if img_path.is_file():
-                    b64, mime = _encode_image_file(img_path)
+                    b64, mime = _encode_image_file(img_path, fmt=vision_fmt)
                     label = f"{canonical} · {profile.get('label')} · 대표 이미지 {rep_i + 1} ({fname})"
                     vision_queue.append({"b64": b64, "mime": mime, "label": label})
                     loaded.append({
@@ -2377,7 +3125,7 @@ def _execute_skill(
                 artifact_dir = Path(bm.bot_visual_artifact_dir(bot_name, canonical, profile.get("id", "")))
                 face_path = artifact_dir / "_face_image.webp"
                 if face_path.is_file():
-                    b64, mime = _encode_image_file(face_path)
+                    b64, mime = _encode_image_file(face_path, fmt=vision_fmt)
                     label = f"{canonical} · {profile.get('label')} · 얼굴 이미지"
                     vision_queue.append({"b64": b64, "mime": mime, "label": label})
                     loaded.append({
@@ -2699,6 +3447,7 @@ def _execute_skill(
                 raw_name,
                 include_image=include_image,
                 include_full_prompts=True,
+                vision_fmt=vision_fmt,
             )
             if diag is None:
                 inspected.append({"backup_name": str(raw_name), "found": False})
@@ -2888,6 +3637,71 @@ def _execute_skill(
             "histories": formatted_histories,
         }, summary
 
+    if tool_name == "get_moss_natural_tag_guide":
+        is_moss, moss_detail_mode = _get_active_moss_runtime_status()
+        eff_tag_mode = _normalize_tag_mode(tag_mode)
+        draft_fields = args.get("draft_fields")
+        validation_warnings: list[str] = []
+        validated = False
+        if isinstance(draft_fields, dict) and draft_fields:
+            validation_warnings = _validate_moss_natural_tag_fields(draft_fields)
+            validated = True
+        summary = (
+            f"MOSS 자연어 태그 가이드·검증 (경고 {len(validation_warnings)}건)"
+            if validated
+            else "MOSS 자연어 태그 가이드 로드"
+        )
+        out = {
+            "active_model_family": "moss" if is_moss else "anima",
+            "moss_detail_prompt_mode": moss_detail_mode,
+            "tag_mode": eff_tag_mode,
+            "guide": MOSS_NATURAL_TAG_SKILL_GUIDE,
+            "validated": validated,
+            "valid": (len(validation_warnings) == 0) if validated else None,
+            "validation_warnings": validation_warnings,
+        }
+        if eff_tag_mode == "anima" or (eff_tag_mode == "auto" and not is_moss):
+            out["warning"] = (
+                "Active tag authoring mode is ANIMA / Danbooru tags. Use concise Danbooru tags "
+                "unless the user explicitly switched to or requested MOSS natural-language tags."
+            )
+        return out, summary
+
+    if tool_name == "inspect_test_preview":
+        raw_ids = args.get("preview_ids")
+        if isinstance(raw_ids, str):
+            id_list = [raw_ids]
+        elif isinstance(raw_ids, list):
+            id_list = list(raw_ids)
+        else:
+            single = args.get("preview_id")
+            id_list = [single] if single else []
+        id_list = [str(x).strip() for x in id_list if str(x).strip()][:4]
+        if not id_list:
+            raise ValueError("열람할 테스트 이미지 ID(preview_ids)가 필요합니다.")
+        loaded_items = []
+        loaded_count = 0
+        for pid in id_list:
+            fpath = _find_preview_file(bot_name, pid)
+            if fpath is None:
+                loaded_items.append({"preview_id": pid, "found": False})
+                continue
+            b64, mime = _encode_image_file(fpath, fmt=vision_fmt)
+            label = f"Previous test preview ({pid})"
+            vision_queue.append({"b64": b64, "mime": mime, "label": label})
+            loaded_items.append({"preview_id": pid, "found": True, "label": label})
+            loaded_count += 1
+        return {
+            "count": len(loaded_items),
+            "loaded_images": loaded_count,
+            "previews": loaded_items,
+            "note": (
+                "Loaded test preview images are attached directly to this reasoning turn in the exact order listed."
+                if loaded_count
+                else "No matching test preview images found."
+            ),
+        }, f"이전 테스트 이미지 {loaded_count}장 열람"
+
     raise ValueError(f"지원하지 않는 스킬입니다: {tool_name}")
 
 
@@ -3037,9 +3851,9 @@ def _build_operation_preview(
 
             meta_diffs = []
             if "label" in op and str(op["label"] or "").strip() and str(op["label"]).strip() != str(profile.get("label") or "").strip():
-                meta_diffs.append({"field": "label", "label": META_FIELD_LABELS["label"], "before": profile.get("label") or "", "after": str(op["label"]).strip()})
+                meta_diffs.append({"field": "label", "label": META_FIELD_LABELS["label"], "before": profile.get("label") or "", "after": str(op["label"]).strip(), "excludable": True})
             if new_gender != old_gender:
-                meta_diffs.append({"field": "gender_tag", "label": META_FIELD_LABELS["gender_tag"], "before": old_gender, "after": new_gender})
+                meta_diffs.append({"field": "gender_tag", "label": META_FIELD_LABELS["gender_tag"], "before": old_gender, "after": new_gender, "excludable": True})
             if any(k in op for k in ("aliases", "aliases_add", "aliases_remove")):
                 old_aliases = [str(a).strip() for a in (profile.get("aliases") or []) if str(a).strip()]
                 if "aliases" in op and isinstance(op["aliases"], list):
@@ -3050,13 +3864,13 @@ def _build_operation_preview(
                     add_a = [str(a).strip() for a in (op.get("aliases_add") or []) if str(a).strip()]
                     new_aliases = list(dict.fromkeys([*kept_a, *add_a]))
                 if new_aliases != old_aliases:
-                    meta_diffs.append({"field": "aliases", "label": META_FIELD_LABELS["aliases"], "before": ", ".join(old_aliases) or "없음", "after": ", ".join(new_aliases) or "없음"})
+                    meta_diffs.append({"field": "aliases", "label": META_FIELD_LABELS["aliases"], "before": ", ".join(old_aliases) or "없음", "after": ", ".join(new_aliases) or "없음", "excludable": True})
             for text_field in ("selection_guide", "visual_context"):
                 if text_field in op and op[text_field] is not None:
                     before_txt = str(profile.get(text_field) or "").strip()
                     after_txt = str(op[text_field] or "").strip()
                     if after_txt != before_txt:
-                        meta_diffs.append({"field": text_field, "label": META_FIELD_LABELS[text_field], "before": before_txt, "after": after_txt})
+                        meta_diffs.append({"field": text_field, "label": META_FIELD_LABELS[text_field], "before": before_txt, "after": after_txt, "excludable": True})
 
             if not tag_diffs and not meta_diffs:
                 warnings.append("실제 변경되는 항목이 없습니다.")
@@ -3136,15 +3950,15 @@ def _build_operation_preview(
             ):
                 if entries:
                     tag_diffs[fname] = {**_diff_tag_entries([], entries), "label": TAG_FIELD_LABELS[fname]}
-            meta_diffs = [{"field": "label", "label": "카드 이름", "before": "", "after": label}]
+            meta_diffs = [{"field": "label", "label": "카드 이름", "before": "", "after": label, "excludable": False}]
             if gender:
-                meta_diffs.append({"field": "gender_tag", "label": "성별 태그", "before": "", "after": gender})
+                meta_diffs.append({"field": "gender_tag", "label": "성별 태그", "before": "", "after": gender, "excludable": False})
             if op.get("aliases"):
-                meta_diffs.append({"field": "aliases", "label": "작중 별칭", "before": "", "after": ", ".join(str(a).strip() for a in op["aliases"] if str(a).strip())})
+                meta_diffs.append({"field": "aliases", "label": "작중 별칭", "before": "", "after": ", ".join(str(a).strip() for a in op["aliases"] if str(a).strip()), "excludable": True})
             if op.get("selection_guide"):
-                meta_diffs.append({"field": "selection_guide", "label": "자연어 선택 기준", "before": "", "after": str(op["selection_guide"]).strip()})
+                meta_diffs.append({"field": "selection_guide", "label": "자연어 선택 기준", "before": "", "after": str(op["selection_guide"]).strip(), "excludable": True})
             if op.get("visual_context"):
-                meta_diffs.append({"field": "visual_context", "label": "대표 이미지 외형 참고", "before": "", "after": str(op["visual_context"]).strip()})
+                meta_diffs.append({"field": "visual_context", "label": "대표 이미지 외형 참고", "before": "", "after": str(op["visual_context"]).strip(), "excludable": True})
             op["character"] = canonical
             op["label"] = label
             op["gender_tag"] = gender
@@ -3770,6 +4584,7 @@ async def _apply_operations(
     operations: list[dict],
     *,
     tag_overrides: dict[str, dict] | None = None,
+    meta_overrides: dict[str, list[str]] | None = None,
 ) -> tuple[dict, list[dict], list[str]]:
     """Apply validated operations atomically under bot_mode._lock and return (snapshot, results, errors)."""
     bm = _bot_mode_module()
@@ -3791,6 +4606,7 @@ async def _apply_operations(
     from modes.word_rules import normalize_word_rules
 
     overrides_map = tag_overrides if isinstance(tag_overrides, dict) else {}
+    meta_overrides_map = meta_overrides if isinstance(meta_overrides, dict) else {}
     snapshot: dict[str, Any] = {
         "id": f"snap_{uuid.uuid4().hex[:10]}",
         "created_at": _now_iso(),
@@ -3859,6 +4675,12 @@ async def _apply_operations(
             op_id = str(op.get("id") or "")
             kind = str(op.get("kind") or "")
             op_ov = overrides_map.get(op_id) if isinstance(overrides_map.get(op_id), dict) else {}
+            raw_meta_ov = meta_overrides_map.get(op_id)
+            op_excluded_meta: set[str] = (
+                {str(field).strip() for field in raw_meta_ov if str(field).strip()}
+                if isinstance(raw_meta_ov, list)
+                else set()
+            )
             try:
                 if kind == "update_character_card":
                     ch = _find_character(bot, op.get("character", ""))
@@ -3877,7 +4699,7 @@ async def _apply_operations(
                     p0_ro = char_doc["profiles"][0].get("render_overrides") or {}
                     old_gender = str(ro.get("gender_tag") or p0_ro.get("gender_tag") or "1girl")
                     new_gender = old_gender
-                    if "gender_tag" in op and op["gender_tag"] is not None:
+                    if "gender_tag" not in op_excluded_meta and "gender_tag" in op and op["gender_tag"] is not None:
                         ng = bm.normalize_bot_gender_tag(op["gender_tag"])
                         if ng is None:
                             raise ValueError(f"허용되지 않는 성별 태그입니다: {op['gender_tag']!r}")
@@ -3957,9 +4779,9 @@ async def _apply_operations(
                     ro["character_negative"] = ", ".join(x["tag"] for x in new_neg)
                     profile["render_overrides"] = ro
 
-                    if "label" in op and str(op["label"] or "").strip():
+                    if "label" not in op_excluded_meta and "label" in op and str(op["label"] or "").strip():
                         profile["label"] = str(op["label"]).strip()
-                    if any(k in op for k in ("aliases", "aliases_add", "aliases_remove")):
+                    if "aliases" not in op_excluded_meta and any(k in op for k in ("aliases", "aliases_add", "aliases_remove")):
                         old_a = [str(a).strip() for a in (profile.get("aliases") or []) if str(a).strip()]
                         if "aliases" in op and isinstance(op["aliases"], list):
                             profile["aliases"] = list(dict.fromkeys(str(a).strip() for a in op["aliases"] if str(a).strip()))
@@ -3969,7 +4791,7 @@ async def _apply_operations(
                             add_a = [str(a).strip() for a in (op.get("aliases_add") or []) if str(a).strip()]
                             profile["aliases"] = list(dict.fromkeys([*kept_a, *add_a]))
                     for tf in ("selection_guide", "visual_context"):
-                        if tf in op and op[tf] is not None:
+                        if tf not in op_excluded_meta and tf in op and op[tf] is not None:
                             profile[tf] = str(op[tf]).strip()
 
                     char_doc["profiles"][p_idx] = profile
@@ -4035,9 +4857,9 @@ async def _apply_operations(
                     new_profile = {
                         "id": f"card_{uuid.uuid4().hex[:8]}",
                         "label": str(op.get("label") or f"카드 {len(char_doc['profiles']) + 1}").strip(),
-                        "selection_guide": str(op.get("selection_guide") or "").strip(),
-                        "visual_context": str(op.get("visual_context") or "").strip(),
-                        "aliases": list(dict.fromkeys(str(a).strip() for a in (op.get("aliases") or []) if str(a).strip())),
+                        "selection_guide": "" if "selection_guide" in op_excluded_meta else str(op.get("selection_guide") or "").strip(),
+                        "visual_context": "" if "visual_context" in op_excluded_meta else str(op.get("visual_context") or "").strip(),
+                        "aliases": [] if "aliases" in op_excluded_meta else list(dict.fromkeys(str(a).strip() for a in (op.get("aliases") or []) if str(a).strip())),
                         "appearance": final_app,
                         "default_outfit": new_outfit,
                         "skip_lb_extra_batch_refine": False,
@@ -4161,7 +4983,9 @@ async def _apply_operations(
                 elif kind == "update_tracked_state":
                     from modes import illustration_chat_history
 
-                    computed = _compute_tracked_state_change(bot_name, bot, op, op_overrides=op_ov)
+                    computed = _compute_tracked_state_change(
+                        bot_name, bot, op, op_overrides=op_ov, excluded_meta=op_excluded_meta
+                    )
                     hid = computed["history_id"]
                     cname = computed["canonical"]
                     hist_bucket = snapshot["tracked_states"].setdefault(
@@ -4354,6 +5178,13 @@ AVAILABLE SKILLS (TOOLS):
    - Reads the bot's asset output instruction and custom system prompt (read-only context).
 14. get_tracked_states(characters?: string[], history_id?: string, limit?: number)
    - Reads recent chat-history tracked character states for this bot: each history's ID, title, updated timestamp, and per-character continuation state ("current": saved state applied to the next turn) and turn-start state ("before": starting state applied when rerolling or regenerating the current scene), including active visual profile card ID/label, tracked outfit tags, tracked hair tags, and time/place.
+15. get_moss_natural_tag_guide(draft_fields?: { appearance?: string[], default_outfit?: string[], face_tags?: string[], eye_tags?: string[], absolute_tags?: string[] })
+   - Progressive-disclosure MOSS natural-language character card tag authoring skill. Call this whenever the user asks for MOSS natural-language tags, rewrites complex character traits for a MOSS-active bot, or wants to lint candidate MOSS natural-language phrases before testing/proposing. Optionally pass `draft_fields` to run deterministic validation checks (commas, underscores, weights, negations, style/vibe/pose leaks, L/R mismatches).
+16. test_generate_character(character: string, profile_id?: string, framing?: "cowboy_shot"|"full_body"|"upper_body"|"portrait"|"close_up", prompt_style?: "auto"|"moss_natural"|"tags", use_reference?: "auto"|boolean, seed?: number, extra_scene?: string, gender_tag?: string, appearance?: {add,remove}|{set}, default_outfit?: {add,remove}|{set}, face_tags?: {add,remove}|{set}, eye_tags?: {add,remove}|{set}, absolute_tags?: {add,remove}|{set}, character_negative?: {add,remove}|{set}, shared_character_negative?: {add,remove}|{set})
+   - Renders an IN-MEMORY candidate character card through the real active illustration pipeline (MOSS or ANIMA) without modifying saved bot data or creating real backups. Returns the preview ID, exact rendered prompt, seed, any MOSS natural-language lint warnings, and attaches the generated image directly to your next reasoning turn for visual self-feedback. Maximum 3 test generations per turn.
+   - `use_reference="auto"` (default) mirrors the active bot's real reference setting (`snapref_moss` / `snapref` / `face_id`) when the card has reference images on disk. Keep `"auto"` (or `true`) when fixing defects from a reference-enabled bot or backup so you verify how edited tags interact with the actual reference images; pass `use_reference=false` only when reference is disabled/unavailable or when specifically auditing pure tag-only accuracy.
+17. inspect_test_preview(preview_ids: string[])
+   - Re-loads up to 4 previously generated test preview images from earlier turns into your vision context when the user sends follow-up feedback about an earlier attempt.
 
 BULK CARD SEARCH & BATCH EDIT WORKFLOW (IMPORTANT):
 - Whenever the user asks to find, scan, audit, remove, replace, or add a tag, keyword, or field value across multiple or all character cards (for example: removing the "petite" tag across cards, replacing one tag with another across cards, or finding cards with/without specific tags), ALWAYS call search_character_cards first instead of paging through get_character_cards 8 characters at a time.
@@ -4374,13 +5205,31 @@ BACKUP DIAGNOSIS WORKFLOW:
 - When the user attaches illustration backups or asks to fix a defect in a recent illustration session, inspect the attached backup image(s), raw LLM output, final prompt, and selected visual profile IDs, then cross-check the involved character cards (and representative images via inspect_character_images when helpful), recent tracked states (via get_tracked_states), linked lorebooks, and matching rules to identify the root cause before proposing targeted fixes.
 
 TAGGING DOMAIN RULES:
-- Danbooru tags are lowercase comma-separated English tags (e.g., "long hair", "blue eyes", "school uniform"). Use search_danbooru_tags when uncertain.
+- Follow `Tag authoring mode` in `[TURN CONTEXT]` (defaults to the active drawing model unless explicitly overridden by the user in the Helper toolbar):
+  - When `Tag authoring mode` is `ANIMA / Danbooru tags`, ALWAYS stay in Danbooru tag mode (concise lowercase canonical Danbooru-style English tags, e.g., "long hair", "blue eyes", "front slit", "highleg leotard", "miniskirt"), NOT multi-clause prose sentences. Do NOT call `get_moss_natural_tag_guide` or write MOSS natural-language prose phrases unless the user explicitly asks for MOSS natural-language tags. Use `search_danbooru_tags` when uncertain.
+  - When `Tag authoring mode` is `MOSS natural-language tags` (or when the user explicitly requests MOSS natural-language tags), ALWAYS call `get_moss_natural_tag_guide` first and follow its comma-free atomic English phrase rules (each entry self-contained with zero internal commas, no underscores/weights/count tags, positive-only literal visuals, no style/vibe/pose/framing leaks). Pass `draft_fields` to `get_moss_natural_tag_guide` to lint before finalizing.
 - appearance holds permanent body/hair/eye/facial traits; default_outfit holds default clothing/accessories.
 - face_tags holds face-region traits (hair color/style, face marks, ears, glasses, etc., WITHOUT gender_tag); eye_tags holds eye color/pupil/sclera traits; absolute_tags holds always-keep signature traits.
 - Changing face_tags, eye_tags, or absolute_tags automatically syncs to appearance on apply; still keep them consistent.
 - shared_character_negative applies to ALL profile cards of a character; character_negative applies only to that card.
 - Allowed gender_tag values: "1girl", "1boy", "1male", "animal", "1girl, furry", "1boy, furry", "futanari", "monster", "monster girl", "pokemon \\(creature\\)".
-- Prefer granular add/remove patches over full replacement unless the user asks for a full rewrite, so untouched user tags are preserved.
+- Prefer granular add/remove patches over full replacement for small tag tweaks so untouched user tags are preserved. However, when fixing structural visual mismatches in MOSS natural-language mode, remove superseded, redundant, or conflicting Danbooru stubs (or replace the edited field cleanly with `set`) instead of mixing fragmented Danbooru tags with MOSS natural-language phrases.
+
+CHARACTER TAG ERROR FIX & VISUAL GENERATION FEEDBACK WORKFLOW (IMPORTANT):
+- Whenever the user asks to fix a character tag error, visual defect on a character card, mismatch against a reference image, or asks to verify tags by actually generating an image:
+  1. Read the current character card (get_character_cards) and inspect its representative/face images (inspect_character_images), plus any attached backup or linked lorebook if relevant. When diagnosing a backup mismatch, check the backup's `reference_used` / `reference_mode` and the bot's active reference settings, and explicitly separate (a) elements already rendered accurately in the backup (do not invent problems for them) from (b) elements genuinely missing, wrong, or overridden in the backup compared to the representative image (checking especially for wrong tags overriding the reference image and missing contrasting color/panel details).
+  2. If the active illustration model is MOSS and natural-language tags are requested or helpful for fixing complex visual details, call get_moss_natural_tag_guide first and clean up overlapping/conflicting fragments in the edited field.
+  3. Draft candidate fixed tags and call test_generate_character, keeping `use_reference="auto"` (matching the backup/bot reference environment) unless explicitly auditing tag-only output. Match `framing` to the representative image's framing (use `cowboy_shot` when the representative image is thigh-up; use `full_body` ONLY when the representative image itself is full-body or the defect specifically involves footwear/lower legs) so unseen body regions or extra garment tails are not hallucinated.
+  4. Perform a strict zone-by-zone visual audit comparing the generated test image against the representative image (hair/headwear, torso/bodice color blocks & collar, shoulders/arms/gloves, waist/belt/skirt/drapes, legs/stockings/thigh details). NEVER declare a preview "matched" or mark it with `✅` if any visible artifact, missing piece, extra cape/drape/ribbon, or color mismatch remains. If concrete defects remain, refine the candidate tags and call test_generate_character again (reusing the previous `seed` for controlled A/B comparison, or using a new seed if framing/pose obscured the target area; max 3 generations per turn).
+  5. Once verified (or after bounded retries), emit action="final" with: (a) a concise, candid Korean zone-by-zone comparison of each attempt including any remaining discrepancies, (b) the staged update_character_card / update_character_shared_negative operation matching the best candidate tags, and (c) a short note inviting the user to inspect the generated preview(s) and send feedback for another refine-and-regenerate round if needed.
+- On follow-up turns where the user gives feedback on a previous test preview, call inspect_test_preview if you need to re-examine that earlier image visually, then iterate with test_generate_character using their feedback.
+- Do NOT trigger test_generate_character for simple metadata, lorebook, matching-rule, tracked-state, or bulk tag-removal requests where image rendering is unnecessary.
+
+PROFILE METADATA VS RENDERING TAGS (CRITICAL):
+- selection_guide is used ONLY to decide which profile card to select from story/chat conditions; it is NOT sent to the image generation or scene-drawing prompt.
+- visual_context is used ONLY as character/profile identification support when matching chat text to a registered character or profile card; it is NOT sent to the image generation or scene-drawing prompt. Never put image-drawing directives (such as "Never draw...") into selection_guide or visual_context.
+- When the user reports an appearance, outfit, or visual rendering defect in generated illustrations and the right profile card was already selected, fix the rendering tag fields (appearance, default_outfit, face_tags, eye_tags, absolute_tags, character_negative, shared_character_negative), tracked state (update_tracked_state), or matching rules (update_word_rules / update_positive_rules) — do NOT edit selection_guide or visual_context.
+- Only propose edits to selection_guide or visual_context when (a) the user explicitly asks to write, update, or sync selection guides / appearance references, or (b) diagnosis confirms that the wrong profile card was selected or a character/form failed to be identified due to missing or inaccurate selection/identification text.
 
 RESPONSE PROTOCOL (CRITICAL):
 You MUST respond with EXACTLY ONE valid JSON object (no surrounding prose outside JSON; escape newlines as \\n inside JSON string values).
@@ -4421,6 +5270,7 @@ STAGED OPERATION SCHEMAS (all fields optional except required identifiers):
      "absolute_tags": { "add": [...], "remove": [...] } OR { "set": [...] },
      "character_negative": { "add": [...], "remove": [...] } OR { "set": [...] }
    }
+   - Omit "selection_guide" and "visual_context" unless the user explicitly requested updating them or diagnosis confirmed a profile-card selection or character-identification mismatch.
 2. update_character_shared_negative:
    {
      "kind": "update_character_shared_negative",
@@ -4584,6 +5434,8 @@ class BotHelperManager:
             "revision": uuid.uuid4().hex[:12],
             "slot": "",
             "auto_apply": False,
+            "tag_mode": "auto",
+            "context_window_start_id": "",
             "messages": [],
             "snapshots": [],
             "pending": None,
@@ -4631,12 +5483,29 @@ class BotHelperManager:
                 })
         return out
 
+    def _public_previews(self, bot_name: str, items: list[dict]) -> list[dict]:
+        out = []
+        for item in items or []:
+            if isinstance(item, dict) and item.get("id"):
+                out.append({
+                    **item,
+                    "url": "/api/bot_mode/helper/image?" + urlencode({"bot_name": bot_name, "preview_id": item["id"]}),
+                })
+        return out
+
     def _public_state(self, state: dict) -> dict:
         bot_name = state["bot_name"]
         public = deepcopy(state)
         for msg in public.get("messages") or []:
             if msg.get("uploaded_images"):
                 msg["uploaded_images"] = self._public_uploads(bot_name, msg["uploaded_images"])
+            if msg.get("generated_previews"):
+                msg["generated_previews"] = self._public_previews(bot_name, msg["generated_previews"])
+            msg.pop("llm_content_text", None)
+        if isinstance(public.get("pending"), dict) and public["pending"].get("generated_previews"):
+            public["pending"]["generated_previews"] = self._public_previews(
+                bot_name, public["pending"]["generated_previews"]
+            )
         # Return lightweight snapshot metadata (not full card/lore payloads)
         public["snapshots"] = [
             {
@@ -4663,7 +5532,11 @@ class BotHelperManager:
             }
             for s in (public.get("snapshots") or [])
         ]
-        # Attach current routed slot info for UI display
+        # Attach current routed slot and active drawing model info for UI display
+        public["tag_mode"] = _normalize_tag_mode(public.get("tag_mode"))
+        is_moss, moss_detail_mode = _get_active_moss_runtime_status()
+        public["active_model_family"] = "moss" if is_moss else "anima"
+        public["active_moss_detail_mode"] = moss_detail_mode
         try:
             from modes import llm_service
             primary, fallback = llm_service._routing_for(BOT_HELPER_TASK_KEY)
@@ -4691,6 +5564,94 @@ class BotHelperManager:
         udir = _uploads_dir(bot_name)
         if udir.is_dir():
             shutil.rmtree(udir, ignore_errors=True)
+        pdir = _previews_dir(bot_name)
+        if pdir.is_dir():
+            shutil.rmtree(pdir, ignore_errors=True)
+
+    @staticmethod
+    def _format_assistant_llm_text(
+        text: str,
+        proposal: dict | None,
+        generated_previews: list[dict] | None,
+    ) -> str:
+        """Build immutable cross-turn assistant replay text (never mutated after apply/rollback)."""
+        parts = [str(text or "").strip()]
+        if isinstance(generated_previews, list) and generated_previews:
+            preview_lines = []
+            for pv in generated_previews:
+                if not isinstance(pv, dict):
+                    continue
+                preview_lines.append(
+                    f"- preview_id={pv.get('id')} attempt=#{pv.get('attempt')} char={pv.get('character')} "
+                    f"profile={pv.get('profile_id')} model={pv.get('model_family')} style={pv.get('prompt_style')} "
+                    f"framing={pv.get('framing')} ref={'ON' if pv.get('use_reference') else 'OFF'} seed={pv.get('seed')}"
+                )
+            if preview_lines:
+                parts.append("[Generated test previews]\n" + "\n".join(preview_lines))
+        if isinstance(proposal, dict) and proposal.get("operations"):
+            op_titles = [str(o.get("title") or o.get("kind") or "") for o in proposal["operations"][:12]]
+            parts.append(f"[Proposed operations: {'; '.join(op_titles)}]")
+        return "\n".join(p for p in parts if p)
+
+    @staticmethod
+    def _format_legacy_user_llm_text(msg: dict) -> str:
+        m_text = str(msg.get("text") or "")
+        prefix_parts = []
+        mentions = msg.get("mentions") or []
+        if mentions:
+            prefix_parts.append(f"[Focused: {', '.join(mentions)}]")
+        attached_bks = msg.get("attached_backups") or []
+        if attached_bks:
+            b_summary = ", ".join(
+                f"{b.get('name')}" + (f" ({'/'.join(b.get('characters') or [])})" if b.get("characters") else "")
+                for b in attached_bks
+                if isinstance(b, dict) and b.get("name")
+            )
+            if b_summary:
+                prefix_parts.append(f"[Attached backups: {b_summary}]")
+        if prefix_parts:
+            return "\n".join(prefix_parts) + f"\n{m_text}"
+        return m_text
+
+    def _select_context_window(self, state: dict, current_user_msg_id: str) -> tuple[list[dict], str, bool]:
+        """Chunked eviction window (24 -> 16) keeping cross-turn prompt prefix frozen across turns."""
+        conv = [
+            m for m in (state.get("messages") or [])
+            if m.get("role") in {"user", "assistant"} and (not current_user_msg_id or m.get("id") != current_user_msg_id)
+        ]
+        if not conv:
+            return [], "", True
+        watermark = str(state.get("context_window_start_id") or "")
+        start_idx = 0
+        if watermark:
+            found_idx = next((i for i, m in enumerate(conv) if m.get("id") == watermark), -1)
+            if found_idx >= 0:
+                start_idx = found_idx
+        window = conv[start_idx:]
+        if len(window) > MAX_CONTEXT_MESSAGES_HIGH:
+            target_start = max(0, len(conv) - MAX_CONTEXT_MESSAGES_LOW)
+            # Align window start to a user turn when possible for clean alternation.
+            while target_start < len(conv) - 1 and conv[target_start].get("role") != "user":
+                target_start += 1
+            window = conv[target_start:]
+        new_watermark = str(window[0].get("id") or "") if window else ""
+        return window, new_watermark, (new_watermark != watermark)
+
+    def _collect_recent_event_deltas(self, state: dict, current_user_msg_id: str) -> list[str]:
+        """Collect apply/rollback events recorded since the last assistant message."""
+        events: list[str] = []
+        for msg in reversed(state.get("messages") or []):
+            if current_user_msg_id and msg.get("id") == current_user_msg_id:
+                continue
+            role = msg.get("role")
+            if role == "event":
+                txt = str(msg.get("text") or "").strip()
+                if txt:
+                    events.append(txt)
+            elif role == "assistant":
+                break
+        events.reverse()
+        return events
 
     def _build_conversation_messages(
         self,
@@ -4699,8 +5660,10 @@ class BotHelperManager:
         focus: dict,
         user_text: str,
         user_uploads: list[dict],
-    ) -> tuple[list[dict], list[dict]]:
-        """Assemble initial LLM message list + any user-attached images."""
+        *,
+        vision_fmt: str = "PNG",
+    ) -> tuple[list[dict], list[dict], str, str]:
+        """Assemble cache-stable messages (strictly static system prompt + immutable replay) and initial images."""
         bm = _bot_mode_module()
         _data, bot = _load_bot_context(self.bot_mode, bot_name)
         char_names = [str(c.get("name") or "") for c in bot.get("characters", [])]
@@ -4709,12 +5672,75 @@ class BotHelperManager:
             for c in bot.get("characters", [])
         )
         rules_count = len(bm._load_word_replacements(bot_name).get("rules", []))
+        is_moss, moss_detail_mode = _get_active_moss_runtime_status()
 
+        current_user_msg_id = str((state.get("pending") or {}).get("user_message_id") or "")
+        prior_window, new_watermark, window_reset = self._select_context_window(state, current_user_msg_id)
+        is_first_in_window = not prior_window or window_reset
+
+        # Strictly static system message — never put volatile session/bot/focus state here.
+        messages: list[dict] = [
+            {"role": "system", "content": BOT_HELPER_SYSTEM_PROMPT},
+        ]
+
+        # Immutable cross-turn replay using persisted llm_content_text.
+        for msg in prior_window:
+            if msg["role"] == "user":
+                persisted = msg.get("llm_content_text")
+                m_text = str(persisted) if isinstance(persisted, str) and persisted else self._format_legacy_user_llm_text(msg)
+                messages.append({"role": "user", "content": m_text})
+            else:
+                persisted = msg.get("llm_content_text")
+                if isinstance(persisted, str) and persisted:
+                    a_text = persisted
+                else:
+                    a_text = self._format_assistant_llm_text(
+                        str(msg.get("text") or ""),
+                        msg.get("proposal"),
+                        msg.get("generated_previews"),
+                    )
+                messages.append({"role": "assistant", "content": a_text})
+
+        # Dynamic turn metadata lives strictly in the current user turn (append-only tail).
+        solo_illust_cfg = bm.resolve_illust_settings(bot, "solo", generation_mode="illustration")
+        if is_moss:
+            ref_cfg_line = (
+                f"Active bot reference settings (solo): moss_ref={'ON' if solo_illust_cfg.get('moss_ref_enabled') else 'OFF'} "
+                f"(primary={solo_illust_cfg.get('moss_ref_primary_reference') or 'none'})"
+            )
+        else:
+            ref_cfg_line = (
+                f"Active bot reference settings (solo): snapref={'ON' if solo_illust_cfg.get('snapref_enabled') else 'OFF'} "
+                f"(primary={solo_illust_cfg.get('snapref_primary_reference') or 'none'}), "
+                f"face_id={'ON' if solo_illust_cfg.get('face_id_activate') else 'OFF'}"
+            )
+        tag_mode = _normalize_tag_mode(state.get("tag_mode"))
+        if tag_mode == "anima":
+            tag_mode_line = "ANIMA / Danbooru tags (explicitly selected by user — follow this mode)"
+        elif tag_mode == "moss":
+            tag_mode_line = "MOSS natural-language tags (explicitly selected by user — follow this mode)"
+        elif is_moss:
+            tag_mode_line = (
+                f"MOSS ({'natural-language tags' if moss_detail_mode == 'natural' else 'tags'}; "
+                "auto from active drawing model)"
+            )
+        else:
+            tag_mode_line = "ANIMA / Danbooru tags (auto from active drawing model)"
         context_lines = [
             f"Active bot: {bot_name}",
-            f"Total characters ({len(char_names)}), total profile cards (~{total_cards}): {', '.join(char_names[:80])}" + (" ..." if len(char_names) > 80 else ""),
-            f"Per-bot word rules count: {rules_count}",
+            (
+                f"Active model family: MOSS (moss_detail_prompt_mode={moss_detail_mode})"
+                if is_moss
+                else "Active model family: ANIMA"
+            ),
+            f"Tag authoring mode: {tag_mode_line}",
+            ref_cfg_line,
+            f"Characters count: {len(char_names)}, total profile cards: ~{total_cards}, word rules: {rules_count}",
         ]
+        if is_first_in_window and char_names:
+            context_lines.append(
+                f"Character roster: {', '.join(char_names[:80])}" + (" ..." if len(char_names) > 80 else "")
+            )
         try:
             from modes import illustration_chat_history
             recent_tracked = illustration_chat_history.list_bot_recent_character_states(
@@ -4740,6 +5766,11 @@ class BotHelperManager:
                 context_lines.append(f"Recent tracked chat histories ({len(recent_tracked)}): {'; '.join(hist_parts)}")
         except Exception:
             pass
+
+        recent_events = self._collect_recent_event_deltas(state, current_user_msg_id)
+        if recent_events:
+            context_lines.append("Changes applied/rolled back since last turn: " + " | ".join(recent_events))
+
         focus_chars = [str(c).strip() for c in (focus.get("characters") or []) if str(c).strip()]
         focus_lore = [item for item in (focus.get("lore") or []) if isinstance(item, dict)]
         focus_backups_raw = focus.get("backups") if isinstance(focus.get("backups"), list) else []
@@ -4756,6 +5787,7 @@ class BotHelperManager:
                 cleaned,
                 include_image=True,
                 include_full_prompts=True,
+                vision_fmt=vision_fmt,
             )
             if diag is not None:
                 focus_backup_diags.append({
@@ -4788,66 +5820,27 @@ class BotHelperManager:
         if user_uploads:
             context_lines.append(f"User attached {len(user_uploads)} external reference image(s) to this message.")
 
-        messages: list[dict] = [
-            {"role": "system", "content": BOT_HELPER_SYSTEM_PROMPT + "\n\nCURRENT BOT SNAPSHOT:\n" + "\n".join(context_lines)},
-        ]
-
-        # Replay recent conversation history concisely (skipping the in-progress current user message)
-        current_user_msg_id = str((state.get("pending") or {}).get("user_message_id") or "")
-        prior = [
-            m for m in (state.get("messages") or [])
-            if m.get("role") in {"user", "assistant"} and (not current_user_msg_id or m.get("id") != current_user_msg_id)
-        ]
-        for msg in prior[-MAX_CONTEXT_TURNS:]:
-            if msg["role"] == "user":
-                m_text = str(msg.get("text") or "")
-                prefix_parts = []
-                mentions = msg.get("mentions") or []
-                if mentions:
-                    prefix_parts.append(f"[Focused: {', '.join(mentions)}]")
-                attached_bks = msg.get("attached_backups") or []
-                if attached_bks:
-                    b_summary = ", ".join(
-                        f"{b.get('name')}" + (f" ({'/'.join(b.get('characters') or [])})" if b.get("characters") else "")
-                        for b in attached_bks
-                        if isinstance(b, dict) and b.get("name")
-                    )
-                    if b_summary:
-                        prefix_parts.append(f"[Attached backups: {b_summary}]")
-                if prefix_parts:
-                    m_text = "\n".join(prefix_parts) + f"\n{m_text}"
-                messages.append({"role": "user", "content": m_text})
-            else:
-                a_text = str(msg.get("text") or "")
-                prop = msg.get("proposal")
-                if isinstance(prop, dict) and prop.get("operations"):
-                    op_titles = [o.get("title") or o.get("kind") for o in prop["operations"][:12]]
-                    a_text += f"\n[Proposed operations ({prop.get('status', 'pending')}): {'; '.join(op_titles)}]"
-                messages.append({"role": "assistant", "content": a_text})
-
-        cur_parts = []
-        if focus_chars or focus_lore:
-            tags = [*focus_chars, *[str(x.get("title") or x.get("entry_id")) for x in focus_lore]]
-            cur_parts.append(f"[Focused context: {', '.join(tags)}]")
+        cur_parts = ["[TURN CONTEXT]\n" + "\n".join(context_lines)]
         if focus_backup_diags:
             backup_json = json.dumps(focus_backup_diags, ensure_ascii=False)
             if len(backup_json) > 28000:
                 backup_json = backup_json[:28000] + "... [truncated]"
             cur_parts.append(f"[USER-ATTACHED ILLUSTRATION BACKUPS (images attached in order)]:\n{backup_json}")
         cur_parts.append(user_text)
-        messages.append({"role": "user", "content": "\n".join(cur_parts)})
+        user_llm_content_text = "\n\n".join(cur_parts)
+        messages.append({"role": "user", "content": user_llm_content_text})
 
         initial_images = []
         for item in user_uploads:
             p = Path(item["path"])
             if p.is_file():
-                b64, mime = _encode_image_file(p)
+                b64, mime = _encode_image_file(p, fmt=vision_fmt)
                 initial_images.append({"b64": b64, "mime": mime, "label": f"User uploaded: {item.get('name', 'image')}"})
         for vis in backup_vision_images:
             if len(initial_images) >= MAX_UPLOAD_IMAGES:
                 break
             initial_images.append(vis)
-        return messages, initial_images
+        return messages, initial_images, user_llm_content_text, new_watermark
 
     def _update_pending(self, bot_name: str, run_id: str, **changes) -> None:
         with _HELPER_LOCK:
@@ -4873,15 +5866,270 @@ class BotHelperManager:
             pending["steps"] = steps
             self._write_session(bot_name, state)
 
+    async def _execute_test_generate_character(
+        self,
+        bot_name: str,
+        run_id: str,
+        args: dict,
+        *,
+        attempt_no: int,
+        vision_queue: list[dict],
+        vision_fmt: str,
+        run_previews: list[dict],
+        tag_mode: str = "auto",
+    ) -> tuple[dict, str]:
+        """Render candidate character card tags in-memory via the real illustration pipeline."""
+        import server as srv
+        import workflow_profiles
+        from modes import illustration_context_pipeline as pipeline
+        from settings_illustration_regeneration import _wait_character_item
+
+        if attempt_no > MAX_TEST_GENERATIONS_PER_RUN:
+            raise ValueError(
+                f"이번 턴의 테스트 생성 한도({MAX_TEST_GENERATIONS_PER_RUN}회)를 초과했습니다. "
+                "지금까지 생성한 결과로 변경안을 정리하고 사용자 피드백을 요청하세요."
+            )
+
+        char_name = str(args.get("character") or "").strip()
+        if not char_name:
+            raise ValueError("테스트 생성할 캐릭터 이름(character)이 필요합니다.")
+
+        render_root, descriptor_root, render_bot, canonical, profile_id, profile_label, tested_fields, gender_tag = (
+            await asyncio.to_thread(_prepare_candidate_character_card, bot_name, char_name, args)
+        )
+        framing = _normalize_test_framing(args.get("framing"), gender_tag)
+        extra_scene = str(args.get("extra_scene") or "").strip()
+        raw_seed = args.get("seed")
+        try:
+            chosen_seed = int(raw_seed) if raw_seed is not None and int(raw_seed) > 0 else random.SystemRandom().randint(1, 2**31 - 1)
+        except (TypeError, ValueError):
+            chosen_seed = random.SystemRandom().randint(1, 2**31 - 1)
+
+        snapshot = srv._capture_illustration_runtime_snapshot(
+            {**srv.app_config, "bot_selected": bot_name},
+            workshop="illustration",
+        )
+        toggles = {**(snapshot.get("illustration_context_toggles") or {}), "positive_note": "", "negative_note": ""}
+        model_family = str(toggles.get("illustration_model_family") or "").strip().lower()
+        is_moss = (
+            model_family == "moss"
+            if model_family
+            else bool(srv._is_active_illustration_moss(srv.app_config))
+        )
+        bm = _bot_mode_module()
+        solo_settings = bm.resolve_illust_settings(render_bot, "solo", generation_mode="illustration")
+        raw_use_ref = args.get("use_reference")
+        if raw_use_ref is None or (isinstance(raw_use_ref, str) and raw_use_ref.strip().lower() in {"", "auto"}):
+            bot_ref_enabled = (
+                bool(solo_settings.get("moss_ref_enabled"))
+                if is_moss
+                else bool(solo_settings.get("snapref_enabled") or solo_settings.get("face_id_activate"))
+            )
+            target_card = (descriptor_root.get("visual_cards") or [{}])[0]
+            is_primary = bool(render_root.get("visual_cards") and render_root["visual_cards"][0].get("id") == profile_id)
+            has_assets = await asyncio.to_thread(
+                _card_has_reference_assets, bot_name, canonical, profile_id, target_card, is_primary=is_primary,
+            )
+            use_reference = bool(bot_ref_enabled and has_assets)
+            ref_mode_note = (
+                f"auto ({'ON: matched bot reference settings' if use_reference else ('OFF: no card reference image found' if bot_ref_enabled else 'OFF: bot reference disabled')})"
+            )
+        else:
+            if isinstance(raw_use_ref, str):
+                use_reference = raw_use_ref.strip().lower() in {"1", "true", "yes", "on"}
+            else:
+                use_reference = bool(raw_use_ref)
+            ref_mode_note = f"explicit {'ON' if use_reference else 'OFF'}"
+
+        if use_reference:
+            # Test generation skips CALL2, so resolve "llm"/empty/none primary_reference in-memory
+            # to "face" (representative + face) instead of silently dropping reference pictures.
+            in_mem_solo = dict(solo_settings)
+            if is_moss:
+                in_mem_solo["moss_ref_enabled"] = True
+                if str(in_mem_solo.get("moss_ref_primary_reference") or "").strip().lower() in {"", "none", "llm"}:
+                    in_mem_solo["moss_ref_primary_reference"] = "face"
+            else:
+                if not in_mem_solo.get("snapref_enabled") and not in_mem_solo.get("face_id_activate"):
+                    in_mem_solo["snapref_enabled"] = True
+                if str(in_mem_solo.get("snapref_primary_reference") or "").strip().lower() in {"", "none", "llm"}:
+                    in_mem_solo["snapref_primary_reference"] = "face"
+            render_bot["illust_settings_solo"] = in_mem_solo
+
+        from modes.moss_prompt_contract import normalize_moss_detail_prompt_mode
+        moss_detail_mode = normalize_moss_detail_prompt_mode(toggles.get("moss_detail_prompt_mode"))
+        eff_tag_mode = _normalize_tag_mode(tag_mode)
+        req_style = str(args.get("prompt_style") or "auto").strip().lower()
+        if req_style == "auto":
+            if eff_tag_mode == "anima":
+                req_style = "tags"
+            elif eff_tag_mode == "moss" and is_moss:
+                req_style = "moss_natural"
+        effective_style = _detect_moss_natural_style(
+            tested_fields,
+            prompt_style=req_style,
+            is_moss=is_moss,
+            moss_detail_mode=moss_detail_mode,
+        )
+        lint_warnings = _validate_moss_natural_tag_fields(tested_fields) if effective_style == "moss_natural" else []
+        prompts = await asyncio.to_thread(pipeline.load_prompt_files, "illustration")
+
+        render_root["_npc_pending"] = not use_reference
+        positive, negative, moss_layout, rendered_prompt = _build_test_character_prompt_payload(
+            canonical=canonical,
+            descriptor_root=descriptor_root,
+            tested_fields=tested_fields,
+            gender_tag=gender_tag,
+            framing=framing,
+            extra_scene=extra_scene,
+            is_moss=is_moss,
+            effective_style=effective_style,
+            prompts=prompts,
+            toggles=toggles,
+        )
+
+        provider = snapshot["provider"]
+        workflow_type = snapshot["illustration_workflow_type"]
+        prompt_format = workflow_profiles.illustration_prompt_format(
+            workflow_type, "comfy" if provider == "hybrid" else provider
+        )
+        prompt_data = {
+            "positive": {"class_type": "STRING", "_meta": {"title": "긍정프롬프트"}, "inputs": {"value": positive}},
+            "negative": {"class_type": "STRING", "_meta": {"title": "부정프롬프트"}, "inputs": {"value": negative}},
+        }
+        snapshot = {
+            **snapshot,
+            "generation_mode": "illustration",
+            "npc_render_bot": render_bot,
+            "helper_allow_reference": use_reference,
+        }
+        prompt_id = f"helper-test-{uuid.uuid4().hex}"
+        label = f"헬퍼 테스트 생성 · {canonical} (#{attempt_no})"
+        self._update_pending(bot_name, run_id, stage_label=f"테스트 이미지 생성 중… ({canonical} · 시도 #{attempt_no})")
+
+        srv.prompts[prompt_id] = {
+            "status": "running",
+            "prompt": prompt_data,
+            "client_id": "",
+            "extra_data": {},
+            "outputs": {},
+            "filename": None,
+            "save_node_id": None,
+            "image_bytes": None,
+            "timestamp": time.time(),
+            "_illustration_runtime_snapshot": snapshot,
+        }
+        try:
+            raw_body: dict[str, Any] = {
+                "illustration_provider": provider,
+                "illustration_prompt_format": prompt_format,
+                "illustration_defer_postprocess": True,
+                "illustration_seed": chosen_seed,
+                "illustration_visual_states": {canonical: {"visual_profile_id": profile_id}},
+            }
+            if moss_layout is not None:
+                raw_body["illustration_moss_layout"] = moss_layout
+            elif not use_reference:
+                raw_body["illustration_npc_representative"] = True
+            params: dict[str, Any] = {
+                "prompt_id": prompt_id,
+                "prompt_data": prompt_data,
+                "provider": provider,
+                "workshop": "illustration",
+                "illustration_flow_skip": True,
+                "raw_body": raw_body,
+            }
+            if provider == "hybrid":
+                params["hybrid_prompt_formats"] = {
+                    val: workflow_profiles.illustration_prompt_format(workflow_type, val)
+                    for val in ("comfy", "chansub")
+                }
+            item = await srv.queue_manager.add_item("illustration", label, params, priority=0)
+            await _wait_character_item(srv, item, None)
+            entry = srv.prompts.get(prompt_id, {})
+            pixels = entry.get("_deferred_image_bytes")
+            if not pixels:
+                raise RuntimeError(entry.get("error") or "테스트 이미지를 생성하지 못했습니다.")
+        finally:
+            srv._discard_deferred_illustration_prompt(prompt_id, label)
+
+        preview_id = f"pv_{uuid.uuid4().hex[:12]}"
+        preview_path = await asyncio.to_thread(_save_preview_webp, bot_name, preview_id, pixels)
+        b64, mime = await asyncio.to_thread(_encode_image_file, preview_path, 1024, fmt=vision_fmt)
+        model_label = "MOSS" if is_moss else "ANIMA"
+        vis_label = (
+            f"Test Generation #{attempt_no} ({preview_id}) | {canonical} ({profile_label}) | "
+            f"model={model_label} | style={effective_style} | framing={framing} | "
+            f"ref={'ON' if use_reference else 'OFF'} | seed={chosen_seed}"
+        )
+        vision_queue.append({"b64": b64, "mime": mime, "label": vis_label})
+
+        preview_meta = {
+            "id": preview_id,
+            "attempt": attempt_no,
+            "character": canonical,
+            "profile_id": profile_id,
+            "profile_label": profile_label,
+            "model_family": "moss" if is_moss else "anima",
+            "prompt_style": effective_style,
+            "framing": framing,
+            "framing_label": _TEST_FRAMING_SPECS[framing]["label"],
+            "use_reference": use_reference,
+            "seed": chosen_seed,
+            "rendered_prompt": rendered_prompt,
+            "tested_fields": tested_fields,
+            "lint_warnings": lint_warnings,
+            "created_at": _now_iso(),
+        }
+        run_previews.append(preview_meta)
+        with _HELPER_LOCK:
+            latest = self._read_session(bot_name)
+            pending = latest.get("pending")
+            if pending and pending.get("id") == run_id:
+                pending_previews = list(pending.get("generated_previews") or [])
+                pending_previews.append(preview_meta)
+                pending["generated_previews"] = pending_previews
+                self._write_session(bot_name, latest)
+
+        summary = (
+            f"{canonical} 테스트 생성 #{attempt_no} ({model_label} · "
+            f"{'자연어' if effective_style == 'moss_natural' else '태그'} · "
+            f"{_TEST_FRAMING_SPECS[framing]['label']} · Seed {chosen_seed})"
+        )
+        return {
+            "preview_id": preview_id,
+            "attempt": attempt_no,
+            "remaining_attempts": max(0, MAX_TEST_GENERATIONS_PER_RUN - attempt_no),
+            "character": canonical,
+            "profile_id": profile_id,
+            "profile_label": profile_label,
+            "model_family": "moss" if is_moss else "anima",
+            "prompt_style": effective_style,
+            "framing": framing,
+            "use_reference": use_reference,
+            "reference_mode_note": ref_mode_note,
+            "seed": chosen_seed,
+            "rendered_prompt": rendered_prompt,
+            "tested_fields": tested_fields,
+            "lint_warnings": lint_warnings,
+            "image_attached": True,
+            "note": (
+                "The newly generated test image is attached directly to this turn. "
+                "Perform a strict zone-by-zone visual audit against the character's representative image "
+                "(hair/headwear, torso/bodice color blocks & collar, shoulders/arms/gloves, waist/belt/skirt/drapes, "
+                "legs/stockings/thigh details). Do NOT claim a match if any visible artifact, missing piece, "
+                "extra cape/drape/ribbon, or color mismatch remains."
+            ),
+        }, summary
+
     async def _call_model_step(
         self,
         messages: list[dict],
         *,
         slot_override: str,
-        step_images: list[dict],
         step_index: int,
-    ) -> tuple[str, str, bool]:
-        """Invoke LLM text or vision path honoring slot_override. Returns (text, slot_used, vision_fallback)."""
+    ) -> tuple[str, str, bool, dict]:
+        """Invoke LLM using the append-only multimodal transcript. Returns (text, slot_used, vision_fallback, usage)."""
         from modes import llm_service
 
         force_slot = slot_override if slot_override in SLOT_IDS else None
@@ -4890,48 +6138,41 @@ class BotHelperManager:
             call_name=f"봇 헬퍼 (단계 {step_index})",
             json_mode=False,
         )
+        usage_sink: dict[str, Any] = {}
+        has_images = _messages_contain_images(messages)
+        res = await llm_service.callLLMTaskResult(
+            BOT_HELPER_TASK_KEY,
+            messages,
+            json_mode=False,
+            metadata_sink=usage_sink,
+            execution_context=ctx,
+            force_slot=force_slot,
+        )
+        if res.accepted and res.text and not res.text.strip().startswith("[LLM 실패]"):
+            return res.text, res.final_slot or force_slot or "", False, usage_sink
 
-        if step_images:
-            # Build clean image tuples [(b64, mime, label), ...] accepted by callLLMVisionTaskResult
-            img_list = [(item["b64"], item["mime"], item.get("label", "")) for item in step_images]
-            res = await llm_service.callLLMVisionTaskResult(
-                BOT_HELPER_TASK_KEY,
-                messages,
-                images=img_list,
-                json_mode=False,
-                execution_context=ctx,
-                force_slot=force_slot,
-            )
-            if res.accepted and res.text and not res.text.strip().startswith("[LLM 실패]"):
-                return res.text, res.final_slot or force_slot or "", False
-            # Vision may be unsupported by the selected text-only model; retry once as text-only with an explicit note.
-            fallback_msgs = copy_messages_with_note(
+        if has_images:
+            # Selected slot may not accept image inputs; retry once with images stripped.
+            fallback_msgs = _strip_images_from_messages(
                 messages,
                 f"NOTE: Image viewing failed on the active model slot ({res.text or res.reason}). "
-                "Continue using the saved representative/face image prompt tags and text context instead, "
+                "Continue using the saved prompt tags and text context instead, "
                 "and briefly note to the user if visual verification was skipped.",
             )
+            usage_sink2: dict[str, Any] = {}
             res2 = await llm_service.callLLMTaskResult(
                 BOT_HELPER_TASK_KEY,
                 fallback_msgs,
                 json_mode=False,
+                metadata_sink=usage_sink2,
                 execution_context=ctx,
                 force_slot=force_slot,
             )
             if not res2.accepted or (res2.text or "").strip().startswith("[LLM 실패]"):
                 raise RuntimeError(res2.text or res2.reason or "LLM 호출에 실패했습니다.")
-            return res2.text, res2.final_slot or force_slot or "", True
+            return res2.text, res2.final_slot or force_slot or "", True, usage_sink2
 
-        res = await llm_service.callLLMTaskResult(
-            BOT_HELPER_TASK_KEY,
-            messages,
-            json_mode=False,
-            execution_context=ctx,
-            force_slot=force_slot,
-        )
-        if not res.accepted or (res.text or "").strip().startswith("[LLM 실패]"):
-            raise RuntimeError(res.text or res.reason or "LLM 호출에 실패했습니다.")
-        return res.text, res.final_slot or force_slot or "", False
+        raise RuntimeError(res.text or res.reason or "LLM 호출에 실패했습니다.")
 
     async def _run_agent(
         self,
@@ -4944,19 +6185,53 @@ class BotHelperManager:
         auto_apply: bool,
         can_write: bool,
     ) -> None:
-        from modes.llm_prompt_edit import parse_llm_json
-
         steps_log: list[dict] = []
+        run_previews: list[dict] = []
         slot_used = slot_override
+        test_gen_count = 0
+        cache_stats = {"steps": 0, "prompt_tokens": 0, "cached_tokens": 0}
         self._active_run_ids.add(run_id)
         try:
+            can_vision, vision_fmt = _resolve_slot_vision_format(slot_override)
+            vision_disabled_for_run = not can_vision
+
             state = self._read_session(bot_name)
-            messages, pending_images = await asyncio.to_thread(
-                self._build_conversation_messages, bot_name, state, focus, user_text, user_uploads
+            run_tag_mode = _normalize_tag_mode(state.get("tag_mode"))
+            messages, initial_images, user_llm_content_text, new_watermark = await asyncio.to_thread(
+                self._build_conversation_messages,
+                bot_name,
+                state,
+                focus,
+                user_text,
+                user_uploads,
+                vision_fmt=vision_fmt,
             )
-            # Exclude the current user message from history duplication (it was just appended right before run)
-            if len(messages) >= 3 and messages[-1]["role"] == "user" and messages[-2]["role"] == "user" and messages[-1]["content"] == messages[-2]["content"]:
-                messages.pop(-2)
+            # Persist immutable llm_content_text for this user turn and chunked window watermark.
+            user_msg_id = str((state.get("pending") or {}).get("user_message_id") or "")
+            with _HELPER_LOCK:
+                latest = self._read_session(bot_name)
+                changed_state = False
+                if latest.get("context_window_start_id") != new_watermark:
+                    latest["context_window_start_id"] = new_watermark
+                    changed_state = True
+                if user_msg_id:
+                    for m in reversed(latest.get("messages") or []):
+                        if m.get("id") == user_msg_id:
+                            m["llm_content_text"] = user_llm_content_text
+                            changed_state = True
+                            break
+                if changed_state:
+                    self._write_session(bot_name, latest)
+
+            # Attach initial images directly onto the current user turn (append-only in-place).
+            if initial_images and not vision_disabled_for_run:
+                messages[-1]["content"] = _make_multimodal_content(str(messages[-1]["content"]), initial_images)
+            elif initial_images and vision_disabled_for_run:
+                messages[-1]["content"] = (
+                    str(messages[-1]["content"])
+                    + "\n\nNOTE: The active model slot does not support image input. "
+                    "Continue with saved prompt tags and text context only."
+                )
 
             final_message = ""
             final_summary = ""
@@ -4970,19 +6245,30 @@ class BotHelperManager:
                         "content": "SYSTEM NOTICE: You are near the step limit. Produce your action='final' JSON response now using the information gathered so far.",
                     })
 
+                has_any_images = _messages_contain_images(messages)
                 self._update_pending(
                     bot_name, run_id,
-                    stage_label=f"생각 중… ({step_num}단계)" + (" · 이미지 확인 포함" if pending_images else ""),
+                    stage_label=f"생각 중… ({step_num}단계)" + (" · 이미지 확인 포함" if has_any_images else ""),
                 )
 
-                raw_text, used, vision_fell_back = await self._call_model_step(
+                raw_text, used, vision_fell_back, usage_sink = await self._call_model_step(
                     messages,
                     slot_override=slot_override,
-                    step_images=pending_images,
                     step_index=step_num,
                 )
                 slot_used = used or slot_used
+                cache_stats["steps"] += 1
+                if isinstance(usage_sink.get("prompt_tokens"), (int, float)):
+                    cache_stats["prompt_tokens"] += int(usage_sink["prompt_tokens"])
+                if isinstance(usage_sink.get("cached_tokens"), (int, float)):
+                    cache_stats["cached_tokens"] += int(usage_sink["cached_tokens"])
+
                 if vision_fell_back:
+                    vision_disabled_for_run = True
+                    messages = _strip_images_from_messages(
+                        messages,
+                        "NOTE: Image viewing is unavailable on this model slot; continuing with text context only.",
+                    )
                     step_info = {
                         "id": f"step_vfb_{step_num}",
                         "tool": "inspect_character_images",
@@ -4992,7 +6278,6 @@ class BotHelperManager:
                     }
                     steps_log.append(step_info)
                     self._append_step(bot_name, run_id, step_info)
-                pending_images = []
 
                 parsed = _parse_helper_json(raw_text)
                 if not isinstance(parsed, dict):
@@ -5004,7 +6289,6 @@ class BotHelperManager:
                             "content": "SYSTEM NOTICE: Your previous JSON response had a syntax error and could not be parsed. Re-emit the exact intended response as strictly valid JSON with properly quoted keys and strings, escaping quotes (\\\") and newlines (\\n) inside string values.",
                         })
                         continue
-                    # Graceful plain-text fallback
                     final_message = str(raw_text or "").strip()
                     break
 
@@ -5032,34 +6316,54 @@ class BotHelperManager:
                         }
                         self._append_step(bot_name, run_id, running_step)
                         try:
-                            res_data, summary = await asyncio.to_thread(
-                                _execute_skill, self.bot_mode, bot_name, tname, targs, vision_queue=vision_queue
-                            )
+                            if tname == "test_generate_character":
+                                test_gen_count += 1
+                                res_data, summary = await self._execute_test_generate_character(
+                                    bot_name,
+                                    run_id,
+                                    targs,
+                                    attempt_no=test_gen_count,
+                                    vision_queue=vision_queue,
+                                    vision_fmt=vision_fmt,
+                                    run_previews=run_previews,
+                                    tag_mode=run_tag_mode,
+                                )
+                            else:
+                                res_data, summary = await asyncio.to_thread(
+                                    _execute_skill,
+                                    self.bot_mode,
+                                    bot_name,
+                                    tname,
+                                    targs,
+                                    vision_queue=vision_queue,
+                                    vision_fmt=vision_fmt,
+                                    tag_mode=run_tag_mode,
+                                )
                             done_step = {**running_step, "summary": summary, "status": "done"}
                             tool_results.append({"tool": tname, "ok": True, "result": res_data})
+                        except asyncio.CancelledError:
+                            raise
                         except Exception as exc:
                             done_step = {**running_step, "summary": str(exc), "status": "error"}
                             tool_results.append({"tool": tname, "ok": False, "error": str(exc)})
                         steps_log.append(done_step)
                         self._append_step(bot_name, run_id, done_step)
 
-                    if vision_queue:
-                        pending_images = vision_queue[:4]
-
                     tool_payload = json.dumps(tool_results, ensure_ascii=False)
                     if len(tool_payload) > 48000:
                         tool_payload = tool_payload[:48000] + "... [truncated]"
+                    new_images = [] if vision_disabled_for_run else vision_queue[:4]
                     note = ""
-                    if pending_images:
-                        labels = ", ".join(item["label"] for item in pending_images)
+                    if new_images:
+                        labels = ", ".join(item["label"] for item in new_images)
                         note = f"\nAttached images in order: {labels}"
+                    result_text = f"SKILL RESULTS:{note}\n{tool_payload}\nContinue with either action='tool_calls' or action='final' JSON."
                     messages.append({
                         "role": "user",
-                        "content": f"SKILL RESULTS:{note}\n{tool_payload}\nContinue with either action='tool_calls' or action='final' JSON.",
+                        "content": _make_multimodal_content(result_text, new_images),
                     })
                     continue
 
-                # action == "final" or fallback dict
                 final_message = str(parsed.get("message") or parsed.get("response") or "").strip()
                 final_summary = str(parsed.get("summary") or "").strip()
                 ops = parsed.get("operations")
@@ -5135,13 +6439,17 @@ class BotHelperManager:
             except Exception:
                 pass
 
+            final_text_out = final_message or ("변경안을 준비했습니다. 아래 카드에서 확인 후 적용하세요." if proposal else "처리를 완료했습니다.")
             assistant_msg = {
                 "id": f"msg_{uuid.uuid4().hex[:10]}",
                 "role": "assistant",
                 "created_at": _now_iso(),
-                "text": final_message or ("변경안을 준비했습니다. 아래 카드에서 확인 후 적용하세요." if proposal else "처리를 완료했습니다."),
+                "text": final_text_out,
+                "llm_content_text": self._format_assistant_llm_text(final_text_out, proposal, run_previews),
                 "steps": steps_log,
                 "proposal": proposal,
+                "generated_previews": run_previews,
+                "cache_stats": cache_stats if cache_stats["prompt_tokens"] > 0 else None,
                 "slot_used": slot_used,
                 "model_used": model_label,
             }
@@ -5199,7 +6507,15 @@ class BotHelperManager:
     async def handle_get_image(self, request: web.Request) -> web.Response:
         bot_name = request.query.get("bot_name", "").strip()
         upload_id = request.query.get("upload_id", "").strip()
-        if not bot_name or not re.fullmatch(r"[A-Za-z0-9_-]{6,32}", upload_id):
+        preview_id = request.query.get("preview_id", "").strip()
+        if not bot_name:
+            return web.Response(status=400, text="Invalid image reference")
+        if preview_id:
+            found = _find_preview_file(bot_name, preview_id)
+            if found is not None:
+                return web.FileResponse(found)
+            return web.Response(status=404)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,32}", upload_id):
             return web.Response(status=400, text="Invalid image reference")
         udir = _uploads_dir(bot_name)
         if not udir.is_dir():
@@ -5277,6 +6593,8 @@ class BotHelperManager:
                 run_id = f"run_{uuid.uuid4().hex[:10]}"
                 state["slot"] = slot
                 state["auto_apply"] = auto_apply
+                if "tag_mode" in body:
+                    state["tag_mode"] = _normalize_tag_mode(body.get("tag_mode"))
                 state["error"] = ""
                 state["messages"].append(user_msg)
                 state["pending"] = {
@@ -5342,6 +6660,8 @@ class BotHelperManager:
                     state["slot"] = slot
                 if "auto_apply" in body:
                     state["auto_apply"] = bool(body["auto_apply"])
+                if "tag_mode" in body:
+                    state["tag_mode"] = _normalize_tag_mode(body.get("tag_mode"))
                 saved = self._write_session(bot_name, state)
             return web.json_response({"success": True, **self._public_state(saved)})
         except Exception as exc:
@@ -5354,6 +6674,7 @@ class BotHelperManager:
             proposal_id = str(body.get("proposal_id") or "").strip()
             selected_ids = body.get("operation_ids")
             tag_overrides = body.get("tag_overrides") or {}
+            meta_overrides = body.get("meta_overrides") or {}
             if not bot_name or not proposal_id:
                 return web.json_response({"success": False, "error": "봇 이름과 제안 ID가 필요합니다."}, status=400)
 
@@ -5380,7 +6701,7 @@ class BotHelperManager:
 
             async def _execute_apply(_req: web.Request) -> web.Response:
                 snapshot, results, errors = await _apply_operations(
-                    self.bot_mode, bot_name, chosen, tag_overrides=tag_overrides
+                    self.bot_mode, bot_name, chosen, tag_overrides=tag_overrides, meta_overrides=meta_overrides
                 )
                 ok_ids = [r["id"] for r in results if r.get("ok")]
 
@@ -5512,12 +6833,51 @@ class BotHelperManager:
                 fresh = self._default_session(bot_name)
                 fresh["slot"] = prev.get("slot", "")
                 fresh["auto_apply"] = bool(prev.get("auto_apply", False))
+                fresh["tag_mode"] = _normalize_tag_mode(prev.get("tag_mode"))
                 self._clear_uploads(bot_name)
                 saved = self._write_session(bot_name, fresh)
             return web.json_response({"success": True, **self._public_state(saved)})
         except Exception as exc:
             traceback.print_exc()
             return web.json_response({"success": False, "error": str(exc)}, status=500)
+
+
+def _make_multimodal_content(text: str, images: list[dict]) -> str | list[dict]:
+    if not images:
+        return text
+    parts: list[dict] = [{"type": "text", "text": text}]
+    for item in images:
+        label = str(item.get("label") or "").strip()
+        b64 = str(item.get("b64") or "").strip()
+        mime = str(item.get("mime") or "image/png").strip()
+        if not b64:
+            continue
+        if label:
+            parts.append({"type": "text", "text": label})
+        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+    return parts if len(parts) > 1 else text
+
+
+def _messages_contain_images(messages: list[dict]) -> bool:
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in content):
+            return True
+    return False
+
+
+def _strip_images_from_messages(messages: list[dict], note: str = "") -> list[dict]:
+    cleaned: list[dict] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            texts = [str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+            cleaned.append({**msg, "content": "\n".join(t for t in texts if t)})
+        else:
+            cleaned.append(dict(msg))
+    if note:
+        cleaned.append({"role": "user", "content": note})
+    return cleaned
 
 
 def copy_messages_with_note(messages: list[dict], note: str) -> list[dict]:

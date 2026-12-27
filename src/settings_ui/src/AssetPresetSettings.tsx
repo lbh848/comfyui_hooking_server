@@ -41,7 +41,7 @@ export function AssetPresetSettings({ section, slot, defaults, tags, onChange, o
   const [queueState, setQueueState] = useState<AssetQueueState | null>(null);
   const uploadInput = useRef<HTMLInputElement>(null);
   const formProps = { section, tags, reloadTags, inventory, disabled: disabled || switchingCharacter ||
-    (section === "style" ? stylePresets.busy || stylePresets.locked && !makerOpen : characterSettings.scopeBusy || characterSettings.locked) };
+    (section === "style" ? stylePresets.actionBusy || stylePresets.locked && !makerOpen : characterSettings.scopeBusy || characterSettings.locked) };
   const editorProps = { ...formProps, slot, defaults, onChange };
   const generationDisabledReason = switchingCharacter ? "캐릭터를 불러오는 중입니다." : generation.disabledReason;
   const uploadBlockedReason = generation.busy ? "이전 요청을 처리 중입니다. 완료된 뒤 다시 시도하세요." : generationDisabledReason;

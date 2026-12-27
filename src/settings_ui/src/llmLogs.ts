@@ -2,12 +2,18 @@ import { useEffect, useRef, useState } from "react";
 
 export type LlmStats = {
   prompt_tokens?: number | null; cached_tokens?: number | null; completion_tokens?: number | null;
+  cached_tokens_estimated?: boolean;
   pdf_tokens_before?: number | null;
   elapsed?: number | null; tps?: number | null; ttft?: number | null;
   tokens_estimated?: boolean;
   reasoning_tokens_estimated?: boolean;
   reasoning_tokens?: number | null; reasoning_chars?: number | null;
 };
+export function cacheRatio(cached?: number | null, prompt?: number | null): string {
+  return cached != null && prompt != null && prompt > 0 && cached <= prompt
+    ? ` (${Math.round((cached / prompt) * 100)}%)`
+    : "";
+}
 export type LlmHistory = LlmStats & {
   id: string; ts?: string; call_name?: string; task_key?: string;
   model?: string; llm_alias?: string; service?: string; status?: string; llm_slot?: string;

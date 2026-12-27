@@ -2111,7 +2111,8 @@ def parse_npc_zone(
 
 _SIMPLE_SELF_CHECK_TAIL = (
     '\n\nInclude the concise "audit" string key immediately before "scene"/"scenes"/"keyvis" '
-    "locking down PRE-OUTPUT SELF-CHECK with zero conflicts before drafting."
+    "locking down PRE-OUTPUT SELF-CHECK (including each visible character's actual selected-Profile "
+    "hair color, eye color, and outfit-based ref in CAST) with zero conflicts before drafting."
 )
 
 
@@ -2192,7 +2193,13 @@ def _simple_scene_shape_spec(
                 else ' Include an integer "summary" composition ID inside "scene", unused unless the catalog exception applies.'
                 if composition_hints else ""
             )
-            + ' In "audit", LAYOUT names the chosen and the rejected page family with a few-word scene reason for each.'
+            + (
+                ' In "audit", LAYOUT names the chosen and the rejected page family with a few-word scene reason for each, '
+                'and CAST locks each visible character\'s actual selected-Profile hair color, eye color, and outfit-based ref.'
+                if moss_ref_active
+                else ' In "audit", LAYOUT names the chosen and the rejected page family with a few-word scene reason for each, '
+                'and CAST locks each visible character\'s actual selected-Profile hair color and eye color.'
+            )
             + f' English for all instructions; {speak_language} ONLY for dialogue[].text.'
         )
     elif moss:
@@ -2586,16 +2593,18 @@ def _build_simple_shared_prompt_prefix(
     )
 
     audit_rule_text = (
-        '"audit": one concise string (<=280 chars; discarded by the server) locking down PRE-OUTPUT SELF-CHECK '
+        '"audit": one concise string (<=340 chars; discarded by the server) locking down PRE-OUTPUT SELF-CHECK '
         "items 1–6 before drafting (CORE(emotional focus) -> DIRECTING(vivid poses, body acting, camera angles) -> "
-        "LAYOUT(chosen page family: scene reason; not the other family: scene reason; for insets, what area is open and what is protected), "
+        "LAYOUT(chosen page family: scene reason; not the other family: scene reason; for insets, what area is open and what is protected) -> "
+        "CAST(each visible character's actual selected-Profile hair color, eye color, and outfit-based ref — never a generic \"state/refs ok\"), "
         "per-panel single instant & 1-to-1 panel/actor alignment, "
-        "non-collinear object angles/contact boundary, visible silhouette/hair/exclusions, no duplicate props, and outfit-based ref).\n"
+        "non-collinear object angles/contact boundary, visible silhouette/exclusions, and no duplicate props).\n"
         if moss_manga
-        else '"audit": one concise string (<=220 chars; discarded by the server) locking down PRE-OUTPUT SELF-CHECK '
+        else '"audit": one concise string (<=260 chars; discarded by the server) locking down PRE-OUTPUT SELF-CHECK '
         "items 1–5 before drafting (single instant, each character's left/right hands & held items matched 1-to-1, "
         "non-collinear object angles/contact boundary, no literal metaphors/symbolic names, visible silhouette/"
-        "hair colors/exclusions, no duplicate props, and outfit-based ref).\n"
+        "exclusions, no duplicate props, and CAST(each visible character's actual selected-Profile hair color, "
+        "eye color, and outfit-based ref — never a generic \"checked\" placeholder)).\n"
     )
 
     if multi_cut:
@@ -2616,7 +2625,7 @@ def _build_simple_shared_prompt_prefix(
                 + "3. " + audit_rule_text
                 + '4. "scenes": apply SCENE RULES for ALL assigned cuts in exact chronological order '
                 f"(matching CUT MARKERS METADATA) and emit {scene_shape_hint} with one scene object per assigned anchor. "
-                'Every character\'s visible outfit and hair at each cut anchor in "scenes" MUST agree with Zone 1 "outfit" at that anchor, '
+                'Every character\'s visible outfit, hair/eye color, and ref at each cut anchor in "scenes" MUST agree with Zone 1 "outfit" at that anchor and "audit" CAST (selected Profile hair/eye color unless physically changed in story), '
                 'and any newly created NPC in "npc" MUST use that exact design across every scene where they appear.'
                 + scene_extra_rules
                 + '\nReturn ONLY the raw JSON object {"outfit":{...},"audit":"...","scenes":[...]} '
@@ -2631,7 +2640,7 @@ def _build_simple_shared_prompt_prefix(
                 + "2. " + audit_rule_text
                 + f'3. "scenes": apply SCENE RULES for ALL assigned cuts in exact chronological order (matching CUT MARKERS METADATA) '
                 f"and emit {scene_shape_hint} with one scene object per assigned anchor. "
-                'Every character\'s visible outfit and hair at each cut anchor in "scenes" MUST agree with "outfit" at that anchor.'
+                'Every character\'s visible outfit, hair/eye color, and ref at each cut anchor in "scenes" MUST agree with "outfit" at that anchor and "audit" CAST (selected Profile hair/eye color unless physically changed in story).'
                 + scene_extra_rules
                 + '\nReturn ONLY the raw JSON object {"outfit":{...},"audit":"...","scenes":[...]}. '
                 'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
@@ -2646,7 +2655,7 @@ def _build_simple_shared_prompt_prefix(
                 + "2. " + audit_rule_text
                 + f'3. "scenes": apply SCENE RULES for ALL assigned cuts in exact chronological order (matching CUT MARKERS METADATA) '
                 f"and emit {scene_shape_hint} with one scene object per assigned anchor. "
-                "Respect each cut's CONFIRMED_OUTFIT_STATE for every character's visible outfit and hair, and use the exact "
+                "Respect each cut's CONFIRMED_OUTFIT_STATE and \"audit\" CAST for every character's visible outfit, hair/eye color, and ref, and use the exact "
                 'design from "npc" for any newly created NPC across every scene where they appear.'
                 + scene_extra_rules
                 + '\nReturn ONLY the raw JSON object {"audit":"...","scenes":[...]} '
@@ -2660,7 +2669,7 @@ def _build_simple_shared_prompt_prefix(
                 + "1. " + audit_rule_text
                 + f'2. "scenes": apply SCENE RULES for ALL assigned cuts in exact chronological order (matching CUT MARKERS METADATA) and emit '
                 f"{scene_shape_hint} with one scene object per assigned anchor. "
-                "Respect each cut's CONFIRMED_OUTFIT_STATE for every character's visible outfit and hair."
+                "Respect each cut's CONFIRMED_OUTFIT_STATE and \"audit\" CAST for every character's visible outfit, hair/eye color, and ref."
                 + scene_extra_rules
                 + '\nReturn ONLY the raw JSON object {"audit":"...","scenes":[...]}. '
                 'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
@@ -2683,7 +2692,7 @@ def _build_simple_shared_prompt_prefix(
                 + "3. " + audit_rule_text
                 + '4. "scene": apply SCENE RULES strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit '
                 + scene_shape_hint
-                + '. Every character\'s visible outfit and hair in "scene" MUST agree with Zone 1 "outfit", and any newly '
+                + '. Every character\'s visible outfit, hair/eye color, and ref in "scene" MUST agree with Zone 1 "outfit" and "audit" CAST (selected Profile hair/eye color unless physically changed in story), and any newly '
                 'created NPC in "npc" MUST use that exact design in "scene".'
                 + scene_extra_rules
                 + '\nReturn ONLY the raw JSON object {"outfit":{...},"audit":"...","scene":{...}} '
@@ -2697,7 +2706,7 @@ def _build_simple_shared_prompt_prefix(
                 + inline_outfit_rule
                 + "2. " + audit_rule_text
                 + f'3. "scene": apply SCENE RULES strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit {scene_shape_hint}. '
-                'Every character\'s visible outfit and hair in "scene" MUST agree with "outfit".'
+                'Every character\'s visible outfit, hair/eye color, and ref in "scene" MUST agree with "outfit" and "audit" CAST (selected Profile hair/eye color unless physically changed in story).'
                 + scene_extra_rules
                 + '\nReturn ONLY the raw JSON object {"outfit":{...},"audit":"...","scene":{...}}. '
                 'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'
@@ -2711,7 +2720,7 @@ def _build_simple_shared_prompt_prefix(
                 'NEW_NPC_CANDIDATES and emit {"characters": [...]} with one entry per requested candidate name copied verbatim.\n'
                 + "2. " + audit_rule_text
                 + f'3. "scene": apply SCENE RULES strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit {scene_shape_hint}. '
-                "Respect CONFIRMED_OUTFIT_STATE for every character's visible outfit and hair, and use the exact design from "
+                "Respect CONFIRMED_OUTFIT_STATE and \"audit\" CAST for every character's visible outfit, hair/eye color, and ref, and use the exact design from "
                 '"npc" for any newly created NPC.'
                 + scene_extra_rules
                 + '\nReturn ONLY the raw JSON object {"audit":"...","scene":{...}} '
@@ -2724,7 +2733,7 @@ def _build_simple_shared_prompt_prefix(
                 "Return ONE valid raw JSON object with keys in this EXACT order:\n"
                 + "1. " + audit_rule_text
                 + f'2. "scene": apply SCENE RULES strictly for THIS single cut (using the assigned anchor in CUT MARKER METADATA) and emit {scene_shape_hint}. '
-                "Respect CONFIRMED_OUTFIT_STATE for every character's visible outfit and hair."
+                "Respect CONFIRMED_OUTFIT_STATE and \"audit\" CAST for every character's visible outfit, hair/eye color, and ref."
                 + scene_extra_rules
                 + '\nReturn ONLY the raw JSON object {"audit":"...","scene":{...}}. '
                 'No prose, no markdown fences, no <lb-xnai> wrapper, and no "negative" field.'

@@ -247,6 +247,7 @@ export function IllustAutoBatch({ botName, characters, readOnly, initialIndices 
   const [runNames, setRunNames] = useState<string[]>([]);
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [busy, setBusy] = useState(false);
+  const [refreshingTransport, setRefreshingTransport] = useState(false);
   const [running, setRunning] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState("");
@@ -280,6 +281,56 @@ export function IllustAutoBatch({ botName, characters, readOnly, initialIndices 
   useEffect(() => { if (bodyRef.current) bodyRef.current.scrollTop = 0; }, [step]);
   useUnsavedChanges({ label: `${botName} 자동 대표 설정`, busy, busyLabel: deleteTarget ? "캐릭터 삭제 중" : running ? "대표 이미지 선택 중" : "후보 검색 중", modalTitle: `${botName} · 대표 이미지 일괄 설정` });
 
+  function applyTransport(response: IllustrationData) {
+    const nextMaxConcurrency = Math.max(1, Number(response.max_concurrency) || 1);
+    const nextDecisionMaxConcurrency = Math.max(1, Number(response.decision_max_concurrency) || 1);
+    const nextLegacyConfigured = response.llm_configured !== false;
+    const nextDecisionConfigured = Boolean(response.decision_configured);
+    const nextDecisionReason = String(response.decision_reason || "");
+    const nextDecisionModel = String(response.decision_model || "");
+    setMaxConcurrency(nextMaxConcurrency);
+    setDecisionMaxConcurrency(nextDecisionMaxConcurrency);
+    setLegacyConfigured(nextLegacyConfigured);
+    setDecisionConfigured(nextDecisionConfigured);
+    setDecisionReason(nextDecisionReason);
+    setDecisionModel(nextDecisionModel);
+    return {
+      maxConcurrency: nextMaxConcurrency,
+      decisionMaxConcurrency: nextDecisionMaxConcurrency,
+      legacyConfigured: nextLegacyConfigured,
+      decisionConfigured: nextDecisionConfigured,
+      decisionReason: nextDecisionReason,
+      decisionModel: nextDecisionModel,
+    };
+  }
+
+  async function refreshTransport() {
+    try {
+      const response = await api.request("bot_mode/auto_batch", { operation: "transport" });
+      return applyTransport(response);
+    } catch {
+      return {
+        maxConcurrency,
+        decisionMaxConcurrency,
+        legacyConfigured,
+        decisionConfigured,
+        decisionReason,
+        decisionModel,
+      };
+    }
+  }
+
+  async function openModeModal() {
+    if (!applicable.length || busy || readOnly || refreshingTransport) return;
+    setRefreshingTransport(true);
+    try {
+      await refreshTransport();
+      setModeModalOpen(true);
+    } finally {
+      setRefreshingTransport(false);
+    }
+  }
+
   async function search() {
     if (indexError || excludeError) { setError(indexError || excludeError); return; }
     setBusy(true); setError(""); setMessage(""); setRows([]); setResults({}); setGroupOverrides({}); setManualProfileSelections({}); setStatuses({}); setApplied(new Set());
@@ -298,12 +349,7 @@ export function IllustAutoBatch({ botName, characters, readOnly, initialIndices 
       setApplyMode(hasExistingRep ? "protect" : "push");
       setMaxCandidates(response.max_candidates || DEFAULT_MAX_CANDIDATES);
       setCharacterSearch(""); setRunNames([]);
-      setMaxConcurrency(response.max_concurrency || 1);
-      setDecisionMaxConcurrency(response.decision_max_concurrency || 1);
-      setLegacyConfigured(response.llm_configured !== false);
-      setDecisionConfigured(Boolean(response.decision_configured));
-      setDecisionReason(String(response.decision_reason || ""));
-      setDecisionModel(String(response.decision_model || ""));
+      applyTransport(response);
       if (!prompt) setPrompt(response.prompt);
       if (!decisionPrompt && response.decision_prompt) setDecisionPrompt(response.decision_prompt);
       setStep(2);
@@ -314,7 +360,6 @@ export function IllustAutoBatch({ botName, characters, readOnly, initialIndices 
   async function run(selectionMode: AutoRepresentativeSelectionMode) {
     const targets = applicable;
     if (!targets.length || busy || readOnly) return;
-    const concurrency = selectionMode === "decision" ? decisionMaxConcurrency : maxConcurrency;
     const activePrompt = selectionMode === "decision" ? decisionPrompt : prompt;
     setActiveSelectionMode(selectionMode);
     setStep(3);
@@ -431,6 +476,10 @@ export function IllustAutoBatch({ botName, characters, readOnly, initialIndices 
     };
 
     try {
+      const transport = await refreshTransport();
+      const concurrency = selectionMode === "decision"
+        ? transport.decisionMaxConcurrency
+        : transport.maxConcurrency;
       const instantStates: RunState[] = [];
       const visionStates: RunState[] = [];
       for (const state of states) {
@@ -654,8 +703,8 @@ export function IllustAutoBatch({ botName, characters, readOnly, initialIndices 
     <footer className="illust-auto-footer"><span className="field-help" role="status">{step === 1 ? busy ? "후보 이미지를 찾는 중…" : `${indices.length ? `검색 색인 ${indices.length}개` : "전체 이미지 검색"}${excludeIndices.length ? ` · 제외 ${excludeIndices.length}개` : ""}` : step === 2 ? `캐릭터 ${applicable.length}명 · 프로필 ${applicableProfileTotal}개 적용 예정` : running ? "백그라운드 실행 가능" : message}</span><div className="illust-actions">
       {step > 1 && <button type="button" className="button secondary" disabled={busy} onClick={() => { setStep(step === 3 ? 2 : 1); setError(""); }}><ChevronLeft size={16} />{step === 3 ? "후보 확인" : "검색 조건 수정"}</button>}
       {step === 1 && <button type="button" className="button primary" disabled={busy || readOnly || !!indexError || !!excludeError || !remainingCharacters.length} onClick={() => void search()}><Search size={16} />{busy ? "후보 검색 중…" : "다음 · 캐릭터와 후보 확인"}<ChevronRight size={16} /></button>}
-      {step === 2 && <button type="button" className="button primary" disabled={busy || readOnly || !applicable.length} onClick={() => { if (applicable.length && !busy && !readOnly) setModeModalOpen(true); }}><Sparkles size={16} />자동 대표 설정 실행{applicable.length ? ` · ${applicable.length}명` : ""}</button>}
-      {step === 3 && (running ? <button type="button" className="button secondary" disabled={stopping} onClick={() => { stop.current = true; setStopping(true); }}><Square size={15} />{stopping ? "현재 비교 후 중단…" : "중단"}</button> : <>{!!applicable.length && <button type="button" className="button secondary" disabled={readOnly} onClick={() => { if (applicable.length && !busy && !readOnly) setModeModalOpen(true); }}>남은 {applicable.length}명 다시 실행</button>}<button type="button" className="button primary" onClick={onClose}><Check size={16} />완료</button></>)}
+      {step === 2 && <button type="button" className="button primary" disabled={busy || readOnly || refreshingTransport || !applicable.length} onClick={() => { void openModeModal(); }}><Sparkles size={16} />자동 대표 설정 실행{applicable.length ? ` · ${applicable.length}명` : ""}</button>}
+      {step === 3 && (running ? <button type="button" className="button secondary" disabled={stopping} onClick={() => { stop.current = true; setStopping(true); }}><Square size={15} />{stopping ? "현재 비교 후 중단…" : "중단"}</button> : <>{!!applicable.length && <button type="button" className="button secondary" disabled={readOnly || refreshingTransport} onClick={() => { void openModeModal(); }}>남은 {applicable.length}명 다시 실행</button>}<button type="button" className="button primary" onClick={onClose}><Check size={16} />완료</button></>)}
     </div></footer>
     {detailRow && <Modal title={`${detailRow.character} · 프로필별 후보`} onClose={() => setDetailCharacter("")} backgroundable={false} className="illust-auto-candidates-modal">
       <div className="illust-auto-candidate-table" tabIndex={0} role="region" aria-label={`${detailRow.character} 프로필별 후보`}>

@@ -12,6 +12,7 @@ from modes.character_lore import (
     classify_lore_images, format_character_lore, generate_lore_npc_cards, normalize_character_lore,
 )
 from modes.illustration_npc import generate_cards, parse_candidates
+from modes.visual_profiles import MAX_VISUAL_CARDS
 from settings_illustration_prepare import prepare_npc_representative
 from settings_illustration_regeneration import render_character_image
 
@@ -97,10 +98,6 @@ def register_lore_npcs(server):
             if any(character["name"].casefold() == name.casefold() for character in bot.get("characters", [])):
                 return web.json_response({"created": False})
 
-            async def render(root, render_bot):
-                return await render_character_image(server, root, render_bot, snapshot,
-                    npc_generated=True, label=f"NPC 대표 이미지 · {name}")
-
             def _has_appearance_tags(card_dict) -> bool:
                 if not isinstance(card_dict, dict):
                     return False
@@ -114,7 +111,14 @@ def register_lore_npcs(server):
             prepared_cards = None
             profiles = candidate.get("profiles") if isinstance(candidate.get("profiles"), list) else []
             has_prepared_appearance = (
-                _has_appearance_tags(profiles[0].get("card") if profiles and isinstance(profiles[0], dict) else profiles[0] if profiles else None)
+                all(
+                    _has_appearance_tags(
+                        profile.get("card")
+                        if isinstance(profile, dict) and isinstance(profile.get("card"), dict)
+                        else profile
+                    )
+                    for profile in profiles
+                )
                 if profiles
                 else _has_appearance_tags(candidate.get("card"))
             )
@@ -132,6 +136,24 @@ def register_lore_npcs(server):
                 if len(source) > 24000:
                     source = candidates[0]["description"]
                 prompts = pipeline.load_prompt_files(workshop)
+
+            total_profiles = min(len(profiles), MAX_VISUAL_CARDS) if (profiles and has_prepared_appearance) else 1
+            rendered_count = 0
+
+            async def render(root, render_bot):
+                nonlocal rendered_count
+                rendered_count += 1
+                if total_profiles > 1:
+                    card_label = str(((root.get("visual_cards") or [{}])[0]).get("label") or "").strip()
+                    label = (
+                        f"NPC 대표 이미지 · {name} · {card_label} ({rendered_count}/{total_profiles})"
+                        if card_label
+                        else f"NPC 대표 이미지 · {name} ({rendered_count}/{total_profiles})"
+                    )
+                else:
+                    label = f"NPC 대표 이미지 · {name}"
+                return await render_character_image(server, root, render_bot, snapshot,
+                    npc_generated=True, label=label)
             result = await run(body, generate_cards, manager=server.bot_mode, bot_name=bot_name, candidates=candidates,
                 prompts=prompts, past_text="", segmented=source, prepared_cards=prepared_cards,
                 toggles=snapshot["illustration_context_toggles"], stream_notify=None, render_image=render,

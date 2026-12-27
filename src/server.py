@@ -3646,12 +3646,13 @@ async def save_backup(
     # 워커 스레드에서 일괄 수행해 이미지 서빙과 폴링 응답이 멈추지 않게 한다.
     webp_quality = get_backup_webp_quality()
     webp_lossless = get_backup_webp_lossless()
+    webp_path = os.path.join(backup_dir, f"{base_name}.webp")
+    webp_tmp_path = os.path.join(backup_dir, f".{base_name}.webp.tmp")
 
     def _write_backup_artifacts_sync():
         try:
             with Image.open(BytesIO(image_bytes)) as img:
                 image_size = (int(img.size[0]), int(img.size[1]))
-                webp_path = os.path.join(backup_dir, f"{base_name}.webp")
 
                 # EXIF에 원본 워크플로우 삽입 (ComfyUI 호환)
                 exif_bytes = None
@@ -3684,19 +3685,24 @@ async def save_backup(
                     save_kwargs["exif"] = exif_bytes
 
                 if img.mode == "RGBA":
-                    img.save(webp_path, **save_kwargs)
+                    img.save(webp_tmp_path, **save_kwargs)
                 else:
-                    img.convert("RGB").save(webp_path, **save_kwargs)
+                    img.convert("RGB").save(webp_tmp_path, **save_kwargs)
         except Exception as e:
             print(f"[BACKUP] ✗ 이미지 로드 실패: {e}")
+            try:
+                if os.path.exists(webp_tmp_path):
+                    os.remove(webp_tmp_path)
+            except OSError:
+                pass
             return None, "", None
 
         orig_size = len(image_bytes)
-        webp_size = os.path.getsize(webp_path)
+        webp_size = os.path.getsize(webp_tmp_path)
         backup_webp_bytes = None
         if webp_size < orig_size:
             try:
-                with open(webp_path, "rb") as f:
+                with open(webp_tmp_path, "rb") as f:
                     backup_webp_bytes = f.read()
             except OSError:
                 backup_webp_bytes = None
@@ -3827,81 +3833,115 @@ async def save_backup(
             f"[BACKUP:VISUAL_PROFILE] 상태 저장: base={base_name}, "
             f"states={backup_visual_states}"
         )
-    if manual_character_tags:
-        # Keep the exact editable inputs with their image, independent of later card edits.
-        def _resolve_manual_tag_snapshots_sync():
-            snapshots = copy.deepcopy(manual_character_tags)
-            previous_versions = {name: 0 for name in snapshots}
-            for previous_path in glob.glob(os.path.join(backup_dir, "*_info.json")):
-                previous_name = os.path.basename(previous_path)[:-len("_info.json")]
-                previous_info = _read_backup_info_for_scan(backup_dir, previous_name) or {}
-                if previous_info.get("bot_name") != bot_name:
-                    continue
-                for name, snapshot in snapshots.items():
-                    previous = (previous_info.get("manual_character_tags") or {}).get(name)
-                    if isinstance(previous, dict) and previous.get("visual_profile_id") == snapshot.get("visual_profile_id"):
-                        previous_versions[name] = max(previous_versions[name], int(previous.get("version") or 0))
-            for name, snapshot in snapshots.items():
-                snapshot["version"] = previous_versions[name] + 1
-            return snapshots
+    manual_tag_snapshots = None
+    try:
+        if manual_character_tags:
+            # Keep the exact editable inputs with their image, independent of later card edits.
+            import backup_manual_tag_index
 
-        snapshots = await asyncio.to_thread(_resolve_manual_tag_snapshots_sync)
-        info_to_save["manual_character_tags"] = snapshots
-        print(f"[BACKUP:MANUAL_HISTORY] 버전 저장: base={base_name}, bot={bot_name!r}, versions="
-              f"{ {name: item['version'] for name, item in snapshots.items()} }")
-    # LLM 흐름 추적: 이 백업을 만든 삽화 파이프라인(MULTI-CHAR-MASK~CALL3)이 거친
-    # 모든 LLM 호출의 history_id. 프론트의 "LLM 흐름" 버튼이 lighbd_history.jsonl
-    # 에서 이 id들로 레코드를 정확히 매칭해 자르기 없이 보여준다. 빈 목록이면 버튼 비활성.
-    if llm_trace:
-        try:
-            info_to_save["llm_trace"] = [str(x) for x in llm_trace if str(x).strip()]
-        except Exception as e:
-            print(f"[BACKUP] llm_trace 정규화 실패, 무시: {e}")
-            traceback.print_exc()
-    # LLM 흐름 ① FINAL RESULT: 이 백업 이미지에 사용된 구조화 결과(raw_positive V3 +
-    # 등장 캐릭터 영문 이름). 프론트 "LLM 흐름" 모달 상단 블럭과 ③ 캐릭터 원본(lb.extra)
-    # 매칭에 쓴다. descriptor가 없는 경로(자동 복원/수동)면 None → 저장 안 함.
-    if isinstance(llm_final_result, dict) and (
-        str(llm_final_result.get("raw_positive") or "").strip()
-        or list(llm_final_result.get("character_names") or [])
-    ):
-        try:
-            info_to_save["llm_final_result"] = {
-                "raw_positive": str(llm_final_result.get("raw_positive") or ""),
-                "character_names": [
-                    str(n).strip()
-                    for n in (llm_final_result.get("character_names") or [])
-                    if str(n).strip()
-                ],
-            }
-            final_visual_states = _normalize_illustration_visual_states(
-                llm_final_result.get("visual_states"),
-                context=f"llm_final_result:{prompt_id}",
+            manual_tag_snapshots = await asyncio.to_thread(
+                backup_manual_tag_index.allocate_manual_tag_versions,
+                backup_dir,
+                base_name,
+                bot_name,
+                manual_character_tags,
             )
-            if final_visual_states:
-                info_to_save["llm_final_result"]["visual_states"] = final_visual_states
-            if llm_final_result.get("manga_page"):
-                info_to_save["llm_final_result"]["manga_page"] = copy.deepcopy(llm_final_result["manga_page"])
-            if llm_final_result.get("composite_scene"):
-                info_to_save["llm_final_result"]["composite_scene"] = copy.deepcopy(llm_final_result["composite_scene"])
-        except Exception as e:
-            print(f"[BACKUP] llm_final_result 정규화 실패, 무시: {e}")
-            traceback.print_exc()
+            info_to_save["manual_character_tags"] = manual_tag_snapshots
+            print(f"[BACKUP:MANUAL_HISTORY] 버전 저장: base={base_name}, bot={bot_name!r}, versions="
+                  f"{ {name: item['version'] for name, item in manual_tag_snapshots.items()} }")
+        # LLM 흐름 추적: 이 백업을 만든 삽화 파이프라인(MULTI-CHAR-MASK~CALL3)이 거친
+        # 모든 LLM 호출의 history_id. 프론트의 "LLM 흐름" 버튼이 lighbd_history.jsonl
+        # 에서 이 id들로 레코드를 정확히 매칭해 자르기 없이 보여준다. 빈 목록이면 버튼 비활성.
+        if llm_trace:
+            try:
+                info_to_save["llm_trace"] = [str(x) for x in llm_trace if str(x).strip()]
+            except Exception as e:
+                print(f"[BACKUP] llm_trace 정규화 실패, 무시: {e}")
+                traceback.print_exc()
+        # LLM 흐름 ① FINAL RESULT: 이 백업 이미지에 사용된 구조화 결과(raw_positive V3 +
+        # 등장 캐릭터 영문 이름). 프론트 "LLM 흐름" 모달 상단 블럭과 ③ 캐릭터 원본(lb.extra)
+        # 매칭에 쓴다. descriptor가 없는 경로(자동 복원/수동)면 None → 저장 안 함.
+        if isinstance(llm_final_result, dict) and (
+            str(llm_final_result.get("raw_positive") or "").strip()
+            or list(llm_final_result.get("character_names") or [])
+        ):
+            try:
+                info_to_save["llm_final_result"] = {
+                    "raw_positive": str(llm_final_result.get("raw_positive") or ""),
+                    "character_names": [
+                        str(n).strip()
+                        for n in (llm_final_result.get("character_names") or [])
+                        if str(n).strip()
+                    ],
+                }
+                final_visual_states = _normalize_illustration_visual_states(
+                    llm_final_result.get("visual_states"),
+                    context=f"llm_final_result:{prompt_id}",
+                )
+                if final_visual_states:
+                    info_to_save["llm_final_result"]["visual_states"] = final_visual_states
+                if llm_final_result.get("manga_page"):
+                    info_to_save["llm_final_result"]["manga_page"] = copy.deepcopy(llm_final_result["manga_page"])
+                if llm_final_result.get("composite_scene"):
+                    info_to_save["llm_final_result"]["composite_scene"] = copy.deepcopy(llm_final_result["composite_scene"])
+            except Exception as e:
+                print(f"[BACKUP] llm_final_result 정규화 실패, 무시: {e}")
+                traceback.print_exc()
 
-    flow_run_id = illustration_flow.record_backup(base_name, preview_image_bytes=backup_webp_bytes)
-    if flow_run_id:
-        info_to_save["illustration_flow_run_id"] = flow_run_id
-    info_path = os.path.join(backup_dir, f"{base_name}_info.json")
+        flow_run_id = illustration_flow.record_backup(base_name, preview_image_bytes=backup_webp_bytes)
+        if flow_run_id:
+            info_to_save["illustration_flow_run_id"] = flow_run_id
+        info_path = os.path.join(backup_dir, f"{base_name}_info.json")
 
-    def _finish_backup_io_sync():
-        with open(info_path, "w", encoding="utf-8") as f:
-            json.dump(info_to_save, f, indent=2, ensure_ascii=False)
-        cleanup_backups(backup_dir)
+        def _finish_backup_io_sync():
+            with open(info_path, "w", encoding="utf-8") as f:
+                json.dump(info_to_save, f, indent=2, ensure_ascii=False)
+            try:
+                info_stat = os.stat(info_path)
+                info_signature = (int(info_stat.st_mtime_ns), int(info_stat.st_size))
+            except OSError:
+                info_signature = None
+            os.replace(webp_tmp_path, webp_path)
+            if manual_tag_snapshots is not None:
+                import backup_manual_tag_index
 
-    # 4) 메타데이터 기록 및 오래된 백업 정리 — 워크숍별 폴더에서만 정리한다.
-    await asyncio.to_thread(_finish_backup_io_sync)
-    # 5) 필터 인덱스 캐시 무효화 (신규 백업 + 정리된 백업 반영)
-    _invalidate_backup_filter_cache(backup_dir)
+                backup_manual_tag_index.record_manual_tag_backup(
+                    backup_dir,
+                    base_name,
+                    bot_name,
+                    manual_tag_snapshots,
+                    info_signature=info_signature,
+                )
+            deleted_names = cleanup_backups(backup_dir) or []
+            return deleted_names, info_signature
+
+        # 4) 메타데이터 기록 및 오래된 백업 정리 — 워크숍별 폴더에서만 정리한다.
+        deleted_names, info_signature = await asyncio.to_thread(_finish_backup_io_sync)
+    except Exception:
+        try:
+            if os.path.exists(webp_tmp_path):
+                os.remove(webp_tmp_path)
+        except OSError:
+            pass
+        if manual_character_tags:
+            import backup_manual_tag_index
+
+            backup_manual_tag_index.release_manual_tag_reservation(backup_dir, base_name)
+        raise
+
+    # 5) 필터 인덱스 캐시 증분 갱신 (신규 백업 + 정리된 백업 반영)
+    _invalidate_backup_filter_cache(
+        backup_dir,
+        added={
+            base_name: (
+                bot_name or "",
+                gen_method or "",
+                workshop or "",
+                info_signature,
+            )
+        },
+        removed=deleted_names,
+    )
 
     # 5) 프론트엔드에 새 백업 생성 알림
     await notify_frontend("backup_created", {"name": base_name})
@@ -3913,11 +3953,22 @@ def cleanup_backups(backup_dir: str = ""):
     """Keep the newest backups within the configured limit, regardless of reviews."""
     max_count = app_config.get("backup_max_count", DEFAULT_MAX_BACKUP_IMAGES)
     backup_dir = backup_dir or get_backup_base_dir()
-    files = []
-    for pattern in ("*.webp", "*.avif"):
-        files.extend(glob.glob(os.path.join(backup_dir, pattern)))
-    files = sorted(set(files), key=os.path.getmtime, reverse=True)
-    old_files = files[max_count:]
+    dated_files = []
+    try:
+        with os.scandir(backup_dir) as entries:
+            for entry in entries:
+                if os.path.splitext(entry.name)[1].lower() not in {".webp", ".avif"}:
+                    continue
+                try:
+                    if entry.is_file():
+                        dated_files.append((entry.stat().st_mtime, entry.path))
+                except FileNotFoundError:
+                    continue
+    except FileNotFoundError:
+        return []
+    dated_files.sort(reverse=True)
+    old_files = [path for _, path in dated_files[max_count:]]
+    deleted_names = []
     for old_file in old_files:
         base, _image_extension = os.path.splitext(old_file)
         for ext in [".webp", ".avif", ".json", ".txt", "_info.json", "_enhanced.txt", "_chat.txt", "_wildcard.json", "_submitted_prompt.json"]:
@@ -3930,6 +3981,7 @@ def cleanup_backups(backup_dir: str = ""):
                 traceback.print_exc()
         # 후처리 원본(_raw 서브디렉토리)도 함께 정리 — 고아 원본 방지.
         backup_name = os.path.basename(base)
+        deleted_names.append(backup_name)
         for raw_extension in (".webp", ".avif"):
             raw_path = os.path.join(backup_dir, "_raw", backup_name + raw_extension)
             try:
@@ -3948,6 +4000,11 @@ def cleanup_backups(backup_dir: str = ""):
             except Exception as exc:
                 print(f"[BACKUP:CLEANUP] poster 삭제 실패: path={poster_path!r}, error={exc}")
                 traceback.print_exc()
+    if deleted_names:
+        import backup_manual_tag_index
+
+        backup_manual_tag_index.remove_manual_tag_backups(backup_dir, deleted_names)
+    return deleted_names
 
 
 # ─── ComfyUI 프록시 ─────────────────────────────────────
@@ -6996,7 +7053,7 @@ async def process_prompt(prompt_id: str, incoming_prompt: dict, raw_body: dict, 
                             settings, character_count=2 if is_multi else 1,
                         )
                         settings = {**settings, "img_w": int(fallback_w), "img_h": int(fallback_h)}
-                if runtime_snapshot.get("npc_render_bot") is not None:
+                if runtime_snapshot.get("npc_render_bot") is not None and not runtime_snapshot.get("helper_allow_reference"):
                     # The first representative has no existing identity image.
                     settings = {
                         **settings,
@@ -19266,9 +19323,95 @@ def _backup_image_kind(path: str) -> bool:
         return False
 
 
-def _invalidate_backup_filter_cache(backup_dir: str | None = None):
+def _invalidate_backup_filter_cache(
+    backup_dir: str | None = None,
+    *,
+    added: dict | None = None,
+    removed: list[str] | set[str] | tuple[str, ...] | None = None,
+):
     """Retain indexed metadata while refreshing added/deleted backups."""
     with _backup_filter_lock:
+        if backup_dir and (added or removed):
+            cache = _backup_filter_caches.get(backup_dir)
+            is_building = backup_dir in _backup_filter_building
+            if cache is not None:
+                name_to_bot = dict(cache.get("name_to_bot") or {})
+                name_to_method = dict(cache.get("name_to_method") or {})
+                name_to_workshop = dict(cache.get("name_to_workshop") or {})
+                name_to_info_signature = dict(cache.get("name_to_info_signature") or {})
+                bot_counts = dict(cache.get("bot_counts") or {})
+                method_counts = dict(cache.get("method_counts") or {})
+
+                def _dec(counts: dict, key: str) -> None:
+                    new_count = counts.get(key, 0) - 1
+                    if new_count <= 0:
+                        counts.pop(key, None)
+                    else:
+                        counts[key] = new_count
+
+                removed_count = 0
+                for base in (removed or ()):
+                    existed = base in name_to_bot or base in name_to_method
+                    if existed:
+                        removed_count += 1
+                    if base in name_to_bot:
+                        _dec(bot_counts, name_to_bot.pop(base))
+                    if base in name_to_method:
+                        _dec(method_counts, name_to_method.pop(base))
+                    name_to_workshop.pop(base, None)
+                    name_to_info_signature.pop(base, None)
+
+                added_new_count = 0
+                for base, entry in (added or {}).items():
+                    bn, gm, ws, info_sig = entry
+                    if base in name_to_bot:
+                        _dec(bot_counts, name_to_bot[base])
+                    else:
+                        added_new_count += 1
+                    if base in name_to_method:
+                        _dec(method_counts, name_to_method[base])
+                    name_to_bot[base] = bn
+                    name_to_method[base] = gm
+                    name_to_workshop[base] = ws
+                    name_to_info_signature[base] = info_sig
+                    bot_counts[bn] = bot_counts.get(bn, 0) + 1
+                    method_counts[gm] = method_counts.get(gm, 0) + 1
+
+                if not cache.get("building", False) and not is_building:
+                    count = len(name_to_bot)
+                    _backup_filter_caches[backup_dir] = {
+                        "name_to_bot": name_to_bot,
+                        "name_to_method": name_to_method,
+                        "name_to_workshop": name_to_workshop,
+                        "name_to_info_signature": name_to_info_signature,
+                        "bot_counts": bot_counts,
+                        "method_counts": method_counts,
+                        "total": count,
+                        "total_files": count,
+                        "scanned": count,
+                        "building": False,
+                    }
+                    return
+
+                total_files = max(
+                    len(name_to_bot),
+                    int(cache.get("total_files", len(name_to_bot))) + added_new_count - removed_count,
+                )
+                _backup_filter_caches[backup_dir] = {
+                    "name_to_bot": name_to_bot,
+                    "name_to_method": name_to_method,
+                    "name_to_workshop": name_to_workshop,
+                    "name_to_info_signature": name_to_info_signature,
+                    "bot_counts": bot_counts,
+                    "method_counts": method_counts,
+                    "total": len(name_to_bot),
+                    "total_files": total_files,
+                    "scanned": len(name_to_bot),
+                    "building": True,
+                }
+            _backup_filter_gens[backup_dir] = _backup_filter_gens.get(backup_dir, 0) + 1
+            return
+
         targets = [backup_dir] if backup_dir else list(
             set(_backup_filter_caches) | set(_backup_filter_gens))
         for target in targets:
@@ -19311,107 +19454,138 @@ def _schedule_backup_filter_build(backup_dir: str):
 
 def _build_backup_filter_cache_background(backup_dir: str, my_gen: int):
     """(백그라운드 스레드) info 파일을 100장 단위로 읽어 캐시를 점진적 갱신한다.
-    my_gen과 세대가 다르면(도중 무효화) 즉시 중단한다."""
+    도중 세대가 변경되면 최신 세대로 재시작해 building=True 고착을 방지한다."""
     try:
-        t0 = time.time()
-        files = []
-        for _pat in ("*.webp", "*.avif"):
-            files.extend(glob.glob(os.path.join(backup_dir, _pat)))
-        files.sort(reverse=True)  # Timestamped names put new backups first.
-        total = len(files)
-        name_to_bot = {}
-        name_to_method = {}
-        name_to_workshop = {}
-        name_to_info_signature = {}
-        # Backups already bound to a flow run inherit that run's workshop even
-        # when their _info.json predates the workshop stamp.
-        flow_workshops = illustration_flow.backup_workshops()
-        bot_counts = {}
-        method_counts = {}
-        scanned = 0
-        with _backup_filter_lock:
-            previous = _backup_filter_caches.get(backup_dir) or {}
-        previous_bots = previous.get("name_to_bot", {})
-        previous_methods = previous.get("name_to_method", {})
-        previous_workshops = previous.get("name_to_workshop", {})
-        previous_signatures = previous.get("name_to_info_signature", {})
-
-        def _publish(building: bool):
-            """Publish an immutable snapshot atomically for the current generation."""
+        while True:
+            t0 = time.time()
+            files = []
+            try:
+                with os.scandir(backup_dir) as entries:
+                    for entry in entries:
+                        if os.path.splitext(entry.name)[1].lower() not in {".webp", ".avif"}:
+                            continue
+                        try:
+                            if entry.is_file():
+                                files.append(entry.path)
+                        except OSError:
+                            continue
+            except FileNotFoundError:
+                files = []
+            files.sort(reverse=True)  # Timestamped names put new backups first.
+            total = len(files)
+            name_to_bot = {}
+            name_to_method = {}
+            name_to_workshop = {}
+            name_to_info_signature = {}
+            # Backups already bound to a flow run inherit that run's workshop even
+            # when their _info.json predates the workshop stamp.
+            flow_workshops = illustration_flow.backup_workshops()
+            bot_counts = {}
+            method_counts = {}
+            scanned = 0
             with _backup_filter_lock:
-                if _backup_filter_gens.get(backup_dir, 0) != my_gen:
-                    return None  # 세대 변경 → 중단 신호
-                snapshot = {
-                    "name_to_bot": dict(name_to_bot),
-                    "name_to_method": dict(name_to_method),
-                    "name_to_workshop": dict(name_to_workshop),
-                    "name_to_info_signature": dict(name_to_info_signature),
-                    "bot_counts": dict(bot_counts),
-                    "method_counts": dict(method_counts),
-                    "total": scanned,
-                    "total_files": total,
-                    "scanned": scanned,
-                    "building": building,
-                }
-                _backup_filter_caches[backup_dir] = snapshot
-                return snapshot
+                previous = _backup_filter_caches.get(backup_dir) or {}
+            previous_bots = previous.get("name_to_bot", {})
+            previous_methods = previous.get("name_to_method", {})
+            previous_workshops = previous.get("name_to_workshop", {})
+            previous_signatures = previous.get("name_to_info_signature", {})
 
-        for i, f in enumerate(files):
-            if i % _BACKUP_FILTER_BUILD_BATCH == 0:
-                # 도중 무효화되었거나, 부분 결과를 한 번 발행하여 UI가 점진 응답.
-                snap = _publish(building=True)
-                if snap is None:
-                    print("[BACKUP_FILTER] 빌드 중단(세대 변경)")
-                    return
-            base = os.path.splitext(os.path.basename(f))[0]
-            bn = ""
-            gm = ""
-            ws = ""
-            info_path = os.path.join(backup_dir, f"{base}_info.json")
-            try:
-                info_stat = os.stat(info_path)
-                info_signature = (info_stat.st_mtime_ns, info_stat.st_size)
-            except OSError:
-                info_signature = None
-            name_to_info_signature[base] = info_signature
-            if base in previous_bots and previous_signatures.get(base) == info_signature:
-                bn = previous_bots[base]
-                gm = previous_methods.get(base, "")
-                ws = previous_workshops.get(base, "")
-            elif info_signature is not None:
+            def _publish(building: bool):
+                """Publish an immutable snapshot atomically for the current generation."""
+                with _backup_filter_lock:
+                    if _backup_filter_gens.get(backup_dir, 0) != my_gen:
+                        return None  # 세대 변경 → 재시작 신호
+                    snapshot = {
+                        "name_to_bot": dict(name_to_bot),
+                        "name_to_method": dict(name_to_method),
+                        "name_to_workshop": dict(name_to_workshop),
+                        "name_to_info_signature": dict(name_to_info_signature),
+                        "bot_counts": dict(bot_counts),
+                        "method_counts": dict(method_counts),
+                        "total": scanned,
+                        "total_files": total,
+                        "scanned": scanned,
+                        "building": building,
+                    }
+                    _backup_filter_caches[backup_dir] = snapshot
+                    return snapshot
+
+            restarted = False
+            for i, f in enumerate(files):
+                if i % _BACKUP_FILTER_BUILD_BATCH == 0:
+                    # 도중 무효화되었거나, 부분 결과를 한 번 발행하여 UI가 점진 응답.
+                    snap = _publish(building=True)
+                    if snap is None:
+                        print("[BACKUP_FILTER] 빌드 재시작(세대 변경)")
+                        restarted = True
+                        break
+                base = os.path.splitext(os.path.basename(f))[0]
+                bn = ""
+                gm = ""
+                ws = ""
+                info_path = os.path.join(backup_dir, f"{base}_info.json")
                 try:
-                    with open(info_path, "r", encoding="utf-8") as fp:
-                        d = json.load(fp)
-                        bn = d.get("bot_name", "") or ""
-                        gm = d.get("gen_method", "") or ""
-                        ws = d.get("workshop", "") or ""
-                except Exception as e:
-                    print(f"[BACKUP_FILTER] ⚠ info 읽기 실패 {base}: {e}")
-                    bn = ""
-                    gm = ""
-                    ws = ""
-            if ws not in illustration_flow.WORKSHOPS:
-                ws = flow_workshops.get(base, "")
-            name_to_bot[base] = bn
-            name_to_method[base] = gm
-            name_to_workshop[base] = ws
-            bot_counts[bn] = bot_counts.get(bn, 0) + 1
-            method_counts[gm] = method_counts.get(gm, 0) + 1
-            scanned += 1
+                    info_stat = os.stat(info_path)
+                    info_signature = (info_stat.st_mtime_ns, info_stat.st_size)
+                except OSError:
+                    info_signature = None
+                name_to_info_signature[base] = info_signature
+                if base in previous_bots and previous_signatures.get(base) == info_signature:
+                    bn = previous_bots[base]
+                    gm = previous_methods.get(base, "")
+                    ws = previous_workshops.get(base, "")
+                elif info_signature is not None:
+                    try:
+                        with open(info_path, "r", encoding="utf-8") as fp:
+                            d = json.load(fp)
+                            bn = d.get("bot_name", "") or ""
+                            gm = d.get("gen_method", "") or ""
+                            ws = d.get("workshop", "") or ""
+                            if isinstance(d, dict) and d.get("manual_character_tags"):
+                                import backup_manual_tag_index
 
-        snap = _publish(building=False)
-        if snap is None:
-            print("[BACKUP_FILTER] 빌드 중단(세대 변경, 완료 직전)")
+                                backup_manual_tag_index.observe_backup_info(
+                                    backup_dir,
+                                    base,
+                                    d,
+                                    info_signature,
+                                )
+                    except Exception as e:
+                        print(f"[BACKUP_FILTER] ⚠ info 읽기 실패 {base}: {e}")
+                        bn = ""
+                        gm = ""
+                        ws = ""
+                if ws not in illustration_flow.WORKSHOPS:
+                    ws = flow_workshops.get(base, "")
+                name_to_bot[base] = bn
+                name_to_method[base] = gm
+                name_to_workshop[base] = ws
+                bot_counts[bn] = bot_counts.get(bn, 0) + 1
+                method_counts[gm] = method_counts.get(gm, 0) + 1
+                scanned += 1
+
+            if restarted:
+                with _backup_filter_lock:
+                    my_gen = _backup_filter_gens.get(backup_dir, 0)
+                continue
+
+            snap = _publish(building=False)
+            if snap is None:
+                print("[BACKUP_FILTER] 빌드 재시작(세대 변경, 완료 직전)")
+                with _backup_filter_lock:
+                    my_gen = _backup_filter_gens.get(backup_dir, 0)
+                continue
+
+            print(f"[BACKUP_FILTER] 캐시 구축 완료: {total}개, {time.time() - t0:.2f}s")
+            # 프론트엔드에 빌드 완료 알림 (필터 드롭다운 최종 갱신용)
+            if _main_event_loop is not None:
+                try:
+                    asyncio.run_coroutine_threadsafe(notify_frontend("backup_filter_ready", {
+                        "total": total, "elapsed": round(time.time() - t0, 2)
+                    }), _main_event_loop)
+                except Exception as e:
+                    print(f"[BACKUP_FILTER] 완료 알림 전송 실패: {e}")
             return
-        print(f"[BACKUP_FILTER] 캐시 구축 완료: {total}개, {time.time() - t0:.2f}s")
-        # 프론트엔드에 빌드 완료 알림 (필터 드롭다운 최종 갱신용)
-        if _main_event_loop is not None:
-            try:
-                asyncio.run_coroutine_threadsafe(notify_frontend("backup_filter_ready", {
-                    "total": total, "elapsed": round(time.time() - t0, 2)
-                }), _main_event_loop)
-            except Exception as e:
-                print(f"[BACKUP_FILTER] 완료 알림 전송 실패: {e}")
     except Exception:
         traceback.print_exc()
     finally:
@@ -20675,8 +20849,8 @@ async def handle_api_backups(request: web.Request) -> web.Response:
                             dated_files.append((entry.stat().st_mtime, entry.path))
                     except FileNotFoundError:
                         continue  # Retention cleanup may run alongside this scan.
-            return [path for _, path in sorted(dated_files, reverse=True)]
-        files = scan_files()
+            return sorted(dated_files, reverse=True)
+        dated_files = scan_files()
 
         manual_character = str(request.query.get("manual_character") or "").strip()
         if manual_character:
@@ -20691,9 +20865,31 @@ async def handle_api_backups(request: web.Request) -> web.Response:
                     print(f"[MANUAL_HISTORY] 기본 카드 조회 실패: bot={bot_name!r}, character={manual_character!r}, error={error}")
                     traceback.print_exc()
                     return web.json_response({"error": str(error)}, status=400)
+            import backup_manual_tag_index
+
+            file_by_base = {
+                os.path.splitext(os.path.basename(path))[0]: (path, mtime)
+                for mtime, path in dated_files
+            }
+            candidates = backup_manual_tag_index.find_matching_backups(
+                backup_dir,
+                bot_name,
+                manual_character,
+                profile_id,
+            )
+            ranked = []
+            for base, version in candidates:
+                matched_file = file_by_base.get(base)
+                if matched_file is None:
+                    continue
+                path, mtime = matched_file
+                ranked.append((version, mtime, base, path))
+            ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
             versions = []
-            for path in files:
-                base, extension = os.path.splitext(os.path.basename(path))
+            for _version, mtime, base, path in ranked:
+                if len(versions) >= 8:
+                    break
+                extension = os.path.splitext(os.path.basename(path))[1]
                 info = _read_backup_info_for_scan(backup_dir, base) or {}
                 snapshot = (info.get("manual_character_tags") or {}).get(manual_character)
                 if (info.get("bot_name") == bot_name and isinstance(snapshot, dict)
@@ -20701,13 +20897,14 @@ async def handle_api_backups(request: web.Request) -> web.Response:
                     versions.append({
                         "name": base,
                         "image_url": f"/api/backup_image/{base}{extension}",
-                        "mtime": os.path.getmtime(path),
+                        "mtime": mtime,
                         "character_tags": snapshot,
                     })
-            versions.sort(key=lambda item: (item["character_tags"].get("version", 0), item["mtime"]), reverse=True)
             print(f"[MANUAL_HISTORY] 버전 조회: bot={bot_name!r}, character={manual_character!r}, "
-                  f"profile={profile_id!r}, found={len(versions)}, shown={min(8, len(versions))}")
+                  f"profile={profile_id!r}, found={len(ranked)}, shown={len(versions)}")
             return web.json_response({"backups": versions[:8], "limit": 8, "has_more": False})
+
+        files = [path for _, path in dated_files]
 
         # 공방 범위는 위에서 고른 폴더 자체로 이미 분리되어 있다. 폴더 안의
         # 백업을 workshop 태그로 한 번 더 걸러내지 않는다(로딩 후 필터링 금지).
@@ -21973,9 +22170,12 @@ async def handle_api_backup_delete(request: web.Request) -> web.Response:
             )
 
         print(f"[BACKUP_DELETE] 삭제 완료: {name} -> {deleted}" + (f" | 실패: {failed}" if failed else ""))
-        # 필터 인덱스 캐시 무효화 (두 워크숍 폴더 모두)
+        # 필터 인덱스 및 수동 태그 인덱스 정리 (두 워크숍 폴더 모두)
+        import backup_manual_tag_index
+
         for backup_dir in backup_dirs:
-            _invalidate_backup_filter_cache(backup_dir)
+            backup_manual_tag_index.remove_manual_tag_backups(backup_dir, [name])
+            _invalidate_backup_filter_cache(backup_dir, removed=[name])
         return web.json_response({"deleted": deleted, "failed": failed})
     except Exception as e:
         print(f"[BACKUP_DELETE] ✗ 예외: {name} -> {e}")

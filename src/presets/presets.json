@@ -11363,10 +11363,7 @@
         "simple background",
         "white background"
       ],
-      "공방-자유 배경": [],
-      "공방-투명 배경(특수)": [
-        "(transparent background:1.5)"
-      ]
+      "공방-자유 배경": []
     },
     "outfits": {
       "공방-빈 복장": [],

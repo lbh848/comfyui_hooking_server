@@ -427,7 +427,7 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
         if single_cut:
             emit_instruction = "emit the raw JSON object directly (no `<lb-xnai>` wrapper and no markdown fences)"
             emit_short = "emit the raw JSON object directly (no `<lb-xnai>` wrapper)"
-            budget = "at most ~8 short lines / ~180 words total — spend ~70% picturing vivid visual directing (poses, acting, camera) and only ~30% on compact layout/constraints"
+            budget = "at most ~9 short lines / ~200 words total — spend ~65% picturing vivid visual directing (poses, acting, camera) and ~35% on compact layout and cast grounding"
             if composition_hints:
                 page_rule = (
                     "- Spend your thinking on visual directing—picturing each shot's camera viewpoint, "
@@ -435,7 +435,7 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
                     "dialogue quotes, or pixel arithmetic.\n"
                 )
                 scratchpad = (
-                    "- Allowed scratchpad only (3 compact blocks in order):\n"
+                    "- Allowed scratchpad only (4 compact blocks in order):\n"
                     "  1. `Core:` one short phrase naming the emotional/dramatic impact the viewer must feel at a glance.\n"
                     "  2. `Directing:` (main focus, 1 vivid visual line per panel) camera angle/distance + concrete body pose, shoulder angle/lean, weight, expression, and silhouette contrast "
                     "(e.g., `P1(low 3/4): A lunges forward leaning in 3/4 stance, eyes fierce` / `P2(close-up): B recoils hunched in shadow, lantern slipping from loosening fingers`).\n"
@@ -443,8 +443,12 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
                     "`divided (<structure, slanted edge + direction>): <few-word scene reason> vs layered (<open inset area>): <few-word scene reason> -> <picked ID>`"
                     "—with the pick taken from the catalog's preferred 2–3 panel IDs "
                     "(4-panel IDs sparingly; no notation/transpose debate) "
-                    "+ canvas size (`portrait` or `square`) + any `character_negative`.\n"
-                    f"- Stop thinking immediately after those 3 compact blocks and {emit_short}. "
+                    "+ canvas size (`portrait` or `square`).\n"
+                    "  4. `Cast:` one compact line locking every visible character directly from THIS cut's selected `Profile` "
+                    "(never from conflicting narrative color wording unless a story-established physical change occurred): "
+                    "`<Name>(<Profile hair color>, <Profile eye color>; <default|brief outfit diff>[, ref=<body|face>][, no <character_negative>])` "
+                    "(e.g., `Cast: A(black+pink-inner hair, yellow eyes; torn cardigan, ref=face) | B(silver hair, blue eyes; windbreaker, ref=face)`).\n"
+                    f"- Stop thinking immediately after those 4 compact blocks and {emit_short}. "
                     "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
                 )
             else:
@@ -454,15 +458,19 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
                     "dialogue quotes, or pixel arithmetic.\n"
                 )
                 scratchpad = (
-                    "- Allowed scratchpad only (3 compact blocks in order):\n"
+                    "- Allowed scratchpad only (4 compact blocks in order):\n"
                     "  1. `Core:` one short phrase naming the emotional/dramatic impact the viewer must feel at a glance.\n"
                     "  2. `Directing:` (main focus, 1 vivid visual line per panel) camera angle/distance + concrete body pose, shoulder angle/lean, weight, expression, and silhouette contrast "
                     "(e.g., `P1(low 3/4): A lunges forward leaning in 3/4 stance, eyes fierce` / `P2(close-up): B recoils hunched in shadow, lantern slipping from loosening fingers`).\n"
                     "  3. `Layout:` one line holding the single allowed layout check—"
                     "`divided (<structure, slanted edge + direction>): <few-word scene reason> vs layered (<open inset area>): <few-word scene reason> -> <pick>`"
                     "—for a roomy 2–3 panel page (4 panels sparingly) "
-                    "+ canvas size (`portrait` or `square`) + any `character_negative`.\n"
-                    f"- Stop thinking immediately after those 3 compact blocks and {emit_short}. "
+                    "+ canvas size (`portrait` or `square`).\n"
+                    "  4. `Cast:` one compact line locking every visible character directly from THIS cut's selected `Profile` "
+                    "(never from conflicting narrative color wording unless a story-established physical change occurred): "
+                    "`<Name>(<Profile hair color>, <Profile eye color>; <default|brief outfit diff>[, ref=<body|face>][, no <character_negative>])` "
+                    "(e.g., `Cast: A(black+pink-inner hair, yellow eyes; torn cardigan, ref=face) | B(silver hair, blue eyes; windbreaker, ref=face)`).\n"
+                    f"- Stop thinking immediately after those 4 compact blocks and {emit_short}. "
                     "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
                 )
         elif composition_hints:
@@ -474,7 +482,7 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
                 "emit the raw JSON object directly (no `<lb-xnai>` wrapper)"
                 if raw_json else "begin `<lb-xnai>`"
             )
-            budget = "at most ~15 short lines / ~250 words total across the entire request, regardless of page count"
+            budget = "at most ~16 short lines / ~280 words total across the entire request, regardless of page count"
             page_rule = (
                 "- Spend your thinking only on ultra-brief visual directing hooks and one scene-fit layout ID pick per page—"
                 "NOT on panel scripts, dialogue drafts, bbox math, or layout debates.\n"
@@ -483,8 +491,9 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
                 "- Allowed scratchpad only: write at most ONE compact line per page in "
                 "`<slot>:<ID>(<size>) | <core pose/camera hook> | divided: <few-word scene reason> vs layered: <few-word scene reason> -> <pick>` format, "
                 "assigning each page an unused `summary` ID that fits its scene (reuse only under the catalog exception) from the catalog's preferred 2–3 panel IDs "
-                "(4-panel IDs only sparingly) across all assigned anchors (and `-1` if requested), plus at most 1–2 short phrases "
-                "for any batch-wide constraint (such as `character_negative`). Pick directly from explicitly listed catalog IDs on the "
+                "(4-panel IDs only sparingly) across all assigned anchors (and `-1` if requested), "
+                "plus one compact `Cast:` line locking each visible character's selected-Profile hair color, eye color, `ref` (when requested), and any `character_negative` "
+                "(noting any profile or hair change by slot). Pick directly from explicitly listed catalog IDs on the "
                 "first pass—never derive or debate transpose algebra, notation syntax, or forbidden IDs.\n"
                 f"- Stop thinking immediately after that single compact allocation and {emit_short}. "
                 "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
@@ -498,14 +507,15 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
                 "emit the raw JSON object directly (no `<lb-xnai>` wrapper)"
                 if raw_json else "begin `<lb-xnai>`"
             )
-            budget = "at most ~15 short lines / ~220 words total across the entire request, regardless of page count"
+            budget = "at most ~16 short lines / ~250 words total across the entire request, regardless of page count"
             page_rule = (
                 "- Spend your thinking on concise visual directing (core feeling, key pose/camera contrast), "
                 "NOT on panel scripts, dialogue drafts, or bbox math.\n"
             )
             scratchpad = (
                 "- Allowed scratchpad only: at most ONE compact line per page in `Core -> Directing(pose/camera) -> Layout` order (`slot: feeling | P1(low 3/4) A lunges -> P2(close-up) B recoils, lantern slipping | divided: <few-word scene reason> vs layered: <few-word scene reason> -> <pick>`; roomy 2–3 panels), "
-                "plus at most 1–2 short words for any batch-wide constraint (such as a `character_negative` exclusion), "
+                "plus one compact `Cast:` line locking each visible character's selected-Profile hair color, eye color, `ref` (when requested), and any `character_negative` "
+                "(noting any profile or hair change by slot), "
                 f"then stop thinking immediately and {emit_short}. "
                 "Short internal thinking never authorizes truncating, skipping, or weakening any required JSON field."
             )
@@ -517,8 +527,8 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
             + "- Never write numeric `[y0,x0,y1,x1]` bboxes, canvas bounds/half-widths, overlap or "
             "containment arithmetic, or `attachedTo` adjacency graphs in thinking; compute each box "
             "and reciprocal `attachedTo` edge once while emitting that panel.\n"
-            "- Never pre-draft panel scripts, dialogue quotes or character-count checks, character "
-            "appearance/wardrobe templates or tag lists, `page.caption`, or `page.instruction` prose "
+            "- Never pre-draft panel scripts, dialogue quotes or character-count checks, long character "
+            "appearance/wardrobe prose or tag lists beyond the one-line Cast anchor below, `page.caption`, or `page.instruction` prose "
             "in thinking.\n"
             "- Never recite, summarize, or double-check system rules (enums, `character_negative`, "
             "formatting, or final-check items) in thinking, never compare alternative layouts beyond the "
@@ -532,7 +542,7 @@ def _apply_overthinking_prevention(detail_system, toggles, *, single_cut=False, 
     return prompt_join("\n\n", (
         "Reasoning Discipline: Keep internal thinking brief, high-level, and single-pass. "
         "For each scene, make one concise high-level decision—selected beats, layout or composition choice, "
-        "and visible cast—then emit the final structured output directly. "
+        "and each visible character's selected-Profile hair/eye color and outfit/ref lock—then emit the final structured output directly. "
         "Do not pre-draft full JSON, panel scripts, full tag strings, or exact pixel bbox tables in thinking; "
         "compute each box and field once while writing the output. "
         "Do not compare multiple alternative layouts, run end-of-response rule checklists, "
@@ -965,11 +975,11 @@ def detail_messages(detail_system, batch, slots, *, past_text="", segmented="", 
            "Facts that change within this page belong only in the relevant panel's character_prompt, "
            "not in shared positive text. "
            + ("Check that every panel includes its dialogue array before returning the JSON. " if manga_script else "")
-           + 'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK with zero conflicts. '
+           + 'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK (including each visible character\'s actual selected-Profile hair and eye color in CAST) with zero conflicts. '
            + "No extra fields or prose." if manga else
            "Use the exact supplied C anchor as slot. "
            "Write the final visible identities only in regions. "
-           'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK with zero conflicts. '
+           'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK (including each visible character\'s actual selected-Profile hair and eye color in CAST) with zero conflicts. '
            "No extra fields or prose."
            if mask_inline else
            "Before emitting the output, briefly walk through PRE-OUTPUT SELF-CHECK in your thinking and fix any visual or physical conflict. "
@@ -1322,7 +1332,7 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
             + "Write all captions and instructions in English; write ONLY `dialogue[].text` in "
             + variable((toggles or {}).get("speak_language") or "한국어", "만화 대사 언어") + ". "
             + ("Slot -1 is the whole-section KEYVIS page in that same scenes array. " if keyvis_messages else "")
-            + 'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK with zero conflicts. '
+            + 'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK (including each visible character\'s actual selected-Profile hair and eye color in CAST) with zero conflicts. '
             + "No prose outside the JSON."
         )
     else:
@@ -1331,7 +1341,7 @@ def detail_moss_messages(detail_system, batch, *, toggles=None, canvas_sizes=Non
             + variable(json.dumps([scene["slot"] for scene in prepared]), "출력할 원문 앵커 목록")
             + ". Follow the MOSS layout schema (`slot`, `image_size`, `summary: {\"caption\": \"...\"}`, `items`; NO `bbox` on character or standalone object items—emit `bbox` + `bbox_coord_space` + `bbox_format` ONLY for a framed inset). Close \"summary\": {\"caption\": \"...\"} with \"}\" BEFORE \"items\": [...] (NEVER nest \"items\" inside \"summary\"). "
             + ("Also include the single `keyvis` object in the same JSON root. " if keyvis_messages else "")
-            + 'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK with zero conflicts. '
+            + 'Include a concise root "audit" string immediately before "scenes" confirming PRE-OUTPUT SELF-CHECK (including each visible character\'s actual selected-Profile hair and eye color in CAST) with zero conflicts. '
             + "No prose outside the JSON."
         )
     nsfw_block = (

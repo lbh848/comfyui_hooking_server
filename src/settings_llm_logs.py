@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -13,13 +14,17 @@ from aiohttp import web
 
 from app_paths import config_root, data_root
 from llm_settings import RuntimeSettingsReader, SLOT_IDS
-from llm_token_usage import output_token_stats
+from llm_token_usage import (
+    SystemOnePrefixCacheTracker,
+    extract_systemone_input_parts,
+    output_token_stats,
+)
 from llm_failure_details import format_llm_failure
 
 
 SUMMARY_FIELDS = (
     "ts", "call_name", "task_key", "model", "service", "status", "llm_slot",
-    "prompt_tokens", "cached_tokens", "completion_tokens", "elapsed", "tps", "ttft",
+    "prompt_tokens", "cached_tokens", "cached_tokens_estimated", "completion_tokens", "elapsed", "tps", "ttft",
     "reasoning_tokens", "reasoning_chars", "tokens_estimated", "reasoning_tokens_estimated",
     "race_id", "race_role", "race_status", "history_id",
 )
@@ -174,6 +179,48 @@ def register_llm_logs(app: web.Application, project_root: Path, schema: str, run
         entries.extend(load_file_entries(settings_history_path, _load_lighbd_history, use_incremental=use_incremental))
         entries.sort(key=lambda entry: str(entry[0].get("ts") or ""))
         entries = entries[-LIGHBD_HISTORY_MAX:]
+        tracker = SystemOnePrefixCacheTracker()
+        enriched_entries: list[tuple[dict, str, dict]] = []
+        for record, base_hash, base_row in entries:
+            if str(record.get("service") or "").strip().lower() != "systemone":
+                enriched_entries.append((record, base_hash, base_row))
+                continue
+            if record.get("status") in {"error", "cancelled"} or record.get("error"):
+                enriched_entries.append((record, base_hash, base_row))
+                continue
+            raw_ts = record.get("ts")
+            if not raw_ts:
+                enriched_entries.append((record, base_hash, base_row))
+                continue
+            try:
+                ts_sec = datetime.datetime.fromisoformat(str(raw_ts)).timestamp()
+            except (TypeError, ValueError):
+                enriched_entries.append((record, base_hash, base_row))
+                continue
+            state_text, questions_text, _image_count, can_backfill = extract_systemone_input_parts(record)
+            scope_key = ("history", str(record.get("model") or "").strip())
+            if record.get("cached_tokens") is not None:
+                if can_backfill:
+                    tracker.record_only(scope_key, state=state_text, now=ts_sec)
+                enriched_entries.append((record, base_hash, base_row))
+                continue
+            if can_backfill:
+                prompt_tokens = int(record.get("prompt_tokens") or 0)
+                if prompt_tokens > 0:
+                    estimated = tracker.estimate_and_record(
+                        scope_key,
+                        state=state_text,
+                        questions=questions_text,
+                        prompt_tokens=prompt_tokens,
+                        now=ts_sec,
+                        image_count=0,
+                    )
+                    updated_record = {**record, "cached_tokens": estimated, "cached_tokens_estimated": True}
+                    updated_row = {**base_row, "cached_tokens": estimated, "cached_tokens_estimated": True}
+                    enriched_entries.append((updated_record, base_hash, updated_row))
+                    continue
+            enriched_entries.append((record, base_hash, base_row))
+        entries = enriched_entries
         config = read_llm_config()
         indexed = {}
         rows = []

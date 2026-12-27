@@ -316,6 +316,15 @@ export function copyBgAssetStyleSettings(defaults: AssetRecord, slot: AssetRecor
   };
 }
 
+const bgAssetStyleDefaultKeys = bgAssetPresetFields.flatMap(field => [field[0], field[3]]);
+export function hasBgAssetStyleSettingsChanges(before: AssetRecord, after: AssetRecord) {
+  return (["defaults", "slot"] as const).some(section =>
+    [...bgAssetStyleDefaultKeys, ...(section === "slot" ? bgAssetStyleValueKeys : [])].some(key => {
+      const previous = before[section]?.[key], current = after[section]?.[key];
+      return previous !== current && JSON.stringify(previous) !== JSON.stringify(current);
+    }));
+}
+
 export function bgAssetStyleResolution(preset?: AssetRecord | null): { width: number; height: number } {
   const values = preset?.settings?.values;
   const width = Number.isFinite(values?.img_w) && values.img_w > 0 ? values.img_w : BG_ASSET_DEFAULT_WIDTH;

@@ -723,6 +723,9 @@ async def _invoke_decision_flow_call(
     merged_answers: dict[str, Any] = {}
     total_input_tokens = 0
     total_output_tokens = 0
+    total_cached_tokens = 0
+    has_cached_tokens = False
+    any_cached_estimated = False
     last_model = meta["model"]
 
     def _enqueue_batches(
@@ -764,6 +767,8 @@ async def _invoke_decision_flow_call(
             }
             if not chunk:
                 continue
+            chunk_usage: dict[str, Any] = {}
+            usage_token = llm_service._usage_sink_ctx.set(chunk_usage)
             try:
                 response = await llm_service.callSystemOne(
                     chunk_state,
@@ -853,6 +858,9 @@ async def _invoke_decision_flow_call(
                         continue
                 raise
 
+            finally:
+                llm_service._usage_sink_ctx.reset(usage_token)
+
             total_chunks_sent += 1
             if isinstance(response.get("answers"), dict):
                 merged_answers.update(response["answers"])
@@ -863,17 +871,40 @@ async def _invoke_decision_flow_call(
                 total_input_tokens += int(in_tok)
             if isinstance(out_tok, (int, float)):
                 total_output_tokens += int(out_tok)
+            chunk_cached = chunk_usage.get("cached_tokens")
+            chunk_cached_est = bool(chunk_usage.get("cached_tokens_estimated"))
+            if chunk_cached is None:
+                chunk_cached = llm_service._extract_cached_tokens(usage)
+                chunk_cached_est = False
+            if isinstance(chunk_cached, (int, float)) and not isinstance(chunk_cached, bool):
+                total_cached_tokens += int(chunk_cached)
+                has_cached_tokens = True
+                if chunk_cached_est:
+                    any_cached_estimated = True
             if str(response.get("model") or "").strip():
                 last_model = str(response["model"]).strip()
 
         elapsed = max(0.0, time.time() - started)
+        if has_cached_tokens and total_input_tokens > 0:
+            total_cached_tokens = min(total_cached_tokens, total_input_tokens)
+        cached_fields: dict[str, Any] = (
+            {
+                "cached_tokens": total_cached_tokens,
+                **({"cached_tokens_estimated": True} if any_cached_estimated else {}),
+            }
+            if has_cached_tokens
+            else {}
+        )
+        merged_usage: dict[str, Any] = {
+            "input_tokens": total_input_tokens,
+            "output_tokens": total_output_tokens,
+        }
+        if has_cached_tokens and not any_cached_estimated:
+            merged_usage["cached_tokens"] = total_cached_tokens
         merged_result: dict[str, Any] = {
             "model": last_model,
             "answers": merged_answers,
-            "usage": {
-                "input_tokens": total_input_tokens,
-                "output_tokens": total_output_tokens,
-            },
+            "usage": merged_usage,
             "chunks": total_chunks_sent,
         }
         if isinstance(result_out, dict):
@@ -886,6 +917,7 @@ async def _invoke_decision_flow_call(
             tps=tps,
             prompt_tokens=total_input_tokens,
             completion_tokens=total_output_tokens,
+            **cached_fields,
         )
         history_record.update({
             "model": last_model,
@@ -896,6 +928,7 @@ async def _invoke_decision_flow_call(
             "tps": round(tps, 1),
             "ttft": round(elapsed, 3),
             "finish_reason": "stop",
+            **cached_fields,
         })
         await lighbd_service._log_lighbd_history_async(history_record)
         await _notify({
@@ -908,6 +941,7 @@ async def _invoke_decision_flow_call(
             "elapsed": elapsed,
             "tps": tps,
             "ttft": elapsed,
+            **cached_fields,
         })
         return formatted_output
     except BaseException as exc:

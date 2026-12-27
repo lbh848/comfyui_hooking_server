@@ -28,6 +28,7 @@ const LORE_PAGE_SIZE = 80;
 const BACKUP_PAGE_SIZE = 18;
 const OP_PAGE_SIZE = 15;
 const EMPTY_LIST: IllustrationData[] = [];
+const EMPTY_STRING_LIST: string[] = [];
 
 type CardSearchScope =
   | "all"
@@ -100,6 +101,20 @@ type FocusLore = { source: string; entry_id: string; title: string };
 type FocusBackup = { name: string; thumbnailUrl: string; imageUrl: string; characters: string[]; mtime?: number; botName?: string };
 type SidebarTab = "characters" | "lore" | "rules" | "backups";
 type TagOverrideMap = Record<string, Record<string, { exclude_add: string[]; exclude_remove: string[] }>>;
+type MetaOverrideMap = Record<string, string[]>;
+
+const ADD_PROFILE_EXCLUDABLE_META_FIELDS = new Set(["aliases", "selection_guide", "visual_context"]);
+const TRACKED_EXCLUDABLE_META_FIELDS = new Set(["profile_id", "current_profile_id", "before_profile_id"]);
+
+function isMetaDiffExcludable(opKind: string, md: IllustrationData): boolean {
+  if (md?.excludable === false) return false;
+  const field = String(md?.field || "");
+  if (!field) return false;
+  if (opKind === "update_character_card") return true;
+  if (opKind === "add_character_profile") return ADD_PROFILE_EXCLUDABLE_META_FIELDS.has(field);
+  if (opKind === "update_tracked_state") return TRACKED_EXCLUDABLE_META_FIELDS.has(field);
+  return false;
+}
 type MentionCandidate =
   | { kind: "character"; key: string; label: string; sub: string; name: string }
   | { kind: "lore"; key: string; label: string; sub: string; lore: FocusLore };
@@ -133,6 +148,14 @@ type LoreEntryRow = {
 };
 
 const QUICK_PROMPTS = [
+  {
+    label: "MOSS 자연어 태그 작성",
+    prompt: "선택한 캐릭터의 대표 이미지와 로어북을 확인해서 MOSS 자연어 태그 작성 스킬 기준으로 외모·기본 복장·얼굴·눈 태그를 자연어 형태로 작성하고 수정안을 만들어줘.",
+  },
+  {
+    label: "생성 검증으로 태그 수정",
+    prompt: "선택한 캐릭터의 현재 태그와 대표 이미지를 대조한 뒤 테스트 이미지를 직접 생성해서 오류를 확인하고, 문제가 있으면 태그를 보완해 다시 생성·검증한 뒤 최종 수정안을 만들어줘.",
+  },
   {
     label: "최근 백업 진단",
     prompt: "첨부한 삽화 백업(선택한 백업이 없으면 가장 최근 삽화 세션 백업)의 이미지와 생성 프롬프트를 확인해서 캐릭터 외형·복장·얼굴 태그, 최근 추적 상태(복장·머리·적용 프로필), 프로필 선택 기준, 로어북, 매칭 규칙 중 어긋나거나 빠진 원인을 진단하고 수정안을 만들어줘.",
@@ -994,6 +1017,7 @@ const ProposalOperationsSection = memo(function ProposalOperationsSection({
   prop,
   checkedIds,
   tagOverrides,
+  metaOverrides,
   readOnly,
   busy,
   running,
@@ -1002,11 +1026,13 @@ const ProposalOperationsSection = memo(function ProposalOperationsSection({
   onSelectProposalOps,
   onToggleProposalOp,
   onToggleTagOverride,
+  onToggleMetaOverride,
   onOpenTagEditor,
 }: {
   prop: IllustrationData;
   checkedIds: string[];
   tagOverrides: TagOverrideMap;
+  metaOverrides: MetaOverrideMap;
   readOnly: boolean;
   busy: boolean;
   running: boolean;
@@ -1015,6 +1041,7 @@ const ProposalOperationsSection = memo(function ProposalOperationsSection({
   onSelectProposalOps: (proposalId: string, opIds: string[]) => void;
   onToggleProposalOp: (proposalId: string, opId: string, checked: boolean) => void;
   onToggleTagOverride: (proposalId: string, opId: string, field: string, mode: "add" | "remove", tag: string) => void;
+  onToggleMetaOverride: (proposalId: string, opId: string, field: string) => void;
   onOpenTagEditor?: (characterName: string, cardId?: string) => void;
 }) {
   const allOps: IllustrationData[] = Array.isArray(prop.operations) ? prop.operations : EMPTY_LIST;
@@ -1084,6 +1111,7 @@ const ProposalOperationsSection = memo(function ProposalOperationsSection({
         const opApplied = appliedIdSet.has(op.id);
         const composite = `${prop.id}:${op.id}`;
         const opOv = tagOverrides[composite] || {};
+        const excludedMetaFields = metaOverrides[composite] || EMPTY_STRING_LIST;
         const preview = op.preview || {};
 
         return (
@@ -1173,13 +1201,35 @@ const ProposalOperationsSection = memo(function ProposalOperationsSection({
             })}
 
             {/* Metadata Diffs */}
-            {Array.isArray(preview.meta_diffs) && preview.meta_diffs.map((md: IllustrationData) => (
-              <div key={md.field} className="illust-helper-meta-diff">
-                <strong>{md.label}</strong>
-                <div className="illust-helper-diff-pane before">{md.before || "(비어 있음)"}</div>
-                <div className="illust-helper-diff-pane after">{md.after || "(비어 있음)"}</div>
-              </div>
-            ))}
+            {Array.isArray(preview.meta_diffs) && preview.meta_diffs.map((md: IllustrationData) => {
+              const fieldKey = String(md.field || "");
+              const metaExcludable = isMetaDiffExcludable(String(op.kind || ""), md);
+              const metaInteractive = !opApplied && !isApplied && opApplicable && metaExcludable;
+              const metaExcluded = metaExcludable && excludedMetaFields.includes(fieldKey);
+              return (
+                <div key={md.field} className={`illust-helper-meta-diff${metaExcluded ? " excluded" : ""}`}>
+                  <div className="illust-helper-meta-diff-head">
+                    <span className="illust-helper-meta-diff-title">
+                      <strong>{md.label}</strong>
+                      {metaExcluded && <Badge tone="neutral">제외됨</Badge>}
+                    </span>
+                    {metaInteractive && (
+                      <button
+                        type="button"
+                        className={`illust-helper-meta-toggle${metaExcluded ? " excluded" : ""}`}
+                        aria-pressed={metaExcluded}
+                        onClick={() => onToggleMetaOverride(prop.id, op.id, fieldKey)}
+                        title={metaExcluded ? "클릭하여 이 항목 변경 다시 포함" : "클릭하여 이 항목 변경 제외"}
+                      >
+                        {metaExcluded ? <><RotateCcw size={11} />다시 포함</> : <><X size={11} />적용 제외</>}
+                      </button>
+                    )}
+                  </div>
+                  <div className="illust-helper-diff-pane before">{md.before || "(비어 있음)"}</div>
+                  <div className="illust-helper-diff-pane after">{md.after || "(비어 있음)"}</div>
+                </div>
+              );
+            })}
 
             {/* Lore Link/Unlink Preview */}
             {Array.isArray(preview.entries) && preview.entries.length > 0 && (
@@ -1254,6 +1304,97 @@ const ProposalOperationsSection = memo(function ProposalOperationsSection({
   </>;
 });
 
+const HelperGeneratedPreviews = memo(function HelperGeneratedPreviews({
+  previews,
+  api,
+  live = false,
+  disabled = false,
+  onPreviewImage,
+  onPrefillPrompt,
+}: {
+  previews: IllustrationData[];
+  api: BotApi;
+  live?: boolean;
+  disabled?: boolean;
+  onPreviewImage: (preview: { src: string; title: string }) => void;
+  onPrefillPrompt?: (text: string) => void;
+}) {
+  if (!Array.isArray(previews) || !previews.length) return null;
+  return (
+    <section className="illust-helper-previews" aria-label="캐릭터 테스트 생성 이미지">
+      <div className="illust-helper-previews-head">
+        <strong><Images size={13} />테스트 생성 결과 ({previews.length}장)</strong>
+        {live && <span className="field-help">생성 완료 즉시 표시됩니다.</span>}
+      </div>
+      <div className="illust-helper-preview-grid">
+        {previews.map((pv, idx) => {
+          const src = pv.url ? api.media(pv.url) : "";
+          const attemptLabel = `시도 #${pv.attempt || idx + 1}`;
+          const modelLabel = String(pv.model_family || "").toUpperCase() || "MODEL";
+          const styleLabel = pv.prompt_style === "moss_natural" ? "자연어" : "태그";
+          const refLabel = pv.use_reference ? "레퍼런스 포함" : "태그 단독";
+          const framingLabel = String(pv.framing_label || pv.framing || "");
+          const warnings: string[] = Array.isArray(pv.lint_warnings) ? pv.lint_warnings : [];
+          return (
+            <article key={pv.id || idx} className="illust-helper-preview-card">
+              <button
+                type="button"
+                className="illust-helper-preview-thumb"
+                disabled={!src}
+                title={`${pv.character || ""} · ${attemptLabel} 크게 보기`}
+                onClick={() => src && onPreviewImage({
+                  src,
+                  title: `${pv.character || "캐릭터"} · ${attemptLabel} (${modelLabel} · ${styleLabel} · Seed ${pv.seed ?? "-"})`,
+                })}
+              >
+                {src ? <img src={src} alt={`${pv.character || "캐릭터"} ${attemptLabel}`} loading="lazy" decoding="async" /> : <Images size={20} />}
+              </button>
+              <div className="illust-helper-preview-meta">
+                <div className="illust-helper-preview-badges">
+                  <Badge tone="lavender">{attemptLabel}</Badge>
+                  <Badge>{modelLabel}</Badge>
+                  <Badge>{styleLabel}</Badge>
+                  <Badge>{refLabel}</Badge>
+                  {framingLabel && <Badge>{framingLabel}</Badge>}
+                </div>
+                <small className="illust-helper-preview-seed">
+                  {pv.character || ""}{pv.profile_label ? ` · ${pv.profile_label}` : ""}{pv.seed != null ? ` · Seed ${pv.seed}` : ""}
+                </small>
+                {warnings.length > 0 && (
+                  <p className="field-error" style={{ margin: 0, fontSize: 11 }}>
+                    자연어 태그 점검 경고 {warnings.length}건
+                  </p>
+                )}
+                {pv.rendered_prompt && (
+                  <details className="illust-helper-preview-prompt">
+                    <summary>테스트 프롬프트 확인</summary>
+                    <pre>{pv.rendered_prompt}</pre>
+                    {warnings.length > 0 && (
+                      <ul className="illust-helper-preview-warnings">
+                        {warnings.map((w, wi) => <li key={wi}>{w}</li>)}
+                      </ul>
+                    )}
+                  </details>
+                )}
+                {!live && onPrefillPrompt && (
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={disabled}
+                    onClick={() => onPrefillPrompt(`${pv.character || "캐릭터"} 테스트 생성 #${pv.attempt || idx + 1} (${pv.id}) 이미지 피드백: `)}
+                  >
+                    <RefreshCw size={11} />피드백 후 재생성
+                  </button>
+                )}
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    </section>
+  );
+});
+
 const HelperFeed = memo(function HelperFeed({
   feedRef,
   onScroll,
@@ -1262,6 +1403,7 @@ const HelperFeed = memo(function HelperFeed({
   snapshots,
   selectedOps,
   tagOverrides,
+  metaOverrides,
   readOnly,
   busy,
   running,
@@ -1272,7 +1414,9 @@ const HelperFeed = memo(function HelperFeed({
   onSelectProposalOps,
   onToggleProposalOp,
   onToggleTagOverride,
+  onToggleMetaOverride,
   onPreviewImage,
+  onPrefillPrompt,
   onOpenTagEditor,
 }: {
   feedRef: RefObject<HTMLDivElement | null>;
@@ -1282,6 +1426,7 @@ const HelperFeed = memo(function HelperFeed({
   snapshots: HelperSnapshotMeta[];
   selectedOps: Record<string, string[]>;
   tagOverrides: TagOverrideMap;
+  metaOverrides: MetaOverrideMap;
   readOnly: boolean;
   busy: boolean;
   running: boolean;
@@ -1292,7 +1437,9 @@ const HelperFeed = memo(function HelperFeed({
   onSelectProposalOps: (proposalId: string, opIds: string[]) => void;
   onToggleProposalOp: (proposalId: string, opId: string, checked: boolean) => void;
   onToggleTagOverride: (proposalId: string, opId: string, field: string, mode: "add" | "remove", tag: string) => void;
+  onToggleMetaOverride: (proposalId: string, opId: string, field: string) => void;
   onPreviewImage: (preview: { src: string; title: string }) => void;
+  onPrefillPrompt: (text: string) => void;
   onOpenTagEditor?: (characterName: string, cardId?: string) => void;
 }) {
   const snapshotsById = useMemo(
@@ -1317,6 +1464,8 @@ const HelperFeed = memo(function HelperFeed({
             필요할 때 헬퍼가 알아서 전체 카드 일괄 탐색·백업 이미지·프롬프트·최근 추적 상태·로어북·매칭 규칙·대표 이미지를 확인하고 변경 전/후 카드로 정리해 드립니다.
           </p>
           <div className="illust-helper-welcome-caps">
+            <Badge>MOSS 자연어 태그 작성</Badge>
+            <Badge>테스트 생성·피드백 재생성</Badge>
             <Badge>전체 카드 일괄 탐색·수정</Badge>
             <Badge>최근 추적 상태(복장·머리·프로필) 수정</Badge>
             <Badge>최근 삽화 백업 불러오기·진단</Badge>
@@ -1407,12 +1556,23 @@ const HelperFeed = memo(function HelperFeed({
         const isApplied = prop?.status === "applied" || prop?.status === "rolled_back";
         const snapForProp = prop?.rollback_snapshot_id ? snapshotsById.get(prop.rollback_snapshot_id) || null : null;
 
+        const cacheStats = msg.cache_stats;
+        const cachePct = cacheStats && Number(cacheStats.prompt_tokens) > 0 && Number(cacheStats.cached_tokens) > 0
+          ? Math.min(100, Math.round((Number(cacheStats.cached_tokens) / Number(cacheStats.prompt_tokens)) * 100))
+          : 0;
+        const generatedPreviews: IllustrationData[] = Array.isArray(msg.generated_previews) ? msg.generated_previews : EMPTY_LIST;
+
         return (
           <article key={msg.id} className="illust-helper-msg assistant">
             <div className="illust-helper-msg-head">
               <div>
                 <strong>AI 헬퍼</strong>
                 {msg.slot_used && <Badge tone="neutral">{String(msg.slot_used).toUpperCase()}{msg.model_used ? ` · ${msg.model_used}` : ""}</Badge>}
+                {cachePct > 0 && (
+                  <Badge tone="green">
+                    캐시 {cachePct}%
+                  </Badge>
+                )}
               </div>
               <time>{formatTime(msg.created_at)}</time>
             </div>
@@ -1434,6 +1594,16 @@ const HelperFeed = memo(function HelperFeed({
 
             <HelperMarkdown text={msg.text} />
 
+            {generatedPreviews.length > 0 && (
+              <HelperGeneratedPreviews
+                previews={generatedPreviews}
+                api={api}
+                disabled={busy || running}
+                onPreviewImage={onPreviewImage}
+                onPrefillPrompt={onPrefillPrompt}
+              />
+            )}
+
             {prop && Array.isArray(prop.operations) && prop.operations.length > 0 && (
               <section className="illust-helper-proposal" aria-label="변경 제안 검토">
                 <div className="illust-helper-proposal-head">
@@ -1450,6 +1620,7 @@ const HelperFeed = memo(function HelperFeed({
                   prop={prop}
                   checkedIds={checkedIds}
                   tagOverrides={tagOverrides}
+                  metaOverrides={metaOverrides}
                   readOnly={readOnly}
                   busy={busy}
                   running={running}
@@ -1458,6 +1629,7 @@ const HelperFeed = memo(function HelperFeed({
                   onSelectProposalOps={onSelectProposalOps}
                   onToggleProposalOp={onToggleProposalOp}
                   onToggleTagOverride={onToggleTagOverride}
+                  onToggleMetaOverride={onToggleMetaOverride}
                   onOpenTagEditor={onOpenTagEditor}
                 />
 
@@ -1528,6 +1700,15 @@ const HelperFeed = memo(function HelperFeed({
                 </li>
               ))}
             </ul>
+          )}
+          {!!pending.generated_previews?.length && (
+            <HelperGeneratedPreviews
+              previews={pending.generated_previews as IllustrationData[]}
+              api={api}
+              live
+              disabled
+              onPreviewImage={onPreviewImage}
+            />
           )}
           <span className="field-help">모달을 최소화해도 백그라운드에서 작업이 계속 진행됩니다.</span>
         </div>
@@ -1886,7 +2067,7 @@ const HelperComposer = memo(function HelperComposer({
       </div>
       <div className="illust-helper-composer-hint">
         <span>헬퍼는 캐릭터 카드·태그·최근 추적 상태·로어북·매칭 기반 규칙만 조회/수정하며 소스 코드는 건드리지 않습니다.</span>
-        <span>대표·얼굴 이미지는 헬퍼가 필요할 때 자동으로 열람합니다.</span>
+        <span>필요 시 MOSS 자연어 태그 가이드와 테스트 생성 검증을 자동으로 활용합니다.</span>
       </div>
     </form>
   );
@@ -1932,12 +2113,22 @@ export function IllustBotHelper({
   const [focusLore, setFocusLore] = useState<FocusLore[]>([]);
   const [focusBackups, setFocusBackups] = useState<FocusBackup[]>([]);
 
-  // Proposal review selection & inline tag exclusions
+  // Proposal review selection & inline tag/metadata exclusions
   const [selectedOps, setSelectedOps] = useState<Record<string, string[]>>({});
   const [tagOverrides, setTagOverrides] = useState<TagOverrideMap>({});
+  const [metaOverrides, setMetaOverrides] = useState<MetaOverrideMap>({});
   const [snapshotsOpen, setSnapshotsOpen] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [modeConfirmed, setModeConfirmed] = useState(false);
+  const [tagModePromptOpen, setTagModePromptOpen] = useState(false);
+  const [draftTagMode, setDraftTagMode] = useState<"auto" | "anima" | "moss" | null>(null);
   const [imagePreview, setImagePreview] = useState<{ src: string; title: string } | null>(null);
+
+  useEffect(() => {
+    setModeConfirmed(false);
+    setTagModePromptOpen(false);
+    setDraftTagMode(null);
+  }, [botName]);
 
   const feedRef = useRef<HTMLDivElement>(null);
   const followBottom = useRef(true);
@@ -1962,6 +2153,8 @@ export function IllustBotHelper({
   selectedOpsRef.current = selectedOps;
   const tagOverridesRef = useRef(tagOverrides);
   tagOverridesRef.current = tagOverrides;
+  const metaOverridesRef = useRef(metaOverrides);
+  metaOverridesRef.current = metaOverrides;
   const onOpenTagEditorRef = useRef(onOpenTagEditor);
   onOpenTagEditorRef.current = onOpenTagEditor;
   const hasOpenTagEditor = Boolean(onOpenTagEditor);
@@ -2217,13 +2410,29 @@ export function IllustBotHelper({
     handlePrefillPrompt(template, [start, start + placeholder.length]);
   }, [handlePrefillPrompt]);
 
-  async function updateHelperSettings(changes: { slot?: string; auto_apply?: boolean }) {
+  async function updateHelperSettings(changes: { slot?: string; auto_apply?: boolean; tag_mode?: "auto" | "anima" | "moss" }): Promise<boolean> {
     setActionError("");
     try {
       const data = await api.request("bot_mode/helper/settings", { bot_name: botName, ...changes });
       applySessionState(data);
+      return true;
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  async function confirmTagMode(mode: "auto" | "anima" | "moss") {
+    setBusy(true);
+    try {
+      const ok = await updateHelperSettings({ tag_mode: mode });
+      if (ok) {
+        setModeConfirmed(true);
+        setTagModePromptOpen(false);
+        setDraftTagMode(null);
+      }
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -2239,6 +2448,7 @@ export function IllustBotHelper({
         message: text,
         slot: sessionRef.current?.slot || "",
         auto_apply: !readOnlyRef.current && Boolean(sessionRef.current?.auto_apply),
+        tag_mode: sessionRef.current?.tag_mode || "auto",
         focus: {
           characters: focusCharsRef.current,
           lore: focusLoreRef.current,
@@ -2306,15 +2516,18 @@ export function IllustBotHelper({
     setBusy(true); setActionError(""); setNotice("");
     try {
       const overridesForProposal: Record<string, Record<string, { exclude_add: string[]; exclude_remove: string[] }>> = {};
+      const metaOverridesForProposal: Record<string, string[]> = {};
       for (const opId of ids) {
         const key = `${proposalId}:${opId}`;
         if (tagOverridesRef.current[key]) overridesForProposal[opId] = tagOverridesRef.current[key];
+        if (metaOverridesRef.current[key]?.length) metaOverridesForProposal[opId] = metaOverridesRef.current[key];
       }
       const result = await api.request("bot_mode/helper/apply", {
         bot_name: botName,
         proposal_id: proposalId,
         operation_ids: ids,
         tag_overrides: overridesForProposal,
+        meta_overrides: metaOverridesForProposal,
       });
       applySessionState(result);
       setNotice(`변경안 ${result.applied_count || 0}건을 적용했습니다.${result.errors?.length ? ` (${result.errors.length}건 실패)` : ""}`);
@@ -2360,6 +2573,7 @@ export function IllustBotHelper({
       applySessionState(result);
       setSelectedOps({});
       setTagOverrides({});
+      setMetaOverrides({});
       setResetConfirmOpen(false);
       setNotice("대화 이력을 초기화했습니다.");
     } catch (err) {
@@ -2398,6 +2612,15 @@ export function IllustBotHelper({
     });
   }, []);
 
+  const toggleMetaOverride = useCallback((proposalId: string, opId: string, field: string) => {
+    const composite = `${proposalId}:${opId}`;
+    setMetaOverrides(current => {
+      const prev = current[composite] || [];
+      const next = prev.includes(field) ? prev.filter(item => item !== field) : [...prev, field];
+      return { ...current, [composite]: next };
+    });
+  }, []);
+
   const handleFeedScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
     const el = event.currentTarget;
     followBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
@@ -2413,9 +2636,137 @@ export function IllustBotHelper({
   const wordRules: IllustrationData[] = wordRulesRes.data?.rules || EMPTY_LIST;
   const positiveWhitelistCount = (positiveRulesRes.data?.positive_whitelist || EMPTY_LIST).length;
   const positiveBlacklistCount = (positiveRulesRes.data?.positive_blacklist || EMPTY_LIST).length;
+  const activeFamily =
+    session?.active_model_family === "moss"
+      ? "moss"
+      : session?.active_model_family === "anima"
+        ? "anima"
+        : "";
+  const savedTagMode: "auto" | "anima" | "moss" =
+    session?.tag_mode === "anima"
+      ? "anima"
+      : session?.tag_mode === "moss"
+        ? "moss"
+        : "auto";
+  const selectedDraftMode: "auto" | "anima" | "moss" = draftTagMode ?? savedTagMode;
+  const highlightedCard =
+    selectedDraftMode === "auto" ? activeFamily || "anima" : selectedDraftMode;
+  const tagModeButtonLabel =
+    savedTagMode === "anima"
+      ? "ANIMA · 단부루"
+      : savedTagMode === "moss"
+        ? "MOSS · 자연어"
+        : activeFamily === "moss"
+          ? "MOSS · 자동"
+          : activeFamily === "anima"
+            ? "ANIMA · 자동"
+            : "태그 모드";
+  const activeModelSummary =
+    activeFamily === "moss"
+      ? session?.active_moss_detail_mode === "natural"
+        ? "MOSS (자연어)"
+        : "MOSS (태그)"
+      : activeFamily === "anima"
+        ? "ANIMA (단부루)"
+        : "확인 중";
+
+  const renderTagModeModal = (isGate: boolean) => {
+    const closePicker = isGate
+      ? onClose
+      : () => {
+          setDraftTagMode(null);
+          setTagModePromptOpen(false);
+        };
+    return (
+      <Modal
+        key={isGate ? "helper-mode-gate" : "helper-mode-switch"}
+        title={`${botName} · 태그 모드 선택`}
+        onClose={closePicker}
+        backgroundable={false}
+        className="illust-helper-mode-modal"
+      >
+        <div className="illust-form">
+          <p className="field-help" style={{ margin: 0 }}>
+            {isGate
+              ? "이번 작업에서 사용할 캐릭터 태그 작성 기준을 선택한 뒤 시작하세요."
+              : "이번 헬퍼 작업에서 사용할 캐릭터 태그 작성 기준을 선택하세요."}
+            {" "}(현재 그림 모델 설정: <strong>{activeModelSummary}</strong>)
+          </p>
+          {(sessionError || actionError) && (
+            <IllustrationFeedback error={sessionError || actionError} />
+          )}
+          <div className="illust-helper-mode-grid">
+            <button
+              type="button"
+              aria-pressed={selectedDraftMode === "anima"}
+              className={`illust-helper-mode-card${highlightedCard === "anima" ? " selected" : ""}`}
+              disabled={running || busy}
+              onClick={() => setDraftTagMode("anima")}
+            >
+              <div className="illust-helper-mode-card-head">
+                <strong>ANIMA (단부루 태그)</strong>
+                {activeFamily === "anima" && <Badge tone="lavender">현재 모델</Badge>}
+                {selectedDraftMode === "anima" && <Badge tone="rose">선택됨</Badge>}
+                {selectedDraftMode === "auto" && activeFamily === "anima" && <Badge tone="rose">자동 적용</Badge>}
+              </div>
+              <p>짧은 영문 Danbooru 태그 기준으로 캐릭터 태그를 작성·수정합니다.</p>
+            </button>
+            <button
+              type="button"
+              aria-pressed={selectedDraftMode === "moss"}
+              className={`illust-helper-mode-card${highlightedCard === "moss" ? " selected" : ""}`}
+              disabled={running || busy}
+              onClick={() => setDraftTagMode("moss")}
+            >
+              <div className="illust-helper-mode-card-head">
+                <strong>MOSS (자연어 태그)</strong>
+                {activeFamily === "moss" && <Badge tone="lavender">현재 모델</Badge>}
+                {selectedDraftMode === "moss" && <Badge tone="rose">선택됨</Badge>}
+                {selectedDraftMode === "auto" && activeFamily === "moss" && <Badge tone="rose">자동 적용</Badge>}
+              </div>
+              <p>MOSS 자연어 태그 스킬 기준으로 쉼표 없는 영문 자연어 구문을 작성·수정합니다.</p>
+            </button>
+          </div>
+          <div className="modal-actions illust-helper-mode-actions">
+            <button
+              type="button"
+              aria-pressed={selectedDraftMode === "auto"}
+              className={`button secondary illust-helper-mode-auto-btn${selectedDraftMode === "auto" ? " selected" : ""}`}
+              disabled={running || busy}
+              onClick={() => setDraftTagMode("auto")}
+            >
+              자동 (그림 모델 설정 따름)
+            </button>
+            <div className="illust-helper-mode-actions-right">
+              <button
+                type="button"
+                className="button"
+                disabled={busy}
+                onClick={closePicker}
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                className="button primary"
+                disabled={running || busy}
+                onClick={() => void confirmTagMode(selectedDraftMode)}
+              >
+                {isGate ? "헬퍼 시작하기" : "적용"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Modal>
+    );
+  };
+
+  if (!modeConfirmed) {
+    return renderTagModeModal(true);
+  }
 
   return <>
-    <Modal title={title} onClose={onClose} closeDisabled={false} working={running} className="illust-helper-modal">
+    <Modal key="helper-main" title={title} onClose={onClose} closeDisabled={false} working={running} className="illust-helper-modal">
       <div className="illust-helper-toolbar">
         <div className="illust-helper-toolbar-group">
           <button type="button" className="button secondary small illust-helper-sidebar-toggle" onClick={() => setSidebarOpen(v => !v)} title={sidebarOpen ? "컨텍스트 패널 접기" : "컨텍스트 패널 펼치기"}>
@@ -2434,6 +2785,19 @@ export function IllustBotHelper({
               {slotOptions.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
             </select>
           </label>
+          <button
+            type="button"
+            className="button secondary small illust-helper-mode-btn"
+            disabled={running || busy || !session}
+            title="캐릭터 태그 작성 모드(ANIMA 단부루 / MOSS 자연어)를 선택합니다."
+            onClick={() => {
+              setDraftTagMode(null);
+              setTagModePromptOpen(true);
+            }}
+          >
+            <SlidersHorizontal size={13} />
+            {tagModeButtonLabel}
+          </button>
           <div className={`illust-helper-auto-toggle${!readOnly && session?.auto_apply ? " active" : ""}`} title="켜면 헬퍼가 제안한 변경안을 자동 백업 후 바로 적용합니다.">
             <span>자동 적용</span>
             <Toggle
@@ -2544,6 +2908,7 @@ export function IllustBotHelper({
               snapshots={snapshots}
               selectedOps={selectedOps}
               tagOverrides={tagOverrides}
+              metaOverrides={metaOverrides}
               readOnly={readOnly}
               busy={busy}
               running={running}
@@ -2554,7 +2919,9 @@ export function IllustBotHelper({
               onSelectProposalOps={handleSelectProposalOps}
               onToggleProposalOp={handleToggleProposalOp}
               onToggleTagOverride={toggleTagOverride}
+              onToggleMetaOverride={toggleMetaOverride}
               onPreviewImage={setImagePreview}
+              onPrefillPrompt={handlePrefillPrompt}
               onOpenTagEditor={stableOpenTagEditor}
             />
 
@@ -2583,6 +2950,9 @@ export function IllustBotHelper({
         </div>
       )}
     </Modal>
+
+    {/* Tag Mode Switch Modal (re-opened from toolbar button) */}
+    {tagModePromptOpen && renderTagModeModal(false)}
 
     {/* Rollback History Modal */}
     {snapshotsOpen && (

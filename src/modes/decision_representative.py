@@ -242,6 +242,7 @@ async def select_chunk_with_decision_model(
             {"role": "system", "content": instructions.strip()},
             {"role": "user", "content": state},
         ],
+        "image_count": 1,
         "output": "",
         "prompt_tokens": 0,
         "completion_tokens": 0,
@@ -266,21 +267,39 @@ async def select_chunk_with_decision_model(
             print(f"[DECISION_REP] 이력 기록 실패: {type(log_exc).__name__}: {log_exc}")
 
     try:
-        response = await llm_service.callSystemOne(
-            state,
-            questions,
-            slot=llm_service.LLM_DECISION_SLOT,
-            images=[(b64, mime)],
-            log_history=True,
-            task_key=task_key,
-            call_name=call_name,
-        )
+        call_usage: dict[str, Any] = {}
+        usage_token = llm_service._usage_sink_ctx.set(call_usage)
+        try:
+            response = await llm_service.callSystemOne(
+                state,
+                questions,
+                slot=llm_service.LLM_DECISION_SLOT,
+                images=[(b64, mime)],
+                log_history=True,
+                task_key=task_key,
+                call_name=call_name,
+            )
+        finally:
+            llm_service._usage_sink_ctx.reset(usage_token)
         elapsed = max(0.0, time.monotonic() - started)
         usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
         raw_in = usage.get("input_tokens", usage.get("prompt_tokens"))
         raw_out = usage.get("output_tokens", usage.get("completion_tokens"))
         prompt_tokens = int(raw_in) if isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool) else 0
         completion_tokens = int(raw_out) if isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) else 0
+        cached_tokens = call_usage.get("cached_tokens")
+        cached_tokens_estimated = bool(call_usage.get("cached_tokens_estimated"))
+        if cached_tokens is None:
+            cached_tokens = llm_service._extract_cached_tokens(usage)
+            cached_tokens_estimated = False
+        cached_fields: dict[str, Any] = (
+            {
+                "cached_tokens": int(cached_tokens),
+                **({"cached_tokens_estimated": True} if cached_tokens_estimated else {}),
+            }
+            if cached_tokens is not None
+            else {}
+        )
         tps = completion_tokens / elapsed if elapsed > 0 and completion_tokens > 0 else 0.0
         model_name = str(response.get("model") or record["model"]).strip()
         formatted = llm_service.format_systemone_result(response)
@@ -296,6 +315,7 @@ async def select_chunk_with_decision_model(
                 "model": model_name,
                 "service": record["service"],
                 "llm_slot": record["llm_slot"],
+                **cached_fields,
             })
 
         record.update({
@@ -306,6 +326,7 @@ async def select_chunk_with_decision_model(
             "elapsed": round(elapsed, 3),
             "tps": round(tps, 1),
             "ttft": round(elapsed, 3),
+            **cached_fields,
         })
 
         answers = response.get("answers") if isinstance(response.get("answers"), dict) else {}
@@ -405,6 +426,7 @@ async def judge_image_with_decision_model(
             {"role": "system", "content": instructions.strip()},
             {"role": "user", "content": state},
         ],
+        "image_count": 1,
         "output": "",
         "prompt_tokens": 0,
         "completion_tokens": 0,
@@ -429,21 +451,39 @@ async def judge_image_with_decision_model(
             print(f"[DECISION_REP] 이력 기록 실패: {type(log_exc).__name__}: {log_exc}")
 
     try:
-        response = await llm_service.callSystemOne(
-            state,
-            questions,
-            slot=llm_service.LLM_DECISION_SLOT,
-            images=[(b64, mime)],
-            log_history=True,
-            task_key=task_key,
-            call_name=call_name,
-        )
+        call_usage: dict[str, Any] = {}
+        usage_token = llm_service._usage_sink_ctx.set(call_usage)
+        try:
+            response = await llm_service.callSystemOne(
+                state,
+                questions,
+                slot=llm_service.LLM_DECISION_SLOT,
+                images=[(b64, mime)],
+                log_history=True,
+                task_key=task_key,
+                call_name=call_name,
+            )
+        finally:
+            llm_service._usage_sink_ctx.reset(usage_token)
         elapsed = max(0.0, time.monotonic() - started)
         usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
         raw_in = usage.get("input_tokens", usage.get("prompt_tokens"))
         raw_out = usage.get("output_tokens", usage.get("completion_tokens"))
         prompt_tokens = int(raw_in) if isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool) else 0
         completion_tokens = int(raw_out) if isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) else 0
+        cached_tokens = call_usage.get("cached_tokens")
+        cached_tokens_estimated = bool(call_usage.get("cached_tokens_estimated"))
+        if cached_tokens is None:
+            cached_tokens = llm_service._extract_cached_tokens(usage)
+            cached_tokens_estimated = False
+        cached_fields: dict[str, Any] = (
+            {
+                "cached_tokens": int(cached_tokens),
+                **({"cached_tokens_estimated": True} if cached_tokens_estimated else {}),
+            }
+            if cached_tokens is not None
+            else {}
+        )
         tps = completion_tokens / elapsed if elapsed > 0 and completion_tokens > 0 else 0.0
         model_name = str(response.get("model") or record["model"]).strip()
         formatted = llm_service.format_systemone_result(response)
@@ -459,6 +499,7 @@ async def judge_image_with_decision_model(
                 "model": model_name,
                 "service": record["service"],
                 "llm_slot": record["llm_slot"],
+                **cached_fields,
             })
 
         record.update({
@@ -469,6 +510,7 @@ async def judge_image_with_decision_model(
             "elapsed": round(elapsed, 3),
             "tps": round(tps, 1),
             "ttft": round(elapsed, 3),
+            **cached_fields,
         })
 
         answers = response.get("answers") if isinstance(response.get("answers"), dict) else {}

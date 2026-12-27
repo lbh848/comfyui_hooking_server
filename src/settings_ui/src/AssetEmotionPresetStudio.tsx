@@ -217,6 +217,7 @@ export function AssetEmotionPresetStudio({
   onReloadTags,
   onReloadChains,
   onOpenQueue,
+  onFlushPendingPresets,
 }: {
   active: boolean;
   tags: AssetRecord;
@@ -228,8 +229,9 @@ export function AssetEmotionPresetStudio({
   onReloadTags: () => void;
   onReloadChains: () => void;
   onOpenQueue: () => void;
+  onFlushPendingPresets?: (stylePresetId: string, character: string) => Promise<void>;
 }) {
-  const studio = useAssetEmotionPresetStudio({ active, onNotify });
+  const studio = useAssetEmotionPresetStudio({ active, onNotify, onFlushPendingPresets });
   const { session } = studio;
   const [view, setView] = useState<"board" | "compare">("board");
   const [filter, setFilter] = useState<"all" | "approved" | "rejected" | "pending" | "dirty">("all");

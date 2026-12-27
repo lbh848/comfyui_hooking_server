@@ -30,7 +30,7 @@ export function BgAssetPresetSettings({
   const modelSelection = useIllustrationModelSelection();
   const editorProps = {
     tags, reloadTags, slot, defaults, onChange,
-    disabled: disabled || stylePresets.busy || stylePresets.locked && !makerOpen,
+    disabled: disabled || stylePresets.actionBusy || stylePresets.locked && !makerOpen,
   };
   const themeItems = Object.keys(tags.themes || {}).map(name => ({
     id: name, name, scope: tags.preset_scopes?.themes?.[name],

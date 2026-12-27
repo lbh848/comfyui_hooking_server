@@ -36,6 +36,18 @@ from llm_settings import (
 )
 
 
+def _format_workflow_error_details(details: object, max_chars: int = 800) -> str:
+    text = str(details or "").strip()
+    if not text:
+        return "Comfy 실행 로그를 확인하세요."
+    if len(text) <= max_chars:
+        return text
+    separator = "\n...\n"
+    head_len = min(240, max(0, (max_chars - len(separator)) // 3))
+    tail_len = max_chars - len(separator) - head_len
+    return f"{text[:head_len].rstrip()}{separator}{text[-tail_len:].lstrip()}"
+
+
 def _parse_image_url_part(part: dict) -> tuple[str, str, str]:
     image_url = part.get("image_url", {})
     url = image_url.get("url", "") if isinstance(image_url, dict) else image_url
@@ -433,7 +445,7 @@ async def analyze(messages: list, *, slot_id: str = LLM_SP["id"], reasoning_budg
                                     "다중 이미지 분석을 사용하려면 업데이트에서 comfyui-soya-custom-nodes를 최신 버전으로 "
                                     "업데이트한 뒤 Comfy #1을 재시작하세요."
                                 )
-                            raise RuntimeError(f"{workflow_label} 워크플로우 실행 실패: {str(details)[:800] or 'Comfy 실행 로그를 확인하세요.'}")
+                            raise RuntimeError(f"{workflow_label} 워크플로우 실행 실패: {_format_workflow_error_details(details)}")
                         node_output = record.get("outputs", {}).get(node_id, {})
                         output = node_output.get("text", [])
                         if status.get("completed"):

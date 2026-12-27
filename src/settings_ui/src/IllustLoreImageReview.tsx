@@ -471,7 +471,7 @@ export const IllustLoreImageReview = memo(function IllustLoreImageReview({
               onClick={() => onToggleAllImageless(false)}>모두 해제</button>
           </div>}
         </div>
-        <p className="field-help">매칭된 이미지가 없는 인물입니다. 체크하면 기존 로어북 기반 NPC 생성과 동일하게 외형 카드로 대표 이미지를 생성하고 수명을 잠급니다.</p>
+        <p className="field-help">매칭된 이미지가 없는 인물입니다. 체크하면 기존 로어북 기반 NPC 생성과 동일하게 외형 카드로 프로필별 대표 이미지를 생성하고 수명을 잠급니다.</p>
         <div className="illust-lore-list">
           {visibleImageless.map(candidate => {
             const { name } = candidate;

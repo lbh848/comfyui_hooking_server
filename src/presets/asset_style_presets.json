@@ -65,11 +65,8 @@
           "raw_artist_tags": [],
           "raw_quality_tags": [],
           "raw_negative_tags": [],
-          "background_preset": "공방-화이트 백그라운드",
-          "raw_background_tags": [
-            "simple background",
-            "white background"
-          ]
+          "background_preset": "공방-자유 배경",
+          "raw_background_tags": []
         },
         "values": {
           "anima_artist_preset": "공방-빈 아티스트",
@@ -131,18 +128,15 @@
           "raw_artist_tags": [],
           "raw_quality_tags": [],
           "raw_negative_tags": [],
-          "background_preset": "공방-화이트 백그라운드",
-          "raw_background_tags": [
-            "simple background",
-            "white background"
-          ],
+          "background_preset": "공방-자유 배경",
+          "raw_background_tags": [],
           "img_w": 700,
           "img_h": 1024,
           "seed": -1,
           "hrf_anima": false,
           "hrf_size": 1.5,
           "hrf_restore_size": true,
-          "mask_area_limit_enabled": true,
+          "mask_area_limit_enabled": false,
           "mask_box": {
             "x": 0.07714285714285714,
             "y": 0.09765625,
@@ -256,11 +250,8 @@
             "cake",
             "food"
           ],
-          "background_preset": "공방-화이트 백그라운드",
-          "raw_background_tags": [
-            "simple background",
-            "white background"
-          ]
+          "background_preset": "공방-자유 배경",
+          "raw_background_tags": []
         },
         "values": {
           "anima_artist_preset": "공방-빈 아티스트",
@@ -362,20 +353,22 @@
             "cake",
             "food"
           ],
-          "background_preset": "공방-화이트 백그라운드",
-          "raw_background_tags": [
-            "simple background",
-            "white background"
-          ],
-          "asset_model_preset_id": "3155236a262743808ba449a275800b36",
-          "asset_workflow_type": "anima_only",
+          "background_preset": "공방-자유 배경",
+          "raw_background_tags": [],
           "img_w": 700,
           "img_h": 1024,
           "seed": -1,
           "hrf_anima": false,
           "hrf_sdxl": true,
           "hrf_size": 1.5,
-          "hrf_restore_size": true
+          "hrf_restore_size": true,
+          "mask_area_limit_enabled": false,
+          "mask_box": {
+            "x": 0.1,
+            "y": 0.1,
+            "width": 0.8,
+            "height": 0.8
+          }
         }
       }
     },
@@ -404,11 +397,8 @@
           "raw_artist_tags": [],
           "raw_quality_tags": [],
           "raw_negative_tags": [],
-          "background_preset": "공방-화이트 백그라운드",
-          "raw_background_tags": [
-            "simple background",
-            "white background"
-          ]
+          "background_preset": "공방-자유 배경",
+          "raw_background_tags": []
         },
         "values": {
           "anima_artist_preset": "공방-빈 아티스트",
@@ -431,17 +421,20 @@
           "raw_artist_tags": [],
           "raw_quality_tags": [],
           "raw_negative_tags": [],
-          "background_preset": "공방-화이트 백그라운드",
-          "raw_background_tags": [
-            "simple background",
-            "white background"
-          ],
-          "asset_model_preset_id": "asset-moss-8step",
-          "asset_workflow_type": "moss",
+          "background_preset": "공방-자유 배경",
+          "raw_background_tags": [],
           "img_w": 704,
           "img_h": 1024,
           "seed": -1,
-          "mask_area_limit_enabled": false
+          "hrf_size": 2,
+          "hrf_restore_size": true,
+          "mask_area_limit_enabled": false,
+          "mask_box": {
+            "x": 0.1,
+            "y": 0.1,
+            "width": 0.8,
+            "height": 0.8
+          }
         }
       }
     }

@@ -31,7 +31,7 @@ READ_PATHS = {
 WRITE_PATHS = {
     "tags", "style-presets", "style-presets/import-from-asset", "theme-presets", "theme-maker",
     "postprocess", "postprocess/preview",
-    "auto-representative/plan", "auto-representative/select",
+    "auto-representative/plan", "auto-representative/transport", "auto-representative/select",
     "theme/bulk-update",
     "lore-theme/generate", "lore-theme/cancel", "lore-theme/save",
     "model/presets", "model/workflow", "model/style-ref/upload", "model/style-ref/import",

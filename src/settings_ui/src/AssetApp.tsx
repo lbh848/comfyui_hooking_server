@@ -44,7 +44,7 @@ import { AssetGenerationStatus } from "./AssetGenerationStatus";
 import { assetChainCharacterProgress, assetChainGenerationStatus, type AssetQueueState } from "./assetGenerationQueue";
 import type { AssetGalleryCombination } from "./assetGallerySelection";
 import { AssetMaskGeneration } from "./AssetMaskGeneration";
-import { applyActiveAssetModel, assetCapabilities, assetRequest, assetModelPreset, assetPresetFields, assetStyleValues, buildAssetRequest, buildCharacterUploadRequest, getAssetPresetValues, loadAssetCharacterSettings, newAssetSlot, requireAssetStylePreset, snapshotAssetSlot, uploadAssetReferences, useAssetDraft, useAssetResource, type AssetRecord, type AssetSettingsSection } from "./asset";
+import { applyActiveAssetModel, assetCapabilities, assetRequest, assetModelPreset, assetPresetFields, assetStyleValues, buildAssetRequest, buildCharacterUploadRequest, getAssetPresetValues, hasAssetCharacterSettingsChanges, hasAssetStyleSettingsChanges, loadAssetCharacterSettings, newAssetSlot, requireAssetStylePreset, snapshotAssetSlot, uploadAssetReferences, useAssetDraft, useAssetResource, type AssetRecord, type AssetSettingsSection } from "./asset";
 import "./illust.css";
 import "./asset.css";
 
@@ -180,8 +180,24 @@ function AssetAppContent() {
     if (ok) setToast(`그림체 프리셋을 사용자 그룹 ‘${name}’(으)로 복제했습니다.`);
     return ok;
   };
-  const changeSlot = (patch: AssetRecord) => characterSettings.changeSettings(patch);
-  const changeDefaults = (patch: AssetRecord) => characterSettings.changeSettings(patch, true);
+  const updateDraftSettings = (patch: AssetRecord, defaults = false) => {
+    setDraft(previous => {
+      const next = {
+        ...previous,
+        slot: { ...previous.slot, ...structuredClone(patch) },
+        defaults: defaults ? { ...previous.defaults, ...structuredClone(patch) } : previous.defaults,
+      };
+      const characterChanged = hasAssetCharacterSettingsChanges(previous, next);
+      const styleChanged = hasAssetStyleSettingsChanges(previous, next);
+      return {
+        ...next,
+        characterSettingsDirty: previous.characterSettingsDirty || !!next.slot.character && characterChanged,
+        styleSettingsDirty: (styleChanged && !!next.slot.asset_style_preset_id) ? true : previous.styleSettingsDirty,
+      };
+    });
+  };
+  const changeSlot = (patch: AssetRecord) => updateDraftSettings(patch);
+  const changeDefaults = (patch: AssetRecord) => updateDraftSettings(patch, true);
   async function browseGallery(character: string, combination: AssetGalleryCombination | null) {
     if (!character) return;
     if (submitting.current || characterSettings.busy || characterMaker.busy || makerTargetBusy) throw new Error("설정 처리가 끝난 뒤 폴더를 선택하세요.");
@@ -212,7 +228,7 @@ function AssetAppContent() {
     makerTargetWriting.current = true; setMakerTargetBusy(true); setMakerTargetError("");
     try {
       if (section === "character") {
-        stylePresets.select(id);
+        await stylePresets.select(id);
       } else {
         if (!await characterSettings.beforeCharacterChange(id)) throw new Error("캐릭터 적용값을 저장한 뒤 다시 시도하세요.");
         const catalog = await assetRequest("asset_mode/tags");
@@ -462,11 +478,17 @@ function AssetAppContent() {
   }
   async function loadBatchPreset(section: AssetSettingsSection, id: string, onChange: (patch: AssetRecord) => void) {
     if (section === "character") {
+      if (id && id === draft.slot.character && !await characterSettings.retry()) {
+        throw new Error("캐릭터 설정을 저장한 뒤 다시 시도하세요.");
+      }
       const catalog = await assetRequest("asset_mode/tags");
       tags.setData(catalog);
       if (!catalog.characters?.[id]) throw new Error("캐릭터를 찾을 수 없습니다. 다른 캐릭터를 선택하세요.");
       onChange({ ...loadAssetCharacterSettings(id, catalog).values, character: id });
     } else {
+      if (id && id === draft.slot.asset_style_preset_id && !await stylePresets.flush()) {
+        throw new Error("그림체 설정을 저장한 뒤 다시 시도하세요.");
+      }
       const catalog = await assetRequest("asset/style-presets");
       stylePresets.resource.setData(catalog);
       const preset = requireAssetStylePreset({ asset_style_preset_id: id }, catalog);
@@ -585,7 +607,7 @@ function AssetAppContent() {
       ? "그림체 프리셋을 불러오지 못했습니다. 그림체 설정에서 다시 불러오세요." : "그림체 프리셋을 불러오는 중입니다."
       : !stylePresets.selected ? "그림체 프리셋을 선택하세요."
       : !draft.slot.character ? "캐릭터를 선택하세요."
-      : stylePresets.busy ? "그림체 프리셋을 처리 중입니다. 완료된 뒤 생성할 수 있습니다."
+      : stylePresets.busy ? (stylePresets.actionBusy ? "그림체 프리셋을 처리 중입니다. 완료된 뒤 생성할 수 있습니다." : "그림체 설정을 저장 중입니다. 저장이 끝난 뒤 생성할 수 있습니다.")
       : characterSettings.busy ? "캐릭터 설정을 저장 중입니다. 저장이 끝난 뒤 생성할 수 있습니다."
       : characterMaker.busy ? "캐릭터 메이커 요청을 처리 중입니다. 완료된 뒤 생성할 수 있습니다."
       : makerTargetBusy ? "메이커의 적용 대상을 변경 중입니다. 완료된 뒤 생성할 수 있습니다."
@@ -627,14 +649,14 @@ function AssetAppContent() {
           {["batch", "style", "character", "emotion-preset-studio"].includes(info.id) ? <div className="asset-page-title-row"><h1>{info.label}</h1>{modelSummary}</div> : <h1>{info.label}</h1>}
           {info.id !== "generate" && <p>{info.description}</p>}
           {info.id === "generate" && <div className="asset-generation-summary" role="group" aria-label="에셋 생성 설정">
-            <button type="button" className="button asset-generation-preset" title={stylePresets.locked ? `그림체 설정 · 배포 ‘${stylePresets.selected?.name}’ (읽기 전용)` : "그림체 설정"} onClick={() => changePage("style")}><Palette size={14} /><span><small>그림체</small><strong>{stylePresets.selected?.name || "선택 필요"}{stylePresets.dirty ? " · 수정됨" : ""}</strong>{stylePresets.locked && <span className="asset-preset-lock-tag"><LockKeyhole size={11} aria-hidden="true" />읽기 전용</span>}</span></button>
+            <button type="button" className="button asset-generation-preset" title={stylePresets.locked ? `그림체 설정 · 배포 ‘${stylePresets.selected?.name}’ (읽기 전용)` : "그림체 설정"} onClick={() => changePage("style")}><Palette size={14} /><span><small>그림체</small><strong>{stylePresets.selected?.name || "선택 필요"}{stylePresets.autosaveBusy ? " · 저장 중" : stylePresets.dirty ? " · 수정됨" : ""}</strong>{stylePresets.locked && <span className="asset-preset-lock-tag"><LockKeyhole size={11} aria-hidden="true" />읽기 전용</span>}</span></button>
             <button type="button" className="button asset-generation-preset" title={characterSettings.locked ? `캐릭터 설정 · 배포 ‘${draft.slot.character}’ (읽기 전용)` : "캐릭터 설정"} onClick={() => changePage("character")}><UserRound size={14} /><span><small>캐릭터</small><strong>{draft.slot.character || "선택 필요"}</strong>{characterSettings.locked && <span className="asset-preset-lock-tag"><LockKeyhole size={11} aria-hidden="true" />읽기 전용</span>}</span></button>
             {modelSummary}
             <div className="asset-generation-resolution" role="group" aria-label="이미지 해상도">
               <span>이미지 해상도</span>
-              <input type="number" aria-label="이미지 너비" title="이미지 너비 (px)" min={64} max={8192} step={8} value={draft.slot.img_w ?? ""} disabled={busy || stylePresets.busy || characterMaker.busy || makerTargetBusy || modelSelection.disabled} onChange={event => changeSlot({ img_w: event.target.value === "" ? "" : Number(event.target.value) })} />
+              <input type="number" aria-label="이미지 너비" title="이미지 너비 (px)" min={64} max={8192} step={8} value={draft.slot.img_w ?? ""} disabled={busy || stylePresets.actionBusy || characterMaker.busy || makerTargetBusy || modelSelection.disabled} onChange={event => changeSlot({ img_w: event.target.value === "" ? "" : Number(event.target.value) })} />
               <span aria-hidden="true">×</span>
-              <input type="number" aria-label="이미지 높이" title="이미지 높이 (px)" min={64} max={8192} step={8} value={draft.slot.img_h ?? ""} disabled={busy || stylePresets.busy || characterMaker.busy || makerTargetBusy || modelSelection.disabled} onChange={event => changeSlot({ img_h: event.target.value === "" ? "" : Number(event.target.value) })} />
+              <input type="number" aria-label="이미지 높이" title="이미지 높이 (px)" min={64} max={8192} step={8} value={draft.slot.img_h ?? ""} disabled={busy || stylePresets.actionBusy || characterMaker.busy || makerTargetBusy || modelSelection.disabled} onChange={event => changeSlot({ img_h: event.target.value === "" ? "" : Number(event.target.value) })} />
             </div>
           </div>}
         </div>
@@ -713,7 +735,7 @@ function AssetAppContent() {
               ><Sparkles size={14} />자동 대표 설정</button>
             </>}
             disabled={busy || characterMaker.busy || makerTargetBusy || modelSelection.disabled}
-            styleDisabled={stylePresets.busy} characterDisabled={characterSettings.scopeBusy}
+            styleDisabled={stylePresets.actionBusy} characterDisabled={characterSettings.scopeBusy}
             styleLocked={stylePresets.locked} characterLocked={characterSettings.locked}
             styleName={stylePresets.selected?.name || ""}
             styleScope={stylePresets.selected?.scope}
@@ -996,6 +1018,14 @@ function AssetAppContent() {
           onReloadTags={tags.reload}
           onReloadChains={presets.reload}
           onOpenQueue={() => changePage("work-queue")}
+          onFlushPendingPresets={async (targetStyleId, targetCharacter) => {
+            if (targetStyleId && targetStyleId === draft.slot.asset_style_preset_id && !await stylePresets.flush()) {
+              throw new Error("선택한 그림체 설정을 저장하지 못했습니다. 그림체 설정에서 입력값과 오류를 확인하세요.");
+            }
+            if (targetCharacter && targetCharacter === draft.slot.character && !await characterSettings.retry()) {
+              throw new Error("선택한 캐릭터 설정을 저장하지 못했습니다. 캐릭터 설정에서 입력값과 오류를 확인하세요.");
+            }
+          }}
         />
       </ModalPage>
       <ModalPage page="workflow" pageTitle="그림 모델 설정" active={info.id === "workflow"} onNavigate={changePage} keepMounted><IllustModelPresets /></ModalPage>

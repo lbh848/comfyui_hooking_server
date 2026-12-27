@@ -73,12 +73,19 @@ export function IllustBackups({ botSelected, initialFilter = "all", scope = "ill
   const refreshPending = useRef(false);
   const reload = () => { setRevision(value => value + 1); filters.reload(); flowHistory.reload(); };
   const selectedFlow = flowHistory.history.find(run => filter === `flow:${run.id}`);
+  const usesFilterIndex = filter !== "all" && !filter.startsWith("flow:");
+  const usesFilterIndexRef = useRef(usesFilterIndex);
+  usesFilterIndexRef.current = usesFilterIndex;
   useEffect(() => {
     if (!filters.data) return;
     if (!filters.data.building) {
-      // 폴더 분리 후에는 목록이 캐시 완성 여부와 무관하게 그대로다.
-      // 필터 집계 완료로 목록을 다시 조회하면 이미지만 두 번 로딩된다.
-      filterBuildPending.current = false;
+      if (filterBuildPending.current) {
+        filterBuildPending.current = false;
+        if (usesFilterIndexRef.current) {
+          if (requestBusy.current) refreshPending.current = true;
+          else setRevision(value => value + 1);
+        }
+      }
       return;
     }
     filterBuildPending.current = true;
@@ -92,10 +99,19 @@ export function IllustBackups({ botSelected, initialFilter = "all", scope = "ill
   const staleBackupsWhileHidden = useRef(false);
   const staleFiltersWhileHidden = useRef(false);
   useEffect(() => {
-    // 필터 인덱스가 완성되면 드롭다운 집계만 갱신한다(목록/이미지 재조회 없음).
+    // 필터 인덱스가 완성되면 드롭다운 집계를 갱신하고, 인덱스 기반 필터를 보고 있으면 목록도 다시 조회한다.
     const ready = () => {
-      if (!pageVisibleRef.current) { staleFiltersWhileHidden.current = true; return; }
+      if (!pageVisibleRef.current) {
+        staleFiltersWhileHidden.current = true;
+        if (usesFilterIndexRef.current) staleBackupsWhileHidden.current = true;
+        return;
+      }
       filters.reload();
+      if (usesFilterIndexRef.current) {
+        filterBuildPending.current = false;
+        if (requestBusy.current) refreshPending.current = true;
+        else setRevision(value => value + 1);
+      }
     };
     window.addEventListener("illustration-backup-filters-ready", ready);
     return () => window.removeEventListener("illustration-backup-filters-ready", ready);
@@ -683,14 +699,21 @@ export function IllustrationQueueMonitor() {
         onError: e => setError(e instanceof Error ? e.message : String(e)),
       },
     );
-    const unsubscribeEvents = subscribeWorkshopEvents(value => {
-      if (value.type === "queue_progress") window.dispatchEvent(new CustomEvent("illustration-queue-progress", { detail: value.data }));
-      if (value.type === "backup_created") window.dispatchEvent(new CustomEvent("illustration-completed", { detail: { source: "backup" } }));
-      if (value.type === "backup_filter_ready") window.dispatchEvent(new Event("illustration-backup-filters-ready"));
-      if (value.type === "reschedule_changed" || value.type === "reschedule_used") window.dispatchEvent(new CustomEvent("illustration-reschedule-changed", { detail: value.type === "reschedule_used" ? { scheduled: false } : value.data }));
-      if (value.type === "bot_selected_changed") window.dispatchEvent(new Event("illustration-bots-changed"));
-      if (value.type === "illustration_warning") setMessage(value.data?.message || "그리기 설정을 확인하세요.");
-    });
+    const unsubscribeEvents = subscribeWorkshopEvents(
+      value => {
+        if (value.type === "queue_progress") window.dispatchEvent(new CustomEvent("illustration-queue-progress", { detail: value.data }));
+        if (value.type === "backup_created") window.dispatchEvent(new CustomEvent("illustration-completed", { detail: { source: "backup" } }));
+        if (value.type === "backup_filter_ready") window.dispatchEvent(new Event("illustration-backup-filters-ready"));
+        if (value.type === "reschedule_changed" || value.type === "reschedule_used") window.dispatchEvent(new CustomEvent("illustration-reschedule-changed", { detail: value.type === "reschedule_used" ? { scheduled: false } : value.data }));
+        if (value.type === "bot_selected_changed") window.dispatchEvent(new Event("illustration-bots-changed"));
+        if (value.type === "illustration_warning") setMessage(value.data?.message || "그리기 설정을 확인하세요.");
+      },
+      {
+        onReconnect: () => {
+          window.dispatchEvent(new CustomEvent("illustration-completed", { detail: { source: "reconnect" } }));
+        },
+      },
+    );
     return () => { unsubscribeQueue(); unsubscribeEvents(); };
   }, []);
   const active = (state?.items || []).filter((item: IllustrationData) => !isFinishedQueueItem(item));

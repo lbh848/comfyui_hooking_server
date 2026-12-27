@@ -747,7 +747,7 @@ export function BgAssetThemeWorkspace({
                 aria-label="배경 메이커 그림체 선택"
                 value={stylePresets.selectedId}
                 disabled={disabled || switchingTheme || stylePresets.busy || maker.busy}
-                onChange={event => stylePresets.select(event.target.value)}
+                onChange={event => void stylePresets.select(event.target.value)}
               >
                 <option value="" disabled>배경 그림체 프리셋을 선택하세요</option>
                 {stylePresets.selectedId && !stylePresets.selected && <option value={stylePresets.selectedId} disabled>찾을 수 없는 그림체</option>}

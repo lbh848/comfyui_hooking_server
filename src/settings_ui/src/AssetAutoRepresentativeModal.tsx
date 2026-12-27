@@ -109,6 +109,7 @@ export function AssetAutoRepresentativeModal({
   const [skipExisting, setSkipExisting] = useState(true);
 
   const [running, setRunning] = useState(false);
+  const [refreshingTransport, setRefreshingTransport] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [finished, setFinished] = useState(false);
   const [runTargets, setRunTargets] = useState<PlannedFolder[]>([]);
@@ -121,7 +122,7 @@ export function AssetAutoRepresentativeModal({
   const dirtyUpdatedRef = useRef(false);
 
   const requestApi = useCallback(
-    (endpoint: "plan" | "select", body: Record<string, unknown>, signal?: AbortSignal) => (
+    (endpoint: "plan" | "select" | "transport", body: Record<string, unknown>, signal?: AbortSignal) => (
       isBg
         ? bgAssetRequest(`auto-representative/${endpoint}`, body, signal)
         : assetRequest(`asset/auto-representative/${endpoint}`, body, signal)
@@ -236,9 +237,46 @@ export function AssetAutoRepresentativeModal({
     [runTargets, results],
   );
 
+  async function refreshTransport() {
+    if (!plan) {
+      return { max_concurrency: 1, decision_max_concurrency: 1 };
+    }
+    try {
+      const response = await requestApi("transport", {});
+      const next = {
+        max_concurrency: Math.max(1, Number(response.max_concurrency) || 1),
+        decision_max_concurrency: Math.max(1, Number(response.decision_max_concurrency) || 1),
+        llm_configured: response.llm_configured !== false,
+        decision_configured: Boolean(response.decision_configured),
+        decision_reason: String(response.decision_reason || ""),
+        decision_model: String(response.decision_model || ""),
+      };
+      setPlan(previous => previous ? { ...previous, ...next } : previous);
+      return {
+        max_concurrency: next.max_concurrency,
+        decision_max_concurrency: next.decision_max_concurrency,
+      };
+    } catch {
+      return {
+        max_concurrency: plan.max_concurrency,
+        decision_max_concurrency: plan.decision_max_concurrency,
+      };
+    }
+  }
+
+  async function openModeModal(nextTargets: PlannedFolder[]) {
+    if (!plan || !nextTargets.length || running || refreshingTransport) return;
+    setRefreshingTransport(true);
+    try {
+      await refreshTransport();
+      setPendingTargets(nextTargets);
+    } finally {
+      setRefreshingTransport(false);
+    }
+  }
+
   async function executeBatch(batchTargets: PlannedFolder[], selectionMode: AutoRepresentativeSelectionMode) {
     if (!plan || !batchTargets.length || running) return;
-    const concurrency = selectionMode === "decision" ? plan.decision_max_concurrency : plan.max_concurrency;
     setActiveSelectionMode(selectionMode);
     setRunning(true);
     setStopping(false);
@@ -258,6 +296,10 @@ export function AssetAutoRepresentativeModal({
     let doneCount = 0;
 
     try {
+      const transport = await refreshTransport();
+      const concurrency = selectionMode === "decision"
+        ? transport.decision_max_concurrency
+        : transport.max_concurrency;
       await ComfyRepBatch.runLimited(
         batchTargets.map(folder => async () => {
           if (stopRef.current) return;
@@ -356,7 +398,7 @@ export function AssetAutoRepresentativeModal({
   }
 
   const hasAnyModel = !!plan && (plan.llm_configured || plan.decision_configured);
-  const canStart = !loading && !running && !!plan && targets.length > 0 && (!needsLlm || hasAnyModel);
+  const canStart = !loading && !running && !refreshingTransport && !!plan && targets.length > 0 && (!needsLlm || hasAnyModel);
 
   return (
     <Modal
@@ -499,7 +541,7 @@ export function AssetAutoRepresentativeModal({
         ) : finished ? (
           <>
             {failedTargets.length > 0 && (
-              <button type="button" className="button secondary" onClick={() => setPendingTargets(failedTargets)}>
+              <button type="button" className="button secondary" disabled={refreshingTransport} onClick={() => { void openModeModal(failedTargets); }}>
                 <RotateCw size={14} />실패 {failedTargets.length}개 다시 시도
               </button>
             )}
@@ -516,7 +558,7 @@ export function AssetAutoRepresentativeModal({
               type="button"
               className="button primary"
               disabled={!canStart}
-              onClick={() => setPendingTargets(targets)}
+              onClick={() => { void openModeModal(targets); }}
             >
               <Sparkles size={14} />자동 대표 설정 시작{targets.length > 0 ? ` (${targets.length}개)` : ""}
             </button>

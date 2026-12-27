@@ -1104,16 +1104,22 @@ async def generate_cards(*, manager, bot_name, candidates, prompts, past_text,
             # 대표 이미지 Comfy 호출은 이미지 생성 단계(STEP 6)까지 기다린다.
             await render_gate.wait()
         if roots:
+            emotion_tags = pipeline.npc_representative_emotion_tags(toggles, workshop)
             for root in roots:
-                illustration_flow.raise_if_cancel_requested()
-                # Keep the representative and its own sampler tracking together.
-                render_bot = deepcopy(bot)
-                render_bot["characters"] = [{**deepcopy(root), "_npc_pending": True}]
-                rendered = await render_image(root, render_bot)
-                pixels, face_positions = rendered["image_bytes"], rendered.get("face_positions") or []
-                illustration_flow.raise_if_cancel_requested()
-                image = Image.open(io.BytesIO(pixels))
-                image.load()
+                rendered_cards = []
+                for card in root["visual_cards"]:
+                    illustration_flow.raise_if_cancel_requested()
+                    # Keep each profile representative and its own sampler tracking together.
+                    card_root = deepcopy(root)
+                    store_visual_cards(card_root, [card])
+                    render_bot = deepcopy(bot)
+                    render_bot["characters"] = [{**deepcopy(card_root), "_npc_pending": True}]
+                    rendered = await render_image(card_root, render_bot)
+                    pixels, face_positions = rendered["image_bytes"], rendered.get("face_positions") or []
+                    illustration_flow.raise_if_cancel_requested()
+                    with Image.open(io.BytesIO(pixels)) as opened:
+                        opened.load()
+                    rendered_cards.append((card, card_root, pixels, face_positions))
                 async with manager._lock:
                     data = storage._load_bot_data()
                     latest_bot = next((entry for entry in data["bots"] if entry["name"] == bot_name), None)
@@ -1126,21 +1132,39 @@ async def generate_cards(*, manager, bot_name, candidates, prompts, past_text,
                         continue
                     directory = _character_dir(storage, bot_name, root["name"])
                     directory.mkdir(parents=True, exist_ok=True)
-                    filename = f"npc_{uuid.uuid4().hex}.png"
-                    card = root["visual_cards"][0]
-                    metadata = PngImagePlugin.PngInfo()
-                    prompt = character_image_descriptor(
-                        root,
-                        emotion_tags=pipeline.npc_representative_emotion_tags(toggles, workshop),
-                    )["characters"][0]["positive"]
-                    metadata.add_text("prompt", prompt)
-                    image.save(directory / filename, format="PNG", pnginfo=metadata)
-                    save_tracked_face(directory=directory, source_filename=filename, character_name=root["name"],
-                                      face_positions=face_positions, settings=storage._load_patch_settings(bot_name))
-                    storage.write_json_atomic(directory / f"{Path(filename).stem}_prompt.json",
-                                              {"prompt": prompt, "negative": "", "source": "character_auto"})
-                    card["rep_images"] = [filename]
-                    store_visual_cards(root, [card, *root["visual_cards"][1:]])
+                    patch_settings = storage._load_patch_settings(bot_name)
+                    updated_cards = []
+                    for card_index, (card, card_root, pixels, face_positions) in enumerate(rendered_cards):
+                        filename = f"npc_{uuid.uuid4().hex}.png"
+                        metadata = PngImagePlugin.PngInfo()
+                        prompt = character_image_descriptor(
+                            card_root,
+                            emotion_tags=emotion_tags,
+                        )["characters"][0]["positive"]
+                        metadata.add_text("prompt", prompt)
+                        with Image.open(io.BytesIO(pixels)) as image:
+                            image.save(directory / filename, format="PNG", pnginfo=metadata)
+                        face_directory = Path(storage.bot_visual_artifact_dir(
+                            bot_name,
+                            root["name"],
+                            card["id"],
+                            target={"is_primary": card_index == 0, "visual_card_id": card["id"]},
+                        )).resolve()
+                        if face_directory != directory and not face_directory.is_relative_to(directory):
+                            raise ValueError("NPC profile face path escapes its character directory")
+                        save_tracked_face(
+                            directory=face_directory,
+                            source_directory=directory,
+                            source_filename=filename,
+                            character_name=root["name"],
+                            face_positions=face_positions,
+                            settings=patch_settings,
+                        )
+                        storage.write_json_atomic(directory / f"{Path(filename).stem}_prompt.json",
+                                                  {"prompt": prompt, "negative": "", "source": "character_auto"})
+                        card["rep_images"] = [filename]
+                        updated_cards.append(card)
+                    store_visual_cards(root, updated_cards)
                     root.update(npc_generated=True, npc_idle_calls=0,
                                 npc_face_source="representative_mask_tracking")
                     if lore_by_character and root["name"] in lore_by_character:

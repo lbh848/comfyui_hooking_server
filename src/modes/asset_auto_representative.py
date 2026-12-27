@@ -89,6 +89,21 @@ def _routing_transport_info() -> dict:
     }
 
 
+def auto_representative_transport_status() -> dict:
+    transport = _routing_transport_info()
+    decision = decision_transport_info()
+    return {
+        "success": True,
+        "max_concurrency": transport["max_concurrency"],
+        "llm_configured": transport["configured"],
+        "use_comparison_sheet": transport["use_comparison_sheet"],
+        "decision_configured": bool(decision["configured"]),
+        "decision_reason": str(decision["reason"] or ""),
+        "decision_model": str(decision.get("alias") or decision.get("model") or ""),
+        "decision_max_concurrency": max(1, int(decision.get("max_concurrency") or 1)),
+    }
+
+
 def _folder_entry(workspace: str, entity: str, item: dict) -> dict:
     level2 = str(item.get("outfit") or "")
     level3 = str(item.get("expression") or "")
@@ -141,25 +156,16 @@ def plan_auto_representative(
             continue
         folders.append(_folder_entry(ws, clean_entity, item))
 
-    transport = _routing_transport_info()
-    decision = decision_transport_info()
     existing_count = sum(1 for folder in folders if folder["has_representative"])
     missing_count = len(folders) - existing_count
 
     payload = {
-        "success": True,
+        **auto_representative_transport_status(),
         "workspace": ws,
         "total_folders": len(folders),
         "existing_representative_count": existing_count,
         "missing_representative_count": missing_count,
         "folders": folders,
-        "max_concurrency": transport["max_concurrency"],
-        "llm_configured": transport["configured"],
-        "use_comparison_sheet": transport["use_comparison_sheet"],
-        "decision_configured": bool(decision["configured"]),
-        "decision_reason": str(decision["reason"] or ""),
-        "decision_model": str(decision.get("alias") or decision.get("model") or ""),
-        "decision_max_concurrency": max(1, int(decision.get("max_concurrency") or 1)),
     }
     if ws == BG_ASSET_WORKSPACE:
         payload.update(theme=clean_entity, place=clean_level2, atmosphere=clean_level3)
@@ -677,6 +683,11 @@ def register_auto_representative_runtime(server, workspace: str, mode, *, prefix
         except (ValueError, TypeError, OSError, RuntimeError) as exc:
             return web.json_response({"success": False, "error": str(exc)}, status=400)
 
+    async def handle_transport(request: web.Request) -> web.Response:
+        del request
+        return web.json_response(auto_representative_transport_status(), headers={"Cache-Control": "no-store"})
+
     server.app.router.add_post(f"{base}/plan", handle_plan)
+    server.app.router.add_post(f"{base}/transport", handle_transport)
     server.app.router.add_post(f"{base}/select", handle_select)
 

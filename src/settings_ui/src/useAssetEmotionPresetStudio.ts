@@ -141,9 +141,11 @@ async function uploadStudioImages(sessionId: string, files: File[]): Promise<{ s
 export function useAssetEmotionPresetStudio({
   active,
   onNotify,
+  onFlushPendingPresets,
 }: {
   active: boolean;
   onNotify: (message: string) => void;
+  onFlushPendingPresets?: (stylePresetId: string, character: string) => Promise<void>;
 }) {
   const [sessions, setSessions] = useState<StudioSessionSummary[]>([]);
   const [sessionId, setSessionId] = useState<string>(() => {
@@ -253,6 +255,7 @@ export function useAssetEmotionPresetStudio({
   async function buildTemplate(target: StudioSession): Promise<AssetRecord> {
     if (!target.character) throw new Error("테스트할 캐릭터를 먼저 선택하세요.");
     if (!target.style_preset_id) throw new Error("테스트할 그림체 프리셋을 먼저 선택하세요.");
+    await onFlushPendingPresets?.(target.style_preset_id, target.character);
     const [tagsData, modelsData, stylesData] = await Promise.all([
       assetRequest("asset_mode/tags"),
       assetRequest("asset/presets"),

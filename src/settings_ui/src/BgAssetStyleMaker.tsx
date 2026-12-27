@@ -46,6 +46,7 @@ export function BgAssetStyleMaker({ slot, defaults, tags, presets, disabled, onC
           <button type="button" className="button" disabled={blocked || !changed.length} onClick={() => onChange(restoreBgAssetStyleGeneration(rows))}><RotateCcw size={14} />이번 생성 변경 되돌리기</button>
         </div>
       </> : <Empty title="배경 그림체를 선택하거나 새로 만드세요">상단에서 저장한 그림체를 선택하거나 에셋 그림체에서 가져오세요.</Empty>}
+      <p className="field-help">사용자 배경 그림체의 변경 사항은 자동으로 저장됩니다. 배포 그림체는 상단의 ‘사용자로 복제’로 별도 프리셋을 만들어 저장하세요.</p>
       {presets.error && <p className="settings-feedback error" role="alert">{presets.error}</p>}
       {presets.message && <p className="field-help" role="status">{presets.message}</p>}
     </div>

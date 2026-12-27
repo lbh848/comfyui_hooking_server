@@ -1,4 +1,4 @@
-import { Download, Pencil, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
+import { Download, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Badge, Modal, Panel } from "./components";
 import { assetRequest, type AssetRecord } from "./asset";
@@ -56,12 +56,15 @@ export function BgAssetStylePresets({ presets, disabled }: {
     if (ok) setDialog(null);
   }
 
-  return <Panel title="배경 그림체 프리셋" className="asset-style-selection" aside={
-    <Badge tone={presets.dirty || !presets.selected ? "rose" : "neutral"}>{presets.selected ? presets.dirty ? "저장하지 않은 변경" : "저장된 그림체" : "선택 필요"}</Badge>
-  }><div className="asset-panel-body">
+  const statusBadge = !presets.selected
+    ? <Badge tone="rose">선택 필요</Badge>
+    : presets.locked
+      ? <Badge tone={presets.dirty ? "rose" : "neutral"}>{presets.dirty ? "읽기 전용 · 임시 변경" : "배포 · 읽기 전용"}</Badge>
+      : <Badge tone={presets.error || presets.inputError || presets.dirty ? "rose" : "neutral"}>{presets.status}</Badge>;
+  return <Panel title="배경 그림체 프리셋" className="asset-style-selection" aside={statusBadge}><div className="asset-panel-body">
     <div className="asset-style-controls">
       <label className="field">저장한 배경 그림체 · 필수
-        <SearchableSelect aria-label="배경 그림체 프리셋" required value={presets.selectedId} disabled={blocked} onChange={event => presets.select(event.target.value)}>
+        <SearchableSelect aria-label="배경 그림체 프리셋" required value={presets.selectedId} disabled={blocked} onChange={event => void presets.select(event.target.value)}>
           <option value="" disabled>{presets.resource.data ? "배경 그림체 프리셋을 선택하세요" : "배경 그림체 프리셋을 불러오는 중…"}</option>
           {presets.selectedId && !presets.selected && <option value={presets.selectedId} disabled>삭제되었거나 찾을 수 없는 그림체</option>}
           <AssetGroupedOptions items={presets.presets.map(preset => ({ id: preset.id, name: preset.name, scope: preset.scope }))} />
@@ -69,9 +72,8 @@ export function BgAssetStylePresets({ presets, disabled }: {
       </label>
       <div className="asset-actions">
         <button type="button" className="button primary" disabled={blocked} onClick={() => open("create")}><Plus size={14} />{presets.locked ? "사용자로 복제" : "새 프리셋으로 저장"}</button>
-        <button type="button" className="button" disabled={blocked || presets.locked || !presets.selected || !presets.dirty} onClick={() => void presets.mutate("save")}><Save size={14} />변경 저장</button>
         <button type="button" className="button" disabled={blocked || presets.locked || !presets.selected} onClick={() => open("rename")}><Pencil size={14} />이름 변경</button>
-        <button type="button" className="button" disabled={blocked || !presets.selected || !presets.dirty} onClick={() => presets.select(presets.selectedId)}><RefreshCw size={14} />저장값 복원</button>
+        <button type="button" className="button" disabled={blocked || !presets.selected || !presets.dirty} onClick={() => void presets.select(presets.selectedId)}><RefreshCw size={14} />저장값 복원</button>
         <button type="button" className="button danger" disabled={blocked || presets.locked || !presets.selected} onClick={() => {
           if (window.confirm(`배경 그림체 프리셋 “${presets.selected!.name}”을 삭제할까요? 현재 적용값은 유지됩니다.`)) void presets.mutate("delete");
         }}><Trash2 size={14} />삭제</button>
@@ -84,7 +86,10 @@ export function BgAssetStylePresets({ presets, disabled }: {
     </div>
     {presets.resource.data && !presets.presets.length && <p className="field-help">새 프리셋을 저장하거나 에셋 그림체에서 가져오세요.</p>}
     {presets.message && <p className="field-help" role="status">{presets.message}</p>}
-    {presets.error && !dialog && <p className="settings-feedback error" role="alert">{presets.error}</p>}
+    {(presets.error || presets.inputError) && !dialog && <div className="settings-feedback error" role="alert">
+      {presets.error || presets.inputError}
+      {presets.error && presets.dirty && !presets.locked && <button type="button" className="button" disabled={presets.busy} onClick={() => void presets.flush()}>다시 저장</button>}
+    </div>}
     {(dialog === "create" || dialog === "rename") && <Modal title={dialog === "create" ? "새 배경 그림체 프리셋" : "배경 그림체 이름 변경"} backgroundable={false} closeDisabled={presets.busy} onClose={() => { if (!presets.busy) setDialog(null); }}>
       <form className="asset-form" onSubmit={event => { event.preventDefault(); void presets.mutate(dialog, name.trim()).then(saved => { if (saved) setDialog(null); }); }}>
         <label className="field">그림체 이름<input autoFocus required maxLength={80} value={name} disabled={presets.busy} onChange={event => setName(event.target.value)} /></label>

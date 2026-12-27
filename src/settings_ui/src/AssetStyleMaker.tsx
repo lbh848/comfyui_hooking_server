@@ -43,7 +43,7 @@ export function AssetStyleMaker({ slot, defaults, tags, presets, disabled, onCha
           <button className="button" disabled={blocked || !changed.length} onClick={() => onChange(restoreAssetStyleGeneration(rows))}><RotateCcw size={14} />이번 생성 변경 되돌리기</button>
         </div>
       </> : <Empty title="그림체를 선택하거나 새로 만드세요">상단에서 저장한 그림체를 선택하거나, 현재 적용값을 새 프리셋으로 저장하세요.</Empty>}
-      <p className="field-help">이번 생성의 적용값을 프리셋으로 보관하려면 상단의 저장 기능을 사용하세요.</p>
+      <p className="field-help">사용자 그림체의 변경 사항은 자동으로 저장됩니다. 배포 그림체는 상단의 ‘사용자로 복제’로 별도 프리셋을 만들어 저장하세요.</p>
       {presets.error && <p className="settings-feedback error" role="alert">{presets.error}</p>}
       {presets.message && <p className="field-help" role="status">{presets.message}</p>}
     </div>

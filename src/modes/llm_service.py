@@ -12,7 +12,12 @@ customprompt/ 폴더의 스크립트에서 callLLM 함수를 import하여 사용
 """
 
 from app_paths import config_root, data_root
-from llm_token_usage import approx_tokens as _approx_tokens, output_token_stats
+from llm_token_usage import (
+    approx_tokens as _approx_tokens,
+    output_token_stats,
+    SystemOnePrefixCacheTracker,
+    systemone_image_signature,
+)
 from llm_failure_details import format_llm_failure, is_undecoded_base64_value
 from llm_settings import (
     DERIVED_LLM_ROUTING_TASKS,
@@ -287,10 +292,50 @@ HISTORY_BACKUP_DIR = os.path.join(data_root(BASE_DIR), "backups")
 HISTORY_BACKUP_PATH = os.path.join(HISTORY_BACKUP_DIR, "llm_history.jsonl.bak")
 
 
+def _sanitize_messages_for_history_log(messages: list) -> list:
+    """Replace large inline base64 data URLs before persisting history logs."""
+    sanitized = None
+    for msg_idx, msg in enumerate(messages or []):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        new_parts = None
+        for part_idx, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            url_val = ""
+            if ptype == "image_url" and isinstance(part.get("image_url"), dict):
+                raw_url = part["image_url"].get("url")
+                if isinstance(raw_url, str) and raw_url.startswith("data:") and len(raw_url) > 256:
+                    url_val = raw_url
+            elif ptype == "file" and isinstance(part.get("file"), dict):
+                raw_data = part["file"].get("file_data")
+                if isinstance(raw_data, str) and raw_data.startswith("data:") and len(raw_data) > 256:
+                    url_val = raw_data
+            if url_val:
+                if new_parts is None:
+                    new_parts = list(content)
+                mime, b64 = _parse_data_url(url_val)
+                redacted = f"data:{mime or 'application/octet-stream'};base64,<omitted {len(b64)} chars>"
+                if ptype == "image_url":
+                    new_parts[part_idx] = {**part, "image_url": {**part["image_url"], "url": redacted}}
+                else:
+                    new_parts[part_idx] = {**part, "file": {**part["file"], "file_data": redacted}}
+        if new_parts is not None:
+            if sanitized is None:
+                sanitized = list(messages)
+            sanitized[msg_idx] = {**msg, "content": new_parts}
+    return sanitized if sanitized is not None else messages
+
+
 def _log_history(service: str, model: str, messages: list, output: str,
                  completion_tokens: int, elapsed: float, tps: float,
                  ttft: float = None, error: str = "", prompt_tokens: int = 0,
-                 cached_tokens: int | None = None):
+                 cached_tokens: int | None = None,
+                 cached_tokens_estimated: bool = False):
     """입출력 이력을 logs/llm_history.jsonl 에 append. 최근 20개까지만 유지.
 
     단일 JSON Lines 파일에 input/output 필드로 분리되어 있어
@@ -303,7 +348,7 @@ def _log_history(service: str, model: str, messages: list, output: str,
         "ts": datetime.datetime.now().isoformat(timespec="seconds"),
         "service": service,
         "model": model,
-        "input": messages,
+        "input": _sanitize_messages_for_history_log(messages),
         "output": output,
         "completion_tokens": completion_tokens,
         "prompt_tokens": prompt_tokens or 0,
@@ -312,6 +357,8 @@ def _log_history(service: str, model: str, messages: list, output: str,
     }
     if cached_tokens is not None:
         record["cached_tokens"] = cached_tokens
+        if cached_tokens_estimated:
+            record["cached_tokens_estimated"] = True
     if ttft is not None:
         record["ttft"] = round(ttft, 3)
     if error:
@@ -3775,9 +3822,10 @@ def _build_gemini_request_body(messages: list, model: str, *, service: str = "ge
     has_pdf = _messages_have_inline_pdf(messages)
     has_images = _messages_have_inline_images(messages)
     task_key = str((_stream_metadata_ctx.get() or {}).get("task_key") or "").strip()
-    if has_images and task_key == "character_maker_feedback":
-        # Character Maker vision inspection needs full detail on tiny ornaments,
-        # bangs, trim edges, legwear, and props even when PDF transport is on.
+    if has_images and task_key in {"character_maker_feedback", "bot_helper"}:
+        # Character Maker and Bot Helper vision inspection need full detail on
+        # tiny ornaments, bangs, trim edges, legwear, and props even when PDF
+        # transport is on.
         generation_config["mediaResolution"] = "MEDIA_RESOLUTION_HIGH"
     elif has_pdf:
         if _current_config.get("llm_pdf_prompt_format", "pdf") == "image":
@@ -3817,6 +3865,31 @@ def _build_gemini_request_body(messages: list, model: str, *, service: str = "ge
     return body
 
 
+def _apply_claude_cache_breakpoint(msg: dict) -> None:
+    """Attach Anthropic ephemeral cache_control to a message's last non-empty block."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        if content:
+            msg["content"] = [{
+                "type": "text",
+                "text": content,
+                "cache_control": {"type": "ephemeral"},
+            }]
+        return
+    if not isinstance(content, list) or not content:
+        return
+    for idx in range(len(content) - 1, -1, -1):
+        block = content[idx]
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "image" or (btype == "text" and block.get("text")):
+            updated = list(content)
+            updated[idx] = {**block, "cache_control": {"type": "ephemeral"}}
+            msg["content"] = updated
+            return
+
+
 def _build_claude_request_body(messages: list, model: str, stream: bool, custom_body: str = "") -> dict:
     """Provider Manager의 Anthropic 형식에 맞춘 Messages API 요청 BODY."""
     system_text = ""
@@ -3832,6 +3905,7 @@ def _build_claude_request_body(messages: list, model: str, stream: bool, custom_
                 "content": _build_claude_content(content),
             })
 
+    task_key = str((_stream_metadata_ctx.get() or {}).get("task_key") or "").strip()
     body = {
         "model": model,
         "max_tokens": int(_current_config.get("llm_max_tokens", 0) or 0) or 4096,
@@ -3840,7 +3914,18 @@ def _build_claude_request_body(messages: list, model: str, stream: bool, custom_
     if stream:
         body["stream"] = True
     if system_text:
-        body["system"] = system_text
+        if task_key == "bot_helper" and system_text.strip():
+            body["system"] = [{
+                "type": "text",
+                "text": system_text,
+                "cache_control": {"type": "ephemeral"},
+            }]
+        else:
+            body["system"] = system_text
+    if task_key == "bot_helper" and msg_list:
+        user_indices = [i for i, m in enumerate(msg_list) if m.get("role") == "user"]
+        for target_idx in user_indices[-2:]:
+            _apply_claude_cache_breakpoint(msg_list[target_idx])
     if _current_config.get("llm_temperature") is not None:
         body["temperature"] = float(_current_config.get("llm_temperature", 1.0))
 
@@ -3996,6 +4081,7 @@ def _extract_cached_tokens(usage) -> int | None:
         raw = _usage_field(
             usage,
             "cached_tokens",
+            "cached_input_tokens",
             "prompt_cache_hit_tokens",
             "cache_read_input_tokens",
             "cached_content_token_count",
@@ -4087,6 +4173,7 @@ def _store_actual_usage_in_sink(
     *,
     provider: str,
     cached_tokens: int | None = None,
+    cached_tokens_estimated: bool | None = None,
     finish_reason: str = "",
     finish_message: str = "",
     max_output_tokens: int | None = None,
@@ -4101,7 +4188,11 @@ def _store_actual_usage_in_sink(
         captured.append(f"prompt_tokens={prompt_tokens}")
     if cached_tokens is not None:
         sink["cached_tokens"] = cached_tokens
-        captured.append(f"cached_tokens={cached_tokens}")
+        if cached_tokens_estimated:
+            sink["cached_tokens_estimated"] = True
+            captured.append(f"cached_tokens=~{cached_tokens}")
+        else:
+            captured.append(f"cached_tokens={cached_tokens}")
     elif prompt_tokens is not None:
         captured.append("cached_tokens=none")
     if completion_tokens is not None:
@@ -5156,6 +5247,9 @@ def decision_slot_status(slot: str = LLM_DECISION_SLOT) -> dict[str, Any]:
     }
 
 
+_systemone_prefix_cache = SystemOnePrefixCacheTracker()
+
+
 async def callSystemOne(
     state: Any,
     questions: dict[str, dict],
@@ -5329,10 +5423,39 @@ async def callSystemOne(
         )
         if completion_tokens is None:
             completion_tokens = 0
+        actual_cached_tokens = _extract_cached_tokens(usage)
+        image_signature = systemone_image_signature(prepared_images)
+        scope_key = (endpoint, use_model)
+        cache_now = time.monotonic()
+        if actual_cached_tokens is not None:
+            cached_tokens = actual_cached_tokens
+            cached_tokens_estimated = False
+            _systemone_prefix_cache.record_only(
+                scope_key,
+                state=state,
+                now=cache_now,
+                image_signature=image_signature,
+            )
+        elif prompt_tokens is not None and prompt_tokens > 0:
+            cached_tokens = _systemone_prefix_cache.estimate_and_record(
+                scope_key,
+                state=state,
+                questions=questions,
+                prompt_tokens=prompt_tokens,
+                now=cache_now,
+                image_signature=image_signature,
+                image_count=len(prepared_images),
+            )
+            cached_tokens_estimated = True
+        else:
+            cached_tokens = None
+            cached_tokens_estimated = False
         _store_actual_usage_in_sink(
             prompt_tokens,
             completion_tokens,
             provider="systemone",
+            cached_tokens=cached_tokens,
+            cached_tokens_estimated=(True if cached_tokens_estimated else None),
         )
         sink = _usage_sink_ctx.get()
         if isinstance(sink, dict):
@@ -5350,11 +5473,18 @@ async def callSystemOne(
                 completion_tokens / elapsed if elapsed > 0 else 0.0,
                 ttft=elapsed,
                 prompt_tokens=prompt_tokens or 0,
+                cached_tokens=cached_tokens,
+                cached_tokens_estimated=cached_tokens_estimated,
             )
 
+        cached_log = (
+            f" cached_tokens={'~' if cached_tokens_estimated else ''}{cached_tokens}"
+            if cached_tokens is not None
+            else ""
+        )
         _llm_log(
             f"systemone 성공: model={use_model} answers={len(result.get('answers') or {})} "
-            f"input_tokens={prompt_tokens} elapsed={elapsed:.2f}s"
+            f"input_tokens={prompt_tokens}{cached_log} elapsed={elapsed:.2f}s"
         )
         return result
     finally:

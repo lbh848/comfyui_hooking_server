@@ -29,6 +29,7 @@ import {
   bgAssetStyleValues,
   bgBatchItemKey,
   buildBgAssetRequest,
+  hasBgAssetStyleSettingsChanges,
   loadBgThemeData,
   newBgAssetSlot,
   requireBgAssetStylePreset,
@@ -128,11 +129,18 @@ function BgAssetAppContent() {
   };
 
   const changeStyleSlot = useCallback((patch: AssetRecord, isDefaults = false) => {
-    setDraft(previous => ({
-      ...previous,
-      slot: { ...previous.slot, ...structuredClone(patch) },
-      defaults: isDefaults ? { ...previous.defaults, ...structuredClone(patch) } : previous.defaults,
-    }));
+    setDraft(previous => {
+      const next = {
+        ...previous,
+        slot: { ...previous.slot, ...structuredClone(patch) },
+        defaults: isDefaults ? { ...previous.defaults, ...structuredClone(patch) } : previous.defaults,
+      };
+      const changed = hasBgAssetStyleSettingsChanges(previous, next);
+      return {
+        ...next,
+        styleSettingsDirty: (changed && !!next.slot.asset_style_preset_id) ? true : previous.styleSettingsDirty,
+      };
+    });
   }, [setDraft]);
 
   async function browseGallery(theme: string, combination: BgAssetGalleryCombination | null) {
@@ -448,7 +456,7 @@ function BgAssetAppContent() {
       : !themeSettings.selectedPlace ? "장소를 선택하세요. 배경 설정에서 장소를 추가할 수 있습니다."
       : !themeSettings.selectedTime ? "시간대를 선택하세요. 배경 설정에서 시간대를 추가할 수 있습니다."
       : activePlaceMissingI2i ? "i2i가 켜져 있지만 기준 이미지가 없습니다. 배경 설정에서 기준 이미지를 등록하거나 i2i를 꺼 주세요."
-      : stylePresets.busy ? "배경 그림체 프리셋을 처리 중입니다. 완료된 뒤 생성할 수 있습니다."
+      : stylePresets.busy ? (stylePresets.actionBusy ? "배경 그림체 프리셋을 처리 중입니다. 완료된 뒤 생성할 수 있습니다." : "배경 그림체 설정을 저장 중입니다. 저장이 끝난 뒤 생성할 수 있습니다.")
       : themeSettings.busy ? "배경 설정을 저장 중입니다. 저장이 끝난 뒤 생성할 수 있습니다."
       : targetBusy ? "적용 대상을 변경 중입니다. 완료된 뒤 생성할 수 있습니다."
       : modelBlockedReason,
@@ -504,14 +512,14 @@ function BgAssetAppContent() {
           {["batch", "lore-theme", "style", "theme"].includes(info.id) ? <div className="asset-page-title-row"><h1>{info.label}</h1>{modelSummary}</div> : <h1>{info.label}</h1>}
           {info.id !== "generate" && <p>{info.description}</p>}
           {info.id === "generate" && <div className="asset-generation-summary" role="group" aria-label="배경 생성 설정">
-            <button type="button" className="button asset-generation-preset" title={stylePresets.locked ? `그림체 설정 · 배포 ‘${stylePresets.selected?.name}’ (읽기 전용)` : "그림체 설정"} onClick={() => changePage("style")}><Palette size={14} /><span><small>배경 그림체</small><strong>{stylePresets.selected?.name || "선택 필요"}{stylePresets.dirty ? " · 수정됨" : ""}</strong>{stylePresets.locked && <span className="asset-preset-lock-tag"><LockKeyhole size={11} aria-hidden="true" />읽기 전용</span>}</span></button>
+            <button type="button" className="button asset-generation-preset" title={stylePresets.locked ? `그림체 설정 · 배포 ‘${stylePresets.selected?.name}’ (읽기 전용)` : "그림체 설정"} onClick={() => changePage("style")}><Palette size={14} /><span><small>배경 그림체</small><strong>{stylePresets.selected?.name || "선택 필요"}{stylePresets.autosaveBusy ? " · 저장 중" : stylePresets.dirty ? " · 수정됨" : ""}</strong>{stylePresets.locked && <span className="asset-preset-lock-tag"><LockKeyhole size={11} aria-hidden="true" />읽기 전용</span>}</span></button>
             <button type="button" className="button asset-generation-preset" title={themeSettings.locked ? `배경 설정 · 배포 ‘${themeSettings.name}’ (읽기 전용)` : "배경 설정"} onClick={() => changePage("theme")}><Mountain size={14} /><span><small>배경 설정</small><strong>{themeSettings.name ? [themeSettings.name, themeSettings.selectedPlace, themeSettings.selectedTime, activePlaceI2iLabel].filter(Boolean).join(" · ") : "선택 필요"}</strong>{themeSettings.locked && <span className="asset-preset-lock-tag"><LockKeyhole size={11} aria-hidden="true" />읽기 전용</span>}</span></button>
             {modelSummary}
             <div className="asset-generation-resolution" role="group" aria-label="이미지 해상도">
               <span>이미지 해상도</span>
-              <input type="number" aria-label="이미지 너비" title="이미지 너비 (px)" min={64} max={8192} step={8} value={draft.slot.img_w ?? ""} disabled={busy || stylePresets.busy || targetBusy || modelSelection.disabled} onChange={event => changeStyleSlot({ img_w: event.target.value === "" ? "" : Number(event.target.value) })} />
+              <input type="number" aria-label="이미지 너비" title="이미지 너비 (px)" min={64} max={8192} step={8} value={draft.slot.img_w ?? ""} disabled={busy || stylePresets.actionBusy || targetBusy || modelSelection.disabled} onChange={event => changeStyleSlot({ img_w: event.target.value === "" ? "" : Number(event.target.value) })} />
               <span aria-hidden="true">×</span>
-              <input type="number" aria-label="이미지 높이" title="이미지 높이 (px)" min={64} max={8192} step={8} value={draft.slot.img_h ?? ""} disabled={busy || stylePresets.busy || targetBusy || modelSelection.disabled} onChange={event => changeStyleSlot({ img_h: event.target.value === "" ? "" : Number(event.target.value) })} />
+              <input type="number" aria-label="이미지 높이" title="이미지 높이 (px)" min={64} max={8192} step={8} value={draft.slot.img_h ?? ""} disabled={busy || stylePresets.actionBusy || targetBusy || modelSelection.disabled} onChange={event => changeStyleSlot({ img_h: event.target.value === "" ? "" : Number(event.target.value) })} />
             </div>
           </div>}
         </div>
@@ -594,7 +602,7 @@ function BgAssetAppContent() {
               })}
             ><Sparkles size={14} />자동 대표 설정</button>}
             disabled={busy || targetBusy || modelSelection.disabled}
-            styleDisabled={stylePresets.busy}
+            styleDisabled={stylePresets.actionBusy}
             styleLocked={stylePresets.locked}
             styleName={stylePresets.selected?.name || ""}
             styleScope={stylePresets.selected?.scope}

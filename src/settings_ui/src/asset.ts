@@ -59,6 +59,50 @@ export function copyAssetStyleSettings(defaults: AssetRecord, slot: AssetRecord)
     ...copyAssetSettings(slot, "style"), ...structuredClone(Object.fromEntries(assetStyleValueKeys.map(key => [key, slot[key]]))),
   } };
 }
+const assetStyleDefaultKeys = [...assetSettingsKeys.style,
+  ...assetPresetFields.filter(field => field[5] === "style").flatMap(field => [field[0], field[3]])];
+export function hasAssetStyleSettingsChanges(before: AssetRecord, after: AssetRecord) {
+  return (["defaults", "slot"] as const).some(section =>
+    [...assetStyleDefaultKeys, ...(section === "slot" ? assetStyleValueKeys : [])].some(key => {
+      const previous = before[section]?.[key], current = after[section]?.[key];
+      return previous !== current && JSON.stringify(previous) !== JSON.stringify(current);
+    }));
+}
+export function validateAssetStyleSettings(settings: { defaults: AssetRecord; values: AssetRecord }): string {
+  const { values } = settings;
+  for (const key of ["img_w", "img_h"] as const) {
+    const v = values[key];
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 64 || v > 8192) {
+      return "이미지 너비와 높이는 64~8192 사이의 정수여야 합니다.";
+    }
+  }
+  if (values.seed !== undefined) {
+    const seed = values.seed;
+    if (typeof seed !== "number" || !Number.isFinite(seed) || !Number.isInteger(seed) || seed < -1 || seed > 9007199254740991) {
+      return "시드는 -1 이상의 정수여야 합니다.";
+    }
+  }
+  if (values.hrf_size !== undefined) {
+    const size = values.hrf_size;
+    if (typeof size !== "number" || !Number.isFinite(size) || size < 1 || size > 8) {
+      return "확대 배율은 1~8 사이의 숫자여야 합니다.";
+    }
+  }
+  if (values.mask_box !== undefined) {
+    const box = values.mask_box;
+    const valid = box && typeof box === "object"
+      && typeof box.x === "number" && Number.isFinite(box.x) && box.x >= 0 && box.x <= 1
+      && typeof box.y === "number" && Number.isFinite(box.y) && box.y >= 0 && box.y <= 1
+      && typeof box.width === "number" && Number.isFinite(box.width) && box.width > 0 && box.width <= 1
+      && typeof box.height === "number" && Number.isFinite(box.height) && box.height > 0 && box.height <= 1
+      && box.x + box.width <= 1 + 1e-9
+      && box.y + box.height <= 1 + 1e-9;
+    if (!valid) {
+      return "마스크 위치와 크기를 확인하세요.";
+    }
+  }
+  return "";
+}
 export function assetStyleValues(preset: AssetRecord): AssetRecord {
   return { ...copyAssetStyleSettings({}, newAssetSlot(preset.settings.values)).values, asset_style_preset_id: preset.id };
 }

@@ -12,6 +12,11 @@ $workshopName = 'Comfy' + [char]0xACF5 + [char]0xBC29
 $settingsUrl = 'http://127.0.0.1:28201/setting'
 $uvVersion = '0.11.8'
 $minimumUvVersion = [version]$uvVersion
+$nodeVersion = '22.24.0'
+$nodeSha256ByArch = @{
+    'x64'   = '4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366'
+    'arm64' = '05f458a6f16a9f035b1ee8e007416892b081fc3e3ce89f8f60feba99a8efae61'
+}
 $mutex = New-Object System.Threading.Mutex($false, 'Local\ComfyWorkshopSettingsLauncher28201')
 $ownsMutex = $false
 $exitCode = 0
@@ -133,26 +138,293 @@ function Install-ProjectUv {
     return $localUv
 }
 
+function Get-NodeArch {
+    $rawArch = if (-not [string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) {
+        $env:PROCESSOR_ARCHITEW6432
+    } else {
+        $env:PROCESSOR_ARCHITECTURE
+    }
+    switch ($rawArch) {
+        'AMD64' { return 'x64' }
+        'ARM64' { return 'arm64' }
+        default {
+            throw "Unsupported Windows architecture for automatic Node.js installation: $rawArch. Install Node.js 22 LTS and try again."
+        }
+    }
+}
+
+function Get-FileSha256([string]$FilePath) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($FilePath)
+    try {
+        return ([System.BitConverter]::ToString($sha256.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha256.Dispose()
+    }
+}
+
+function Test-NodeCandidate([string]$NodeExe) {
+    if ([string]::IsNullOrWhiteSpace($NodeExe) -or -not (Test-Path -LiteralPath $NodeExe -PathType Leaf)) {
+        return $false
+    }
+    $npmCmd = Join-Path (Split-Path -Parent $NodeExe) 'npm.cmd'
+    if (-not (Test-Path -LiteralPath $npmCmd -PathType Leaf)) {
+        return $false
+    }
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = (& $NodeExe --version 2>$null | Out-String)
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($output)) {
+            return $false
+        }
+        if ($output.Trim() -match '^v(\d+)\.(\d+)\.(\d+)\b') {
+            $ver = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
+            return ($ver.Major -eq 20 -or $ver.Major -ge 22)
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+}
+
+function Find-UsableNode([string]$NodeArch) {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $candidates.Add((Join-Path $sourceRoot ".tools\node-v$nodeVersion-win-$NodeArch\node.exe"))
+    $toolsDir = Join-Path $sourceRoot '.tools'
+    if (Test-Path -LiteralPath $toolsDir -PathType Container) {
+        $localTools = @(Get-ChildItem -LiteralPath $toolsDir -Directory -Filter 'node-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+        foreach ($tool in $localTools) {
+            $candidates.Add((Join-Path $tool.FullName 'node.exe'))
+        }
+    }
+    $command = Get-Command node.exe -ErrorAction SilentlyContinue
+    if ($command -and $command.Source) {
+        $candidates.Add($command.Source)
+    }
+    if ($env:ProgramFiles) { $candidates.Add((Join-Path $env:ProgramFiles 'nodejs\node.exe')) }
+    if ($env:ProgramW6432) { $candidates.Add((Join-Path $env:ProgramW6432 'nodejs\node.exe')) }
+    if ($env:LOCALAPPDATA) { $candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe')) }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate) -or -not $seen.Add($candidate)) {
+            continue
+        }
+        if (Test-NodeCandidate $candidate) {
+            $nodeDir = Split-Path -Parent $candidate
+            Add-PathDirectory $nodeDir -Prepend
+            return (Join-Path $nodeDir 'npm.cmd')
+        }
+    }
+    return $null
+}
+
+function Install-ProjectNode([string]$NodeArch) {
+    if (-not $nodeSha256ByArch.ContainsKey($NodeArch)) {
+        throw "Unsupported Windows architecture for automatic Node.js installation: $NodeArch. Install Node.js 22 LTS and try again."
+    }
+    $expectedHash = $nodeSha256ByArch[$NodeArch]
+    $toolsDir = Join-Path $sourceRoot '.tools'
+    $nodeToolDir = Join-Path $toolsDir "node-v$nodeVersion-win-$NodeArch"
+    $localNode = Join-Path $nodeToolDir 'node.exe'
+    $localNpm = Join-Path $nodeToolDir 'npm.cmd'
+    $archiveName = "node-v$nodeVersion-win-$NodeArch.zip"
+    $downloadUrl = "https://nodejs.org/dist/v$nodeVersion/$archiveName"
+    $zipPath = Join-Path $toolsDir ".node-dl-$PID.zip"
+    $stageDir = Join-Path $toolsDir ".node-tmp-$PID"
+    Write-StartupStatus 'ui-dependencies' "Installing project-local Node.js $nodeVersion."
+    if (-not (Test-Path -LiteralPath $toolsDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
+    }
+    Get-ChildItem -LiteralPath $toolsDir -Filter '.node-dl-*.zip' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $toolsDir -Directory -Filter '.node-tmp-*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $webClient = New-Object System.Net.WebClient
+        try {
+            $webClient.DownloadFile($downloadUrl, $zipPath)
+        } catch {
+            throw "Failed to download project-local Node.js $nodeVersion. Check the network connection and try again."
+        } finally {
+            $webClient.Dispose()
+        }
+        $actualHash = Get-FileSha256 $zipPath
+        if ($actualHash -ine $expectedHash) {
+            throw "Downloaded Node.js $nodeVersion archive failed SHA-256 verification."
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $stageDir)
+        $extractedDir = Join-Path $stageDir "node-v$nodeVersion-win-$NodeArch"
+        if (-not (Test-NodeCandidate (Join-Path $extractedDir 'node.exe'))) {
+            throw "Node.js archive extracted, but a usable node.exe/npm.cmd was not found."
+        }
+        if (Test-Path -LiteralPath $nodeToolDir) {
+            Remove-Item -LiteralPath $nodeToolDir -Recurse -Force
+        }
+        [System.IO.Directory]::Move($extractedDir, $nodeToolDir)
+    } finally {
+        if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    if (-not (Test-NodeCandidate $localNode)) {
+        throw "Project-local Node.js $nodeVersion verification failed at $localNode."
+    }
+    Add-PathDirectory $nodeToolDir -Prepend
+    return $localNpm
+}
+
 function Get-PythonEnvStamp([string]$Root) {
     $pyproject = Join-Path $Root 'pyproject.toml'
     if (-not (Test-Path -LiteralPath $pyproject -PathType Leaf)) {
         return $null
     }
-    $sha256 = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $parts = New-Object System.Collections.Generic.List[string]
-        foreach ($name in @('pyproject.toml', 'uv.lock', '.python-version')) {
-            $filePath = Join-Path $Root $name
-            if (Test-Path -LiteralPath $filePath -PathType Leaf) {
-                $bytes = [System.IO.File]::ReadAllBytes($filePath)
-                $hash = ([System.BitConverter]::ToString($sha256.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant()
-                $parts.Add("$name=$hash")
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($name in @('pyproject.toml', 'uv.lock', '.python-version')) {
+        $filePath = Join-Path $Root $name
+        if (Test-Path -LiteralPath $filePath -PathType Leaf) {
+            $hash = Get-FileSha256 $filePath
+            $parts.Add("$name=$hash")
+        }
+    }
+    return ($parts -join ';')
+}
+
+function Get-UiInputFiles([string]$SourceRoot, [string]$UiRoot) {
+    $normalizedSourceRoot = [System.IO.Path]::GetFullPath($SourceRoot).TrimEnd('\') + '\'
+    $filesByPath = New-Object 'System.Collections.Generic.Dictionary[string, System.IO.FileInfo]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    $addFileIfInside = {
+        param([string]$CandidatePath)
+        if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return }
+        try {
+            $fullPath = [System.IO.Path]::GetFullPath($CandidatePath)
+        } catch {
+            return
+        }
+        if (-not $fullPath.StartsWith($normalizedSourceRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return
+        }
+        if (-not $filesByPath.ContainsKey($fullPath) -and (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+            $filesByPath[$fullPath] = Get-Item -LiteralPath $fullPath
+        }
+    }
+
+    $uiSrcDir = Join-Path $UiRoot 'src'
+    $uiSrcFiles = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+    if (Test-Path -LiteralPath $uiSrcDir -PathType Container) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $uiSrcDir -Recurse -File)) {
+            $uiSrcFiles.Add($item)
+            & $addFileIfInside $item.FullName
+        }
+    }
+
+    $uiPublicDir = Join-Path $UiRoot 'public'
+    if (Test-Path -LiteralPath $uiPublicDir -PathType Container) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $uiPublicDir -Recurse -File)) {
+            & $addFileIfInside $item.FullName
+        }
+    }
+
+    $uiRootExtensions = @('.json', '.ts', '.html', '.js', '.cjs', '.mjs', '.css')
+    if (Test-Path -LiteralPath $UiRoot -PathType Container) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $UiRoot -File | Where-Object { $uiRootExtensions -contains $_.Extension.ToLowerInvariant() })) {
+            & $addFileIfInside $item.FullName
+        }
+    }
+
+    $sharedStaticDir = Join-Path $SourceRoot 'frontend\static'
+    $sharedStaticExtensions = @('.js', '.ts', '.json', '.css')
+    if (Test-Path -LiteralPath $sharedStaticDir -PathType Container) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $sharedStaticDir -File | Where-Object { $sharedStaticExtensions -contains $_.Extension.ToLowerInvariant() })) {
+            & $addFileIfInside $item.FullName
+        }
+    }
+
+    foreach ($extraName in @('llm_sp.json', 'llm_routing_catalog.json')) {
+        & $addFileIfInside (Join-Path $SourceRoot $extraName)
+    }
+
+    $scanExtensions = @('.ts', '.tsx', '.js', '.jsx', '.css')
+    $importPattern = '[''"]((?:\.\./){2,}[^''"\r\n]+)[''"]'
+    $fallbackSuffixes = @('.ts', '.tsx', '.d.ts', '.js', '.jsx', '.json', '.css')
+    foreach ($srcFile in $uiSrcFiles) {
+        if ($scanExtensions -notcontains $srcFile.Extension.ToLowerInvariant()) {
+            continue
+        }
+        $content = [System.IO.File]::ReadAllText($srcFile.FullName)
+        foreach ($match in [regex]::Matches($content, $importPattern)) {
+            $cleanSpecifier = ($match.Groups[1].Value -split '[?#]', 2)[0]
+            if ([string]::IsNullOrWhiteSpace($cleanSpecifier)) { continue }
+            try {
+                $candidateBase = [System.IO.Path]::GetFullPath((Join-Path $srcFile.DirectoryName $cleanSpecifier))
+            } catch {
+                continue
+            }
+            if (-not $candidateBase.StartsWith($normalizedSourceRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+            & $addFileIfInside $candidateBase
+            if ($candidateBase.EndsWith('.js', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $stem = $candidateBase.Substring(0, $candidateBase.Length - 3)
+                & $addFileIfInside ($stem + '.d.ts')
+                & $addFileIfInside ($stem + '.ts')
+            } elseif (-not [System.IO.Path]::HasExtension($candidateBase)) {
+                foreach ($suffix in $fallbackSuffixes) {
+                    & $addFileIfInside ($candidateBase + $suffix)
+                }
             }
         }
-        return ($parts -join ';')
+    }
+
+    $byRelative = New-Object 'System.Collections.Generic.Dictionary[string, System.IO.FileInfo]' ([System.StringComparer]::Ordinal)
+    foreach ($entry in $filesByPath.Values) {
+        $relativePath = $entry.FullName.Substring($normalizedSourceRoot.Length).Replace('\', '/')
+        $byRelative[$relativePath] = $entry
+    }
+    $sortedKeys = New-Object string[] $byRelative.Count
+    $byRelative.Keys.CopyTo($sortedKeys, 0)
+    [System.Array]::Sort($sortedKeys, [System.StringComparer]::Ordinal)
+
+    $result = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+    foreach ($key in $sortedKeys) {
+        $result.Add($byRelative[$key])
+    }
+    return $result.ToArray()
+}
+
+function Get-UiBuildStamp([string]$SourceRoot, [object[]]$InputFiles) {
+    $normalizedSourceRoot = [System.IO.Path]::GetFullPath($SourceRoot).TrimEnd('\') + '\'
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($file in $InputFiles) {
+            if ($null -eq $file) { continue }
+            $relativePath = $file.FullName.Substring($normalizedSourceRoot.Length).Replace('\', '/')
+            $stream = [System.IO.File]::OpenRead($file.FullName)
+            try {
+                $fileHash = ([System.BitConverter]::ToString($sha256.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+            } finally {
+                $stream.Dispose()
+            }
+            $lines.Add("$relativePath=$fileHash")
+        }
+        $manifestText = "v1`n" + ($lines -join "`n")
+        $manifestBytes = [System.Text.Encoding]::UTF8.GetBytes($manifestText)
+        $manifestHash = ([System.BitConverter]::ToString($sha256.ComputeHash($manifestBytes))).Replace('-', '').ToLowerInvariant()
+        return "v1:$manifestHash"
     } finally {
         $sha256.Dispose()
     }
+}
+
+function Get-UiDepsStamp([string]$LockFile, [string]$NodeArch) {
+    if (-not (Test-Path -LiteralPath $LockFile -PathType Leaf)) {
+        return $null
+    }
+    return "v1:${NodeArch}:$(Get-FileSha256 $LockFile)"
 }
 
 function Test-VenvPython([string]$PythonPath, [bool]$CheckPackages) {
@@ -270,43 +542,93 @@ try {
 
     Write-StartupStatus 'ui' 'Preparing the workspace UI.'
     $uiRoot = Join-Path $sourceRoot 'settings_ui'
+    $uiPackageJson = Join-Path $uiRoot 'package.json'
+    $uiLockFile = Join-Path $uiRoot 'package-lock.json'
     $index = Join-Path $uiRoot 'dist\index.html'
-    $buildNeeded = -not (Test-Path -LiteralPath $index)
-    if (-not $buildNeeded) {
-        $builtAt = (Get-Item -LiteralPath $index).LastWriteTimeUtc
-        $inputs = @(Get-ChildItem -LiteralPath (Join-Path $uiRoot 'src'), (Join-Path $uiRoot 'public') -Recurse -File)
-        $inputs += @(Get-ChildItem -LiteralPath $uiRoot -File | Where-Object { $_.Extension -in '.json', '.ts', '.html' })
-        $buildNeeded = @($inputs | Where-Object { $_.LastWriteTimeUtc -gt $builtAt }).Count -gt 0
+    $uiAssetsDir = Join-Path $uiRoot 'dist\assets'
+    $uiStampFile = Join-Path $uiRoot 'dist\.comfy-ui-stamp'
+    $hasUiProject = Test-Path -LiteralPath $uiPackageJson -PathType Leaf
+    $uiInputFiles = @()
+    $expectedUiStamp = $null
+    if ($hasUiProject) {
+        $uiInputFiles = @(Get-UiInputFiles $sourceRoot $uiRoot)
+        $expectedUiStamp = Get-UiBuildStamp $sourceRoot $uiInputFiles
+    }
+    $buildNeeded = -not (Test-Path -LiteralPath $index -PathType Leaf)
+    if (-not $buildNeeded -and $hasUiProject) {
+        if (-not (Test-Path -LiteralPath $uiAssetsDir -PathType Container)) {
+            $buildNeeded = $true
+        } elseif (Test-Path -LiteralPath $uiStampFile -PathType Leaf) {
+            $savedUiStamp = ''
+            $rawUiStamp = Get-Content -LiteralPath $uiStampFile -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $rawUiStamp) { $savedUiStamp = $rawUiStamp.Trim() }
+            $buildNeeded = ($savedUiStamp -ne $expectedUiStamp)
+        } else {
+            $builtAt = (Get-Item -LiteralPath $index).LastWriteTimeUtc
+            $buildNeeded = @($uiInputFiles | Where-Object { $_.LastWriteTimeUtc -gt $builtAt }).Count -gt 0
+            if (-not $buildNeeded -and $expectedUiStamp) {
+                [System.IO.File]::WriteAllText($uiStampFile, $expectedUiStamp, [System.Text.Encoding]::ASCII)
+            }
+        }
     }
     if ($buildNeeded) {
-        $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
-        if (-not $npm) {
-            $nodeDirs = New-Object System.Collections.Generic.List[string]
-            if ($env:ProgramFiles) { $nodeDirs.Add((Join-Path $env:ProgramFiles 'nodejs')) }
-            if ($env:ProgramW6432) { $nodeDirs.Add((Join-Path $env:ProgramW6432 'nodejs')) }
-            if ($env:LOCALAPPDATA) { $nodeDirs.Add((Join-Path $env:LOCALAPPDATA 'Programs\nodejs')) }
-            foreach ($dir in $nodeDirs) {
-                if (Test-Path -LiteralPath (Join-Path $dir 'npm.cmd') -PathType Leaf) {
-                    Add-PathDirectory $dir
-                    break
+        if (-not $hasUiProject) {
+            throw 'Workspace UI build is required, but settings_ui/package.json was not found.'
+        }
+        $nodeArch = Get-NodeArch
+        $npmCmd = Find-UsableNode $nodeArch
+        if (-not $npmCmd) {
+            $npmCmd = Install-ProjectNode $nodeArch
+        }
+        Push-Location -LiteralPath $uiRoot
+        $prevUpdateNotifier = $env:npm_config_update_notifier
+        try {
+            $env:npm_config_update_notifier = 'false'
+            $installedLock = Join-Path $uiRoot 'node_modules\.package-lock.json'
+            $depsStampFile = Join-Path $uiRoot 'node_modules\.comfy-ui-deps-stamp'
+            $tscBin = Join-Path $uiRoot 'node_modules\.bin\tsc.cmd'
+            $viteBin = Join-Path $uiRoot 'node_modules\.bin\vite.cmd'
+            $expectedDepsStamp = Get-UiDepsStamp $uiLockFile $nodeArch
+            $depsNeeded = -not (Test-Path -LiteralPath $installedLock -PathType Leaf) -or
+                -not (Test-Path -LiteralPath $tscBin -PathType Leaf) -or
+                -not (Test-Path -LiteralPath $viteBin -PathType Leaf)
+            if (-not $depsNeeded -and $expectedDepsStamp) {
+                if (Test-Path -LiteralPath $depsStampFile -PathType Leaf) {
+                    $savedDepsStamp = ''
+                    $rawDepsStamp = Get-Content -LiteralPath $depsStampFile -Raw -ErrorAction SilentlyContinue
+                    if ($null -ne $rawDepsStamp) { $savedDepsStamp = $rawDepsStamp.Trim() }
+                    $depsNeeded = ($savedDepsStamp -ne $expectedDepsStamp)
+                } else {
+                    $depsNeeded = (Get-Item -LiteralPath $uiLockFile).LastWriteTimeUtc -gt (Get-Item -LiteralPath $installedLock).LastWriteTimeUtc
+                    if (-not $depsNeeded) {
+                        [System.IO.File]::WriteAllText($depsStampFile, $expectedDepsStamp, [System.Text.Encoding]::ASCII)
+                    }
                 }
             }
-            $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
-        }
-        if (-not $npm) { throw 'Node.js is required to build the UI. Install Node.js and try again.' }
-        Push-Location -LiteralPath $uiRoot
-        try {
-            $installedLock = Join-Path $uiRoot 'node_modules\.package-lock.json'
-            if (-not (Test-Path -LiteralPath $installedLock) -or
-                (Get-Item -LiteralPath 'package-lock.json').LastWriteTimeUtc -gt (Get-Item -LiteralPath $installedLock).LastWriteTimeUtc) {
+            if ($depsNeeded) {
                 Write-StartupStatus 'ui-dependencies' 'Installing UI dependencies.'
-                & $npm.Source ci
+                if ($expectedDepsStamp) {
+                    & $npmCmd ci --no-audit --no-fund
+                } else {
+                    & $npmCmd install --no-audit --no-fund
+                }
                 if ($LASTEXITCODE -ne 0) { throw 'UI dependency installation failed. See the log above.' }
+                if ($expectedDepsStamp -and (Test-Path -LiteralPath (Join-Path $uiRoot 'node_modules') -PathType Container)) {
+                    [System.IO.File]::WriteAllText($depsStampFile, $expectedDepsStamp, [System.Text.Encoding]::ASCII)
+                }
             }
             Write-StartupStatus 'ui-build' 'Building the updated workspace UI.'
-            & $npm.Source run build
+            & $npmCmd run build
             if ($LASTEXITCODE -ne 0) { throw 'UI build failed. See the log above.' }
+            if (-not (Test-Path -LiteralPath $index -PathType Leaf) -or -not (Test-Path -LiteralPath $uiAssetsDir -PathType Container)) {
+                throw 'UI build completed, but expected dist output files were not found.'
+            }
+            if ($expectedUiStamp) {
+                [System.IO.File]::WriteAllText($uiStampFile, $expectedUiStamp, [System.Text.Encoding]::ASCII)
+            }
         } finally {
+            if ($null -eq $prevUpdateNotifier) { Remove-Item Env:npm_config_update_notifier -ErrorAction SilentlyContinue }
+            else { $env:npm_config_update_notifier = $prevUpdateNotifier }
             Pop-Location
         }
     }

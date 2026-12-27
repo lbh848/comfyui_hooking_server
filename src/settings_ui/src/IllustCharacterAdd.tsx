@@ -889,7 +889,8 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
         if (pendingImagelessNpcs.length && !nextResult.errors.length && !operation.controller.signal.aborted) {
           for (const [index, candidate] of pendingImagelessNpcs.entries()) {
             if (operation.controller.signal.aborted) { cancelled = true; break; }
-            setProgress(`로어북 NPC ${index + 1}/${pendingImagelessNpcs.length}명 · ${candidate.name} 대표 이미지 생성 및 등록 중…`);
+            const profileCount = candidate.profiles?.length || 1;
+            setProgress(`로어북 NPC ${index + 1}/${pendingImagelessNpcs.length}명 · ${candidate.name} ${profileCount > 1 ? `프로필 ${profileCount}개 ` : ""}대표 이미지 생성 및 등록 중…`);
             try {
               const npcResult = await requestLoreNpc(api, botName, operation, "register", {
                 candidate: {
@@ -1018,7 +1019,7 @@ function BatchAddIllustrationCharacters({ botName, characters, onClose, onAdded,
             <CharacterArchiveInput kind="bot" files={botFiles} disabled={busy || collecting} onChange={next => { setBotFiles(next); clearSelection(); }} />
             <CharacterArchiveInput kind="module" files={moduleFiles} disabled={busy || collecting} onChange={next => { setModuleFiles(next); clearSelection(); }} />
           </div>
-          {sourceMode === "lore" ? <p className="field-help">로어북에서 인물을 찾아 외형 카드를 만듭니다. 등록할 인물을 선택하면 대표 이미지를 생성하고 수명을 잠급니다.</p> : <>
+          {sourceMode === "lore" ? <p className="field-help">로어북에서 인물을 찾아 외형 카드를 만듭니다. 등록할 인물을 선택하면 프로필별 대표 이미지를 생성하고 수명을 잠급니다.</p> : <>
           <p className="field-help">봇과 모듈의 이미지·로어북을 합쳐 가져옵니다. 파일명 규칙으로 분류하려면 이미지 기반 분석을, 로어북 인물을 기준으로 이미지와 로어북을 분류하려면 로어북 기반 분석을 사용하세요. 아이콘·오디오·스크립트는 제외합니다.</p>
           <div className="illust-image-toolbar">
             <button type="button" className="button secondary" disabled={busy || collecting || (!botFiles.length && !moduleFiles.length)} onClick={() => void chooseFiles()}>
