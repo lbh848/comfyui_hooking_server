@@ -114,7 +114,7 @@ export async function enqueueLoraRefine(context: LoraContext, images: LoraData[]
   return ids;
 }
 export function trainingDefaults(profile = "anima"): LoraData {
-  if (profile === "moss") return { profile, workflow_source_path: "", optimizer_type: "default", step_mode: "total", step_per_image: 100, total_steps: 2000, il_rate: .0001, save_per_step: 200, multi_img_folder_name: "soya_lora", gen_w: 768, gen_h: 1024, resolution: 1024, save_after: 0, dim: 16, alpha: 16, upscale: false };
+  if (profile === "moss") return { profile, workflow_source_path: "", optimizer_type: "default", algo: "lora", factor: 8, step_mode: "total", step_per_image: 100, total_steps: 2000, il_rate: .0001, save_per_step: 200, multi_img_folder_name: "soya_lora", gen_w: 768, gen_h: 1024, resolution: 1024, save_after: 0, dim: 16, alpha: 16, upscale: false };
   return { profile, workflow_source_path: "", optimizer_type: "default", step_mode: "per_image", step_per_image: profile === "sdxl" ? 400 : 200, total_steps: profile === "sdxl" ? 400 : 200, il_rate: profile === "sdxl" ? .0002 : .000442,
     save_per_step: 50, multi_img_folder_name: "soya_lora", gen_w: profile === "sdxl" ? 1024 : 704,
     gen_h: profile === "sdxl" ? 1536 : 1024, resolution: 1024, save_after: 0, dim: 32, alpha: 16, upscale: false };

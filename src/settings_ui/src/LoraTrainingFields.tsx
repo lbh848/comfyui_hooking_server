@@ -8,20 +8,30 @@ const commonTrainingFields: [string, string, number, string?][] = [
   ["resolution", "학습 해상도", 64], ["dim", "DIM", 1], ["alpha", "ALPHA", 1],
 ];
 
+const isLokr = (config: LoraData) => config.profile === "moss" && config.algo === "lokr";
+
 export const trainingFields = (config: LoraData): [string, string, number, string?][] => [
   config.step_mode === "epochs" ? ["max_train_epochs", "Epochs", 1] : config.step_mode === "total" ? ["total_steps", "전체 STEP", 1] : ["step_per_image", "STEP_PER_IMAGE", 1],
   ...commonTrainingFields,
+  ...(isLokr(config) ? [["factor", "FACTOR", -1] as [string, string, number]] : []),
 ];
 
 export const trainingPresetSettings = (config: LoraData) => Object.fromEntries(
-  [...commonTrainingFields.map(([key]) => key), "step_mode", "step_per_image", "total_steps", "max_train_epochs", "workflow_source_path", "optimizer_type", "profile", "multi_img_folder_name", "upscale"].map(key => [key, config[key]]),
+  [...commonTrainingFields.map(([key]) => key), "step_mode", "step_per_image", "total_steps", "max_train_epochs", "workflow_source_path", "optimizer_type", "algo", "factor", "profile", "multi_img_folder_name", "upscale"].map(key => [key, config[key]]),
 );
 
 export function LoraTrainingFields({ value, onChange }: { value: LoraData; onChange: (patch: LoraData) => void }) {
   const supportsEpochs = value.profile === "anima" || value.profile === "moss";
+  const moss = value.profile === "moss";
+  const lokr = isLokr(value);
   return <>
     <LoraTrainingWorkflow value={value} onChange={onChange} />
-    <label className="field">옵티마이저<select value={value.optimizer_type || "default"} onChange={event => onChange({ optimizer_type: event.target.value })}><option value="default">기본값 유지</option><option value="AdamW">AdamW</option><option value="AdamW8bit">AdamW8bit</option><option value="Muon">Muon</option></select></label>
+    {moss && <label className="field">알고리즘<select value={value.algo || "lora"} onChange={event => onChange(event.target.value === "lokr" ? {
+      algo: "lokr",
+      factor: Number.isInteger(value.factor) && (value.factor === -1 || value.factor >= 1) ? value.factor : 8,
+      ...(value.optimizer_type === "Muon" ? { optimizer_type: "AdamW" } : {}),
+    } : { algo: "lora", factor: undefined })}><option value="lora">LoRA</option><option value="lokr">LoKr</option></select>{lokr && <span className="field-help">LoKr은 Muon을 지원하지 않으며, 기본값 유지는 AdamW로 학습합니다.</span>}</label>}
+    <label className="field">옵티마이저<select value={value.optimizer_type || "default"} onChange={event => onChange({ optimizer_type: event.target.value })}><option value="default">기본값 유지</option><option value="AdamW">AdamW</option>{!moss && <option value="AdamW8bit">AdamW8bit</option>}{!lokr && <option value="Muon">Muon</option>}</select></label>
     <label className="field">학습 기준<select value={value.step_mode || "per_image"} onChange={event => onChange({
       step_mode: event.target.value,
       step_per_image: Number.isInteger(value.step_per_image) && value.step_per_image > 0 ? value.step_per_image : 1,

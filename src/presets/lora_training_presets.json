@@ -143,6 +143,32 @@
       }
     },
     {
+      "id": "builtin-moss-style-lokr",
+      "profile": "moss",
+      "name": "MOSS 그림체 LoKr",
+      "settings": {
+        "profile": "moss",
+        "il_rate": 0.0001,
+        "save_per_step": 200,
+        "save_after": 0,
+        "gen_w": 768,
+        "gen_h": 1024,
+        "resolution": 1024,
+        "dim": 100000,
+        "alpha": 100000,
+        "step_mode": "epochs",
+        "step_per_image": 8,
+        "total_steps": 8,
+        "workflow_source_path": "data/comfy/user/default/workflows/배포_공방_LoRA학습_스타일_MOSS_V2_0.json",
+        "multi_img_folder_name": "soya_lora",
+        "upscale": false,
+        "optimizer_type": "AdamW",
+        "max_train_epochs": 20,
+        "algo": "lokr",
+        "factor": 8
+      }
+    },
+    {
       "id": "93b1b85dc43046ef881d34dac65a618e",
       "profile": "moss",
       "name": "MOSS 기본",

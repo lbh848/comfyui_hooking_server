@@ -12,7 +12,7 @@ from app_paths import config_root, install_root, resolve_install_path
 from asset_preset_scope import AssetPresetLock, write_scope_documents
 from configuration import settings_lock
 from lora_training_steps import training_step_settings
-from lora_training_workflow import EPOCH_TRAINING_NODES, training_optimizer_type
+from lora_training_workflow import EPOCH_TRAINING_NODES, training_algorithm_settings
 from preset_locations import PRESET_LOCATIONS
 
 
@@ -29,7 +29,7 @@ class TrainingPresetConflict(ValueError):
 
 def validate_training_settings(value, profile):
     keys = {*NUMBER_MINIMUMS, "profile", "multi_img_folder_name", "upscale"}
-    if (not isinstance(value, dict) or not keys <= set(value) or set(value) - keys - {"step_mode", "total_steps", "max_train_epochs", "workflow_source_path", "optimizer_type"}
+    if (not isinstance(value, dict) or not keys <= set(value) or set(value) - keys - {"step_mode", "total_steps", "max_train_epochs", "workflow_source_path", "optimizer_type", "algo", "factor"}
             or value.get("profile") != profile):
         raise ValueError("학습 프로필과 설정 항목을 확인하세요.")
     if value.get("step_mode") == "epochs" and profile not in EPOCH_TRAINING_NODES:
@@ -49,8 +49,10 @@ def validate_training_settings(value, profile):
     if (not isinstance(workflow_source_path, str) or "\0" in workflow_source_path
             or workflow_source_path.strip() and not workflow_source_path.strip().lower().endswith(".json")):
         raise ValueError("학습 워크플로우 JSON 파일을 선택하세요.")
-    return {**copy.deepcopy(value), **training_step_settings(value), "workflow_source_path": workflow_source_path.strip(),
-            "optimizer_type": training_optimizer_type(value.get("optimizer_type", "default"))}
+    algorithm = training_algorithm_settings(value, profile)
+    # FACTOR is kept only for LoKr, and non-MOSS profiles store no algorithm.
+    settings = {key: item for key, item in copy.deepcopy(value).items() if key not in {"algo", "factor"}}
+    return {**settings, **training_step_settings(value), "workflow_source_path": workflow_source_path.strip(), **algorithm}
 
 
 class LoraTrainingPresets:
