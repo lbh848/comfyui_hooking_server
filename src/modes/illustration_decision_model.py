@@ -19,6 +19,8 @@ from collections import deque
 import datetime
 import json
 import math
+import os
+import re
 import time
 import traceback
 import uuid
@@ -27,6 +29,7 @@ from typing import Any, Callable
 
 import illustration_flow
 from modes import lighbd_service, llm_service
+from modes.bot_profile_split import match_hint_rank, normalize_image_hint_key
 from modes.illustration_npc import registered_aliases_from_profiles
 from modes.visual_profiles import build_natural_profile_catalog, profile_by_id
 
@@ -46,9 +49,28 @@ DECISION_PROFILE_TIMELINE_CALL_NAME = "DECISION-PROFILE-TIMELINE"
 
 CHARACTER_PRESENT_THRESHOLD = 0.5
 PROFILE_CHANGE_THRESHOLD = 0.5
+SINGLE_SNAPSHOT_OVERRIDE_PROB = 0.90
+SINGLE_SNAPSHOT_OVERRIDE_CONF = 0.80
+IMAGE_HINT_MIN_RANK = 2
 
-_CRITERIA_MAX_CHARS = 360
+_CRITERIA_MAX_CHARS = 420
 _IDENTITY_SUMMARY_MAX_CHARS = 240
+_SEGMENT_HEADER_RE = re.compile(r"^\[([A-Za-z]\d+)\]\s*$")
+_HTML_IMG_SRC_RE = re.compile(
+    r"""<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""",
+    re.IGNORECASE,
+)
+_MACRO_IMG_TAG_RE = re.compile(
+    r"\{\{(?:img|raw|asset)::([^}|]+)(?:\|[^}]*)?\}\}",
+    re.IGNORECASE,
+)
+_GENERIC_CARD_LABEL_RE = re.compile(r"^(?:카드\s*\d+|card[_\s-]*\d+)$", re.IGNORECASE)
+_IMAGE_EXTENSIONS = {".webp", ".png", ".avif", ".jpg", ".jpeg", ".gif", ".bmp"}
+_DECISION_BOILERPLATE_STATE_PREFIXES = (
+    "Decision model selected ",
+    "Decision model detected ",
+    "Decision model preserved ",
+)
 
 
 def _decision_slot_metadata() -> dict[str, str]:
@@ -276,6 +298,65 @@ def build_decision_base_state(
     return "\n\n".join(sections)
 
 
+def _build_decision_profile_catalog(
+    effective_profiles: dict[str, dict] | None,
+) -> str:
+    """Build a neutral, label-preserving profile catalog for System One decision calls.
+
+    Omits ``Declared default profile_id`` headers that create prior bias toward
+    ``card_1`` when a character's default card is civilian/casual and CURRENT takes
+    place in a school or specialized setting.
+    """
+    sections: list[str] = []
+    for character_name, character in (effective_profiles or {}).items():
+        profiles = character.get("profiles") or []
+        if not profiles:
+            continue
+        lines = [f"### {character_name}"]
+        for prof in profiles:
+            if not isinstance(prof, dict):
+                continue
+            pid = str(prof.get("id") or "").strip()
+            if not pid:
+                continue
+            label = _meaningful_profile_label(prof)
+            title = f"`{pid}` ({label})" if label else f"`{pid}`"
+            guide = str(
+                prof.get("selection_guide_english")
+                or prof.get("selection_guide")
+                or "No selection guide supplied."
+            ).strip()
+            visual_ctx = str(
+                prof.get("visual_context_english")
+                or prof.get("visual_context")
+                or ""
+            ).strip()
+            line = f"- {title}: {guide}"
+            if visual_ctx:
+                line += f" | Visual reference: {visual_ctx}"
+            lines.append(line)
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections)
+
+
+def _sanitize_tracked_state_for_decision_prompt(
+    tracked_state: dict[str, dict] | None,
+) -> dict[str, dict]:
+    """Omit boilerplate decision-log probabilities while keeping IDs and authored state notes."""
+    if not isinstance(tracked_state, dict):
+        return {}
+    cleaned: dict[str, dict] = {}
+    for name, raw_entry in tracked_state.items():
+        if not isinstance(raw_entry, dict):
+            continue
+        entry = deepcopy(raw_entry)
+        state_text = str(entry.get("active_visual_profile_state") or "").strip()
+        if state_text and state_text.startswith(_DECISION_BOILERPLATE_STATE_PREFIXES):
+            entry.pop("active_visual_profile_state", None)
+        cleaned[name] = entry
+    return cleaned
+
+
 def build_decision_profile_state(
     *,
     base_state: str,
@@ -287,9 +368,10 @@ def build_decision_profile_state(
     Guarantees ``profile_state.startswith(base_state)`` byte-for-byte.
     """
     prefix = str(base_state or "")
+    sanitized_tracked = _sanitize_tracked_state_for_decision_prompt(tracked_state)
     suffix = (
         "# PREVIOUSLY TRACKED PROFILE STATE\n"
-        + json.dumps(tracked_state or {}, ensure_ascii=False, indent=2)
+        + json.dumps(sanitized_tracked, ensure_ascii=False, indent=2)
         + "\n\n# REGISTERED PROFILE CATALOG FOR RESOLVED CURRENT CHARACTERS\n"
         + (str(catalog or "").strip() or "(none)")
     )
@@ -314,12 +396,14 @@ def build_simple_decision_profile_prefix(
     from modes import illustration_context_pipeline as pipeline
 
     all_names = list(all_multi_profiles or {})
-    tracked_initial = pipeline._profile_state_for_prompt(
-        initial_state,
-        all_names,
-        all_multi_profiles,
+    tracked_initial = _sanitize_tracked_state_for_decision_prompt(
+        pipeline._profile_state_for_prompt(
+            initial_state,
+            all_names,
+            all_multi_profiles,
+        )
     )
-    catalog = build_natural_profile_catalog(all_multi_profiles or {})
+    catalog = _build_decision_profile_catalog(all_multi_profiles or {})
 
     sections: list[str] = []
     if str(persona_context or "").strip():
@@ -361,12 +445,14 @@ def append_simple_decision_profile_journal(
     added_catalog = False
     if new_profiles:
         new_names = list(new_profiles)
-        tracked_initial = pipeline._profile_state_for_prompt(
-            initial_state,
-            new_names,
-            new_profiles,
+        tracked_initial = _sanitize_tracked_state_for_decision_prompt(
+            pipeline._profile_state_for_prompt(
+                initial_state,
+                new_names,
+                new_profiles,
+            )
         )
-        catalog = build_natural_profile_catalog(new_profiles)
+        catalog = _build_decision_profile_catalog(new_profiles)
         additions.append(
             "# REGISTERED MULTI-PROFILE REFERENCE (NEWLY APPEARING CHARACTERS)\n"
             "Tracked profile state before this reply:\n"
@@ -524,10 +610,255 @@ def _parse_choice_answer(
     return fallback_id, 0.0, confidence
 
 
+def _meaningful_profile_label(prof: dict | None) -> str:
+    """Return a profile's non-generic display label, or empty string if only a card index."""
+    if not isinstance(prof, dict):
+        return ""
+    label = str(prof.get("label") or prof.get("name") or "").strip()
+    if not label or _GENERIC_CARD_LABEL_RE.fullmatch(label):
+        return ""
+    return label
+
+
+def _display_profile_label(prof: dict | None, fallback_id: str) -> str:
+    """Return a readable label for logs/state tables, falling back to ``fallback_id``."""
+    return _meaningful_profile_label(prof) or str(
+        (prof or {}).get("label") or (prof or {}).get("name") or fallback_id
+    ).strip() or fallback_id
+
+
+def _extract_image_filename_and_stem(raw_ref: str) -> tuple[str, str]:
+    """Normalize an HTML/macro image reference into ``(filename, stem)``."""
+    cleaned = str(raw_ref or "").strip()
+    if not cleaned:
+        return "", ""
+    cleaned = re.split(r"[?#]", cleaned, maxsplit=1)[0].strip()
+    cleaned = cleaned.replace("\\", "/")
+    filename = os.path.basename(cleaned).strip()
+    if not filename:
+        return "", ""
+    base, ext = os.path.splitext(filename)
+    stem = base.strip() if ext.lower() in _IMAGE_EXTENSIONS else filename
+    return filename, stem
+
+
+def _extract_segment_image_refs(
+    segmented_text: str,
+) -> tuple[list[tuple[str, list[tuple[str, str]]]], dict[str, int]]:
+    """Extract ordered ``(anchor, [(filename, stem), ...])`` sprite refs per segment."""
+    if not segmented_text:
+        return [], {}
+    blocks: list[tuple[str, list[str]]] = []
+    current_anchor = ""
+    current_lines: list[str] = []
+    saw_header = False
+    for line in str(segmented_text).splitlines():
+        match = _SEGMENT_HEADER_RE.match(line.strip())
+        if match:
+            if current_anchor:
+                blocks.append((current_anchor, current_lines))
+            current_anchor = match.group(1).upper()
+            current_lines = []
+            saw_header = True
+        elif current_anchor:
+            current_lines.append(line)
+        else:
+            current_lines.append(line)
+    if current_anchor:
+        blocks.append((current_anchor, current_lines))
+    elif not saw_header and current_lines:
+        blocks.append(("CURRENT", current_lines))
+
+    segment_image_refs: list[tuple[str, list[tuple[str, str]]]] = []
+    segment_order: dict[str, int] = {}
+    for order_idx, (anchor, lines) in enumerate(blocks):
+        segment_order[anchor] = order_idx
+        body = "\n".join(lines)
+        raw_hits: list[tuple[int, str]] = []
+        for m in _HTML_IMG_SRC_RE.finditer(body):
+            src = next((g for g in m.groups() if g is not None), "")
+            if src:
+                raw_hits.append((m.start(), src))
+        for m in _MACRO_IMG_TAG_RE.finditer(body):
+            src = m.group(1)
+            if src:
+                raw_hits.append((m.start(), src))
+        if not raw_hits:
+            continue
+        raw_hits.sort(key=lambda item: item[0])
+        refs: list[tuple[str, str]] = []
+        for _pos, src in raw_hits:
+            filename, stem = _extract_image_filename_and_stem(src)
+            if filename and stem:
+                refs.append((filename, stem))
+        if refs:
+            segment_image_refs.append((anchor, refs))
+    return segment_image_refs, segment_order
+
+
+def _match_profile_by_image_hint(
+    stem: str,
+    character_profiles: dict,
+    valid_ids: set[str],
+) -> str:
+    """Return the unique profile ID matching ``stem`` via ``image_match_hints``."""
+    if not stem or not isinstance(character_profiles, dict) or not valid_ids:
+        return ""
+    best_score: tuple[int, int] = (0, 0)
+    winners: set[str] = set()
+    for prof in character_profiles.get("profiles") or []:
+        if not isinstance(prof, dict):
+            continue
+        pid = str(prof.get("id") or "").strip()
+        if not pid or pid not in valid_ids:
+            continue
+        for hint in prof.get("image_match_hints") or []:
+            hint_str = str(hint or "").strip()
+            if not hint_str:
+                continue
+            rank = match_hint_rank(stem, hint_str)
+            if rank < IMAGE_HINT_MIN_RANK:
+                continue
+            literal_len = len(normalize_image_hint_key(hint_str).replace("*", ""))
+            score = (rank, literal_len)
+            if score > best_score:
+                best_score = score
+                winners = {pid}
+            elif score == best_score:
+                winners.add(pid)
+    return next(iter(winners)) if len(winners) == 1 else ""
+
+
+def _collect_character_image_hint_matches(
+    segment_image_refs: list[tuple[str, list[tuple[str, str]]]],
+    character_profiles: dict,
+    valid_ids: set[str],
+) -> list[tuple[str, str, str]]:
+    """Return chronological ``[(anchor, filename, matched_profile_id), ...]`` matches."""
+    matches: list[tuple[str, str, str]] = []
+    for anchor, refs in segment_image_refs:
+        for filename, stem in refs:
+            matched_pid = _match_profile_by_image_hint(stem, character_profiles, valid_ids)
+            if matched_pid:
+                matches.append((anchor, filename, matched_pid))
+    return matches
+
+
+def _latest_image_hint_match(
+    matches: list[tuple[str, str, str]],
+    *,
+    segment_order: dict[str, int],
+    upto_anchor: str = "",
+    allowed_anchors: set[str] | None = None,
+) -> tuple[str, str, str] | None:
+    """Return the latest matched sprite cue at or before ``upto_anchor`` without leaking future cuts."""
+    target = str(upto_anchor or "").strip().upper()
+    limit_idx = segment_order.get(target) if target else None
+    latest: tuple[str, str, str] | None = None
+    for item in matches:
+        m_anchor = item[0]
+        if allowed_anchors is not None and m_anchor not in allowed_anchors:
+            continue
+        if limit_idx is not None:
+            m_idx = segment_order.get(m_anchor)
+            if m_idx is None or m_idx > limit_idx:
+                continue
+        latest = item
+    return latest
+
+
+def _latest_image_hint_in_anchor(
+    matches: list[tuple[str, str, str]],
+    anchor: str,
+) -> tuple[str, str, str] | None:
+    """Return the last matched sprite cue appearing directly inside ``anchor``."""
+    target = str(anchor or "").strip().upper()
+    if not target:
+        return None
+    latest: tuple[str, str, str] | None = None
+    for item in matches:
+        if item[0] == target:
+            latest = item
+    return latest
+
+
+def _earliest_image_hint_match(
+    matches: list[tuple[str, str, str]],
+    *,
+    allowed_anchors: set[str] | None = None,
+) -> tuple[str, str, str] | None:
+    """Return the earliest matched sprite cue (optionally scoped to ``allowed_anchors``)."""
+    for item in matches:
+        if allowed_anchors is not None and item[0] not in allowed_anchors:
+            continue
+        return item
+    return None
+
+
+def _format_image_hint_snapshot_note(
+    name: str,
+    match: tuple[str, str, str] | None,
+    *,
+    target_anchor: str,
+) -> str:
+    """Format a concise sprite-image evidence note for snapshot or anchor-level instructions."""
+    if match is None:
+        return ""
+    m_anchor, m_file, m_pid = match
+    target = str(target_anchor or "").strip().upper()
+    if target and m_anchor == target:
+        return (
+            f" Direct sprite image cue in [{m_anchor}]: '{m_file}' matches registered profile '{m_pid}' "
+            f"via image_match_hints; treat this matched chat sprite tag as strong direct evidence for '{m_pid}' "
+            "unless later narrative text explicitly completes a transition to a different registered form."
+        )
+    scope_label = f"[{target}]" if target else "CURRENT"
+    return (
+        f" Most recent sprite image cue up through {scope_label} (at [{m_anchor}]): '{m_file}' matches "
+        f"registered profile '{m_pid}' via image_match_hints; preserve '{m_pid}' unless a later segment "
+        "explicitly completes a profile transition or scene shift/time skip."
+    )
+
+
+def _format_image_hint_change_note(
+    name: str,
+    matches: list[tuple[str, str, str]],
+    *,
+    allowed_anchors: set[str] | None = None,
+) -> str:
+    """Format a sprite-image continuity/switch note for multi-anchor change questions."""
+    scoped = [
+        item for item in matches
+        if allowed_anchors is None or item[0] in allowed_anchors
+    ]
+    if not scoped:
+        return ""
+    transitions: list[tuple[str, str]] = []
+    for m_anchor, _m_file, m_pid in scoped:
+        if not transitions or transitions[-1][1] != m_pid:
+            transitions.append((m_anchor, m_pid))
+    distinct_pids = {pid for _anc, pid in transitions}
+    if len(distinct_pids) >= 2:
+        trail = " -> ".join(f"{anc}:{pid}" for anc, pid in transitions)
+        return (
+            f" Matched chat sprite image cues for '{name}' across these segments switch profiles "
+            f"({trail}), which is strong evidence of a profile change."
+        )
+    latest_anchor, latest_file, latest_pid = scoped[-1]
+    return (
+        f" All matched chat sprite image cues for '{name}' across these segments point to "
+        f"'{latest_pid}' (latest at [{latest_anchor}]: '{latest_file}')."
+    )
+
+
 def _default_profile_id(character_profiles: dict | None) -> str:
     if not isinstance(character_profiles, dict):
         return ""
-    explicit = str(character_profiles.get("default_profile_id") or "").strip()
+    explicit = str(
+        character_profiles.get("default_visual_profile_id")
+        or character_profiles.get("default_profile_id")
+        or ""
+    ).strip()
     profiles = [p for p in (character_profiles.get("profiles") or []) if isinstance(p, dict)]
     if explicit and any(str(p.get("id") or "").strip() == explicit for p in profiles):
         return explicit
@@ -545,6 +876,9 @@ def _profile_choice_criteria(
     character_profiles: dict,
     *,
     tracked_profile_id: str = "",
+    reply_prior_profile_id: str = "",
+    matched_image_profile_id: str = "",
+    matched_image_anchor: str = "",
 ) -> tuple[dict[str, str], list[str], str]:
     """Build plain-string ``criteria`` mapping ``profile_id -> English description``."""
     raw_profiles = [
@@ -553,7 +887,16 @@ def _profile_choice_criteria(
     ]
     default_id = _default_profile_id(character_profiles)
     if len(raw_profiles) > SYSTEMONE_MAX_CHOICES:
-        priority_ids = {pid for pid in (default_id, tracked_profile_id) if pid}
+        priority_ids = {
+            pid
+            for pid in (
+                default_id,
+                tracked_profile_id,
+                reply_prior_profile_id,
+                matched_image_profile_id,
+            )
+            if pid
+        }
         prioritized = [p for p in raw_profiles if str(p.get("id") or "").strip() in priority_ids]
         others = [p for p in raw_profiles if str(p.get("id") or "").strip() not in priority_ids]
         raw_profiles = (prioritized + others)[:SYSTEMONE_MAX_CHOICES]
@@ -570,12 +913,15 @@ def _profile_choice_criteria(
             continue
         valid_ids.append(pid)
         parts: list[str] = []
-        label = str(prof.get("name") or "").strip()
+        label = _meaningful_profile_label(prof)
         header_tags: list[str] = []
-        if pid == default_id:
-            header_tags.append("default")
-        if tracked_profile_id and pid == tracked_profile_id:
-            header_tags.append("previously tracked active profile")
+        if reply_prior_profile_id and pid == reply_prior_profile_id:
+            header_tags.append("current active profile from earlier cut in this reply")
+        if matched_image_profile_id and pid == matched_image_profile_id:
+            if matched_image_anchor:
+                header_tags.append(f"matched sprite tag in {matched_image_anchor}")
+            else:
+                header_tags.append("matched sprite tag")
         title = label or pid
         if header_tags:
             parts.append(f"{title} ({', '.join(header_tags)}).")
@@ -1305,7 +1651,7 @@ async def predict_profiles_with_decision_model(
             segmented_current=segmented_current,
         )
     else:
-        catalog = build_natural_profile_catalog(selected_profiles)
+        catalog = _build_decision_profile_catalog(selected_profiles)
         if base_state is None:
             persona_context = pipeline._persona_identity_context(selected_profiles, target_names)
             effective_base_state = build_decision_base_state(
@@ -1335,7 +1681,7 @@ async def predict_profiles_with_decision_model(
                 build_decision_profile_state(
                     base_state=minimal_base,
                     tracked_state=tracked_state,
-                    catalog=build_natural_profile_catalog(selected_profiles),
+                    catalog=_build_decision_profile_catalog(selected_profiles),
                 )
             )
         return minimal_profile_state_cache[0]
@@ -1373,17 +1719,51 @@ async def predict_profiles_with_decision_model(
         if str(k or "").strip() and str(v or "").strip()
     }
 
+    segment_image_refs, segment_order = _extract_segment_image_refs(segmented_current or profile_state)
+    ordered_anchor_set = set(ordered_anchors) if ordered_anchors else None
+
     for index, name in enumerate(target_names):
         char_profiles = selected_profiles[name]
         tracked_entry = tracked_state.get(name) or {}
         tracked_id = str(tracked_entry.get("active_visual_profile_id") or "").strip()
         reply_prior_id = reply_resolved_by_folded.get(name.casefold(), "")
         effective_prior_id = reply_prior_id or tracked_id
+        raw_valid_ids = {
+            str(p.get("id") or "").strip()
+            for p in (char_profiles.get("profiles") or [])
+            if isinstance(p, dict) and str(p.get("id") or "").strip()
+        }
+        char_img_matches = _collect_character_image_hint_matches(
+            segment_image_refs,
+            char_profiles,
+            raw_valid_ids,
+        )
+        if single_snapshot:
+            criteria_img_match = _latest_image_hint_match(
+                char_img_matches,
+                segment_order=segment_order,
+                upto_anchor=last_anchor_label,
+            )
+        elif is_simple_batched and ordered_anchors and first_anchor_label != "C001":
+            criteria_img_match = _latest_image_hint_match(
+                char_img_matches,
+                segment_order=segment_order,
+                upto_anchor=first_anchor_label,
+            )
+        else:
+            criteria_img_match = _earliest_image_hint_match(
+                char_img_matches,
+                allowed_anchors=ordered_anchor_set,
+            )
         criteria, valid_ids, default_id = _profile_choice_criteria(
             char_profiles,
-            tracked_profile_id=effective_prior_id,
+            tracked_profile_id=tracked_id,
+            reply_prior_profile_id=reply_prior_id,
+            matched_image_profile_id=(criteria_img_match[2] if criteria_img_match else ""),
+            matched_image_anchor=(criteria_img_match[0] if criteria_img_match else ""),
         )
         fallback_id = effective_prior_id if effective_prior_id in valid_ids else default_id
+        ask_snapshot_change = single_snapshot and bool(reply_prior_id and reply_prior_id in valid_ids)
         start_qkey = f"p{index}_start"
         end_qkey = f"p{index}_end"
         change_qkey = f"p{index}_changed"
@@ -1393,6 +1773,10 @@ async def predict_profiles_with_decision_model(
             "valid_ids": valid_ids,
             "default_id": default_id,
             "tracked_id": effective_prior_id,
+            "pre_reply_tracked_id": tracked_id,
+            "reply_prior_id": reply_prior_id,
+            "char_img_matches": char_img_matches,
+            "ask_snapshot_change": ask_snapshot_change,
             "fallback_id": fallback_id,
             "start_qkey": start_qkey,
             "end_qkey": end_qkey,
@@ -1402,54 +1786,119 @@ async def predict_profiles_with_decision_model(
             continue
 
         if reply_prior_id and reply_prior_id in valid_ids:
-            continuity_hint = (
-                f" An earlier cut in this same reply already resolved '{name}' to '{reply_prior_id}'; "
-                f"preserve '{reply_prior_id}' unless a later segment completes a transition or depicts '{name}' "
-                "in a different registered profile after a scene shift/time skip."
-            )
+            if tracked_id and tracked_id != reply_prior_id:
+                continuity_hint = (
+                    f" An earlier cut in this same reply already resolved '{name}' to '{reply_prior_id}', "
+                    f"superseding the pre-reply tracked state ('{tracked_id}'); preserve '{reply_prior_id}' "
+                    "unless a later segment explicitly completes a transition or depicts "
+                    f"'{name}' in a different registered profile after a scene shift/time skip."
+                )
+            else:
+                continuity_hint = (
+                    f" An earlier cut in this same reply already resolved '{name}' to '{reply_prior_id}'; "
+                    f"preserve '{reply_prior_id}' unless a later segment explicitly completes a transition "
+                    f"or depicts '{name}' in a different registered profile after a scene shift/time skip."
+                )
         elif tracked_id:
-            continuity_hint = f" Previously tracked active profile before CURRENT: '{tracked_id}'."
+            continuity_hint = (
+                f" Pre-reply tracked profile: '{tracked_id}' (only preserve if still valid for CURRENT "
+                "setting/state; never keep a civilian/casual tracked profile when CURRENT is an on-campus "
+                "school/classroom scene)."
+            )
         else:
-            continuity_hint = f" No prior tracked profile; default profile is '{default_id}'."
+            continuity_hint = f" Use '{default_id}' only if CURRENT provides no setting, role, or form cues."
         attire_rule = (
-            " Match core state, form, and primary attire category against each profile's selection guide "
-            "(for example, wearing an extra jacket or hoodie layered over a school uniform still matches a "
-            "school-uniform profile rather than a separate casual-clothes profile)."
+            " Apply this strict priority order: "
+            "(1) Story state & form first (normal vs. corrupted vs. overcome; untransformed vs. transformed). "
+            "(2) Scene setting & role next: when an untransformed student character appears inside a school or "
+            "classroom with classmates during school/after-school hours, select their matching school-uniform profile "
+            "(not a civilian/casual profile) UNLESS the narrative explicitly states they changed out of their school "
+            "uniform or describes multiple distinct casual garments (e.g., hat + crop top + shorts). "
+            "Mentioning only one outer layer or athletic jacket (such as a track jacket, hoodie, cardigan, or coat) "
+            "in a classroom does NOT switch a school-uniform profile to a civilian casual profile. "
+            "Conversely, outside school (off-campus street, park, home) or after explicitly changing out of uniform, "
+            "select the matching civilian/casual profile."
         )
         if single_snapshot:
+            snapshot_img_note = _format_image_hint_snapshot_note(
+                name,
+                criteria_img_match,
+                target_anchor=last_anchor_label,
+            )
             stage1_questions[start_qkey] = {
                 "type": "choice",
                 "instructions": (
                     f"Select the active registered visual profile for '{name}' at the end of '{last_anchor_label}' "
-                    "in FULL CURRENT CONTEXT SEGMENTS. Use each profile's selection guide as the semantic contract, "
-                    "preserve previously tracked continuity while its conditions remain valid, and apply any completed "
-                    "visual/form transition or later-scene reappearance in a different profile established up through this segment. "
-                    "Ignore attempted, resisted, interrupted, or merely threatened changes, and treat ordinary outfit "
-                    "adjustments or outer-layer removal as wardrobe unless a profile's guide explicitly requires it."
+                    "in FULL CURRENT CONTEXT SEGMENTS. Use each profile's label and selection guide as the semantic "
+                    "contract, and apply any completed visual/form transition or later-scene reappearance in a "
+                    "different profile established up through this segment. Ignore attempted, resisted, interrupted, "
+                    "or merely threatened changes, and treat ordinary outfit adjustments or outer-layer removal as "
+                    "wardrobe unless a profile's guide explicitly requires it."
                     + attire_rule
                     + continuity_hint
+                    + snapshot_img_note
                 ),
                 "criteria": criteria,
             }
+            if ask_snapshot_change:
+                prior_prof = profile_by_id(char_profiles, reply_prior_id)
+                prior_label = _display_profile_label(prior_prof, reply_prior_id)
+                stage1_questions[change_qkey] = {
+                    "type": "noul",
+                    "instructions": (
+                        f"Between the earlier cut in this reply where '{name}' was resolved to '{reply_prior_id}' ({prior_label}) "
+                        f"and the end of segment [{last_anchor_label}], did '{name}' actually complete a transition to a different "
+                        "registered visual profile (transformation, state change, or full outfit change), reappear after a scene "
+                        "shift/time skip in a different registered profile, or show a newer matched sprite tag for a different profile? "
+                        "Answer false if this is the same continuous scene with no completed profile change (including mentioning an "
+                        "outer layer/jacket/accessory, minor wardrobe adjustments, or attempted/interrupted changes)."
+                        + snapshot_img_note
+                    ),
+                    "criteria": {
+                        "true": (
+                            f"By the end of [{last_anchor_label}], '{name}' completed a profile transition, reappeared after a "
+                            f"scene shift/time skip in a different profile, or showed a newer matched sprite tag differing from '{reply_prior_id}'."
+                        ),
+                        "false": (
+                            f"'{name}' remains in '{reply_prior_id}' ({prior_label}) in the same continuous scene with no completed "
+                            "transition or newer conflicting sprite tag."
+                        ),
+                    },
+                }
         else:
             start_scope = (
                 f"entering segment [{first_anchor_label}] (immediately before any new transition completes inside [{first_anchor_label}])"
                 if (is_simple_batched and ordered_anchors and first_anchor_label != "C001")
                 else f"START (when '{name}' first participates or is depicted in FULL CURRENT CONTEXT SEGMENTS, before any later mid-turn transition completes)"
             )
+            start_img_note = _format_image_hint_snapshot_note(
+                name,
+                criteria_img_match,
+                target_anchor=first_anchor_label,
+            )
             stage1_questions[start_qkey] = {
                 "type": "choice",
                 "instructions": (
                     f"Select the active registered visual profile for '{name}' at {start_scope}. "
-                    "Use each profile's selection guide as the semantic contract. Preserve previously tracked continuity "
-                    "when valid, or use the explicitly depicted active form; if neither applies, use "
-                    "the default profile unless contradicted."
+                    "Use each profile's label and selection guide as the semantic contract."
                     + attire_rule
                     + continuity_hint
+                    + start_img_note
                 ),
                 "criteria": criteria,
             }
             if ask_end_choice:
+                end_img_match = _latest_image_hint_match(
+                    char_img_matches,
+                    segment_order=segment_order,
+                    upto_anchor=last_anchor_label,
+                    allowed_anchors=ordered_anchor_set,
+                )
+                end_img_note = _format_image_hint_snapshot_note(
+                    name,
+                    end_img_match,
+                    target_anchor=last_anchor_label,
+                )
                 stage1_questions[end_qkey] = {
                     "type": "choice",
                     "instructions": (
@@ -1457,27 +1906,35 @@ async def predict_profiles_with_decision_model(
                         f"{anchor_range_label} in FULL CURRENT CONTEXT SEGMENTS where '{name}' is depicted or "
                         "actively participates (reflecting any completed on-screen transformation, state/form shift, OR "
                         "later-scene/time-skip reappearance already wearing a different registered profile's form or outfit). "
-                        "Use each profile's selection guide as the semantic contract. If '{name}' remains in the same "
+                        f"Use each profile's label and selection guide as the semantic contract. If '{name}' remains in the same "
                         "profile through their final appearance, select that same profile."
                         + attire_rule
+                        + continuity_hint
+                        + end_img_note
                     ),
                     "criteria": criteria,
                 }
             if ask_change:
+                change_img_note = _format_image_hint_change_note(
+                    name,
+                    char_img_matches,
+                    allowed_anchors=ordered_anchor_set,
+                )
                 stage1_questions[change_qkey] = {
                     "type": "noul",
                     "instructions": (
                         f"Across target segments {anchor_range_label} in FULL CURRENT CONTEXT SEGMENTS, does '{name}' "
                         "ever appear in or transition to a DIFFERENT registered visual profile listed in the catalog compared to "
                         "their starting profile for these target segments? "
-                        "Answer true if EITHER: (1) '{name}' completes an on-screen transformation, state change, or form/outfit "
-                        "shift satisfying another registered profile's selection guide, OR (2) '{name}' reappears in a later "
+                        f"Answer true if EITHER: (1) '{name}' completes an on-screen transformation, state change, or form/outfit "
+                        f"shift satisfying another registered profile's selection guide, OR (2) '{name}' reappears in a later "
                         "segment (such as after a scene shift or time skip) already in a different registered profile's form or "
                         "outfit (for example, school uniform in an earlier scene vs. casual clothes or magical girl form in a "
                         "later scene). "
-                        "Answer false only if '{name}' stays in the same registered profile across all appearances in these "
+                        f"Answer false only if '{name}' stays in the same registered profile across all appearances in these "
                         "segments (including attempted, partial, resisted, or interrupted changes, or ordinary wardrobe damage/"
-                        "layer removal that still matches the same profile)."
+                        "layer removal or outer-layer mention that still matches the same profile)."
+                        + change_img_note
                     ),
                     "criteria": {
                         "true": (
@@ -1514,6 +1971,7 @@ async def predict_profiles_with_decision_model(
     end_choices: dict[str, str] = {}
     changing_names: list[str] = []
     change_probs: dict[str, float] = {}
+    preserved_prior_info: dict[str, tuple[str, float, float, float]] = {}
 
     for name in target_names:
         meta = per_char_meta[name]
@@ -1522,12 +1980,52 @@ async def predict_profiles_with_decision_model(
         if len(valid_ids) < 2:
             start_choices[name] = (fallback_id, 1.0, 1.0)
             continue
+        start_answer = stage1_answers.get(meta["start_qkey"])
         chosen_id, prob, conf = _parse_choice_answer(
-            stage1_answers.get(meta["start_qkey"]),
+            start_answer,
             valid_ids=valid_ids,
             fallback_id=fallback_id,
         )
         start_choices[name] = (chosen_id, prob, conf)
+        if single_snapshot and meta.get("ask_snapshot_change"):
+            has_change, change_prob = _parse_noul_answer(
+                stage1_answers.get(meta["change_qkey"]),
+                threshold=change_threshold,
+            )
+            change_probs[name] = change_prob
+            reply_prior_id = meta["reply_prior_id"]
+            if chosen_id != reply_prior_id:
+                in_anchor_match = _latest_image_hint_in_anchor(
+                    meta["char_img_matches"],
+                    last_anchor_label,
+                )
+                direct_anchor_sprite_switch = bool(
+                    in_anchor_match and in_anchor_match[2] == chosen_id
+                )
+                overwhelming_evidence = (
+                    prob >= SINGLE_SNAPSHOT_OVERRIDE_PROB
+                    and conf >= SINGLE_SNAPSHOT_OVERRIDE_CONF
+                )
+                if not has_change and not direct_anchor_sprite_switch and not overwhelming_evidence:
+                    probs_map = (
+                        start_answer.get("probabilities")
+                        if isinstance(start_answer, dict) and isinstance(start_answer.get("probabilities"), dict)
+                        else {}
+                    )
+                    raw_prior_prob = probs_map.get(reply_prior_id)
+                    reply_prior_prob = (
+                        max(0.0, min(1.0, float(raw_prior_prob)))
+                        if isinstance(raw_prior_prob, (int, float)) and not isinstance(raw_prior_prob, bool)
+                        else max(0.0, 1.0 - prob)
+                    )
+                    start_choices[name] = (reply_prior_id, reply_prior_prob, conf)
+                    preserved_prior_info[name] = (chosen_id, prob, conf, change_prob)
+                    print(
+                        f"[ILLUST_DECISION:PROFILE] 단일 컷 연속성 유지: "
+                        f"character={name!r}, kept={reply_prior_id!r}, rejected={chosen_id!r} "
+                        f"(p={prob:.2f}, conf={conf:.2f}, change_p={change_prob:.2f})"
+                    )
+            continue
         end_id = ""
         if ask_end_choice and meta["end_qkey"] in stage1_questions:
             end_id, _end_prob, _end_conf = _parse_choice_answer(
@@ -1567,15 +2065,25 @@ async def predict_profiles_with_decision_model(
                 for anchor in ordered_anchors:
                     qkey = f"p{idx}_{anchor}"
                     timeline_qkeys[(name, anchor)] = qkey
+                    anchor_img_note = _format_image_hint_snapshot_note(
+                        name,
+                        _latest_image_hint_match(
+                            meta["char_img_matches"],
+                            segment_order=segment_order,
+                            upto_anchor=anchor,
+                        ),
+                        target_anchor=anchor,
+                    )
                     stage2_questions[qkey] = {
                         "type": "choice",
                         "instructions": (
                             f"Select the active registered visual profile for '{name}' immediately after segment [{anchor}] "
                             f"finishes in FULL CURRENT CONTEXT SEGMENTS (starting from '{start_id}' at {start_ref_label}). "
                             "Reflect any transition already completed by the end of this segment OR any scene-shift/time-skip "
-                            "reappearance in this segment where '{name}' is depicted in a different registered profile's form "
-                            "or outfit. Do not anticipate a later segment's change early; when '{name}' is absent or unchanged "
+                            f"reappearance in this segment where '{name}' is depicted in a different registered profile's form "
+                            f"or outfit. Do not anticipate a later segment's change early; when '{name}' is absent or unchanged "
                             "in this segment, preserve the previous segment's profile."
+                            + anchor_img_note
                         ),
                         "criteria": meta["criteria"],
                     }
@@ -1619,15 +2127,25 @@ async def predict_profiles_with_decision_model(
                     anchor = ordered_anchors[a_idx]
                     qkey = f"p{idx}_c_{anchor}"
                     coarse_qkeys[(name, a_idx)] = qkey
+                    anchor_img_note = _format_image_hint_snapshot_note(
+                        name,
+                        _latest_image_hint_match(
+                            meta["char_img_matches"],
+                            segment_order=segment_order,
+                            upto_anchor=anchor,
+                        ),
+                        target_anchor=anchor,
+                    )
                     coarse_questions[qkey] = {
                         "type": "choice",
                         "instructions": (
                             f"Select the active registered visual profile for '{name}' immediately after segment [{anchor}] "
                             f"finishes in FULL CURRENT CONTEXT SEGMENTS (starting from '{start_id}' at {start_ref_label}). "
                             "Reflect any transition already completed by the end of this segment OR any scene-shift/time-skip "
-                            "reappearance by this segment where '{name}' is depicted in a different registered profile's form "
-                            "or outfit. Do not anticipate a later segment's change early; when '{name}' is absent or unchanged "
+                            f"reappearance by this segment where '{name}' is depicted in a different registered profile's form "
+                            f"or outfit. Do not anticipate a later segment's change early; when '{name}' is absent or unchanged "
                             "up through this segment, preserve the previous profile."
+                            + anchor_img_note
                         ),
                         "criteria": meta["criteria"],
                     }
@@ -1684,6 +2202,15 @@ async def predict_profiles_with_decision_model(
                         for fine_anchor in bracket_anchors:
                             fqkey = f"p{idx}_f_{fine_anchor}"
                             fine_qmeta[fqkey] = (name, fine_anchor, pair_ids, prev_id)
+                            fine_img_note = _format_image_hint_snapshot_note(
+                                name,
+                                _latest_image_hint_match(
+                                    meta["char_img_matches"],
+                                    segment_order=segment_order,
+                                    upto_anchor=fine_anchor,
+                                ),
+                                target_anchor=fine_anchor,
+                            )
                             fine_questions[fqkey] = {
                                 "type": "choice",
                                 "instructions": (
@@ -1692,6 +2219,7 @@ async def predict_profiles_with_decision_model(
                                     f"[{fine_anchor}] finishes in FULL CURRENT CONTEXT SEGMENTS, has '{name}' ALREADY "
                                     f"switched to / appeared in '{seg_id}', or is '{name}' still in '{prev_id}'? "
                                     "Do not anticipate a change that occurs in a later segment."
+                                    + fine_img_note
                                 ),
                                 "criteria": pair_criteria,
                             }
@@ -1707,11 +2235,21 @@ async def predict_profiles_with_decision_model(
                         mid_anchor = ordered_anchors[mid_i]
                         fqkey = f"p{idx}_m_{mid_anchor}"
                         fine_qmeta[fqkey] = (name, mid_anchor, meta["valid_ids"], start_choices[name][0])
+                        mid_img_note = _format_image_hint_snapshot_note(
+                            name,
+                            _latest_image_hint_match(
+                                meta["char_img_matches"],
+                                segment_order=segment_order,
+                                upto_anchor=mid_anchor,
+                            ),
+                            target_anchor=mid_anchor,
+                        )
                         fine_questions[fqkey] = {
                             "type": "choice",
                             "instructions": (
                                 f"Select the active registered visual profile for '{name}' immediately after segment "
                                 f"[{mid_anchor}] finishes in FULL CURRENT CONTEXT SEGMENTS."
+                                + mid_img_note
                             ),
                             "criteria": meta["criteria"],
                         }
@@ -1784,8 +2322,15 @@ async def predict_profiles_with_decision_model(
         meta = per_char_meta[name]
         start_id, start_prob, start_conf = start_choices[name]
         prof = profile_by_id(selected_profiles[name], start_id)
-        prof_label = str((prof or {}).get("name") or start_id).strip()
-        if single_snapshot:
+        prof_label = _display_profile_label(prof, start_id)
+        if name in preserved_prior_info:
+            cand_id, cand_prob, cand_conf, cand_change_p = preserved_prior_info[name]
+            start_reason = (
+                f"Decision model preserved earlier-cut profile '{start_id}' ({prof_label}) at {last_anchor_label} "
+                f"(candidate '{cand_id}' p={cand_prob:.2f}, confidence={cand_conf:.2f}, "
+                f"change_p={cand_change_p:.2f} below transition gate)."
+            )
+        elif single_snapshot:
             start_reason = (
                 f"Decision model selected profile '{start_id}' ({prof_label}) at {last_anchor_label} "
                 f"(p={start_prob:.2f}, confidence={start_conf:.2f}) from CURRENT context and registered guides."
@@ -1811,7 +2356,7 @@ async def predict_profiles_with_decision_model(
                 )
                 if seg_id != current_pid:
                     seg_prof = profile_by_id(selected_profiles[name], seg_id)
-                    seg_label = str((seg_prof or {}).get("name") or seg_id).strip()
+                    seg_label = _display_profile_label(seg_prof, seg_id)
                     timeline.append({
                         "at": anchor,
                         "profile_id": seg_id,

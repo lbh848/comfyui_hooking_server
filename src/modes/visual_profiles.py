@@ -858,40 +858,14 @@ def _selection_guide_without_profile_labels(
     profiles: list[dict],
     guide: str,
 ) -> str:
-    """Mask profile-specific labels while preserving character names and authored criteria."""
-    character_key = _clean_text(character_name).casefold()
-    per_profile: list[tuple[str, list[str]]] = []
-    variant_counts: dict[str, int] = {}
-    for profile in profiles:
-        placeholder = _clean_text(profile.get("id"))
-        variants = list(_profile_label_variants(character_name, profile))
-        seen_local = {item.casefold() for item in variants}
-        label = _clean_text(profile.get("label"))
-        if label and label.casefold() not in seen_local:
-            variants.append(label)
-            seen_local.add(label.casefold())
-        for folded in seen_local:
-            variant_counts[folded] = variant_counts.get(folded, 0) + 1
-        per_profile.append((placeholder, variants))
+    """Return authored guide text verbatim to preserve in-world names and wording.
 
-    replacements: list[tuple[str, str]] = []
-    for placeholder, variants in per_profile:
-        for label in variants:
-            folded = label.casefold()
-            # Never mask the character's own name or character-level identity aliases
-            # shared across multiple profiles; those name the person, not a profile state.
-            if folded == character_key or variant_counts.get(folded, 0) > 1:
-                continue
-            replacements.append((label, placeholder))
-
-    masked = guide
-    for label, placeholder in sorted(
-        replacements,
-        key=lambda item: len(item[0]),
-        reverse=True,
-    ):
-        masked = re.sub(re.escape(label), placeholder, masked, flags=re.IGNORECASE)
-    return masked
+    Kept for import compatibility; substring masking previously corrupted ordinary
+    words and cross-referenced form names inside selection guides while causing
+    catalog prose to diverge from decision-model choice criteria. The catalog
+    authority block instructs models to copy ``profile_id`` verbatim instead.
+    """
+    return guide
 
 
 def build_natural_profile_catalog(effective_profiles: dict[str, dict]) -> str:
@@ -922,21 +896,13 @@ def build_natural_profile_catalog(effective_profiles: dict[str, dict]) -> str:
                 or _clean_text(profile.get("selection_guide"))
                 or "No selection guide supplied."
             )
-            guide = _selection_guide_without_profile_labels(
-                character_name,
-                profiles,
-                raw_guide,
-            )
+            guide = raw_guide
             raw_visual_context = (
                 _clean_text(profile.get("visual_context_english"))
                 or _clean_text(profile.get("visual_context"))
             )
             visual_context = (
-                _selection_guide_without_profile_labels(
-                    character_name,
-                    profiles,
-                    raw_visual_context,
-                )
+                raw_visual_context
                 if raw_visual_context
                 else "No appearance reference supplied."
             )
