@@ -17,6 +17,13 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 # 워커 함수 timeout 보다 작아야 한다 — 워커가 먼저 죽으면 artifact 를 잃는다.
 MAX_WORKFLOW_TIMEOUT_SECONDS = 7_200
 
+TORCH_VERSION = "2.11.0"
+SAGEATTENTION_VERSION = "2.2.0"
+RUNTIME_IMAGE_REF = (
+    "docker.io/bh848/soya-comfy-runtime@"
+    "sha256:2f63f258f60614cb15bad285e41bff11643fb46a88b19419b974931bc5e4b135"
+)
+
 MODAL_GPU_PROFILES: dict[str, dict[str, str | int | float]] = {
     "L4": {
         "label": "L4",
@@ -108,10 +115,10 @@ class ModalSettings:
     status_refresh_seconds: int = 5
     container_start_max_retries: int = 2
     web_fast: bool = False
-    # 모델을 어디서 가져오는가.
-    #   local_first : 저장소→로컬→업로드 (현행·기본). 로컬 생성과 재현성 우선.
-    #   cloud_direct: 저장소→Modal 볼륨 직접. 로컬에서 생성하지 않는 구성용.
+    # 모델 취득 경로: local_first(기본) | cloud_direct
     model_source: str = "local_first"
+    # LoRA 학습에서 Modal 선택 허용 여부
+    lora_enabled: bool = False
 
     @property
     def gpu(self) -> str:
@@ -124,6 +131,9 @@ class ModalSettings:
         enabled = config.get("modal_enabled", False)
         if not isinstance(enabled, bool):
             raise ValueError("modal_enabled는 true/false여야 합니다.")
+        lora_enabled = config.get("modal_lora_enabled", False)
+        if not isinstance(lora_enabled, bool):
+            raise ValueError("modal_lora_enabled는 true/false여야 합니다.")
         web_fast = config.get("modal_web_fast", False)
         if not isinstance(web_fast, bool):
             raise ValueError("modal_web_fast는 true/false여야 합니다.")
@@ -191,6 +201,7 @@ class ModalSettings:
             model_source=normalize_modal_model_source(
                 config.get("modal_model_source")
             ),
+            lora_enabled=lora_enabled,
         )
 
     def public_dict(self) -> dict[str, Any]:
@@ -204,6 +215,8 @@ class ModalSettings:
             "worker_gpu": self.worker_gpu,
             "web_gpu": self.web_gpu,
             "vram_mode": self.vram_mode,
+            "model_source": self.model_source,
+            "lora_enabled": self.lora_enabled,
             "gpu_profiles": [
                 {
                     "id": gpu_id,

@@ -153,23 +153,26 @@ class InternalLoraRuntime:
                 await asyncio.to_thread(self.stop)
                 raise
 
-    async def request(self, request: web.Request, *, illustration: bool = False, external: bool = False, asset: bool = False, bg_asset: bool = False) -> web.StreamResponse:
+    async def request(self, request: web.Request, *, illustration: bool = False, external: bool = False, asset: bool = False, bg_asset: bool = False, modal: bool = False) -> web.StreamResponse:
         path = (
             request.path if external
+            else "/api/modal/" + request.match_info["path"] if modal
             else "/api/bg-asset/" + request.match_info["path"] if bg_asset
             else "/api/" + request.match_info["path"]
         )
         from settings_illustration import allowed_illustration_path
         from settings_assets import allowed_asset_path
         from settings_bg_assets import allowed_bg_asset_path
+        from settings_modal import allowed_modal_path
         from external_connection import allowed_external_path
         allowed = (allowed_external_path(path, request.method) if external else
+                   allowed_modal_path(path, request.method) if modal else
                    allowed_bg_asset_path(path, request.method) if bg_asset else
                    allowed_asset_path(path, request.method) if asset else
                    allowed_illustration_path(path, request.method) if illustration else allowed_path(path))
         if not allowed:
             raise web.HTTPNotFound()
-        if not asset and not bg_asset and path.startswith("/api/asset_mode/") and request.method != "GET":
+        if not asset and not bg_asset and not modal and path.startswith("/api/asset_mode/") and request.method != "GET":
             raise web.HTTPMethodNotAllowed(request.method, ["GET"])
         if (request.method == "GET" and path == "/api/queue/status"
                 and request.query.get("monitor") == "1"

@@ -13,6 +13,14 @@
 .internal-lora-toolbar, .internal-lora-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .internal-lora-toolbar { justify-content: space-between; }
 .internal-lora-toolbar > .field { min-width: 160px; }
+.lora-execution-target { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--lavender); min-width: 0; }
+.lora-execution-target-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+.lora-execution-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.lora-execution-option { padding: 6px 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--secondary); font-size: 12px; line-height: 1.4; cursor: pointer; }
+.lora-execution-option:hover:not(:disabled) { border-color: var(--rose); background: #fff5f8; }
+.lora-execution-option.active { border-color: var(--rose); background: var(--rose-soft); color: var(--rose-dark); font-weight: 600; }
+.lora-execution-option:focus-visible { outline: 2px solid var(--rose); outline-offset: 2px; }
+.lora-execution-option:disabled { opacity: .5; cursor: not-allowed; }
 .internal-lora-selection-bar { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
 .internal-lora-selection-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; min-width: 0; }
 .internal-lora-selection-summary > strong { min-width: 0; overflow-wrap: anywhere; }

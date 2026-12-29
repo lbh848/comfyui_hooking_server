@@ -11,6 +11,11 @@ from settings_store import SettingsConflict
 
 
 # Use the original application's explicit workflow bindings, not filename guesses.
+CLOUD_INSTALL_UNSUPPORTED_BINDINGS = frozenset({
+    "gemma4_workflow_source_path",
+    "qwen4_strata_workflow_source_path",
+})
+
 WORKFLOW_GROUPS = {
     "illustration_workflow_source_paths.v1": ("삽화", "V1 계열"),
     "illustration_workflow_source_paths.v3": ("삽화", "ANIMA+ILXL"),
@@ -322,6 +327,11 @@ def workflow_catalog(service) -> dict:
             "modelCount": item.get("model_count", len(item.get("model_ids", []))),
             "modelBytes": item.get("model_bytes", 0),
             "source": "pack", "localPaths": [], "integrityBlockedReason": "",
+            "cloudInstallBlockedReason": (
+                "로컬 전용 LLM 워크플로우는 클라우드(Modal) 설치 대상이 아닙니다."
+                if identity in CLOUD_INSTALL_UNSUPPORTED_BINDINGS
+                else ""
+            ),
             "e2eProfiles": available.get(identity, {}).get("e2e_profiles", []),
             "e2eBlockedReason": error or skipped.get(identity, "") or ("" if identity in available else "E2E 검사 방법이 등록되지 않았습니다."),
         })
@@ -341,6 +351,11 @@ def workflow_catalog(service) -> dict:
             "e2eProfiles": [],
             "e2eBlockedReason": "사용자 워크플로우는 자동 E2E 검증 대상이 아닙니다.",
             "integrityBlockedReason": "사용자 워크플로우는 비교할 팩 원본이 없어 무결성 검증 대상이 아닙니다.",
+            "cloudInstallBlockedReason": (
+                "하위 폴더에 있는 사용자 워크플로우는 클라우드(Modal) 설치를 지원하지 않습니다."
+                if "/" in relative or "\\" in relative
+                else ""
+            ),
             **local_models,
         })
     cleanup = None
@@ -382,3 +397,244 @@ def workflow_selection(body: dict, *, allow_local: bool = False) -> tuple[str, l
     if local and len(selected) != 1:
         raise ValueError("사용자 워크플로우는 하나씩 선택하세요.")
     return release, list(dict.fromkeys(selected))
+
+
+def prepare_workflow_for_cloud_install(service, *, release_version: str, selected_item_ids: list[str]) -> str:
+    """Ensure the selected workflow JSON exists in SOYA_USER and return its filename."""
+    from comfy_installer.configurator import apply_repaired_workflow_bindings
+    from comfy_installer.service import InstallerServiceError
+    from comfy_installer.workflow_library import (
+        WorkflowLibraryError,
+        embedded_workflow_base_dir,
+        install_managed_workflows,
+        resolve_distribution_selection,
+    )
+
+    if len(selected_item_ids) != 1:
+        raise ValueError("클라우드 설치할 워크플로우를 하나씩 선택하세요.")
+    identity = selected_item_ids[0]
+    if identity in CLOUD_INSTALL_UNSUPPORTED_BINDINGS:
+        raise InstallerServiceError("로컬 전용 LLM 워크플로우는 클라우드(Modal) 설치 대상이 아닙니다.")
+    if identity.startswith("local:"):
+        library = service.workflow_library_status()
+        source = next(
+            (file for file in library.get("workflow_files", []) if _local_workflow_id(file["relative_path"]) == identity),
+            None,
+        )
+        if source is None:
+            raise WorkflowLibraryError("설치할 사용자 워크플로우를 찾을 수 없습니다. 목록을 새로고침하세요.")
+        relative = str(source["relative_path"])
+        if "/" in relative or "\\" in relative or Path(relative).name != relative:
+            raise WorkflowLibraryError("하위 폴더에 있는 사용자 워크플로우는 클라우드(Modal) 설치를 지원하지 않습니다.")
+        return Path(relative).name
+
+    selection = resolve_distribution_selection(
+        library_root=service.workflow_library_root,
+        release_version=release_version,
+        selected_item_ids=[identity],
+    )
+    source_path = Path(selection.workflow_files[0])
+    target_path = embedded_workflow_base_dir(service.comfy_root) / source_path.name
+    expected_sha256 = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    already_installed = (
+        target_path.is_file()
+        and hashlib.sha256(target_path.read_bytes()).hexdigest() == expected_sha256
+    )
+    if not already_installed:
+        installed = install_managed_workflows(
+            comfy_root=service.comfy_root,
+            library_root=service.workflow_library_root,
+            release_version=release_version,
+            selected_item_ids=[identity],
+            allow_missing_models=True,
+        )
+        apply_repaired_workflow_bindings(
+            config_path=service.config_path,
+            backup_dir=service.config_backup_dir,
+            comfy_root=service.comfy_root,
+            workflow_bindings=installed.workflow_bindings,
+        )
+    return source_path.name
+
+
+def inspect_workflow_cloud_status(
+    service,
+    *,
+    release_version: str,
+    selected_item_ids: list[str],
+    remote_workflows_payload: dict,
+    remote_models_payload: dict,
+) -> dict:
+    """Compare one workflow JSON and its required models against Modal remote state."""
+    from comfy_installer.pack_cli import WorkflowPackError, _workflow_model_ids
+    from comfy_installer.service import InstallerServiceError
+    from comfy_installer.workflow_library import (
+        WorkflowLibraryError,
+        release_install_manifest,
+        resolve_distribution_selection,
+    )
+
+    if len(selected_item_ids) != 1:
+        raise ValueError("클라우드 조회할 워크플로우를 하나씩 선택하세요.")
+    identity = selected_item_ids[0]
+    if identity in CLOUD_INSTALL_UNSUPPORTED_BINDINGS:
+        raise InstallerServiceError("로컬 전용 LLM 워크플로우는 클라우드(Modal) 대상이 아닙니다.")
+
+    library = service.workflow_library_status()
+    model_error = ""
+    models_by_id: dict[str, dict] = {}
+    model_ids: list[str] | None = None
+
+    if identity.startswith("local:"):
+        source = next(
+            (file for file in library.get("workflow_files", []) if _local_workflow_id(file["relative_path"]) == identity),
+            None,
+        )
+        if source is None:
+            raise WorkflowLibraryError("조회할 사용자 워크플로우를 찾을 수 없습니다. 목록을 새로고침하세요.")
+        relative = str(source["relative_path"])
+        if "/" in relative or "\\" in relative or Path(relative).name != relative:
+            raise WorkflowLibraryError("하위 폴더에 있는 사용자 워크플로우는 클라우드(Modal) 조회를 지원하지 않습니다.")
+        filename = Path(relative).name
+        name = str(source.get("name") or filename)
+        expected_sha256 = str(source.get("sha256") or "")
+        manifest = getattr(service, "manifest", None)
+        if isinstance(getattr(manifest, "models", None), list):
+            models_by_id = {str(model["id"]): model for model in manifest.models}
+            try:
+                resolved_ids = _workflow_model_ids(Path(library["user_root"]) / relative, manifest)
+                model_ids = [str(model_id) for model_id in resolved_ids]
+            except (WorkflowPackError, OSError) as exc:
+                model_error = str(exc)
+        else:
+            model_error = "필수 모델 목록을 확인할 수 없습니다."
+    else:
+        selection = resolve_distribution_selection(
+            library_root=service.workflow_library_root,
+            release_version=release_version,
+            selected_item_ids=[identity],
+        )
+        releases = library.get("releases", [])
+        release = next(
+            (item for item in releases if item.get("release_version") == release_version),
+            None,
+        ) or _latest_release(library)
+        pack_item = next(
+            (item for item in release.get("items", []) if isinstance(item, dict) and item.get("id") == identity),
+            None,
+        )
+        source_path = Path(selection.workflow_files[0])
+        filename = source_path.name
+        name = str((pack_item or {}).get("name") or filename)
+        expected_sha256 = hashlib.sha256(source_path.read_bytes()).hexdigest()
+        try:
+            manifest = release_install_manifest(
+                library_root=service.workflow_library_root,
+                release_version=release_version,
+            )
+            models_by_id = {str(model["id"]): model for model in manifest.models}
+        except (WorkflowLibraryError, OSError) as exc:
+            model_error = str(exc)
+        raw_model_ids = (pack_item or {}).get("model_ids")
+        if not model_error and isinstance(raw_model_ids, list):
+            model_ids = [str(model_id) for model_id in raw_model_ids]
+        elif not model_error:
+            model_error = "필수 모델 목록을 확인할 수 없습니다."
+
+    remote_files = remote_workflows_payload.get("remote_files")
+    remote_wf = remote_files.get(filename) if isinstance(remote_files, dict) else None
+    workflow_error = ""
+    if not isinstance(remote_wf, dict):
+        workflow_sync_state = "missing"
+        workflow_installed = False
+    elif remote_wf.get("valid") is not True:
+        workflow_sync_state = "invalid"
+        workflow_installed = False
+        workflow_error = str(remote_wf.get("error") or "원격 JSON 검증 실패")
+    elif str(remote_wf.get("sha256") or "") == expected_sha256:
+        workflow_sync_state = "synced"
+        workflow_installed = True
+    else:
+        workflow_sync_state = "different"
+        workflow_installed = True
+
+    remote_model_items = remote_models_payload.get("items")
+    remote_by_id = {
+        str(item.get("id") or ""): item
+        for item in (remote_model_items if isinstance(remote_model_items, list) else [])
+        if isinstance(item, dict) and item.get("id")
+    }
+
+    model_entries: list[dict] = []
+    model_count: int | None = None
+    installed_model_count: int | None = None
+    missing_model_count: int | None = None
+    missing_model_bytes: int | None = None
+    models_installed: bool | None = None
+
+    if model_ids is not None:
+        model_count = 0
+        installed_model_count = 0
+        missing_model_count = 0
+        missing_model_bytes = 0
+        for mid in dict.fromkeys(model_ids):
+            meta = models_by_id.get(mid)
+            if meta is None:
+                model_error = model_error or f"모델 메타데이터를 찾을 수 없습니다: {mid}"
+                continue
+            model_count += 1
+            expected_size = int(meta.get("size") or 0)
+            remote_entry = remote_by_id.get(mid)
+            remote_size = int(remote_entry.get("remote_size") or 0) if isinstance(remote_entry, dict) else 0
+            if isinstance(remote_entry, dict) and remote_entry.get("state") == "present":
+                if remote_entry.get("size_match") is True:
+                    status = "present"
+                    installed_model_count += 1
+                else:
+                    status = "size_mismatch"
+                    missing_model_count += 1
+                    missing_model_bytes += expected_size
+            else:
+                status = "missing"
+                missing_model_count += 1
+                missing_model_bytes += expected_size
+            model_entries.append(
+                {
+                    "id": mid,
+                    "path": str(meta.get("relative_path") or mid),
+                    "size": expected_size,
+                    "remoteSize": remote_size,
+                    "status": status,
+                }
+            )
+        models_installed = missing_model_count == 0
+
+    if workflow_sync_state == "invalid":
+        cloud_state = "invalid"
+    elif workflow_sync_state == "synced" and (models_installed is True or model_count in (None, 0)):
+        cloud_state = "ready"
+    elif workflow_sync_state == "different" and (models_installed is True or model_count in (None, 0)):
+        cloud_state = "different"
+    elif workflow_installed or (installed_model_count or 0) > 0:
+        cloud_state = "partial"
+    else:
+        cloud_state = "missing"
+
+    return {
+        "ok": True,
+        "id": identity,
+        "name": name,
+        "filename": filename,
+        "cloudState": cloud_state,
+        "workflowSyncState": workflow_sync_state,
+        "workflowInstalled": workflow_installed,
+        "workflowError": workflow_error,
+        "modelsInstalled": models_installed,
+        "modelCount": model_count,
+        "installedModelCount": installed_model_count,
+        "missingModelCount": missing_model_count,
+        "missingModelBytes": missing_model_bytes,
+        "models": model_entries,
+        "modelError": model_error,
+        "checkedAt": str(remote_workflows_payload.get("checked_at") or ""),
+    }

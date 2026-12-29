@@ -4,8 +4,26 @@ import { Badge, Modal, Panel } from "./components";
 import { contextParams, loraRequest, prefix, query, trainingDefaults, type LoraCategory, type LoraContext, type LoraData } from "./internalLora";
 import { trainingFields as fields } from "./LoraTrainingFields";
 import { LoraTrainingPresetPicker, trainingProfileLabel, type TrainingProfile } from "./LoraTrainingPresets";
+import { modalRequest, type ModalSummaryResponse } from "./modalRuntime";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
 import { isMissingWorkflowFileError, WorkflowInstallShortcut } from "./WorkflowInstallShortcut";
+
+type LoraExecutionTarget = "local" | "modal" | "parallel";
+const LORA_EXECUTION_TARGET_STORAGE_KEY = "comfy-lora-execution-target";
+function readStoredExecutionTarget(): LoraExecutionTarget {
+  try {
+    const raw = localStorage.getItem(LORA_EXECUTION_TARGET_STORAGE_KEY);
+    if (raw === "local" || raw === "modal" || raw === "parallel") return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return "local";
+}
+const executionTargetHelp: Record<LoraExecutionTarget, string> = {
+  local: "내 PC GPU에서만 학습합니다. 다른 프로젝트는 Modal로 선택해 동시에 실행할 수 있습니다.",
+  modal: "Modal 클라우드 GPU에서만 학습합니다. 로컬 GPU 작업과 동시에 실행할 수 있습니다.",
+  parallel: "로컬 GPU와 Modal 중 먼저 비어 있는 워커가 대기열에서 가져가 동시에 병렬 학습합니다.",
+};
 
 const animaProjectProfiles: readonly TrainingProfile[] = ["anima", "sdxl"];
 const mossProjectProfiles: readonly TrainingProfile[] = ["moss"];
@@ -22,6 +40,26 @@ export function InternalLoraTraining({ context, detail, refresh, notify, trainin
   const [saved, setSaved] = useState(current); const [saveDelay, setSaveDelay] = useState(600);
   const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [raw, setRaw] = useState<LoraData | null>(null); const [promptEditor, setPromptEditor] = useState(false);
   const [rounds, setRounds] = useState(3);
+  const [modalSummary, setModalSummary] = useState<ModalSummaryResponse | null>(null);
+  const [executionTarget, setExecutionTarget] = useState<LoraExecutionTarget>(readStoredExecutionTarget);
+  useEffect(() => {
+    const controller = new AbortController();
+    void modalRequest<ModalSummaryResponse>("summary", undefined, controller.signal)
+      .then((data) => { if (!controller.signal.aborted) setModalSummary(data); })
+      .catch(() => { if (!controller.signal.aborted) setModalSummary(null); });
+    return () => controller.abort();
+  }, []);
+  const modalLoraReady = Boolean(
+    modalSummary?.enabled && modalSummary?.connected && modalSummary?.lora_enabled,
+  );
+  function selectExecutionTarget(next: LoraExecutionTarget) {
+    setExecutionTarget(next);
+    try {
+      localStorage.setItem(LORA_EXECUTION_TARGET_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  }
   const trainingProfile = config.profile === "moss" ? "moss" : config.profile === "sdxl" ? "sdxl" : "anima";
   const trainingContext = { ...context, profile: trainingProfile };
   const params = contextParams(trainingContext);
@@ -48,11 +86,12 @@ export function InternalLoraTraining({ context, detail, refresh, notify, trainin
       if (otherProfile !== trainingContext.profile && !detail.training_config?.[otherProfile]?.workflow_source_path?.trim()) throw new Error(`학습 프로필 설정에서 워크플로우를 지정해 저장한 ${trainingProfileLabel(otherProfile)} 프로필을 가져오세요.`);
     }
     await ensureSaved();
+    const effectiveTarget: LoraExecutionTarget = modalLoraReady ? executionTarget : "local";
     if (category === "bot") {
       const chars = all ? detail.characters.filter((c: LoraData) => !c.skip_training && c.training_images.length) : target ? [target] : character ? [character] : [];
       if (!chars.length) throw new Error("학습할 캐릭터 카드를 선택하세요.");
-      for (let index = 0; index < chars.length; index++) { const c = chars[index]; await loraRequest("bot_lora/training/start", { ...params, character: c.name, visual_card_id: c.visual_card_id || "", visual_card_label: c.visual_card_label, char_index: index + 1, total_chars: chars.length }); }
-    } else await loraRequest(`${prefix(category)}/training/start`, { ...params, profile: both ? "both" : trainingContext.profile });
+      for (let index = 0; index < chars.length; index++) { const c = chars[index]; await loraRequest("bot_lora/training/start", { ...params, execution_target: effectiveTarget, character: c.name, visual_card_id: c.visual_card_id || "", visual_card_label: c.visual_card_label, char_index: index + 1, total_chars: chars.length }); }
+    } else await loraRequest(`${prefix(category)}/training/start`, { ...params, execution_target: effectiveTarget, profile: both ? "both" : trainingContext.profile });
   }
   useImperativeHandle(trainingRef, () => ({ train: card => act(() => train(false, false, card), `${card.name} · ${card.visual_card_label} 학습을 큐에 추가했습니다.`, true) }));
   async function preview(card?: LoraData) {
@@ -72,6 +111,39 @@ export function InternalLoraTraining({ context, detail, refresh, notify, trainin
       {autosave.error && <button type="button" className="button" disabled={locked} onClick={() => void autosave.retry()}>자동 저장 다시 시도</button>}
       {isMissingWorkflowFileError(error || autosave.error || autosave.inputError) && <WorkflowInstallShortcut tab="학습" />}
     </div>}
+    {modalLoraReady ? (
+      <div className="lora-execution-target">
+        <div className="lora-execution-target-head">
+          <strong>학습 실행 대상</strong>
+        </div>
+        <div className="lora-execution-options" role="radiogroup" aria-label="학습 실행 대상">
+          {(
+            [
+              ["local", "로컬 GPU"],
+              ["modal", modalSummary?.worker_gpu ? `Modal (${modalSummary.worker_gpu})` : "Modal"],
+              ["parallel", "로컬 + Modal 동시"],
+            ] as const
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              role="radio"
+              aria-checked={executionTarget === value}
+              className={`lora-execution-option${executionTarget === value ? " active" : ""}`}
+              disabled={locked}
+              onClick={() => selectExecutionTarget(value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <p className="field-help">{executionTargetHelp[executionTarget]}</p>
+      </div>
+    ) : modalSummary?.lora_enabled && (!modalSummary?.enabled || !modalSummary?.connected) ? (
+      <p className="field-help">
+        Modal LoRA 학습이 허용되어 있지만 Modal 사용이 꺼져 있거나 계정이 미연결 상태라 로컬 GPU로 실행됩니다.
+      </p>
+    ) : null}
     <div className="internal-lora-toolbar"><button type="button" className="button" disabled={locked} onClick={() => void act(() => preview())}>프롬프트 Raw 보기</button>{(category !== "bot" || character) && <button type="button" className="button primary" disabled={locked} onClick={() => void act(() => train(), "학습을 큐에 추가했습니다.")}><Play size={14} />{category === "bot" ? "선택 캐릭터 학습" : "학습 시작"}</button>}{category === "bot" && <button type="button" className="button primary" disabled={locked || !detail.characters.some((card: LoraData) => !card.skip_training && card.training_images.length)} onClick={() => void act(() => train(true), "전체 캐릭터 학습을 큐에 추가했습니다.")}>전체 순차 학습 시작</button>}{category === "style" && presetProfiles.includes("sdxl") && <button type="button" className="button" disabled={locked} onClick={() => void act(() => train(false, true), "ANIMA·SDXL 학습을 큐에 추가했습니다.")}>ANIMA + SDXL 학습</button>}</div>
     {category === "bot" && character && <div className="internal-lora-toolbar"><button type="button" className="button danger" disabled={busy} onClick={() => { if (window.confirm(`${character.name} · ${character.visual_card_label} 카드를 이 프로젝트에서 제거할까요?`)) void act(() => loraRequest("bot_lora/character/remove", params), "캐릭터 카드를 제거했습니다."); }}>프로젝트에서 캐릭터 제거</button></div>}
   </form></Panel>

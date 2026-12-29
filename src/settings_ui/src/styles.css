@@ -409,6 +409,7 @@ button:hover {
   font-size: 13px;
   color: var(--secondary);
   min-height: 40px;
+  word-break: keep-all;
 }
 .nav-item:hover {
   background: #eee6e8;

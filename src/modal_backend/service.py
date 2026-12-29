@@ -6,6 +6,7 @@ from lora_paths import lora_artifact_destination
 import asyncio
 import datetime
 import functools
+import hashlib
 import json
 import os
 import re
@@ -46,6 +47,7 @@ from .settings import (
     MAX_WORKFLOW_TIMEOUT_SECONDS,
     MODAL_GPU_PROFILES,
     MODEL_SOURCE_CLOUD_DIRECT,
+    RUNTIME_IMAGE_REF,
     ModalSettings,
 )
 from .workflow_assets import (
@@ -78,6 +80,8 @@ INSTALL_PHASE_LABELS = {
     "complete": "완료",
 }
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_AUTH_URL_RE = re.compile(r"https://[^\s\]\)\"'>]+")
+_AUTH_CODE_RE = re.compile(r"(?:Enter this code|code)\s*:\s*([A-Za-z0-9-]+)", re.IGNORECASE)
 RUNTIME_FAILURE_REASONS = frozenset(
     {"app_not_deployed", "network_unavailable", "runtime_unavailable"}
 )
@@ -355,6 +359,7 @@ class ModalService:
         self._status_command_semaphore = asyncio.Semaphore(2)
         self._status_action_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._account_check_tasks: dict[str, asyncio.Task[bool]] = {}
+        self._account_info: dict[str, dict[str, str]] = {}
         # 삽화 LLM 처리와 Modal ComfyWorker 기동을 겹치기 위한 임시 warm pool.
         # 여러 삽화 요청이 겹쳐도 마지막 lease가 끝날 때만 scale-to-zero로 복구한다.
         self._worker_warm_lease_lock = asyncio.Lock()
@@ -576,6 +581,18 @@ class ModalService:
                 f"pid={process.pid}, command={args!r}"
             )
             try:
+                try:
+                    import psutil
+
+                    parent = psutil.Process(process.pid)
+                    children = parent.children(recursive=True)
+                    for child in children:
+                        try:
+                            child.kill()
+                        except psutil.Error:
+                            pass
+                except Exception:
+                    pass
                 process.kill()
                 await asyncio.wait_for(process.wait(), timeout=10)
             except ProcessLookupError:
@@ -916,6 +933,21 @@ class ModalService:
                 f"{label} 완료: 업로드 {int(event.get('uploaded_files') or 0)}개 · "
                 f"기존 파일 {int(event.get('skipped_files') or 0)}개",
             )
+        elif event_name == "phase":
+            progress["current_label"] = label
+            progress["current_item"] = ""
+            self._install_state["message"] = label
+            self._install_state["updated_at"] = time.time()
+            self._append_install_log("system", label)
+        elif event_name == "item":
+            item_name = str(event.get("name") or "")
+            item_state = str(event.get("state") or "")
+            progress["current_item"] = item_name
+            self._install_state["updated_at"] = time.time()
+            self._append_install_log(
+                "upload",
+                f"{item_name} ({item_state})" if item_state else item_name,
+            )
         else:
             print(
                 "[MODAL] 알 수 없는 업로드 진행 이벤트: "
@@ -1029,20 +1061,166 @@ class ModalService:
             )
             self._append_lora_operation_log("stderr", line)
 
+    @staticmethod
+    def _parse_token_info(stdout: str) -> dict[str, str]:
+        info: dict[str, str] = {}
+        cleaned = _ANSI_ESCAPE_RE.sub("", stdout or "")
+        for raw_line in cleaned.splitlines():
+            line = raw_line.strip()
+            if line.startswith("Workspace:"):
+                value = line.split(":", 1)[1].strip()
+                value = re.sub(r"\s*\([^)]*\)\s*$", "", value).strip()
+                if value:
+                    info["workspace"] = value
+            elif line.startswith("User:"):
+                value = line.split(":", 1)[1].strip()
+                value = re.sub(r"\s*\([^)]*\)\s*$", "", value).strip()
+                if value:
+                    info["user"] = value
+            elif line.startswith("Service User:") and "user" not in info:
+                value = line.split(":", 1)[1].strip()
+                value = re.sub(r"\s*\([^)]*\)\s*$", "", value).strip()
+                if value:
+                    info["user"] = value
+        return info
+
+    def compute_deploy_spec(self, settings: ModalSettings) -> dict[str, Any]:
+        manifest = load_manifest(self.project_root)
+        comfy = manifest.get("comfy") if isinstance(manifest.get("comfy"), Mapping) else {}
+        comfy_version = str(comfy.get("version") or "")
+        comfy_ref = str(comfy.get("ref") or "")
+        manifest_nodes_json = json.dumps(
+            manifest.get("custom_nodes") or [],
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        manifest_nodes_sha256 = hashlib.sha256(manifest_nodes_json.encode("utf-8")).hexdigest()
+        code_hasher = hashlib.sha256()
+        source_paths = (
+            "modal_backend/modal_app.py",
+            "modal_backend/modal_web_app.py",
+            "modal_backend/image_install.py",
+            "modal_backend/comfy_http.py",
+            "modal_backend/custom_nodes.py",
+            "modal_backend/settings.py",
+            "remote_comfy_vram.py",
+            "huggingface_urls.py",
+        )
+        root = Path(self.project_root)
+        for relative in source_paths:
+            file_path = root / relative
+            code_hasher.update(relative.encode("utf-8"))
+            code_hasher.update(b"\0")
+            if file_path.is_file():
+                code_hasher.update(file_path.read_bytes())
+            code_hasher.update(b"\0")
+        code_sha256 = code_hasher.hexdigest()
+        fingerprint_payload = {
+            "schema_version": 1,
+            "comfy_ref": comfy_ref,
+            "runtime_image_ref": RUNTIME_IMAGE_REF,
+            "vram_mode": settings.vram_mode,
+            "code_sha256": code_sha256,
+            "manifest_nodes_sha256": manifest_nodes_sha256,
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(fingerprint_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return {
+            "schema_version": 1,
+            "fingerprint": fingerprint,
+            "comfy_version": comfy_version,
+            "comfy_ref": comfy_ref,
+            "runtime_image_ref": RUNTIME_IMAGE_REF,
+            "vram_mode": settings.vram_mode,
+            "code_sha256": code_sha256,
+            "manifest_nodes_sha256": manifest_nodes_sha256,
+        }
+
+    @staticmethod
+    def _evaluate_deployment_version(
+        expected: Mapping[str, Any],
+        runtime: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        if runtime is None:
+            return {
+                "state": "unknown",
+                "reasons": [],
+                "expected": dict(expected),
+                "deployed": None,
+            }
+        if not runtime.get("available"):
+            if runtime.get("reason") == "app_not_deployed":
+                return {
+                    "state": "not_deployed",
+                    "reasons": ["현재 Modal 계정에 앱이 아직 배포되지 않았습니다."],
+                    "expected": dict(expected),
+                    "deployed": None,
+                }
+            return {
+                "state": "unknown",
+                "reasons": [],
+                "expected": dict(expected),
+                "deployed": None,
+            }
+        deployed = runtime.get("deploy_meta")
+        if not isinstance(deployed, Mapping) or not deployed.get("fingerprint"):
+            return {
+                "state": "outdated",
+                "reasons": ["버전 기록이 없는 이전 배포입니다. 최신 버전으로 재배포하세요."],
+                "expected": dict(expected),
+                "deployed": None,
+            }
+        if str(deployed.get("fingerprint") or "") == str(expected.get("fingerprint") or ""):
+            return {
+                "state": "up_to_date",
+                "reasons": [],
+                "expected": dict(expected),
+                "deployed": dict(deployed),
+            }
+        reasons: list[str] = []
+        if str(deployed.get("comfy_ref") or "") != str(expected.get("comfy_ref") or ""):
+            old_ver = str(deployed.get("comfy_version") or str(deployed.get("comfy_ref") or "")[:7] or "알 수 없음")
+            new_ver = str(expected.get("comfy_version") or str(expected.get("comfy_ref") or "")[:7] or "알 수 없음")
+            reasons.append(f"ComfyUI 버전 변경 ({old_ver} → {new_ver})")
+        if str(deployed.get("runtime_image_ref") or "") != str(expected.get("runtime_image_ref") or ""):
+            reasons.append("베이스 런타임 이미지 변경")
+        if str(deployed.get("code_sha256") or "") != str(expected.get("code_sha256") or ""):
+            reasons.append("Modal 워커 코드 변경")
+        if str(deployed.get("manifest_nodes_sha256") or "") != str(expected.get("manifest_nodes_sha256") or ""):
+            reasons.append("기본 Custom Node 구성 변경")
+        if str(deployed.get("vram_mode") or "") != str(expected.get("vram_mode") or ""):
+            reasons.append(
+                f"VRAM 모드 변경 ({deployed.get('vram_mode') or '없음'} → {expected.get('vram_mode') or '없음'})"
+            )
+        if not reasons:
+            reasons.append("배포 구성 변경")
+        return {
+            "state": "outdated",
+            "reasons": reasons,
+            "expected": dict(expected),
+            "deployed": dict(deployed),
+        }
+
     async def _account_connected_once(self, settings: ModalSettings) -> bool:
         try:
             async with self._status_command_semaphore:
-                code, _stdout, _stderr = await self._run_command(
+                code, stdout, _stderr = await self._run_command(
                     [sys.executable, "-m", "modal", "token", "info"],
                     env=self._subprocess_env(settings.profile),
                     timeout=20,
                 )
             if code != 0:
+                self._account_info.pop(settings.profile, None)
                 print(
                     f"[MODAL] 계정 상태 확인 실패: profile={settings.profile}, exit_code={code}"
                 )
-            return code == 0
+                return False
+            self._account_info[settings.profile] = self._parse_token_info(stdout)
+            return True
         except Exception as exc:
+            self._account_info.pop(settings.profile, None)
             print(f"[MODAL] 계정 상태 확인 예외: {type(exc).__name__}: {exc}")
             traceback.print_exc()
             return False
@@ -1318,10 +1496,7 @@ class ModalService:
             }
         else:
             try:
-                billing = {
-                    "available": True,
-                    **await self._billing_for_settings(settings),
-                }
+                billing = await self._billing_for_settings(settings)
             except Exception as exc:
                 print(f"[MODAL] 청구 자동 조회 실패: {type(exc).__name__}: {exc}")
                 traceback.print_exc()
@@ -1331,10 +1506,19 @@ class ModalService:
                     "error": str(exc),
                     "cache_seconds": BILLING_CACHE_SECONDS,
                 }
+        expected_spec = await asyncio.to_thread(self.compute_deploy_spec, settings)
+        account_info = self._account_info.get(settings.profile, {}) if connected else {}
         return {
             "ok": True,
             "connected": connected,
             "connection_checked": connection_checked,
+            "account": {
+                "connected": connected,
+                "profile": settings.profile,
+                "workspace": str(account_info.get("workspace") or ""),
+                "user": str(account_info.get("user") or ""),
+            },
+            "deployment_version": self._evaluate_deployment_version(expected_spec, runtime),
             "sdk_version": modal.__version__,
             "settings": settings.public_dict(),
             "auth": dict(self._auth_state),
@@ -2337,29 +2521,86 @@ class ModalService:
             "checked_at": time.time(),
         }
 
+    @staticmethod
+    def _parse_auth_output_line(line: str) -> tuple[str, str]:
+        cleaned = _ANSI_ESCAPE_RE.sub("", line or "").strip()
+        url_match = _AUTH_URL_RE.search(cleaned)
+        code_match = _AUTH_CODE_RE.search(cleaned)
+        return (
+            url_match.group(0).rstrip(".,") if url_match else "",
+            code_match.group(1).strip() if code_match else "",
+        )
+
     async def start_auth(self, profile: str) -> dict[str, Any]:
         settings = ModalSettings.from_mapping({"modal_profile": profile})
         if self._auth_task and not self._auth_task.done():
-            # 이미 브라우저 인증이 진행 중이면 에러 대신 현재 상태를 그대로 반환.
-            # 멱등 처리: 프론트의 반복 클릭/재시도가 400 스팸 무한 루프를 만들지 않도록 한다.
-            self._auth_state = {
-                **self._auth_state,
-                "state": "running",
-                "message": self._auth_state.get("message") or "브라우저에서 Modal 로그인과 Workspace 선택을 완료하세요.",
-                "profile": settings.profile,
-            }
-            return dict(self._auth_state)
+            current_profile = str(self._auth_state.get("profile") or "")
+            if current_profile == settings.profile:
+                self._auth_state = {
+                    **self._auth_state,
+                    "state": "running",
+                    "message": self._auth_state.get("message") or "브라우저에서 Modal 로그인과 Workspace 선택을 완료하세요.",
+                    "profile": settings.profile,
+                }
+                return dict(self._auth_state)
+            self._auth_task.cancel()
+            try:
+                await self._auth_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
         self._auth_state = {
             "state": "running",
             "message": "브라우저에서 Modal 로그인과 Workspace 선택을 완료하세요.",
             "profile": settings.profile,
+            "url": "",
+            "code": "",
+            "started_at": time.time(),
         }
         self._auth_task = asyncio.create_task(self._run_auth(settings.profile))
         return dict(self._auth_state)
 
+    async def cancel_auth(self) -> dict[str, Any]:
+        if self._auth_task and not self._auth_task.done():
+            self._auth_task.cancel()
+            try:
+                await self._auth_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        profile = str(
+            self._auth_state.get("profile")
+            or ModalSettings.from_mapping(self.get_config()).profile
+        )
+        self._auth_state = {
+            "state": "idle",
+            "message": "Modal 계정 연결을 취소했습니다.",
+            "profile": profile,
+            "url": "",
+            "code": "",
+        }
+        return dict(self._auth_state)
+
     async def _run_auth(self, profile: str) -> None:
+        def handle_auth_output(_source: str, line: str) -> None:
+            url, auth_code = self._parse_auth_output_line(line)
+            if not url and not auth_code:
+                return
+            updates: dict[str, Any] = {}
+            if url and not self._auth_state.get("url"):
+                updates["url"] = url
+                updates["message"] = (
+                    "브라우저에서 Modal 로그인을 완료하세요. 창이 열리지 않으면 아래 '인증 페이지 열기'를 누르세요."
+                )
+            if auth_code and not self._auth_state.get("code"):
+                updates["code"] = auth_code
+            if updates and self._auth_state.get("state") == "running":
+                self._auth_state = {**self._auth_state, **updates}
+
         try:
-            code, _stdout, _stderr = await self._run_command(
+            code, stdout, stderr = await self._run_command(
                 [
                     sys.executable,
                     "-m",
@@ -2371,15 +2612,36 @@ class ModalService:
                     "--no-activate",
                     "--verify",
                 ],
-                env=self._subprocess_env(profile),
-                timeout=600,
+                env=self._subprocess_env(
+                    profile,
+                    {
+                        "PYTHONUNBUFFERED": "1",
+                        "NO_COLOR": "1",
+                        "COLUMNS": "400",
+                        "FORCE_COLOR": "0",
+                    },
+                ),
+                timeout=180,
+                output_callback=handle_auth_output,
             )
             if code != 0:
+                detail = ""
+                for candidate in reversed((stderr + "\n" + stdout).splitlines()):
+                    cleaned = _ANSI_ESCAPE_RE.sub("", candidate).strip()
+                    if cleaned:
+                        detail = cleaned[:200]
+                        break
                 print(f"[MODAL] 브라우저 계정 연결 실패: profile={profile}, exit_code={code}")
                 self._auth_state = {
                     "state": "failed",
-                    "message": "Modal 계정 연결에 실패했습니다. 브라우저 인증을 다시 시도하세요.",
+                    "message": (
+                        f"Modal 계정 연결에 실패했습니다: {detail}"
+                        if detail
+                        else "Modal 계정 연결에 실패했습니다. 브라우저 인증을 다시 시도하세요."
+                    ),
                     "profile": profile,
+                    "url": "",
+                    "code": "",
                 }
                 return
             print(f"[MODAL] 브라우저 계정 연결 완료: profile={profile}")
@@ -2387,6 +2649,25 @@ class ModalService:
                 "state": "completed",
                 "message": "Modal 계정 연결이 완료되었습니다.",
                 "profile": profile,
+                "url": "",
+                "code": "",
+            }
+        except asyncio.CancelledError:
+            self._auth_state = {
+                "state": "idle",
+                "message": "Modal 계정 연결을 취소했습니다.",
+                "profile": profile,
+                "url": "",
+                "code": "",
+            }
+            raise
+        except TimeoutError:
+            self._auth_state = {
+                "state": "failed",
+                "message": "브라우저 인증 대기 시간(3분)이 초과되었습니다. 다시 시도하세요.",
+                "profile": profile,
+                "url": "",
+                "code": "",
             }
         except Exception as exc:
             print(f"[MODAL] 브라우저 계정 연결 예외: {type(exc).__name__}: {exc}")
@@ -2395,7 +2676,68 @@ class ModalService:
                 "state": "failed",
                 "message": f"Modal 계정 연결 실패: {type(exc).__name__}: {exc}",
                 "profile": profile,
+                "url": "",
+                "code": "",
             }
+
+    async def disconnect_account(self, profile: str = "") -> dict[str, Any]:
+        configured_profile = ModalSettings.from_mapping(self.get_config()).profile
+        target_profile = ModalSettings.from_mapping(
+            {"modal_profile": str(profile or "").strip() or configured_profile}
+        ).profile
+        if self._deployment_running():
+            raise RuntimeError("Modal 배포가 진행 중입니다. 완료 후 로그아웃하세요.")
+        if self._install_task and not self._install_task.done():
+            raise RuntimeError("Modal 워크플로우 동기화가 진행 중입니다. 완료 후 로그아웃하세요.")
+        if self._lora_operation_running():
+            raise RuntimeError("Modal LoRA 작업이 진행 중입니다. 완료 후 로그아웃하세요.")
+        if self._web_task and not self._web_task.done():
+            raise RuntimeError("Modal ComfyUI 시작 또는 종료가 진행 중입니다. 완료 후 로그아웃하세요.")
+        if self._auth_task and not self._auth_task.done():
+            self._auth_task.cancel()
+            try:
+                await self._auth_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        def _remove_profile() -> bool:
+            user_cfg = modal.config._read_user_config()
+            if not isinstance(user_cfg, dict) or target_profile not in user_cfg:
+                return False
+            user_cfg.pop(target_profile, None)
+            modal.config._write_user_config(user_cfg)
+            return True
+
+        removed = await asyncio.to_thread(_remove_profile)
+        env_override = bool(
+            os.environ.get("MODAL_TOKEN_ID") or os.environ.get("MODAL_TOKEN_SECRET")
+        )
+        self._account_info.pop(target_profile, None)
+        self._billing_cache = None
+        self._web_remote_cache = None
+        self._runtime_log_cache.clear()
+        self._auth_state = {
+            "state": "idle",
+            "message": "Modal 계정 로그아웃을 완료했습니다.",
+            "profile": target_profile,
+        }
+        self._web_state = {
+            "state": "stopped",
+            "message": "Modal ComfyUI 웹 GPU가 꺼져 있습니다.",
+            "updated_at": time.time(),
+        }
+        print(
+            f"[MODAL] 계정 로그아웃 완료: profile={target_profile}, "
+            f"removed={removed}, env_override={env_override}"
+        )
+        return {
+            "ok": True,
+            "profile": target_profile,
+            "removed": removed,
+            "env_override": env_override,
+        }
 
     def workflows(self) -> dict[str, Any]:
         """``SOYA_USER`` 폴더의 실제 워크플로우 파일을 동적 나열한다.
@@ -2413,7 +2755,15 @@ class ModalService:
         """
         result: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
-        model_index = build_local_model_index(data_root(self.project_root) / "comfy")
+        comfy_root = data_root(self.project_root) / "comfy"
+        try:
+            model_index = build_local_model_index(comfy_root)
+        except FileNotFoundError:
+            model_index = {
+                "root": str(comfy_root / "models"),
+                "files": [],
+                "lookup": {},
+            }
         for entry in list_soya_user_workflows(self.project_root):
             name = entry["name"]
             source_path = entry["source_path"]
@@ -2572,6 +2922,17 @@ class ModalService:
             "workflows": compared,
             "errors": list(local_payload.get("errors") or []),
             "remote_errors": list(remote_payload.get("errors") or []),
+            "remote_files": {
+                name: {
+                    "name": name,
+                    "valid": bool(remote.get("valid") is True),
+                    "sha256": str(remote.get("sha256") or ""),
+                    "size": max(0, int(remote.get("size") or 0)),
+                    "mtime": int(remote.get("mtime") or 0),
+                    "error": str(remote.get("error") or ""),
+                }
+                for name, remote in remote_by_name.items()
+            },
             "counts": counts,
             "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
@@ -3107,6 +3468,7 @@ class ModalService:
         )
         return {
             "ok": True,
+            "available": True,
             "summary": summary,
             "cached": cached,
             "cache_age_seconds": round(max(0.0, cache_age_seconds), 1),
@@ -3409,10 +3771,24 @@ class ModalService:
             "model_source": settings.model_source,
         }
 
+    def _read_civitai_api_key(self) -> str:
+        from configuration import config_path, read_document
+
+        try:
+            document = read_document(config_path(self.project_root))
+        except (OSError, ValueError):
+            return ""
+        api_keys = document.get("apiKeys")
+        if not isinstance(api_keys, Mapping):
+            return ""
+        return str(api_keys.get("other-civitai") or "").strip()
+
     async def _sync_models_direct(
         self,
         settings: ModalSettings,
         workflow_ids: list[str],
+        *,
+        model_entries_override: list[dict[str, Any]] | None = None,
     ) -> None:
         """워커가 저장소에서 Modal Volume 으로 모델을 직접 받게 한다 (cloud_direct).
 
@@ -3420,15 +3796,34 @@ class ModalService:
         두 번 옮기지 않는다. 무결성은 워커가 매니페스트 sha256 으로 검증한다.
         """
 
-        model_entries = await asyncio.to_thread(
-            model_entries_for_workflow_files,
-            self.project_root,
-            list(workflow_ids),
-        )
+        if model_entries_override is not None:
+            model_entries = list(model_entries_override)
+        else:
+            model_entries = await asyncio.to_thread(
+                model_entries_for_workflow_files,
+                self.project_root,
+                list(workflow_ids),
+            )
         model_ids = [str(entry["id"]) for entry in model_entries]
         if not model_ids:
             self._append_install_log("system", "cloud_direct: 필요한 모델이 없습니다.")
             return
+        client_payload: dict[str, Any] = {
+            "action": "sync_models_direct",
+            "model_entries": model_entries,
+            "app_name": settings.deployment_name,
+            "environment": settings.environment,
+            "model_ids": model_ids,
+        }
+        needs_civitai = any(
+            str(entry.get("auth") or "").strip().lower() == "civitai"
+            for entry in model_entries
+        )
+        if needs_civitai:
+            civitai_key = await asyncio.to_thread(self._read_civitai_api_key)
+            if not civitai_key:
+                raise RuntimeError("기타 API 관리에서 Civitai API 키를 입력하세요.")
+            client_payload["auth_tokens"] = {"civitai": civitai_key}
         self._set_install_phase(
             "upload",
             f"저장소에서 Modal Volume 으로 모델 {len(model_ids)}개를 직접 받는 중입니다.",
@@ -3438,13 +3833,6 @@ class ModalService:
             "system",
             f"cloud_direct 직접 다운로드 시작: 모델 {len(model_ids)}개",
         )
-        client_payload = {
-            "action": "sync_models_direct",
-            "model_entries": model_entries,
-            "app_name": settings.deployment_name,
-            "environment": settings.environment,
-            "model_ids": model_ids,
-        }
         code, stdout, _stderr = await self._run_command(
             [sys.executable, "-m", "modal_backend.client_cli"],
             env=self._subprocess_env(settings.profile),
@@ -3453,7 +3841,24 @@ class ModalService:
             output_callback=self._handle_install_client_output,
         )
         if code != 0:
-            raise RuntimeError("Modal 원격 모델 직접 다운로드에 실패했습니다.")
+            error_detail = ""
+            reason = ""
+            if stdout.strip():
+                try:
+                    parsed = json.loads(stdout)
+                    if isinstance(parsed, dict):
+                        error_detail = str(parsed.get("error") or "")
+                        reason = str(parsed.get("reason") or "")
+                except json.JSONDecodeError:
+                    pass
+            if reason == "app_not_deployed":
+                raise RuntimeError(
+                    "Modal 작업 App이 아직 배포되지 않았습니다. "
+                    "백엔드 관리 → 클라우드 Modal 실행 관리 → 동기화 · 배포에서 먼저 앱을 배포한 뒤 다시 시도하세요."
+                )
+            raise RuntimeError(
+                error_detail or "Modal 원격 모델 직접 다운로드에 실패했습니다."
+            )
         response = json.loads(stdout)
         if not response.get("ok"):
             raise RuntimeError(str(response.get("error") or "원격 모델 다운로드 실패"))
@@ -3482,7 +3887,12 @@ class ModalService:
                 + ", ".join(str(item.get("id")) for item in problems[:5])
             )
 
-    async def start_install(self, selected_names: list[str]) -> dict[str, Any]:
+    async def start_install(
+        self,
+        selected_names: list[str],
+        *,
+        fallback_cloud_direct: bool = False,
+    ) -> dict[str, Any]:
         settings = ModalSettings.from_mapping(self.get_config())
         if not settings.enabled:
             raise RuntimeError("외부 API 설정에서 Modal 사용을 먼저 켜고 저장하세요.")
@@ -3528,10 +3938,22 @@ class ModalService:
                 "system",
                 f"동기화 시작: 워크플로우 {len(plan['workflow_ids'])}개",
             )
-            self._install_task = asyncio.create_task(self._run_install(settings, plan))
+            self._install_task = asyncio.create_task(
+                self._run_install(
+                    settings,
+                    plan,
+                    fallback_cloud_direct=fallback_cloud_direct,
+                )
+            )
             return self._install_snapshot()
 
-    async def _run_install(self, settings: ModalSettings, plan: dict[str, Any]) -> None:
+    async def _run_install(
+        self,
+        settings: ModalSettings,
+        plan: dict[str, Any],
+        *,
+        fallback_cloud_direct: bool = False,
+    ) -> None:
         try:
             workflows = await asyncio.to_thread(
                 self._load_workflow_files,
@@ -3555,6 +3977,11 @@ class ModalService:
                     "system",
                     "모델 취득 경로: cloud_direct — 매니페스트 모델은 저장소에서 직접, "
                     f"매니페스트 밖 로컬 파일 {assets['model_count']}개만 업로드합니다.",
+                )
+            elif fallback_cloud_direct:
+                assets = await self._resolve_local_workflow_assets(
+                    workflows,
+                    allow_missing_local=True,
                 )
             else:
                 assets = await self._resolve_local_workflow_assets(workflows)
@@ -3627,6 +4054,41 @@ class ModalService:
                 raise RuntimeError(str(response.get("error") or "Modal 원격 동기화 실패"))
             if cloud_direct:
                 await self._sync_models_direct(settings, plan["workflow_ids"])
+            elif fallback_cloud_direct:
+                required_entries = await asyncio.to_thread(
+                    model_entries_for_workflow_files,
+                    self.project_root,
+                    plan["workflow_ids"],
+                )
+                uploaded_keys = {
+                    f"model:{str(item.get('remote_path') or '').replace(chr(92), '/').casefold()}"
+                    for item in plan["model_files"]
+                } | {
+                    f"lora:{str(item.get('remote_path') or '').replace(chr(92), '/').casefold()}"
+                    for item in plan["lora_files"]
+                }
+                missing_entries: list[dict[str, Any]] = []
+                for entry in required_entries:
+                    relative = str(entry.get("relative_path") or "").replace("\\", "/").strip()
+                    if not relative:
+                        continue
+                    volume_path = relative.split("models/", 1)[-1]
+                    if volume_path.casefold().startswith("loras/"):
+                        key = f"lora:{volume_path[len('loras/'):].casefold()}"
+                    else:
+                        key = f"model:{volume_path.casefold()}"
+                    if key not in uploaded_keys:
+                        missing_entries.append(entry)
+                if missing_entries:
+                    self._append_install_log(
+                        "system",
+                        f"로컬에 없는 필수 매니페스트 모델 {len(missing_entries)}개를 저장소에서 Modal Volume으로 직접 다운로드합니다.",
+                    )
+                    await self._sync_models_direct(
+                        settings,
+                        plan["workflow_ids"],
+                        model_entries_override=missing_entries,
+                    )
             progress = dict(self._install_state.get("progress") or {})
             progress.update(
                 mode="complete",
@@ -3737,16 +4199,78 @@ class ModalService:
         force_custom_nodes: bool,
     ) -> None:
         try:
+            civitai_key = await asyncio.to_thread(self._read_civitai_api_key)
+            if civitai_key:
+                try:
+                    secret_code, _secret_out, _secret_err = await self._run_command(
+                        [sys.executable, "-m", "modal_backend.client_cli"],
+                        env=self._subprocess_env(settings.profile),
+                        stdin_payload={
+                            "action": "sync_civitai_secret",
+                            "environment": settings.environment,
+                            "civitai_token": civitai_key,
+                        },
+                        timeout=60,
+                    )
+                    if secret_code == 0:
+                        self._append_deployment_log(
+                            "system",
+                            "Modal Secret(soya-civitai) 동기화를 완료했습니다.",
+                        )
+                    else:
+                        self._append_deployment_log(
+                            "warning",
+                            "Modal Secret(soya-civitai) 동기화에 실패했습니다. 배포는 계속 진행합니다.",
+                        )
+                except Exception as secret_exc:
+                    self._append_deployment_log(
+                        "warning",
+                        f"Modal Secret(soya-civitai) 동기화를 건너뜁니다: {type(secret_exc).__name__}",
+                    )
             self._append_deployment_log(
                 "system",
                 "Modal 작업 App 이미지 빌드·배포를 시작합니다.",
             )
+            deploy_spec = await asyncio.to_thread(self.compute_deploy_spec, settings)
             await self._deploy_worker_app(
                 settings,
                 custom_node_inventory=inventory,
                 force_custom_node_build=force_custom_nodes,
                 output_callback=self._append_deployment_log,
             )
+            try:
+                meta_payload = {
+                    **deploy_spec,
+                    "deployed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "force_custom_nodes": bool(force_custom_nodes),
+                }
+                meta_code, _meta_out, _meta_err = await self._run_command(
+                    [sys.executable, "-m", "modal_backend.client_cli"],
+                    env=self._subprocess_env(settings.profile),
+                    stdin_payload={
+                        "action": "write_deploy_meta",
+                        "app_name": settings.deployment_name,
+                        "environment": settings.environment,
+                        "meta": meta_payload,
+                    },
+                    timeout=60,
+                )
+                if meta_code == 0:
+                    self._append_deployment_log(
+                        "system",
+                        f"배포 버전 기록 완료: ComfyUI {deploy_spec.get('comfy_version') or '-'} "
+                        f"({str(deploy_spec.get('fingerprint') or '')[:8]})",
+                    )
+                else:
+                    self._append_deployment_log(
+                        "warning",
+                        "배포 버전 기록 저장에 실패했습니다. 배포는 계속 진행합니다.",
+                    )
+            except Exception as meta_exc:
+                self._append_deployment_log(
+                    "warning",
+                    f"배포 버전 기록 저장을 건너뜁니다: {type(meta_exc).__name__}",
+                )
             self._deployment_state.update(
                 phase="web",
                 message="작업 App 배포 완료 · 웹 App을 재배포하고 있습니다.",

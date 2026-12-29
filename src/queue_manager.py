@@ -22,7 +22,8 @@ import time
 import traceback
 import uuid
 from dataclasses import dataclass, field, asdict
-from typing import Optional
+from pathlib import Path
+from typing import Mapping, Optional
 
 from comfy_allocation import (
     CURRENT_COMFY_EXECUTION_TARGET,
@@ -53,6 +54,17 @@ LORA_TRAINING_MEMORY_CLEANUP_TIMEOUT_SECONDS = 30.0
 QUEUE_HISTORY_LIMIT = 10
 FINISHED_QUEUE_STATUSES = ("completed", "failed", "cancelled")
 CURRENT_COMFY_QUEUE_ITEM = ContextVar("comfy_queue_item", default=None)
+
+
+def _ensure_comfy_input_dir(config: Mapping[str, object]) -> str:
+    comfy_input_dir = str(config.get("comfy_input_dir") or "").strip()
+    if comfy_input_dir and not os.path.isdir(comfy_input_dir):
+        target = Path(comfy_input_dir).resolve()
+        if target.is_relative_to(data_root(Path(__file__).resolve().parent).resolve()):
+            os.makedirs(target, exist_ok=True)
+    if not comfy_input_dir or not os.path.isdir(comfy_input_dir):
+        raise ValueError("Comfy Input 폴더가 유효하지 않습니다")
+    return comfy_input_dir
 
 
 def _cleanup_remote_training_staging(export_dir: str, *, staging_root: str = "", job_id: str = "") -> None:
@@ -1196,6 +1208,14 @@ class QueueManager:
                 config.get("comfy_task_vast_parallel"),
                 allocations=allocations,
             )
+            override = str((item.params or {}).get("execution_target") or "").strip().lower()
+            if override in ("local", "modal", "parallel"):
+                local_target = allocations[task_key] if isinstance(allocations[task_key], int) else 1
+                if override == "local":
+                    return local_target, False, False
+                if override == "modal":
+                    return MODAL_COMFY_TARGET, False, False
+                return local_target, True, False
             return (
                 allocations[task_key],
                 modal_parallel[task_key],
@@ -2658,6 +2678,12 @@ class QueueManager:
             params={
                 "provider": provider,
                 "source_item_id": source_item.id,
+                "source_type": source_item.type,
+                "source_params": {
+                    key: source_item.params.get(key)
+                    for key in ("character", "entry", "bot", "project", "source", "id")
+                    if key in (source_item.params or {})
+                },
                 "artifact_count": len(artifacts),
                 "artifact_bytes": artifact_bytes,
             },
@@ -4753,9 +4779,7 @@ class QueueManager:
         entry = params.get("entry", "")
 
         config = self.get_config()
-        comfy_input_dir = config.get("comfy_input_dir", "")
-        if not comfy_input_dir or not os.path.isdir(comfy_input_dir):
-            raise ValueError("Comfy Input 폴더가 유효하지 않습니다")
+        comfy_input_dir = _ensure_comfy_input_dir(config)
 
         from modes.lora_mode import export_training_images, list_training_images, _get_entry, _load_lora_manage, training_save_path
         data = _load_lora_manage()
@@ -4830,6 +4854,7 @@ class QueueManager:
                 item,
                 wf,
                 "lora_training_progress",
+                extra_data={"character": character, "entry": entry},
                 modal_input_paths=[export_result["target_dir"]],
                 modal_artifact_prefixes=[lora_save_path],
             )
@@ -4863,9 +4888,7 @@ class QueueManager:
             raise ValueError("캐릭터 이름이 필요합니다")
 
         config = self.get_config()
-        comfy_input_dir = config.get("comfy_input_dir", "")
-        if not comfy_input_dir or not os.path.isdir(comfy_input_dir):
-            raise ValueError("Comfy Input 폴더가 유효하지 않습니다")
+        comfy_input_dir = _ensure_comfy_input_dir(config)
 
         from modes.bot_lora_mode import (
             _effective_character_trigger, _get_char_config, _load_bot_lora_manage,
@@ -5693,9 +5716,7 @@ class QueueManager:
         profiles_to_train = params.get("profiles", ["anima"])  # ["anima"] or ["sdxl"] or ["anima", "sdxl"]
 
         config = self.get_config()
-        comfy_input_dir = config.get("comfy_input_dir", "")
-        if not comfy_input_dir or not os.path.isdir(comfy_input_dir):
-            raise ValueError("Comfy Input 폴더가 유효하지 않습니다")
+        comfy_input_dir = _ensure_comfy_input_dir(config)
         if self.asset_tool is None:
             raise RuntimeError("인스턴스/스타일 분석용 AssetTool이 주입되지 않았습니다")
         execution_asset_tool = (

@@ -1,7 +1,7 @@
 import { llmProviders, llms, llmSlotIds, type LlmProvider, type LlmSlot } from "./llm";
 import { llmRouting, isLlmRouting, type LlmRoute } from "./llmRouting";
 export type Page =
-  "install" | "updates" | "migration" | "notifications" | "models" | "loras" | "workflows" | "presets" | "api" | "other-api" | "comfy-runtime" | "work-queue" | "llm-logs" | "program-logs" | "memo";
+  "install" | "updates" | "migration" | "notifications" | "models" | "loras" | "workflows" | "presets" | "api" | "other-api" | "comfy-runtime" | "modal-runtime" | "work-queue" | "llm-logs" | "program-logs" | "memo";
 export type ModelKind =
   "Checkpoint" | "Diffusion" | "VAE" | "Text encoder" | "Upscaler" | "ControlNet" | "CLIP vision" | "Embedding" | "Other";
 export const modelKinds: ModelKind[] = ["Checkpoint", "Diffusion", "VAE", "Text encoder", "Upscaler", "ControlNet", "CLIP vision", "Embedding", "Other"];
@@ -224,6 +224,11 @@ export const pageInfo: Record<
   "comfy-runtime": {
     title: "Comfy 실행 관리",
     description: "Comfy#1~Comfy#3의 실행 상태와 실행 옵션을 관리하세요.",
+    section: "백엔드 관리",
+  },
+  "modal-runtime": {
+    title: "Modal 실행 관리",
+    description: "Modal 계정·GPU·작업 배분·동기화·LoRA 동기화를 관리하세요.",
     section: "백엔드 관리",
   },
   install: {

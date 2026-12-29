@@ -28,7 +28,7 @@ from app_paths import SOURCE_DIR
 from external_connection import WORKSHOP_ACCESS_KEY, WORKSHOP_PORT, WorkshopAccessPolicy
 from settings_store import SettingsStore, SettingsConflict, SettingsDocument, ValidationError
 from settings_resources import ResourceDeleteBlockedError, ResourceMoveBlockedError, ResourceLibrary
-from settings_workflows import WorkflowGroups, WorkflowGroupMoveBlocked, delete_local_workflow, effective_workflow_groups, validate_workflow_group_move, workflow_catalog, workflow_selection
+from settings_workflows import WorkflowGroups, WorkflowGroupMoveBlocked, delete_local_workflow, effective_workflow_groups, inspect_workflow_cloud_status, prepare_workflow_for_cloud_install, validate_workflow_group_move, workflow_catalog, workflow_selection
 from llm_settings import LLM_DECISION_SLOTS, LLM_RISU_SLOTS, LLM_SP, LLM_SP_SLOTS, import_llm_settings, migrate_document
 from emotion_preset_groups import EmotionPresetGroups
 
@@ -661,8 +661,35 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                         result = await asyncio.to_thread(delete_local_workflow, installer,
                                                         identity=body.get("id"), revision=body.get("revision"))
                 else:
-                    release, selected = workflow_selection(body, allow_local=action == "install")
-                    if state.get("state") == "running":
+                    async def require_modal_ready(*, check_busy: bool) -> None:
+                        import aiohttp
+
+                        await internal_lora.start()
+                        assert internal_lora.session is not None
+                        async with internal_lora.session.get(
+                            internal_lora.url + "/api/modal/status",
+                            headers={"X-Internal-Lora": internal_lora.token},
+                            timeout=aiohttp.ClientTimeout(total=60),
+                        ) as status_response:
+                            modal_status = await status_response.json()
+                            if status_response.status >= 400 or not isinstance(modal_status, dict):
+                                raise InstallerServiceError(
+                                    (modal_status.get("error") if isinstance(modal_status, dict) else "")
+                                    or "Modal 상태를 확인하지 못했습니다."
+                                )
+                        modal_settings = modal_status.get("settings") if isinstance(modal_status.get("settings"), dict) else {}
+                        if not modal_settings.get("enabled") or not modal_status.get("connected"):
+                            raise InstallerServiceError("백엔드 관리 → Modal 실행 관리에서 Modal 사용을 켜고 계정을 연결하세요.")
+                        if check_busy:
+                            if (modal_status.get("install") or {}).get("state") == "running":
+                                raise InstallerServiceError("Modal 워크플로우 동기화가 이미 진행 중입니다.")
+                            if (modal_status.get("deployment") or {}).get("state") == "running":
+                                raise InstallerServiceError("Modal 재배포가 진행 중입니다. 완료 후 다시 시도하세요.")
+                            if (modal_status.get("lora_operation") or {}).get("state") == "running":
+                                raise InstallerServiceError("Modal LoRA 작업이 진행 중입니다. 완료 후 다시 시도하세요.")
+
+                    release, selected = workflow_selection(body, allow_local=action in {"install", "cloud-install", "cloud-status"})
+                    if state.get("state") == "running" and action not in {"cloud-install", "cloud-status"}:
                         raise InstallerServiceError("진행 중인 설치·검증 작업이 끝난 뒤 다시 시도하세요.")
                     if action in {"cleanup-preview", "cleanup"}:
                         if action == "cleanup" and downloads_running():
@@ -675,6 +702,65 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
                         async with resource_lock:
                             result = await asyncio.to_thread(installer.cleanup_workflow_models,
                                                             release_version=release, selected_item_ids=selected, revision=revision)
+                    elif action == "cloud-status":
+                        import aiohttp
+
+                        await require_modal_ready(check_busy=False)
+                        assert internal_lora.session is not None
+                        req_headers = {"X-Internal-Lora": internal_lora.token}
+                        timeout = aiohttp.ClientTimeout(total=180)
+
+                        async def fetch_modal_json(endpoint: str, fallback_error: str) -> dict:
+                            async with internal_lora.session.get(
+                                internal_lora.url + endpoint,
+                                headers=req_headers,
+                                timeout=timeout,
+                            ) as resp:
+                                payload = await resp.json()
+                                if resp.status >= 400 or not isinstance(payload, dict) or payload.get("ok") is False:
+                                    error_message = payload.get("error") if isinstance(payload, dict) else ""
+                                    raise InstallerServiceError(error_message or fallback_error)
+                                return payload
+
+                        remote_wf_payload, remote_models_payload = await asyncio.gather(
+                            fetch_modal_json("/api/modal/workflows/remote", "클라우드 워크플로우 상태를 조회하지 못했습니다."),
+                            fetch_modal_json("/api/modal/models", "클라우드 모델 목록을 조회하지 못했습니다."),
+                        )
+                        result = await asyncio.to_thread(
+                            inspect_workflow_cloud_status,
+                            installer,
+                            release_version=release,
+                            selected_item_ids=selected,
+                            remote_workflows_payload=remote_wf_payload,
+                            remote_models_payload=remote_models_payload,
+                        )
+                    elif action == "cloud-install":
+                        import aiohttp
+
+                        await require_modal_ready(check_busy=True)
+                        assert internal_lora.session is not None
+                        filename = await asyncio.to_thread(
+                            prepare_workflow_for_cloud_install,
+                            installer,
+                            release_version=release,
+                            selected_item_ids=selected,
+                        )
+                        async with internal_lora.session.post(
+                            internal_lora.url + "/api/modal/install",
+                            headers={"X-Internal-Lora": internal_lora.token},
+                            json={"workflow_ids": [filename], "fallback_cloud_direct": True},
+                            timeout=aiohttp.ClientTimeout(total=120),
+                        ) as install_response:
+                            upstream = await install_response.json()
+                            if install_response.status >= 400 or not isinstance(upstream, dict) or upstream.get("ok") is False:
+                                error_message = upstream.get("error") if isinstance(upstream, dict) else ""
+                                raise InstallerServiceError(error_message or "클라우드 설치를 시작하지 못했습니다.")
+                        result = {
+                            "ok": True,
+                            "filename": filename,
+                            "selectedItemIds": selected,
+                            "install": upstream.get("install"),
+                        }
                     elif action == "install":
                         if downloads_running():
                             raise InstallerServiceError("진행 중인 모델 다운로드가 끝난 뒤 설치하세요.")
@@ -896,6 +982,8 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
     app.router.add_get("/api/setting/status", status)
     from settings_internal_lora import register_internal_lora
     internal_lora = register_internal_lora(app, project_root, SETTINGS_UI_SCHEMA)
+    from settings_modal import register_modal_settings
+    register_modal_settings(app, project_root, internal_lora, SETTINGS_UI_SCHEMA)
     import risu_llm_bridge
     risu_llm_bridge.configure_remote_hub(
         lambda: (
@@ -957,7 +1045,7 @@ def create_app(dist_dir: Path = DIST_DIR, project_root: Path = SOURCE_DIR, *, in
     app.router.add_get("/api/setting/workflows/groups", workflow_group_settings)
     app.router.add_put("/api/setting/workflows/groups", workflow_group_settings)
     app.router.add_get("/api/setting/workflows/{action:status}", workflows)
-    app.router.add_post("/api/setting/workflows/{action:e2e|integrity|install|cleanup-preview|cleanup|cancel|delete}", workflows)
+    app.router.add_post("/api/setting/workflows/{action:e2e|integrity|install|cloud-install|cloud-status|cleanup-preview|cleanup|cancel|delete}", workflows)
     app.router.add_delete("/api/setting/resources/{identity}", resource_delete)
     app.router.add_post("/api/setting/resources/{identity}/move", resource_move)
     app.router.add_post("/api/setting/resources/upload", resource_upload)

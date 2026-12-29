@@ -44,6 +44,8 @@ type Instance = {
 type RuntimeStatus = { installed: boolean; instances: Instance[] };
 type Editable = { port: string; cuda_device: string; profile: Profile; revision: string };
 const instanceIds = [1, 2, 3];
+type RuntimeTab = number;
+const runtimeTabs: readonly RuntimeTab[] = [1, 2, 3];
 const endpoint = "/api/setting/comfy-runtime";
 // A page remount must wait for saves started by the previous page instance.
 let runtimeOptionsWrite: Promise<void> = Promise.resolve();
@@ -181,7 +183,8 @@ function useRuntimeOptions(onReview: (id: number) => void) {
 }
 
 export function ComfyRuntimePage() {
-  const [selected, setSelected] = useState(1);
+  const [selected, setSelected] = useState<RuntimeTab>(1);
+  const selectedInstanceId = selected;
   const [status, setStatus] = useState<RuntimeStatus | null>(null);
   const options = useRuntimeOptions(setSelected);
   const { drafts, saved, saving, errors: saveErrors } = options;
@@ -220,12 +223,12 @@ export function ComfyRuntimePage() {
     return () => { mounted.current = false; controller.abort(); window.clearTimeout(timer); };
   }, []);
 
-  const instance = status?.instances.find((item) => item.instance_id === selected);
-  const draft = drafts[selected];
-  const dirty = !!draft && JSON.stringify(draft) !== JSON.stringify(saved[selected]);
+  const instance = status?.instances.find((item) => item.instance_id === selectedInstanceId);
+  const draft = drafts[selectedInstanceId];
+  const dirty = !!draft && JSON.stringify(draft) !== JSON.stringify(saved[selectedInstanceId]);
   const portValid = !!draft && /^\d+$/.test(draft.port) && Number(draft.port) >= 1 && Number(draft.port) <= 65535;
   const validation = draft ? validate(draft) : "";
-  const saveLabel = saveErrors[selected] ? "자동 저장 실패" : saving === selected ? "저장 중…" : dirty ? validation ? "입력 확인 필요" : "저장 대기 중…" : "자동 저장됨";
+  const saveLabel = saveErrors[selectedInstanceId] ? "자동 저장 실패" : saving === selectedInstanceId ? "저장 중…" : dirty ? validation ? "입력 확인 필요" : "저장 대기 중…" : "자동 저장됨";
   const activePort = instance?.running ? instance.port : Number(draft?.port);
   const activeHost = (instance?.running ? instance.profile?.listen_all : draft?.profile.listen_all) ? "0.0.0.0" : "127.0.0.1";
   const draftExposedOptions = [
@@ -240,16 +243,16 @@ export function ComfyRuntimePage() {
   const stateLabel = connectionError ? "상태 확인 실패" : !instance ? "상태 확인 중…" : instance.running ? "실행 중" : portInUse ? "포트 사용 중" : instance.state === "exited" && instance.exit_code !== 0 ? "실행 오류" : "중지됨";
 
   function edit(patch: Partial<Editable>) {
-    options.edit(selected, patch);
-    setMessages((current) => ({ ...current, [selected]: "" }));
-    setErrors((current) => ({ ...current, [selected]: "" }));
+    options.edit(selectedInstanceId, patch);
+    setMessages((current) => ({ ...current, [selectedInstanceId]: "" }));
+    setErrors((current) => ({ ...current, [selectedInstanceId]: "" }));
   }
   function toggle(key: "auto_start" | "enable_cors" | "listen_all" | "fast", label: string, help: string) {
     return <div className="setting-row"><div><strong>{label}</strong><p>{help}</p></div><Toggle label={label} checked={draft.profile[key]} onChange={(value) => edit({ profile: { ...draft.profile, [key]: value } })} /></div>;
   }
   async function act(action: "start" | "stop" | "free-memory" | "reload") {
     if (!draft || busy.current) return;
-    const id = selected;
+    const id = selectedInstanceId;
     busy.current = true;
     ++requestSequence.current;
     setPending({ id, action });
@@ -279,17 +282,17 @@ export function ComfyRuntimePage() {
 
   return <div className="stack comfy-runtime-page">
     <div className="llm-tabs comfy-instance-tabs" role="tablist" aria-label="Comfy 실행 인스턴스">
-      {instanceIds.map((id, index) => <button key={id} type="button" role="tab" id={`comfy-tab-${id}`} aria-controls={`comfy-panel-${id}`} aria-selected={selected === id} tabIndex={selected === id ? 0 : -1}
-        onClick={() => { setSelected(id); followOutput.current = true; }} onKeyDown={(event) => {
+      {runtimeTabs.map((tab, index) => <button key={tab} type="button" role="tab" id={`comfy-tab-${tab}`} aria-controls={`comfy-panel-${tab}`} aria-selected={selected === tab} tabIndex={selected === tab ? 0 : -1}
+        onClick={() => { setSelected(tab); followOutput.current = true; }} onKeyDown={(event) => {
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
           event.preventDefault();
-          const next = event.key === "Home" ? 1 : event.key === "End" ? 3 : instanceIds[(index + (event.key === "ArrowRight" ? 1 : 2)) % 3];
+          const next = event.key === "Home" ? runtimeTabs[0] : event.key === "End" ? runtimeTabs[runtimeTabs.length - 1] : runtimeTabs[(index + (event.key === "ArrowRight" ? 1 : runtimeTabs.length - 1)) % runtimeTabs.length];
           setSelected(next); followOutput.current = true; document.getElementById(`comfy-tab-${next}`)?.focus();
-        }}><span className={`comfy-state-dot ${!connectionError && status?.instances.find((item) => item.instance_id === id)?.running ? "running" : ""}`} />Comfy#{id}</button>)}
+        }}><span className={`comfy-state-dot ${!connectionError && status?.instances.find((item) => item.instance_id === tab)?.running ? "running" : ""}`} />Comfy#{tab}</button>)}
     </div>
     {connectionError && <p className="field-error" role="alert">{connectionError}</p>}
-    {!draft || !instance ? <p role="status">실행 설정을 불러오는 중…</p> : <div id={`comfy-panel-${selected}`} role="tabpanel" aria-labelledby={`comfy-tab-${selected}`} className="stack">
-      <Panel title="실행 옵션" aside={<span className={saveErrors[selected] ? "field-error" : "muted"} role="status">{saveLabel}</span>}>
+    {!draft || !instance ? <p role="status">실행 설정을 불러오는 중…</p> : <div id={`comfy-panel-${selectedInstanceId}`} role="tabpanel" aria-labelledby={`comfy-tab-${selectedInstanceId}`} className="stack">
+      <Panel title="실행 옵션" aside={<span className={saveErrors[selectedInstanceId] ? "field-error" : "muted"} role="status">{saveLabel}</span>}>
         <div className="panel-body form-stack">
           <p className="field-help">변경한 옵션은 자동 저장되며, 다음 실행부터 적용됩니다.</p>
           <fieldset className="comfy-runtime-fields" disabled={!!pending}>
@@ -321,20 +324,20 @@ export function ComfyRuntimePage() {
             <label className="field">추가 실행 인자<input value={draft.profile.extra_args} placeholder="--fp32-vae --reserve-vram 1" autoComplete="off" spellCheck={false} onChange={(event) => edit({ profile: { ...draft.profile, extra_args: event.target.value } })} /><span className="field-help">공백이 있는 값은 큰따옴표로 감싸세요.</span></label>
           </fieldset>
           {validation && <p className="field-error" role="alert">{validation}</p>}
-          {saveErrors[selected] && <p className="field-error" role="alert">{saveErrors[selected]}</p>}
+          {saveErrors[selectedInstanceId] && <p className="field-error" role="alert">{saveErrors[selectedInstanceId]}</p>}
           <div className="comfy-runtime-actions">
-            {saveErrors[selected] && <button className="button secondary" disabled={!!pending || saving !== null || !!validation} onClick={() => options.retry(selected)}><RefreshCw size={15} />자동 저장 다시 시도</button>}
-            <button className="button secondary" disabled={!!pending || saving !== null || (dirty && !validation && !saveErrors[selected])} onClick={() => void act("reload")}><RefreshCw size={15} />저장된 설정 다시 불러오기</button>
+            {saveErrors[selectedInstanceId] && <button className="button secondary" disabled={!!pending || saving !== null || !!validation} onClick={() => options.retry(selectedInstanceId)}><RefreshCw size={15} />자동 저장 다시 시도</button>}
+            <button className="button secondary" disabled={!!pending || saving !== null || (dirty && !validation && !saveErrors[selectedInstanceId])} onClick={() => void act("reload")}><RefreshCw size={15} />저장된 설정 다시 불러오기</button>
           </div>
         </div>
       </Panel>
-      <Panel title={`Comfy#${selected}`} aside={<Badge tone={instance.running && !connectionError ? "green" : "neutral"}>{stateLabel}</Badge>}>
+      <Panel title={`Comfy#${selectedInstanceId}`} aside={<Badge tone={instance.running && !connectionError ? "green" : "neutral"}>{stateLabel}</Badge>}>
         <div className="panel-body form-stack">
           <div className="comfy-runtime-summary"><span>{activeHost}:{activePort}</span>{instance.pid && <span>PID {instance.pid}</span>}{instance.state === "exited" && instance.exit_code !== null && <span>종료 코드 {instance.exit_code}</span>}</div>
           {runningExposedOptions.length > 0 && draftExposedOptions.length === 0 && <div className="comfy-runtime-security-warning" role="alert">
             <TriangleAlert size={16} aria-hidden="true" />
             <div>
-              <strong>재시작 필요 · 현재 실행 중인 Comfy#{selected}에 {runningExposedOptions.join(", ")} 적용 중</strong>
+              <strong>재시작 필요 · 현재 실행 중인 Comfy#{selectedInstanceId}에 {runningExposedOptions.join(", ")} 적용 중</strong>
               <p>변경한 로컬 전용 설정을 적용하려면 Comfy를 종료한 뒤 다시 실행하세요.</p>
             </div>
           </div>}
@@ -345,21 +348,21 @@ export function ComfyRuntimePage() {
                 <span>매니저 시작 시 자동 실행</span>
                 <Toggle label="매니저 시작 시 자동 실행" checked={draft.profile.auto_start} onChange={(value) => edit({ profile: { ...draft.profile, auto_start: value } })} />
               </div>
-              <button className="button primary" disabled={!!pending || !!connectionError || instance.running || !status?.installed || !!validation || !!saveErrors[selected] || portInUse} onClick={() => void act("start")}><Play size={15} />{pending?.id === selected && pending.action === "start" ? "실행 중…" : "실행"}</button>
+              <button className="button primary" disabled={!!pending || !!connectionError || instance.running || !status?.installed || !!validation || !!saveErrors[selectedInstanceId] || portInUse} onClick={() => void act("start")}><Play size={15} />{pending?.id === selectedInstanceId && pending.action === "start" ? "실행 중…" : "실행"}</button>
             </fieldset>
             <button className="button secondary" disabled={!instance.running && !portValid} onClick={() => window.open(`http://127.0.0.1:${activePort}/`, "_blank", "noopener,noreferrer")}><ExternalLink size={15} />ComfyUI 접속</button>
             <button className="button secondary" disabled={!!pending || !!connectionError || !instance.running} onClick={() => void act("free-memory")}><RefreshCw size={15} />VRAM/RAM 정리</button>
-            <button className="button danger" disabled={!!pending || !!connectionError || !instance.running} onClick={() => void act("stop")}><Square size={14} />{pending?.id === selected && pending.action === "stop" ? "종료 중…" : "종료"}</button>
+            <button className="button danger" disabled={!!pending || !!connectionError || !instance.running} onClick={() => void act("stop")}><Square size={14} />{pending?.id === selectedInstanceId && pending.action === "stop" ? "종료 중…" : "종료"}</button>
           </div>
           {!status?.installed && <p className="field-error">ComfyUI가 설치되지 않았습니다. 초기 설치를 완료한 뒤 실행하세요.</p>}
           {portInUse && <p className="field-error">포트 {draft.port}를 다른 프로세스가 사용 중입니다. 해당 프로그램을 종료하거나 포트를 변경하세요.</p>}
-          {pending?.id === selected && <p role="status">{pending.action === "stop" ? "Comfy 종료 중…" : pending.action === "start" ? "Comfy 실행 준비 중…" : "요청 처리 중…"}</p>}
-          {(errors[selected] || instance.startup_error) && <p className="field-error" role="alert">{errors[selected] || instance.startup_error}</p>}
-          {messages[selected] && <p className="field-help" role="status">{messages[selected]}</p>}
+          {pending?.id === selectedInstanceId && <p role="status">{pending.action === "stop" ? "Comfy 종료 중…" : pending.action === "start" ? "Comfy 실행 준비 중…" : "요청 처리 중…"}</p>}
+          {(errors[selectedInstanceId] || instance.startup_error) && <p className="field-error" role="alert">{errors[selectedInstanceId] || instance.startup_error}</p>}
+          {messages[selectedInstanceId] && <p className="field-help" role="status">{messages[selectedInstanceId]}</p>}
         </div>
       </Panel>
-      <section className="install-console" aria-label={`Comfy#${selected} 실행 로그`}>
-        <button className="install-console-toggle" aria-expanded={consoleOpen} aria-controls="comfy-console-output" onClick={() => setConsoleOpen((open) => !open)}><Terminal size={16} /><span className="install-console-name">Comfy#{selected}</span><span className="install-console-mode">실행 로그</span>{consoleOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}</button>
+      <section className="install-console" aria-label={`Comfy#${selectedInstanceId} 실행 로그`}>
+        <button className="install-console-toggle" aria-expanded={consoleOpen} aria-controls="comfy-console-output" onClick={() => setConsoleOpen((open) => !open)}><Terminal size={16} /><span className="install-console-name">Comfy#{selectedInstanceId}</span><span className="install-console-mode">실행 로그</span>{consoleOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}</button>
         {consoleOpen && <div id="comfy-console-output" className="install-console-output" ref={consoleOutput} role="region" aria-label="ComfyUI 출력" tabIndex={0} onScroll={(event) => { const element = event.currentTarget; followOutput.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48; }}>
           {instance.logs.length ? instance.logs.map((line) => <p key={line.seq}>{line.text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\r?\n$/, "") || "\u00a0"}</p>) : <p className="install-console-empty">Comfy를 실행하면 로그가 표시됩니다.</p>}
         </div>}

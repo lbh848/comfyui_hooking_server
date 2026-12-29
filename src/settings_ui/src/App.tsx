@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { LlmPage } from "./LlmPage";
 import { ComfyRuntimePage } from "./ComfyRuntimePage";
+import { ModalRuntimePage } from "./ModalRuntimePage";
 import {
   ArrowDownToLine,
   ArrowRight,
@@ -9,6 +10,7 @@ import {
   Check,
   ChevronRight,
   CircleHelp,
+  Cloud,
   Link2,
   KeyRound,
   Menu,
@@ -64,7 +66,10 @@ const navigation: {
   },
   {
     group: "백엔드 관리",
-    items: [{ id: "comfy-runtime", icon: Server, label: "Comfy 실행 관리" }],
+    items: [
+      { id: "comfy-runtime", icon: Server, label: "Comfy 실행 관리" },
+      { id: "modal-runtime", icon: Cloud, label: "Modal 실행 관리" },
+    ],
   },
   {
     group: "리소스 관리",
@@ -188,6 +193,7 @@ export default function App() {
     migration: <MigrationPage />,
     notifications: <NotificationsPage board={notifications} />,
     "comfy-runtime": <ComfyRuntimePage />,
+    "modal-runtime": <ModalRuntimePage notify={setToast} />,
     models: <ModelsPage {...props} resources={resources} hasCivitaiKey={!!apiKeys[CIVITAI_PROVIDER_ID]?.trim()} />,
     loras: <LorasPage {...props} resources={resources} hasCivitaiKey={!!apiKeys[CIVITAI_PROVIDER_ID]?.trim()} />,
     "work-queue": <WorkQueuePage notify={setToast} />,

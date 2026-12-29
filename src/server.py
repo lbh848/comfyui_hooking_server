@@ -609,6 +609,7 @@ DEFAULT_CONFIG = {
     "video_engine_profile": VIDEO_ENGINE_DEFAULT_PROFILE,
     "video_engine_steps": VIDEO_ENGINE_DEFAULT_STEPS,
     "modal_enabled": False,
+    "modal_lora_enabled": False,
     "modal_profile": "soya-comfy",
     "modal_environment": "main",
     "modal_deployment_name": "soya-comfy-worker",
@@ -28367,6 +28368,7 @@ async def handle_api_config(request: web.Request) -> web.Response:
                 body.update(
                     {
                         "modal_enabled": normalized_modal.enabled,
+                        "modal_lora_enabled": normalized_modal.lora_enabled,
                         "modal_profile": normalized_modal.profile,
                         "modal_environment": normalized_modal.environment,
                         "modal_deployment_name": normalized_modal.deployment_name,
@@ -28374,6 +28376,7 @@ async def handle_api_config(request: web.Request) -> web.Response:
                         "modal_worker_gpu": normalized_modal.worker_gpu,
                         "modal_web_gpu": normalized_modal.web_gpu,
                         "modal_vram_mode": normalized_modal.vram_mode,
+                        "modal_model_source": normalized_modal.model_source,
                         "modal_max_concurrency": normalized_modal.max_concurrency,
                         "modal_monthly_credit_usd": normalized_modal.monthly_credit_usd,
                         "modal_scaledown_window_seconds": (
@@ -40025,6 +40028,20 @@ async def _monitor_lora_training(prompt_id: str):
         })
 
 
+def _resolve_lora_execution_target(body: dict) -> str:
+    raw = str(body.get("execution_target") or "").strip().lower()
+    if not raw:
+        return ""
+    if raw == "local":
+        return "local"
+    if raw in ("modal", "parallel"):
+        modal_settings = ModalSettings.from_mapping(app_config)
+        if not modal_settings.enabled or not modal_settings.lora_enabled:
+            raise ValueError("Modal 실행 관리에서 Modal 사용과 LoRA 학습 허용을 먼저 켜세요.")
+        return raw
+    raise ValueError(f"지원하지 않는 실행 대상입니다: {raw}")
+
+
 async def handle_api_lora_training_start(request):
     """에셋 LoRA 학습 - 통합 큐에 추가"""
     try:
@@ -40033,13 +40050,17 @@ async def handle_api_lora_training_start(request):
         entry = body.get("entry", "")
         if not character or not entry:
             return web.json_response({"success": False, "error": "캐릭터/엔트리 미지정"}, status=400)
+        execution_target = _resolve_lora_execution_target(body)
 
         from modes.lora_mode import LORA_PROJECT_OWNER
         label = entry if character == LORA_PROJECT_OWNER else f"{character}/{entry}"
-        item = await queue_manager.add_item("asset_lora_training", f"[에셋] {label} LoRA 학습", {
-            "character": character, "entry": entry,
-        })
+        params = {"character": character, "entry": entry}
+        if execution_target:
+            params["execution_target"] = execution_target
+        item = await queue_manager.add_item("asset_lora_training", f"[에셋] {label} LoRA 학습", params)
         return web.json_response({"success": True, "queue_item_id": item.id, "label": item.label})
+    except ValueError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
     except Exception as e:
         print(f"[LORA_TRAIN] 큐 추가 실패: {e}")
         traceback.print_exc()
@@ -41019,16 +41040,22 @@ async def handle_api_bot_lora_training_start(request):
         visual_card_label = body.get("visual_card_label", "")
         if not bot_name or not project_name or not char_name:
             return web.json_response({"success": False, "error": "봇/프로젝트/캐릭터 필수"}, status=400)
+        execution_target = _resolve_lora_execution_target(body)
 
         label = f"[봇] {char_name} / {visual_card_label or visual_card_id or '기본 카드'}"
-        item = await queue_manager.add_item("bot_lora_training", label, {
+        params = {
             "bot": bot_name, "project": project_name, "character": char_name,
             "visual_card_id": visual_card_id,
             "visual_card_label": visual_card_label,
             "char_index": body.get("char_index", 0),
             "total_chars": body.get("total_chars", 0),
-        })
+        }
+        if execution_target:
+            params["execution_target"] = execution_target
+        item = await queue_manager.add_item("bot_lora_training", label, params)
         return web.json_response({"success": True, "queue_item_id": item.id, "label": item.label})
+    except ValueError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
     except Exception as e:
         print(f"[BOT_LORA_TRAIN] 큐 추가 실패: {e}")
         traceback.print_exc()
@@ -42542,14 +42569,18 @@ async def handle_api_style_lora_training_start(request):
             profiles = [profile]
         else:
             return web.json_response({"success": False, "error": f"잘못된 profile 값: {profile}"}, status=400)
+        execution_target = _resolve_lora_execution_target(body)
         items = []
         for p in profiles:
             label = f"[스타일] {project} ({p})"
-            item = await queue_manager.add_item("instance_lora_training", label, {
-                "source": "style_lora", "project": project, "profiles": [p],
-            })
+            params = {"source": "style_lora", "project": project, "profiles": [p]}
+            if execution_target:
+                params["execution_target"] = execution_target
+            item = await queue_manager.add_item("instance_lora_training", label, params)
             items.append(item)
         return web.json_response({"success": True, "queue_item_ids": [i.id for i in items], "labels": [i.label for i in items]})
+    except ValueError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=400)
     except Exception as e:
         print(f"[STYLE_LORA_API] 학습 큐 추가 실패: {e}")
         traceback.print_exc()

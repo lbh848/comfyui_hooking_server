@@ -371,7 +371,13 @@ def sync_models_direct(payload: dict) -> dict:
     )
     fn = _remote_function(payload, "sync_models_from_source")
     entries = payload.get("model_entries")
-    result = fn.remote(model_ids, model_entries=entries) if entries is not None else fn.remote(model_ids)
+    auth_tokens = payload.get("auth_tokens")
+    remote_kwargs: dict = {}
+    if entries is not None:
+        remote_kwargs["model_entries"] = entries
+    if isinstance(auth_tokens, dict) and auth_tokens:
+        remote_kwargs["auth_tokens"] = auth_tokens
+    result = fn.remote(model_ids, **remote_kwargs)
     for item in (result or {}).get("results", []):
         _emit_install_progress(
             "item",
@@ -379,6 +385,21 @@ def sync_models_direct(payload: dict) -> dict:
             state=str(item.get("state") or ""),
         )
     return result
+
+
+def sync_civitai_secret(payload: dict) -> dict:
+    """Create or update the Modal secret used by cloud_direct model downloads."""
+    token = str(payload.get("civitai_token") or "").strip()
+    if not token:
+        return {"synced": False}
+    environment = str(payload.get("environment") or "main")
+    modal.Secret.objects.create(
+        "soya-civitai",
+        {"CIVITAI_TOKEN": token},
+        allow_existing=True,
+        environment_name=environment,
+    )
+    return {"synced": True}
 
 
 def install(payload: dict) -> dict:
@@ -508,6 +529,8 @@ def list_workflows(payload: dict) -> dict:
     )
     try:
         entries = volume.listdir("/", recursive=False)
+    except (FileNotFoundError, modal.exception.NotFoundError):
+        return {"workflows": [], "errors": []}
     except Exception as exc:
         print(
             "[MODAL_CLIENT] 원격 워크플로우 목록 조회 실패: "
@@ -1620,14 +1643,45 @@ def update_autoscaler(payload: dict) -> dict:
     }
 
 
+def _deploy_meta_dict(payload: dict, *, create_if_missing: bool) -> modal.Dict:
+    return modal.Dict.from_name(
+        f"{payload['app_name']}-deploy-meta",
+        environment_name=str(payload["environment"]),
+        create_if_missing=create_if_missing,
+    )
+
+
+def write_deploy_meta(payload: dict) -> dict:
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        raise ValueError("배포 메타데이터(meta)는 객체여야 합니다.")
+    _deploy_meta_dict(payload, create_if_missing=True).put("worker", meta)
+    return {"written": True}
+
+
 def runtime_stats(payload: dict) -> dict:
     worker_cls = _worker_cls(payload)
     stats = worker_cls().generate.get_current_stats()
+    deploy_meta = None
+    try:
+        raw_meta = _deploy_meta_dict(payload, create_if_missing=False).get("worker")
+        if isinstance(raw_meta, dict):
+            deploy_meta = raw_meta
+    except (FileNotFoundError, KeyError, modal.exception.NotFoundError):
+        deploy_meta = None
+    except Exception as exc:
+        print(
+            "[MODAL_CLIENT] 배포 메타데이터 조회 실패(무시): "
+            f"error={type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        deploy_meta = None
     return {
         "backlog": int(stats.backlog),
         "num_total_runners": int(stats.num_total_runners),
         "num_running_inputs": int(stats.num_running_inputs),
         "input_headroom": int(stats.input_headroom),
+        "deploy_meta": deploy_meta,
     }
 
 
@@ -2159,6 +2213,8 @@ def main() -> int:
         action = str(payload.get("action") or "")
         if action == "sync_models_direct":
             result = sync_models_direct(payload)
+        elif action == "sync_civitai_secret":
+            result = sync_civitai_secret(payload)
         elif action == "install":
             result = install(payload)
         elif action == "list_workflows":
@@ -2181,6 +2237,8 @@ def main() -> int:
             result = update_autoscaler(payload)
         elif action == "runtime_stats":
             result = runtime_stats(payload)
+        elif action == "write_deploy_meta":
+            result = write_deploy_meta(payload)
         elif action == "gpu_probe":
             result = gpu_probe(payload)
         elif action == "web_url":

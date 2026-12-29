@@ -9,6 +9,8 @@ const phases: Record<string, string> = {
   all_complete: "결과 저장 중", modal_running: "원격 학습 준비 중", vast_running: "원격 학습 준비 중",
   modal_syncing: "학습 데이터 전송 중", vast_syncing: "학습 데이터 전송 중",
   modal_downloading: "학습 결과 다운로드 중", vast_downloading: "학습 결과 다운로드 중",
+  modal_download_queued: "학습 결과 다운로드 준비 중", modal_download_complete: "학습 결과 저장 완료",
+  vast_download_queued: "학습 결과 다운로드 준비 중",
 };
 const statuses: Record<string, string> = { pending: "학습 대기", waiting: "학습 대기", processing: "실행 중", completed: "학습 완료", failed: "학습 실패", cancelled: "학습 취소" };
 const validNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -37,10 +39,21 @@ function TrainingProgressItem({ item, now, paused, stale }: { item: LoraData; no
   const phase = item.status === "processing" ? phases[detail.phase] || "학습 준비 중" : statuses[item.status] || item.status;
   const remainingLabel = finished ? "—" : stale ? "연결 확인 중" : waiting ? "시작 후 계산"
     : remaining === null || hasSteps && current === 0 ? "계산 중" : remaining > 0 ? `약 ${duration(remaining)}` : hasSteps && current < total ? "1분 미만" : "마무리 중";
+  const rawTarget = String(item.comfy_execution_target || item.provider || item.params?.execution_target || "").toLowerCase();
+  const targetBadge = rawTarget === "modal" || rawTarget === "modal-volume"
+    ? { label: "Modal", tone: "lavender" as const }
+    : rawTarget === "parallel" || rawTarget === "comfy+modal"
+      ? { label: "로컬 + Modal", tone: "lavender" as const }
+      : rawTarget === "local" || rawTarget === "comfy"
+        ? { label: "로컬 GPU", tone: "neutral" as const }
+        : null;
   return <section className="internal-lora-progress-item" aria-label={item.label}>
     <div className="internal-lora-toolbar">
       <strong>{item.label}</strong>
-      <Badge tone={item.status === "failed" ? "rose" : item.status === "completed" ? "green" : "neutral"}>{phase}{waiting && paused ? " · 큐 일시 정지" : ""}</Badge>
+      <div className="internal-lora-actions">
+        {targetBadge && <Badge tone={targetBadge.tone}>{targetBadge.label}</Badge>}
+        <Badge tone={item.status === "failed" ? "rose" : item.status === "completed" ? "green" : "neutral"}>{phase}{waiting && paused ? " · 큐 일시 정지" : ""}</Badge>
+      </div>
     </div>
     <div className="internal-lora-progress-summary">
       <div className="internal-lora-progress-count">

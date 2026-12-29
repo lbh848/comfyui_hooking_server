@@ -1,0 +1,415 @@
+.modal-runtime-page .panel-body {
+  min-width: 0;
+}
+
+.modal-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.modal-metric-card {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--lavender);
+}
+
+.modal-metric-card small {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.modal-metric-card strong {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.modal-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.modal-form-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.modal-inline-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.modal-inline-row > .field {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.modal-inline-action {
+  margin-top: 8px;
+}
+
+.modal-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.modal-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.modal-filter-pill.active {
+  border-color: var(--rose);
+  background: var(--rose-soft);
+  color: var(--rose-dark);
+  font-weight: 600;
+}
+
+.modal-checklist {
+  display: grid;
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.modal-checklist-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.modal-checklist-row + .modal-checklist-row {
+  border-top: 1px solid var(--line);
+}
+
+.modal-checklist-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+  flex: 0 0 16px;
+  margin: 1px 0 0;
+  padding: 0;
+  accent-color: var(--rose-dark);
+  cursor: pointer;
+}
+
+.modal-checklist-copy {
+  display: grid;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.modal-checklist-copy strong {
+  font-size: 12px;
+}
+
+.modal-checklist-copy small {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.modal-checklist-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.modal-log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-top: 1px solid #39333f;
+  background: #211c28;
+  color: #d9cddd;
+}
+
+.modal-console-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.modal-console-pill {
+  padding: 4px 10px;
+  border: 1px solid #3d3547;
+  border-radius: 6px;
+  background: transparent;
+  color: #c4b8cd;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.modal-console-pill:hover {
+  background: #2f2838;
+  color: #f4eef7;
+  border-color: #5a4e68;
+}
+
+.modal-console-pill.active {
+  border-color: #c77b9b;
+  background: #473247;
+  color: #ffe6f0;
+  font-weight: 600;
+}
+
+.modal-console-pill:focus-visible,
+.modal-console-btn:focus-visible {
+  outline: 2px solid #d489a9;
+  outline-offset: 1px;
+}
+
+.modal-console-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.modal-console-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid #3d3547;
+  border-radius: 6px;
+  background: #2b2532;
+  color: #e2d8e8;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.modal-console-btn:hover {
+  background: #393140;
+  color: #ffffff;
+  border-color: #5a4e68;
+}
+
+.modal-console-btn.active {
+  border-color: #6b9e78;
+  background: #25362c;
+  color: #c9f0d4;
+}
+
+.modal-console-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #76667f;
+  flex-shrink: 0;
+}
+
+.modal-console-btn.active .modal-console-dot {
+  background: #6ad18c;
+}
+
+.modal-console-count {
+  font-size: 11px;
+  color: #b5a6c2;
+  font-variant-numeric: tabular-nums;
+  margin-right: 4px;
+}
+
+.modal-log-time {
+  color: #8f809c;
+  margin-right: 6px;
+  user-select: none;
+}
+
+.modal-progress-box {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--lavender);
+}
+
+.modal-progress-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.modal-deploy-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.modal-deploy-steps li {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--panel);
+}
+
+.modal-deploy-steps li.active {
+  border-color: var(--rose);
+  background: var(--rose-soft);
+  color: var(--rose-dark);
+  font-weight: 600;
+}
+
+.modal-deploy-steps li.done {
+  border-color: color-mix(in srgb, var(--green) 45%, var(--line));
+  color: var(--green);
+}
+
+.modal-inventory-list {
+  display: grid;
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.modal-inventory-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  min-width: 0;
+}
+
+.modal-inventory-row + .modal-inventory-row {
+  border-top: 1px solid var(--line);
+}
+
+.modal-inventory-copy {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.modal-inventory-copy strong {
+  font-size: 12px;
+}
+
+.modal-inventory-copy small {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.modal-details-list {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.modal-cloud-progress {
+  margin-top: 4px;
+}
+
+.modal-version-box {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.modal-version-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--danger) 6%, var(--panel));
+}
+
+.modal-version-alert > .stack {
+  gap: 4px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 1100px) {
+  .modal-metrics-grid,
+  .modal-form-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 700px) {
+  .modal-form-grid,
+  .modal-form-grid-4,
+  .modal-metrics-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .modal-console-actions {
+    margin-left: 0;
+  }
+  .modal-inventory-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .modal-version-alert {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

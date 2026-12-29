@@ -47,6 +47,31 @@ def register_modal_routes(
             traceback.print_exc()
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
+    async def connect_cancel(_request: web.Request) -> web.Response:
+        try:
+            return web.json_response({"ok": True, "auth": await service.cancel_auth()})
+        except Exception as exc:
+            print(f"[MODAL_API] 계정 연결 취소 실패: {type(exc).__name__}: {exc}")
+            traceback.print_exc()
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def disconnect(request: web.Request) -> web.Response:
+        try:
+            try:
+                body = await request.json()
+            except (ValueError, UnicodeDecodeError):
+                body = {}
+            profile = body.get("profile", "") if isinstance(body, dict) else ""
+            return web.json_response(await service.disconnect_account(profile))
+        except (ValueError, RuntimeError) as exc:
+            print(f"[MODAL_API] 계정 로그아웃 요청 거부: {type(exc).__name__}: {exc}")
+            traceback.print_exc()
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            print(f"[MODAL_API] 계정 로그아웃 실패: {type(exc).__name__}: {exc}")
+            traceback.print_exc()
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
     async def workflows(_request: web.Request) -> web.Response:
         try:
             payload = service.workflows()
@@ -257,7 +282,11 @@ def register_modal_routes(
             selected = body.get("workflow_ids") or []
             if not isinstance(selected, list) or not all(isinstance(item, str) for item in selected):
                 raise ValueError("workflow_ids는 문자열 배열이어야 합니다.")
-            state = await service.start_install(selected)
+            fallback_cloud_direct = bool(body.get("fallback_cloud_direct", False))
+            state = await service.start_install(
+                selected,
+                fallback_cloud_direct=fallback_cloud_direct,
+            )
             return web.json_response({"ok": True, "install": state})
         except (ValueError, RuntimeError, FileNotFoundError) as exc:
             print(f"[MODAL_API] 동기화 요청 거부: {type(exc).__name__}: {exc}")
@@ -396,6 +425,8 @@ def register_modal_routes(
     app.router.add_get("/api/modal/status", status)
     app.router.add_get("/api/modal/worker-status", worker_status)
     app.router.add_post("/api/modal/connect", connect)
+    app.router.add_post("/api/modal/connect/cancel", connect_cancel)
+    app.router.add_post("/api/modal/disconnect", disconnect)
     app.router.add_get("/api/modal/workflows", workflows)
     app.router.add_get("/api/modal/workflows/remote", remote_workflows)
     app.router.add_get("/api/modal/loras", loras)

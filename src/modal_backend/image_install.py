@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import traceback
 import urllib.request
@@ -52,20 +54,135 @@ def _download(node: dict, target: Path) -> None:
         )
 
 
+_PROTECTED_PACKAGES = ("torch", "torchvision", "torchaudio", "sageattention")
+
+
+def _write_runtime_constraints(temp_dir: Path) -> Path:
+    lines: list[str] = []
+    for package_name in _PROTECTED_PACKAGES:
+        try:
+            version = importlib.metadata.version(package_name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        lines.append(f"{package_name}=={version}")
+    constraints_path = temp_dir / "constraints.txt"
+    constraints_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return constraints_path
+
+
+def _pip_install_requirements(requirements: Path, constraints: Path) -> None:
+    if shutil.which("uv"):
+        _run(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                sys.executable,
+                "-c",
+                str(constraints),
+                "-r",
+                str(requirements),
+            ]
+        )
+        return
+    _run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-cache-dir",
+            "-c",
+            str(constraints),
+            "-r",
+            str(requirements),
+        ]
+    )
+
+
+def _sync_comfyui(manifest: dict, constraints: Path) -> None:
+    comfy = manifest.get("comfy")
+    if not isinstance(comfy, dict):
+        return
+    target_ref = str(comfy.get("ref") or "").strip()
+    repository = str(comfy.get("repository") or "").strip()
+    if not target_ref or not (COMFY_ROOT / ".git").exists():
+        return
+    current = subprocess.run(
+        ["git", "-C", str(COMFY_ROOT), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    ).stdout.strip()
+    if current == target_ref:
+        print(f"[MODAL_IMAGE] ComfyUI 버전 일치: {target_ref}")
+        return
+    print(f"[MODAL_IMAGE] ComfyUI 업데이트: {current} -> {target_ref}")
+    if repository:
+        existing_remote = subprocess.run(
+            ["git", "-C", str(COMFY_ROOT), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if existing_remote.returncode == 0:
+            if existing_remote.stdout.strip() != repository:
+                _run(["git", "-C", str(COMFY_ROOT), "remote", "set-url", "origin", repository])
+        else:
+            _run(["git", "-C", str(COMFY_ROOT), "remote", "add", "origin", repository])
+    _run(["git", "-C", str(COMFY_ROOT), "fetch", "--depth", "1", "origin", target_ref])
+    _run(["git", "-C", str(COMFY_ROOT), "checkout", "--detach", "FETCH_HEAD"])
+    comfy_requirements = COMFY_ROOT / "requirements.txt"
+    if comfy_requirements.is_file():
+        print("[MODAL_IMAGE] ComfyUI 의존성 동기화")
+        _pip_install_requirements(comfy_requirements, constraints)
+
+
 def _install_archive(node: dict, destination: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="soya-modal-node-") as temp_dir:
-        archive_path = Path(temp_dir) / "node.zip"
+        suffix = ".tar.gz" if str(node.get("url") or "").lower().endswith((".tar.gz", ".tgz")) else ".zip"
+        archive_path = Path(temp_dir) / f"node{suffix}"
         _download(node, archive_path)
         destination.mkdir(parents=True, exist_ok=False)
-        with zipfile.ZipFile(archive_path, "r") as archive:
-            root = destination.resolve()
-            for info in archive.infolist():
-                target = (destination / info.filename).resolve()
-                if target != root and root not in target.parents:
-                    raise RuntimeError(
-                        f"{node['name']} 아카이브에 안전하지 않은 경로가 있습니다: {info.filename}"
-                    )
-            archive.extractall(destination)
+        root = destination.resolve()
+        if zipfile.is_zipfile(archive_path):
+            with zipfile.ZipFile(archive_path, "r") as archive:
+                for info in archive.infolist():
+                    target = (destination / info.filename).resolve()
+                    if target != root and root not in target.parents:
+                        raise RuntimeError(
+                            f"{node['name']} 아카이브에 안전하지 않은 경로가 있습니다: {info.filename}"
+                        )
+                archive.extractall(destination)
+        elif tarfile.is_tarfile(archive_path):
+            with tarfile.open(archive_path, "r:*") as archive:
+                members = archive.getmembers()
+                for member in members:
+                    if member.issym() or member.islnk() or member.isdev():
+                        raise RuntimeError(
+                            f"{node['name']} 아카이브에 허용되지 않는 항목이 있습니다: {member.name}"
+                        )
+                    member_path = Path(member.name)
+                    if member_path.is_absolute() or ".." in member_path.parts:
+                        raise RuntimeError(
+                            f"{node['name']} 아카이브에 안전하지 않은 경로가 있습니다: {member.name}"
+                        )
+                    target = (destination / member.name).resolve()
+                    if target != root and root not in target.parents:
+                        raise RuntimeError(
+                            f"{node['name']} 아카이브에 안전하지 않은 경로가 있습니다: {member.name}"
+                        )
+                try:
+                    archive.extractall(destination, members=members, filter="data")
+                except TypeError:
+                    archive.extractall(destination, members=members)
+        else:
+            raise RuntimeError(f"{node['name']} 아카이브 형식을 인식할 수 없습니다.")
 
 
 def _install_git(node: dict, destination: Path) -> None:
@@ -103,40 +220,41 @@ def _extra_nodes() -> list[dict]:
 
 def install() -> None:
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    custom_root = COMFY_ROOT / "custom_nodes"
-    custom_root.mkdir(parents=True, exist_ok=True)
-    nodes = list(manifest.get("custom_nodes", []))
-    known_names = {str(node.get("name") or "").casefold() for node in nodes}
-    for node in _extra_nodes():
-        normalized = str(node.get("name") or "").casefold()
-        if normalized in known_names:
-            print(f"[MODAL_IMAGE] manifest 중복 추가 노드 제외: {node.get('name')}")
-            continue
-        known_names.add(normalized)
-        nodes.append(node)
-    for node in nodes:
-        destination = custom_root / str(node["name"])
-        if destination.exists():
-            print(f"[MODAL_IMAGE] 기존 노드 재사용: {node['name']}")
-            continue
-        print(f"[MODAL_IMAGE] 노드 설치: {node['name']}")
-        if node.get("source_type") == "archive":
-            _install_archive(node, destination)
-        elif node.get("source_type") == "git":
-            _install_git(node, destination)
-        elif node.get("source_type") == "local":
-            _install_local(node, destination)
-        else:
-            raise RuntimeError(
-                f"지원하지 않는 custom node 소스입니다: {node.get('source_type')!r}"
-            )
+    with tempfile.TemporaryDirectory(prefix="soya-modal-constraints-") as temp_dir:
+        constraints = _write_runtime_constraints(Path(temp_dir))
+        _sync_comfyui(manifest, constraints)
+        custom_root = COMFY_ROOT / "custom_nodes"
+        custom_root.mkdir(parents=True, exist_ok=True)
+        nodes = list(manifest.get("custom_nodes", []))
+        known_names = {str(node.get("name") or "").casefold() for node in nodes}
+        for node in _extra_nodes():
+            normalized = str(node.get("name") or "").casefold()
+            if normalized in known_names:
+                print(f"[MODAL_IMAGE] manifest 중복 추가 노드 제외: {node.get('name')}")
+                continue
+            known_names.add(normalized)
+            nodes.append(node)
+        for node in nodes:
+            destination = custom_root / str(node["name"])
+            if destination.exists():
+                print(f"[MODAL_IMAGE] 기존 노드 재사용: {node['name']}")
+                continue
+            print(f"[MODAL_IMAGE] 노드 설치: {node['name']}")
+            if node.get("source_type") == "archive":
+                _install_archive(node, destination)
+            elif node.get("source_type") == "git":
+                _install_git(node, destination)
+            elif node.get("source_type") == "local":
+                _install_local(node, destination)
+            else:
+                raise RuntimeError(
+                    f"지원하지 않는 custom node 소스입니다: {node.get('source_type')!r}"
+                )
 
-    requirement_files = sorted(custom_root.glob("*/requirements.txt"))
-    for requirements in requirement_files:
-        print(f"[MODAL_IMAGE] 의존성 설치: {requirements.parent.name}")
-        _run(
-            [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-r", str(requirements)]
-        )
+        requirement_files = sorted(custom_root.glob("*/requirements.txt"))
+        for requirements in requirement_files:
+            print(f"[MODAL_IMAGE] 의존성 설치: {requirements.parent.name}")
+            _pip_install_requirements(requirements, constraints)
 
 
 if __name__ == "__main__":

@@ -7,10 +7,13 @@ export type LoraProject = LoraData & { name: string; id?: string; character?: st
 export const loraProjectLabel = (project: LoraProject) => project.standalone ? "프로젝트" : project.character || project.bot || "그림체";
 export type LoraContext = { category: LoraCategory; project: LoraProject; character?: LoraData; profile: string };
 export function isProjectTraining(item: LoraData, { category, project }: Pick<LoraContext, "category" | "project">): boolean {
-  const params = item.params || {};
-  if (category === "asset") return item.type === "asset_lora_training" && params.character === project.character && params.entry === project.name;
-  if (category === "bot") return item.type === "bot_lora_training" && params.bot === project.bot && params.project === project.name;
-  return item.type === "instance_lora_training" && params.source === "style_lora" && params.project === project.id;
+  const rawParams = item.params || {};
+  const isRemoteDownload = item.type === "modal_lora_download" || item.type === "vast_lora_download";
+  const itemType = isRemoteDownload ? rawParams.source_type : item.type;
+  const params = isRemoteDownload ? (rawParams.source_params || {}) : rawParams;
+  if (category === "asset") return itemType === "asset_lora_training" && params.character === project.character && params.entry === project.name;
+  if (category === "bot") return itemType === "bot_lora_training" && params.bot === project.bot && params.project === project.name;
+  return itemType === "instance_lora_training" && params.source === "style_lora" && params.project === project.id;
 }
 export const categoryLabels = { asset: "에셋", bot: "봇", style: "그림체" };
 export const apiRoot = "/api/setting/internal-lora";

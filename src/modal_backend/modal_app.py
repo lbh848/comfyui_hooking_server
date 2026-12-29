@@ -17,7 +17,12 @@ import modal
 from huggingface_urls import huggingface_main_fallback_url
 from modal_backend.comfy_http import raise_for_comfy_status
 from modal_backend.custom_nodes import LOCAL_COPY_IGNORE_PATTERNS
-from modal_backend.settings import MAX_WORKFLOW_TIMEOUT_SECONDS
+from modal_backend.settings import (
+    MAX_WORKFLOW_TIMEOUT_SECONDS,
+    RUNTIME_IMAGE_REF,
+    SAGEATTENTION_VERSION,
+    TORCH_VERSION,
+)
 from remote_comfy_vram import (
     normalize_remote_comfy_vram_mode,
     remote_comfy_vram_arguments,
@@ -39,12 +44,6 @@ IMAGE_INSTALL_LOCAL = Path(__file__).with_name("image_install.py")
 COMFY_MODELS_MOUNT_PATH = "/root/ComfyUI/models"
 # 저장소 인증 토큰을 담는 Modal Secret 이름 (키: CIVITAI_TOKEN)
 MODEL_SOURCE_SECRET_NAME = os.environ.get("SOYA_MODAL_MODEL_SECRET", "soya-civitai")
-TORCH_VERSION = "2.11.0"
-SAGEATTENTION_VERSION = "2.2.0"
-RUNTIME_IMAGE_REF = (
-    "docker.io/bh848/soya-comfy-runtime@"
-    "sha256:2f63f258f60614cb15bad285e41bff11643fb46a88b19419b974931bc5e4b135"
-)
 FORCE_CUSTOM_NODE_BUILD = os.environ.get("SOYA_MODAL_FORCE_CUSTOM_NODE_BUILD", "0") == "1"
 try:
     DEPLOY_VRAM_MODE = normalize_remote_comfy_vram_mode(
