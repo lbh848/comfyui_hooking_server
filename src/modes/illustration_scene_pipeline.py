@@ -3972,11 +3972,11 @@ async def build_from_context(
                 # Preserve the selected slot's full tags as continuity metadata.
                 if tracking is not None:
                     result["call1_scene_state"] = deepcopy({ch["name"]: {
-                        "state": ch["state"]}
+                        "state": ch.get("state") or {}}
                         for ch in scene["characters"]})
                 if time_place_tracking is not None:
                     result["time_place_scene_state"] = deepcopy({
-                        ch["name"]: ch["time_place"] for ch in scene["characters"]})
+                        ch["name"]: ch.get("time_place") or {} for ch in scene["characters"]})
 
                 registration_context = contextvars.copy_context()
                 if streaming and illustration_flow._node.get() is not None:
