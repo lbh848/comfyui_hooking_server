@@ -1962,6 +1962,35 @@
         ]
       },
       {
+        "id": "workflow_pack_extra_paths.lora_training_moss_sft_v2",
+        "name": "배포_공방_LoRA학습_캐릭터_MOSS_SFT_V2_0.json",
+        "archive_name": "workflows/배포_공방_LoRA학습_캐릭터_MOSS_SFT_V2_0.json",
+        "bindings": [
+          "workflow_pack_extra_paths.lora_training_moss_sft_v2"
+        ],
+        "model_ids": [
+          "moss-image-sft-int8",
+          "moss-4step-akhaliq-v2",
+          "qwen35-9b-int8",
+          "flux2-vae-small",
+          "anime-sharp-v4-upscaler"
+        ]
+      },
+      {
+        "id": "workflow_pack_extra_paths.style_lora_training_moss_sft_v2",
+        "name": "배포_공방_LoRA학습_스타일_MOSS_SFT_V2_0.json",
+        "archive_name": "workflows/배포_공방_LoRA학습_스타일_MOSS_SFT_V2_0.json",
+        "bindings": [
+          "workflow_pack_extra_paths.style_lora_training_moss_sft_v2"
+        ],
+        "model_ids": [
+          "moss-image-sft-int8",
+          "moss-4step-akhaliq-v2",
+          "qwen35-9b-int8",
+          "flux2-vae-small"
+        ]
+      },
+      {
         "id": "workflow_pack_extra_paths.experimental_seethrough_bf16",
         "name": "배포_공방_실험적_SeeThrough_BF16_V1.json",
         "archive_name": "workflows/배포_공방_실험적_SeeThrough_BF16_V1.json",
@@ -2057,6 +2086,8 @@
     "optional_bindings": [
       "workflow_pack_extra_paths.lora_training_moss_v2",
       "workflow_pack_extra_paths.style_lora_training_moss_v2",
+      "workflow_pack_extra_paths.lora_training_moss_sft_v2",
+      "workflow_pack_extra_paths.style_lora_training_moss_sft_v2",
       "workflow_pack_extra_paths.anima_rgba_asset",
       "workflow_pack_extra_paths.illustration_anima_rgba",
       "workflow_pack_extra_paths.illustration_dual_vae",

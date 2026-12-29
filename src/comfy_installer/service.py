@@ -1418,6 +1418,8 @@ class ComfyInstallerService:
             "workflow_pack_extra_paths.lora_training_anima_v2_1": 165,
             "workflow_pack_extra_paths.style_lora_training_anima_v2": 166,
             "workflow_pack_extra_paths.style_lora_training_moss_v2": 169,
+            "workflow_pack_extra_paths.lora_training_moss_sft_v2": 167,
+            "workflow_pack_extra_paths.style_lora_training_moss_sft_v2": 169,
             "debug_workflow_source_path": 170,
             "qwen4_strata_workflow_source_path": 175,
             "video_workflow_source_paths.i2v": 180,
