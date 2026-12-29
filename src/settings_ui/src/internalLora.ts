@@ -47,13 +47,17 @@ export async function loraRequest(path: string, body?: unknown, signal?: AbortSi
   if (!response.ok || !result || result.success === false) throw new Error(result?.error || `요청을 처리할 수 없습니다 (${response.status}).`);
   return result;
 }
-export function imageUrl(context: LoraContext, image: LoraData, test = false, shared = false): string {
+export function imageUrl(context: LoraContext, image: LoraData, test = false, shared = false, revision = 0): string {
   const { category, project, character } = context;
   const filename = enc(image.filename);
-  if (category === "asset") return `${apiRoot}/lora/${test ? "test_image" : "training_image"}/${enc(project.character || "")}/${enc(project.name)}/${filename}`;
-  if (category === "style") return `${apiRoot}/style_lora/image/${enc(project.id || "")}/${filename}`;
-  const base = `${apiRoot}/bot_lora/${test ? shared ? "test_image" : "char_test_image" : "training_image"}/${enc(project.bot || "")}/${enc(project.name)}`;
-  return `${base}${shared ? "" : `/${enc(character?.name || "")}`}/${filename}?${query({ visual_card_id: character?.visual_card_id || "" })}`;
+  let url = "";
+  if (category === "asset") url = `${apiRoot}/lora/${test ? "test_image" : "training_image"}/${enc(project.character || "")}/${enc(project.name)}/${filename}`;
+  else if (category === "style") url = `${apiRoot}/style_lora/image/${enc(project.id || "")}/${filename}`;
+  else {
+    const base = `${apiRoot}/bot_lora/${test ? shared ? "test_image" : "char_test_image" : "training_image"}/${enc(project.bot || "")}/${enc(project.name)}`;
+    url = `${base}${shared ? "" : `/${enc(character?.name || "")}`}/${filename}?${query({ visual_card_id: character?.visual_card_id || "" })}`;
+  }
+  return revision > 0 ? `${url}${url.includes("?") ? "&" : "?"}v=${revision}` : url;
 }
 export function loraProjectPreview(category: LoraCategory, project: LoraProject): string {
   const representative = loraRepresentative(project.representative)?.preview;

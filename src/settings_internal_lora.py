@@ -24,6 +24,8 @@ API_PREFIX = "/api/setting/internal-lora"
 SHARED_PATHS = {
     "/api/internal-lora/config", "/api/internal-lora/status", "/api/internal-lora/preview",
     "/api/internal-lora/export/options", "/api/internal-lora/export/prepare",
+    "/api/internal-lora/upscale/options", "/api/internal-lora/upscale/start",
+    "/api/internal-lora/upscale/status", "/api/internal-lora/upscale/cancel",
     "/api/instance_lora/auto_lora_prompt", "/api/instance_lora/auto_refine_enqueue",
     "/api/instance_lora/bot_test_setup_prompt", "/api/instance_lora/resolve_gender_tag",
     "/api/negative_presets", "/api/queue/status", "/api/queue/cancel",

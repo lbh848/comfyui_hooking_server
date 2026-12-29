@@ -226,6 +226,8 @@ def main() -> None:
     register_nai_compat_routes(server)
     from internal_lora_export import register_internal_lora_export
     register_internal_lora_export(server)
+    from internal_lora_upscale import register_internal_lora_upscale
+    register_internal_lora_upscale(server)
     server.app.router.add_get("/api/internal-lora/status", status)
     server.app.router.add_get("/api/internal-lora/config", config)
     server.app.router.add_post("/api/internal-lora/config", config)

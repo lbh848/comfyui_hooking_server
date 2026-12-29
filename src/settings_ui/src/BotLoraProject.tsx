@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Copy, Lock, LockOpen, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
+import { ArrowLeft, Copy, Lock, LockOpen, Maximize2, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { Badge, Empty, Modal, Panel, Toggle } from "./components";
 import { BotCharacterImport } from "./InternalLoraPage";
 import { ImageEditor, ImagePicker } from "./InternalLoraImages";
@@ -8,6 +8,7 @@ import { InternalLoraResults } from "./InternalLoraResults";
 import { InternalLoraProgress } from "./InternalLoraProgress";
 import { BotProjectImport, BotTestSetup } from "./InternalLoraExtras";
 import { BotLoraBatchRefine } from "./BotLoraBatchRefine";
+import { InternalLoraUpscaleModal, type BotUpscaleRow } from "./InternalLoraUpscaleModal";
 import { WorkQueuePage } from "./WorkQueuePage";
 import { addLoraImages, contextParams, imageUrl, loraRepresentative, loraRequest, loraSessionSummary, loraSessionsByPriority, mediaUrl, query, type LoraContext, type LoraData, type LoraProject } from "./internalLora";
 import { useWorkflowAutosave } from "./useWorkflowAutosave";
@@ -16,14 +17,14 @@ import { useLoraTrainingRevision } from "./useLoraTrainingRevision";
 import { ProgressiveGallery, matchesImageSearch } from "./ScrollGallery";
 import "./bot-lora.css";
 
-type ProjectDialog = { kind: "import" | "project-import" | "picker" | "prompt" | "results" | "refine" | "test-setup" | "queue"; unitKey?: string; image?: LoraData; test?: boolean; session?: string };
+type ProjectDialog = { kind: "import" | "project-import" | "picker" | "prompt" | "results" | "refine" | "upscale" | "test-setup" | "queue"; unitKey?: string; image?: LoraData; test?: boolean; session?: string };
 
 export function BotLoraProject({ project, notify, onBack, onDuplicate }: {
   project: LoraProject; notify: (message: string) => void; onBack: () => void; onDuplicate: () => void;
 }) {
   const [detail, setDetail] = useState<LoraData | null>(null);
   const [error, setError] = useState(""); const [busy, setBusy] = useState(false); const [loading, setLoading] = useState(false);
-  const [search, setSearch] = useState(""); const [dialog, setDialog] = useState<ProjectDialog | null>(null); const [zoom, setZoom] = useState("");
+  const [search, setSearch] = useState(""); const [dialog, setDialog] = useState<ProjectDialog | null>(null); const [zoom, setZoom] = useState(""); const [imageRevision, setImageRevision] = useState(0);
   const [mobilePanel, setMobilePanel] = useState("characters");
   const [groupOpen, setGroupOpen] = useState<Record<string, boolean>>({});
   const scrollArea = useRef<HTMLDivElement>(null); const training = useRef<BotLoraTrainingHandle>(null);
@@ -96,11 +97,18 @@ export function BotLoraProject({ project, notify, onBack, onDuplicate }: {
     void run(() => loraRequest(`bot_lora/${path}/delete`, { ...contextParams(cardContext(card)), filename: image.filename }), "이미지를 삭제했습니다.");
   }
   const images = (card: LoraData | undefined, test = false) => <BotLoraImageGallery
-    context={cardContext(card)} images={test ? card?.char_test_images || detail?.test_images || [] : card?.training_images || []} test={test} busy={busy}
+    context={cardContext(card)} images={test ? card?.char_test_images || detail?.test_images || [] : card?.training_images || []} test={test} busy={busy} revision={imageRevision}
     onZoom={setZoom} onDelete={image => deleteImage(card, image, test)} onEdit={image => setDialog({ kind: "prompt", unitKey: card?.unit_key, image, test })} />;
   const prompts = (card: LoraData | undefined, test = false) => <BotLoraPromptRows
-    context={cardContext(card)} images={test ? card?.char_test_images || detail?.test_images || [] : card?.training_images || []} test={test}
+    context={cardContext(card)} images={test ? card?.char_test_images || detail?.test_images || [] : card?.training_images || []} test={test} revision={imageRevision}
     onEdit={image => setDialog({ kind: "prompt", unitKey: card?.unit_key, image, test })} />;
+  const upscaleRows: BotUpscaleRow[] = (dialogCard ? [dialogCard] : cards).flatMap(card =>
+    (card.training_images as LoraData[]).map(image => ({
+      card,
+      image,
+      key: JSON.stringify([card.unit_key, image.filename]),
+    }))
+  );
 
   return <div className="bot-lora-project">
     <div className="bot-lora-project-toolbar">
@@ -126,6 +134,7 @@ export function BotLoraProject({ project, notify, onBack, onDuplicate }: {
                 </div>
                 <div className="internal-lora-actions">
                   <button className="button secondary" disabled={busy || card.training_images.length >= 3} onClick={() => setDialog({ kind: "picker", unitKey: card.unit_key })}>이미지 추가</button>
+                  <button type="button" className="button secondary" disabled={busy || !card.training_images.length} onClick={() => setDialog({ kind: "upscale", unitKey: card.unit_key })}><Maximize2 size={13} />업스케일링</button>
                   <span className="field-help">{card.training_images.length}/3장</span>
                   <button className="button secondary" disabled={busy || !card.training_images.length} onClick={async () => { setBusy(true); setError(""); try { await training.current?.train(card); } catch (cause) { setError((cause as Error).message); } finally { setBusy(false); } }}>재학습</button>
                   <button className="button danger" disabled={busy} onClick={() => { if (window.confirm(`${card.name} · ${card.visual_card_label} 카드를 이 프로젝트에서 제외할까요?`)) void run(() => loraRequest("bot_lora/character/remove", contextParams(cardContext(card))), "캐릭터 카드를 제외했습니다."); }}>제외</button>
@@ -157,6 +166,7 @@ export function BotLoraProject({ project, notify, onBack, onDuplicate }: {
         <Panel title="캐릭터 추가"><div className="bot-lora-sidebar-actions"><button className="button secondary" onClick={() => setDialog({ kind: "import" })}>봇에서 캐릭터 임포트</button><button className="button secondary" onClick={() => setDialog({ kind: "project-import" })}>봇 로라 프로젝트에서 캐릭터 임포트</button></div></Panel>
         <Panel title="테스트 이미지"><div className="bot-lora-sidebar-actions"><button className="button secondary" onClick={() => setDialog({ kind: "picker", test: true })}>에셋에서 선택</button></div></Panel>
         <Panel title="LLM 기반 학습 이미지 태그 정제"><div className="bot-lora-sidebar-actions"><button className="button primary" disabled={!cards.some(card => card.training_images.length && !card.skip_training)} onClick={() => setDialog({ kind: "refine" })}>선택 이미지 일괄 정제</button></div></Panel>
+        <Panel title="학습 이미지 업스케일링"><div className="bot-lora-sidebar-actions"><button type="button" className="button secondary" disabled={busy || !cards.some(card => card.training_images.length)} onClick={() => setDialog({ kind: "upscale" })}><Maximize2 size={14} />업스케일링</button></div></Panel>
         <Panel title="LLM 기반 테스트 이미지 태그 정제"><div className="bot-lora-sidebar-actions"><button className="button primary" disabled={!cards.length || !detail.test_images.length} onClick={() => setDialog({ kind: "test-setup" })}>선택 이미지 일괄 정제</button></div></Panel>
         <InternalLoraTraining context={context} detail={detail} refresh={refresh} notify={notify} trainingRef={training} />
         <button className="button secondary" onClick={() => setDialog({ kind: "queue" })}>학습 작업 흐름 보기</button>
@@ -176,6 +186,7 @@ export function BotLoraProject({ project, notify, onBack, onDuplicate }: {
     }} />}
     {dialog?.kind === "results" && dialogCard && <Modal title={`학습된 LoRA 관리 · ${dialogCard.name} · ${dialogCard.visual_card_label}`} onClose={close} className="internal-lora-modal bot-lora-results-modal"><InternalLoraResults context={dialogContext} detail={detail!} refresh={refresh} notify={notify} initialSession={dialog.session} trainingRevision={trainingRevision} /></Modal>}
     {dialog?.kind === "refine" && <BotLoraBatchRefine context={context} detail={detail!} onClose={close} notify={notify} />}
+    {dialog?.kind === "upscale" && <InternalLoraUpscaleModal context={context} botRows={upscaleRows} title={dialogCard ? `이미지 업스케일링 · ${dialogCard.name} · ${dialogCard.visual_card_label}` : "이미지 업스케일링"} onClose={close} onCompleted={async () => { setImageRevision(value => value + 1); await refresh(); }} notify={notify} />}
     {dialog?.kind === "test-setup" && <BotTestSetup context={context} detail={detail!} tests={detail!.test_images} onClose={close} refresh={refresh} notify={notify} />}
     {dialog?.kind === "queue" && <Modal title="학습 작업 흐름 보기" onClose={close} className="internal-lora-modal"><WorkQueuePage notify={notify} /></Modal>}
     {zoom && <Modal title="이미지 확대" onClose={() => setZoom("")} className="internal-lora-modal"><img className="internal-lora-zoom" src={zoom} alt="이미지 확대" /></Modal>}
@@ -196,22 +207,22 @@ function BotLoraTrigger({ context, value, refresh }: { context: LoraContext; val
   return <div className="bot-lora-trigger" data-gallery-retain={trigger !== saved || autosave.busy || !!autosave.error}><label className="field">공용 트리거<input aria-label={`${context.character?.name} 공용 트리거`} title="같은 캐릭터의 모든 비주얼 카드에 공통 적용됩니다" value={trigger} onChange={event => setTrigger(event.target.value)} onBlur={() => void autosave.retry()} /></label>{(autosave.error || autosave.inputError) && <p className="field-error" role="alert">{autosave.error || autosave.inputError}<button className="button" onClick={() => void autosave.retry()}>다시 저장</button></p>}</div>;
 }
 
-function BotLoraImageGallery({ context, images, test, busy, onZoom, onDelete, onEdit }: {
-  context: LoraContext; images: LoraData[]; test: boolean; busy: boolean; onZoom: (url: string) => void; onDelete: (image: LoraData) => void; onEdit: (image: LoraData) => void;
+function BotLoraImageGallery({ context, images, test, busy, revision, onZoom, onDelete, onEdit }: {
+  context: LoraContext; images: LoraData[]; test: boolean; busy: boolean; revision: number; onZoom: (url: string) => void; onDelete: (image: LoraData) => void; onEdit: (image: LoraData) => void;
 }) {
   const [search, setSearch] = useState("");
   const visible = images.filter(image => matchesImageSearch(image.filename, search));
   return <>
     {(test || images.length > 3) && <label className="field scroll-gallery-search">이미지 검색<input type="search" placeholder="파일 이름" value={search} disabled={busy} onChange={event => setSearch(event.target.value)} /></label>}
     <ProgressiveGallery items={visible} scope={`${context.character?.unit_key || "shared"}:${test}:${search}`} paused={busy}>{batch => <div className="bot-lora-image-gallery">{batch.map(image => <figure className="bot-lora-image" key={image.filename}>
-    <button className="internal-lora-image-open" aria-label={`${context.character?.name || "공통"} · ${image.filename} 확대`} onClick={() => onZoom(imageUrl(context, image, test, !context.character))}><img src={imageUrl(context, image, test, !context.character)} alt={image.filename} loading="lazy" decoding="async" /></button>
+    <button className="internal-lora-image-open" aria-label={`${context.character?.name || "공통"} · ${image.filename} 확대`} onClick={() => onZoom(imageUrl(context, image, test, !context.character, revision))}><img src={imageUrl(context, image, test, !context.character, revision)} alt={image.filename} loading="lazy" decoding="async" /></button>
     <figcaption title={image.filename}>{image.filename}</figcaption><button className="button bot-lora-image-prompt" aria-label={`${image.filename} 프롬프트 편집`} disabled={busy} onClick={() => onEdit(image)}><Pencil size={12} />프롬프트 편집</button><button className="bot-lora-image-delete" aria-label={`${image.filename} 삭제`} disabled={busy} onClick={() => onDelete(image)}><Trash2 size={12} /></button>
   </figure>)}</div>}</ProgressiveGallery>{!visible.length && <p className="field-help">{search ? "검색 결과가 없습니다" : "이미지 없음"}</p>}</>;
 }
 
-function BotLoraPromptRows({ context, images, test, onEdit }: { context: LoraContext; images: LoraData[]; test: boolean; onEdit: (image: LoraData) => void }) {
+function BotLoraPromptRows({ context, images, test, revision, onEdit }: { context: LoraContext; images: LoraData[]; test: boolean; revision: number; onEdit: (image: LoraData) => void }) {
   return <ProgressiveGallery items={images} scope={`${context.character?.unit_key || "shared"}:${test}`}>{batch => <div className="bot-lora-prompt-rows">{batch.map(image => <article className="bot-lora-prompt-row" key={image.filename}>
-    <header><img src={imageUrl(context, image, test, !context.character)} alt="" loading="lazy" decoding="async" /><strong>{image.filename}</strong><button className="button secondary" onClick={() => onEdit(image)}>편집</button></header>
+    <header><img src={imageUrl(context, image, test, !context.character, revision)} alt="" loading="lazy" decoding="async" /><strong>{image.filename}</strong><button className="button secondary" onClick={() => onEdit(image)}>편집</button></header>
     <div className="bot-lora-prompt-comparison">{[["원본", "original_"], ["수정", ""]].map(([label, prefix]) => <section key={label}><h4>{label}</h4><span>긍정</span><pre>{image[`${prefix}positive`] || "—"}</pre><span>부정</span><pre>{image[`${prefix}negative`] || "—"}</pre></section>)}</div>
   </article>)}</div>}</ProgressiveGallery>;
 }

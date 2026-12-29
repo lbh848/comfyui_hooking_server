@@ -102,6 +102,12 @@ fieldset.internal-lora-fields { border: 0; margin: 0; padding: 0; min-width: 0; 
 .internal-lora-image-footer > .button svg { flex-shrink: 0; }
 .internal-lora-image-footer > .button:active:not(:disabled) { background: var(--rose-soft); box-shadow: inset 0 1px 2px #3f303a22; }
 .internal-lora-modal { width: min(1080px, calc(100vw - 32px)); max-width: 1080px; }
+.modal.internal-lora-upscale-modal { width: min(560px, calc(100vw - 32px)); max-width: 560px; }
+.internal-lora-upscale-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.internal-lora-upscale-status { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--lavender); }
+.internal-lora-upscale-status p { margin: 0; font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.internal-lora-upscale-progress { width: 100%; height: 10px; accent-color: var(--rose); }
+.internal-lora-upscale-errors { margin: 0; padding-left: 18px; max-height: 120px; overflow-y: auto; font-size: 12px; overflow-wrap: anywhere; }
 .modal.bot-lora-character-modal { width: min(520px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: hidden; }
 .bot-lora-character-modal > .modal-content { display: flex; flex-direction: column; max-height: inherit; padding: 0; }
 .bot-lora-character-modal > .modal-content > header { margin: 0; padding: 20px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
@@ -270,7 +276,7 @@ fieldset.internal-lora-fields { border: 0; margin: 0; padding: 0; min-width: 0; 
 .internal-lora-export-modal input[type=checkbox]:disabled { cursor: not-allowed; }
 @media (max-width: 1050px) { .internal-lora-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 760px) {
-  .internal-lora-results, .lora-prompt-comparison { grid-template-columns: minmax(0, 1fr); }
+  .internal-lora-results, .lora-prompt-comparison, .internal-lora-upscale-fields { grid-template-columns: minmax(0, 1fr); }
   .internal-lora-export-summary { align-items: flex-start; }
   .internal-lora-export-grid { grid-template-columns: minmax(0, 1fr); }
   .internal-lora-export-scroll { padding: 14px; }
