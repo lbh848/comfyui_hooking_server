@@ -33,6 +33,7 @@ AGENTS.md
 /Agent.md
 # 에이전트 스킬 정의 (로컬 전용)
 .agents/
+.opencode/
 
 # 테스트 코드 (로컬 전용, git 공유 대상 아님)
 /src/tests-local/
