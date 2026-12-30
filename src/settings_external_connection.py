@@ -235,7 +235,8 @@ def register_external_connection(app, runtime, schema):
         try:
             if request.method == "GET":
                 # Keep status queries responsive while auto_start or a slow start runs.
-                result, status = await connection_request(request.method, connection_path)
+                check = "?check=1" if request.query.get("check") == "1" else ""
+                result, status = await connection_request(request.method, connection_path + check)
                 result["gateway"] = dict(state)
                 result["workshop"] = {"port": WORKSHOP_PORT}
                 result.update(await asyncio.to_thread(auto_start_settings))

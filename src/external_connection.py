@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
+from tunnel_reachability import TunnelReachability
+
 WORKSHOP_PORT = 28201
 WORKSHOP_TARGET = f"http://127.0.0.1:{WORKSHOP_PORT}"
 EXTERNAL_PORT = 28202
@@ -182,6 +184,22 @@ def register_external_connection_control(server) -> None:
         response = await getattr(server, f"handle_api_{kind}_status")(None)
         return parse_json_response(kind, response)
 
+    async def current_tunnel_url():
+        state = await connection_status("tunnel")
+        if state.get("status") == "error":
+            raise RuntimeError(state.get("error") or "tunnel 연결 상태를 확인할 수 없습니다.")
+        return state.get("url") if state.get("status") == "running" else None
+
+    reachability_options = {}
+    if hasattr(server, "_build_cloudflared_ssl_contexts"):
+        reachability_options["ssl_context_factory"] = lambda: server._build_cloudflared_ssl_contexts()[0][1]
+    reachability = TunnelReachability(current_tunnel_url, **reachability_options)
+    server.app.on_shutdown.append(reachability.close)
+
+    def with_reachability(tunnel):
+        result = reachability.snapshot(tunnel.get("url"))
+        return {**tunnel, "reachability": result} if result else tunnel
+
     async def safe_connection_status(kind):
         # One provider being unreachable (for example Tailscale's daemon still
         # starting) must not hide the other provider's state from the UI.
@@ -242,13 +260,15 @@ def register_external_connection_control(server) -> None:
         return external_state, workshop_state
 
     async def status(request):
+        if request.query.get("check") == "1":
+            reachability.check_now()
         # Status reads must not block behind a long-running start/stop lock.
         tunnel, (tailscale, workshop_tailscale) = await asyncio.gather(
             safe_connection_status("tunnel"),
             safe_tailscale_statuses(),
         )
         return web.json_response({
-            "tunnel": tunnel,
+            "tunnel": with_reachability(tunnel),
             "tailscale": tailscale,
             "workshop_tailscale": workshop_tailscale,
         })
@@ -289,8 +309,19 @@ def register_external_connection_control(server) -> None:
                 response = await getattr(server, f"handle_api_{kind}_stop")(request)
                 if response.status >= 400:
                     return response
+                if kind == "tunnel":
+                    reachability.stop()
                 action = "start"
-            return await getattr(server, f"handle_api_{kind}_{action}")(request)
+            response = await getattr(server, f"handle_api_{kind}_{action}")(request)
+            if kind != "tunnel" or response.status >= 400:
+                return response
+            if action == "stop":
+                reachability.stop()
+                return response
+            tunnel = parse_json_response(kind, response)
+            if tunnel.get("url"):
+                reachability.start(tunnel["url"])
+            return web.json_response(with_reachability(tunnel), status=response.status)
 
     server.app.router.add_get(CONTROL_PREFIX + "/status", status)
     server.app.router.add_post(CONTROL_PREFIX + "/{kind:tunnel|tailscale|workshop-tailscale}/{action:start|stop|restart}", change)

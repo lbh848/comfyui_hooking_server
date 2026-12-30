@@ -7,6 +7,7 @@ import {
   type ConnectionKind,
   type ExternalConnections,
   type ExternalConnectionTab,
+  type TunnelReachability,
 } from "./externalConnection";
 import "./external-connection.css";
 
@@ -27,6 +28,28 @@ export function ExternalConnectionStatus({
     || (connections.feedback?.kind === kind && connections.feedback.error ? connections.feedback.message : "")
     || connections.data?.[kind]?.error || "";
   return <span className={`external-connection-status ${status.tone}`} title={error || undefined}><i aria-hidden="true" />{status.text}</span>;
+}
+
+function reachabilityMessage({ state, was_reachable }: TunnelReachability) {
+  if (state === "pending") return "발급된 주소가 인터넷에 등록되기를 기다리고 있습니다. 접속되기까지 몇 분 걸릴 수 있습니다. 「연결됨」으로 바뀐 뒤 RisuAI에 주소를 입력하세요. 먼저 접속하면 조금 더 늦어질 수 있습니다. 「재발급」을 누르면 주소가 바뀌고 처음부터 다시 기다려야 합니다.";
+  if (state === "reachable") return "이 PC에서 인터넷을 거쳐 이 주소에 접속되는 것을 확인했습니다. RisuAI에서의 연결은 Soya Comfy 플러그인의 「저장 및 연결 확인」으로 확인하세요.";
+  if (state === "unverified") return `이 주소에 접속되는지 이 PC에서 확인하지 못했습니다. 주소에 문제가 있다는 뜻은 아닙니다.${was_reachable ? "" : " 새 주소는 접속되기까지 몇 분 걸릴 수 있습니다."} Soya Comfy 플러그인의 「저장 및 연결 확인」으로 확인해 보세요.`;
+  return was_reachable
+    ? "접속되던 주소에 지금은 접속되지 않습니다. 계속되면 「재발급」을 눌러 새 주소를 받으세요. 주소가 바뀌며, 접속되기까지 다시 몇 분 걸릴 수 있습니다."
+    : "10분 넘게 기다렸지만 이 주소에 접속되지 않습니다. 「재발급」을 눌러 새 주소를 받아 보세요. 주소가 바뀌며, 접속되기까지 다시 몇 분 걸릴 수 있습니다.";
+}
+
+function ReachabilityNotice({ reachability }: { reachability: TunnelReachability }) {
+  const { state, waited_seconds, last_checked_at, was_reachable } = reachability;
+  const minutes = Math.floor(waited_seconds / 60);
+  const details = [
+    state !== "reachable" && !was_reachable && `기다린 시간 ${minutes ? `${minutes}분 ` : ""}${waited_seconds % 60}초`,
+    last_checked_at && `마지막 확인 ${new Date(last_checked_at * 1000).toLocaleTimeString("ko-KR")}`,
+  ].filter(Boolean);
+  return <div className={`external-connection-reachability ${state}`}>
+    <p role="status">{reachabilityMessage(reachability)}</p>
+    {details.length > 0 && <p>{details.join(" · ")}</p>}
+  </div>;
 }
 
 function ConnectionFeedbackArea({
@@ -95,7 +118,7 @@ export function ExternalConnectionPage({ connections, kind, notify }: { connecti
   return <div className="external-connection-page">
     <Panel title={kind === "tunnel" ? "Cloudflare Quick Tunnel" : "Tailscale Serve"} aside={<ExternalConnectionStatus connections={connections} kind={kind} />}>
       <div className="external-connection-body">
-        <p>{kind === "tunnel" ? "주소를 발급하면 외부에서 삽화 요청을 보낼 수 있습니다. 재발급하면 주소가 변경됩니다." : `같은 tailnet에 연결된 기기에서 삽화 요청을 보낼 때 사용하는 고정 주소입니다. Tailscale을 설치하고 로그인한 뒤 발급하세요. (HTTPS :${connections.data?.gateway.port ?? 28202})`}</p>
+        <p>{kind === "tunnel" ? "주소를 발급하면 외부에서 삽화 요청을 보낼 수 있습니다. 새 주소는 접속되기까지 몇 분 걸릴 수 있으며, 재발급하면 주소가 변경됩니다." : `같은 tailnet에 연결된 기기에서 삽화 요청을 보낼 때 사용하는 고정 주소입니다. Tailscale을 설치하고 로그인한 뒤 발급하세요. (HTTPS :${connections.data?.gateway.port ?? 28202})`}</p>
         <div className="external-connection-endpoint-row">
           <label className="field">{label}<input className="external-connection-url" readOnly value={connected ? state.url! : ""} placeholder="발급 전" onFocus={event => event.target.select()} /></label>
           <button className="button secondary" disabled={!connected || !!connections.error} onClick={() => void copy()}><Copy size={15} />복사</button>
@@ -104,12 +127,13 @@ export function ExternalConnectionPage({ connections, kind, notify }: { connecti
           <label className="field"><span className="external-connection-field-label">NAI → Comfy 엔드포인트<Badge tone="rose">Beta</Badge></span><input className="external-connection-url" readOnly value={naiCompatUrl} placeholder="발급 전" onFocus={event => event.target.select()} /></label>
           <button className="button secondary" disabled={!connected || !!connections.error} onClick={() => void copy(naiCompatUrl, "NAI → Comfy 엔드포인트")}><Copy size={15} />복사</button>
         </div>
+        {connected && state.reachability && !pending && !connections.error && <ReachabilityNotice reachability={state.reachability} />}
         <div className="external-connection-actions">
           <button className="button primary" disabled={busy || autoStarting || !state || connected || otherConnected || state.status === "unavailable" || connections.data?.gateway.status !== "running"}
             onClick={() => void connections.run(kind, "start")}><Link2 size={15} />{pending === "start" ? "발급 중…" : autoStarting ? "자동 발급 중…" : "주소 발급"}</button>
           {kind === "tunnel" && <button className="button" disabled={busy || !connected || otherConnected} onClick={() => void connections.run(kind, "restart")}><RefreshCw size={15} />{pending === "restart" ? "재발급 중…" : "재발급"}</button>}
           <button className="button danger" disabled={busy || autoStarting || !state || state.status === "stopped" || state.status === "unavailable"} onClick={() => void connections.run(kind, "stop")}><Unplug size={15} />{pending === "stop" ? "종료 중…" : "연결 종료"}</button>
-          <button className="button" disabled={busy} onClick={() => void connections.reload()}><RefreshCw size={15} />상태 새로고침</button>
+          <button className="button" disabled={busy} onClick={() => void connections.reload(undefined, kind === "tunnel")}><RefreshCw size={15} />상태 새로고침</button>
           {kind === "tailscale" && <label className="external-connection-auto-start" title="공방을 시작할 때 고정 주소를 자동으로 발급합니다.">
             <Toggle label="시작 시 자동으로 발급" checked={connections.data?.tailscale_auto_start ?? false}
               disabled={busy || connections.data?.tailscale_auto_start === undefined}

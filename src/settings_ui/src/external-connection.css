@@ -5,6 +5,10 @@
 .external-connection-enable { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--lavender); }
 .external-connection-enable a.button { text-decoration: none; }
 .external-connection-enable-url { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; min-width: 0; }
+.external-connection-reachability { display: grid; gap: 4px; padding: 12px 14px; border: 1px solid var(--line); border-left: 3px solid var(--muted); border-radius: 8px; background: var(--lavender); }
+.external-connection-reachability.pending { border-left-color: var(--rose-dark); }
+.external-connection-reachability.reachable { border-left-color: var(--green); }
+.external-connection-reachability.unreachable { border-left-color: var(--danger); }
 .external-connection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .external-connection-auto-start { display: inline-flex; align-items: center; gap: 8px; padding: 8px 4px; font-size: 12px; cursor: pointer; }
 .external-connection-url { font-family: ui-monospace, monospace; min-width: 0; }

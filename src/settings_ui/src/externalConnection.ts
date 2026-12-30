@@ -4,12 +4,19 @@ import { illustrationRequest } from "./illustration";
 export type ExternalConnectionTab = "tunnel" | "tailscale";
 export type ConnectionKind = "tunnel" | "tailscale" | "workshop_tailscale";
 export type AutoStartKind = "tailscale" | "workshop_tailscale";
+export type TunnelReachability = {
+  state: "pending" | "reachable" | "unreachable" | "unverified";
+  waited_seconds: number;
+  last_checked_at: number | null;
+  was_reachable: boolean;
+};
 export type ConnectionState = {
   status: "running" | "stopped" | "error" | "unavailable";
   url?: string | null;
   error?: string;
   enable_url?: string;
   auto_starting?: boolean;
+  reachability?: TunnelReachability;
 };
 type Connections = {
   tunnel: ConnectionState;
@@ -21,6 +28,13 @@ type Connections = {
   workshop_tailscale_auto_start?: boolean;
 };
 type ConnectionAction = "start" | "stop" | "restart";
+
+const reachabilityStatus: Record<TunnelReachability["state"], { text: string; tone: string }> = {
+  pending: { text: "등록 대기 중", tone: "pending" },
+  reachable: { text: "연결됨", tone: "connected" },
+  unreachable: { text: "접속 안 됨", tone: "error" },
+  unverified: { text: "접속 미확인", tone: "disconnected" },
+};
 
 const connectionPathSegment: Record<ConnectionKind, string> = {
   tunnel: "tunnel",
@@ -91,10 +105,10 @@ export function useExternalConnections(active: boolean, focused = true) {
   const [feedback, setFeedback] = useState<{ kind: ConnectionKind; message: string; error: boolean; enableUrl?: string } | null>(null);
   const busyRef = useRef(false);
   const revision = useRef(0);
-  const reload = useCallback(async (signal?: AbortSignal) => {
+  const reload = useCallback(async (signal?: AbortSignal, checkTunnel = false) => {
     const current = ++revision.current;
     try {
-      const value = await illustrationRequest("external-connection/status", undefined, signal ?? AbortSignal.timeout(180000));
+      const value = await illustrationRequest(`external-connection/status${checkTunnel ? "?check=1" : ""}`, undefined, signal ?? AbortSignal.timeout(180000));
       if (current !== revision.current || signal?.aborted) return;
       const next = value as Connections;
       setData(next); setError("");
@@ -170,7 +184,7 @@ export function connectionStatus(connections: ExternalConnections, kind: Connect
   if (connections.error || (kind !== "workshop_tailscale" && connections.data?.gateway.status === "error")) return { text: "확인 불가", tone: "error" };
   const state = connections.data?.[kind];
   if (!state) return { text: "확인 중", tone: "pending" };
-  if (state.status === "running" && state.url) return { text: "연결됨", tone: "connected" };
+  if (state.status === "running" && state.url) return reachabilityStatus[state.reachability?.state ?? "reachable"];
   if (state.auto_starting) return { text: "연결 중", tone: "pending" };
   if (state.status === "unavailable") return { text: "미설치", tone: "disconnected" };
   const feedbackEnableUrl = connections.feedback?.kind === kind && connections.feedback.error ? connections.feedback.enableUrl : "";
