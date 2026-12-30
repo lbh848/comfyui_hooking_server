@@ -161,7 +161,7 @@ export function BotLoraProject({ project, notify, onBack, onDuplicate }: {
         <section className="bot-lora-shared-tests" aria-label="공통 테스트 이미지"><div className="internal-lora-toolbar"><h2>공통 테스트 이미지</h2><button className="button secondary" onClick={() => setDialog({ kind: "picker", test: true })}>에셋에서 선택</button></div><p className="field-help">테스트 이미지가 없는 캐릭터는 공통 테스트 이미지로 LoRA 프리뷰를 생성합니다.</p>{images(undefined, true)}<details className="bot-lora-card-details" onToggle={event => { event.currentTarget.dataset.galleryRetain = String(event.currentTarget.open); }}><summary>프롬프트 ({detail.test_images.length}장)</summary>{prompts(undefined, true)}</details></section>
       </div>
       <aside className="bot-lora-settings" aria-label="봇 로라 공통 설정" tabIndex={0}>
-        <InternalLoraProgress category="bot" project={project} />
+        <InternalLoraProgress category="bot" project={project} notify={notify} />
         <div className="internal-lora-actions"><button className="button danger" disabled={busy} onClick={remove}><Trash2 size={14} />삭제</button><button className="button secondary" disabled={busy} onClick={onDuplicate}><Copy size={14} />복제</button></div>
         <Panel title="캐릭터 추가"><div className="bot-lora-sidebar-actions"><button className="button secondary" onClick={() => setDialog({ kind: "import" })}>봇에서 캐릭터 임포트</button><button className="button secondary" onClick={() => setDialog({ kind: "project-import" })}>봇 로라 프로젝트에서 캐릭터 임포트</button></div></Panel>
         <Panel title="테스트 이미지"><div className="bot-lora-sidebar-actions"><button className="button secondary" onClick={() => setDialog({ kind: "picker", test: true })}>에셋에서 선택</button></div></Panel>

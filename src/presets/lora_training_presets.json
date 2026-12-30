@@ -139,7 +139,8 @@
         "multi_img_folder_name": "soya_lora",
         "upscale": false,
         "optimizer_type": "Muon",
-        "max_train_epochs": 8
+        "max_train_epochs": 8,
+        "algo": "lora"
       }
     },
     {
@@ -188,7 +189,34 @@
         "optimizer_type": "Muon",
         "profile": "moss",
         "multi_img_folder_name": "soya_lora",
-        "upscale": false
+        "upscale": false,
+        "algo": "lora"
+      }
+    },
+    {
+      "id": "d0ca359022c547a982dbd1ad31624254",
+      "profile": "moss",
+      "name": "MOSS 그림체 LoKr SFT",
+      "settings": {
+        "il_rate": 0.0001,
+        "save_per_step": 200,
+        "save_after": 0,
+        "gen_w": 768,
+        "gen_h": 1024,
+        "resolution": 1024,
+        "dim": 100000,
+        "alpha": 100000,
+        "step_mode": "epochs",
+        "step_per_image": 8,
+        "total_steps": 8,
+        "max_train_epochs": 20,
+        "workflow_source_path": "data/comfy/user/default/workflows/배포_공방_LoRA학습_캐릭터_MOSS_SFT_V2_0.json",
+        "optimizer_type": "AdamW",
+        "profile": "moss",
+        "multi_img_folder_name": "soya_lora",
+        "upscale": false,
+        "algo": "lokr",
+        "factor": 8
       }
     }
   ]

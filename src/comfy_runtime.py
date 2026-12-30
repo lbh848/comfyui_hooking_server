@@ -1199,6 +1199,84 @@ async def post_comfy_free(session: ClientSession, base_url: str) -> None:
         response.raise_for_status()
 
 
+def _prompt_in_queue_entries(entries: Any, prompt_id: str) -> bool:
+    return isinstance(entries, list) and any(
+        isinstance(entry, list) and len(entry) > 1 and entry[1] == prompt_id
+        for entry in entries
+    )
+
+
+async def cancel_comfy_prompt(
+    base_url: str,
+    prompt_id: str,
+    *,
+    wait_until_stopped: bool = False,
+    timeout_seconds: float = 25.0,
+) -> bool:
+    """Best-effort dequeue or targeted interrupt for a single ComfyUI prompt."""
+    if not prompt_id:
+        return True
+    normalized_url = base_url.rstrip("/")
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=5, connect=2)) as session:
+            async with session.post(f"{normalized_url}/queue", json={"delete": [prompt_id]}):
+                pass
+            state: dict[str, Any] | None = None
+            async with session.get(f"{normalized_url}/queue") as response:
+                if response.status == 200:
+                    payload = await response.json()
+                    if isinstance(payload, dict):
+                        state = payload
+            running = state.get("queue_running") if state is not None else None
+            pending = state.get("queue_pending") if state is not None else None
+            if _prompt_in_queue_entries(running, prompt_id):
+                async with session.post(f"{normalized_url}/interrupt", json={"prompt_id": prompt_id}):
+                    pass
+            if not wait_until_stopped:
+                return True
+            deadline = time.monotonic() + timeout_seconds
+            last_interrupt_at = time.monotonic()
+            while time.monotonic() < deadline:
+                if not _prompt_in_queue_entries(running, prompt_id) and not _prompt_in_queue_entries(pending, prompt_id):
+                    return True
+                await asyncio.sleep(0.35)
+                try:
+                    async with session.get(f"{normalized_url}/queue") as response:
+                        if response.status != 200:
+                            continue
+                        payload = await response.json()
+                        if not isinstance(payload, dict):
+                            continue
+                        running = payload.get("queue_running")
+                        pending = payload.get("queue_pending")
+                except (ClientError, TimeoutError, ValueError) as exc:
+                    print(
+                        "[COMFY_RUNTIME] 중단 대기 중 큐 조회 실패(연결 불가로 중단 대기 종료): "
+                        f"url={normalized_url}, prompt_id={prompt_id}, error={type(exc).__name__}: {exc}"
+                    )
+                    return True
+                if _prompt_in_queue_entries(pending, prompt_id):
+                    async with session.post(f"{normalized_url}/queue", json={"delete": [prompt_id]}):
+                        pass
+                if _prompt_in_queue_entries(running, prompt_id) and time.monotonic() - last_interrupt_at >= 2.0:
+                    async with session.post(f"{normalized_url}/interrupt", json={"prompt_id": prompt_id}):
+                        pass
+                    last_interrupt_at = time.monotonic()
+            if not _prompt_in_queue_entries(running, prompt_id) and not _prompt_in_queue_entries(pending, prompt_id):
+                return True
+            print(
+                "[COMFY_RUNTIME] 경고: 제한 시간 안에 ComfyUI 작업 중지를 확인하지 못했습니다: "
+                f"url={normalized_url}, prompt_id={prompt_id}, timeout={timeout_seconds}s"
+            )
+            return False
+    except (ClientError, TimeoutError, ValueError) as exc:
+        print(
+            "[COMFY_RUNTIME] ComfyUI 중단 요청 실패: "
+            f"url={normalized_url}, prompt_id={prompt_id}, error={type(exc).__name__}: {exc}"
+        )
+        return False
+
+
 async def wait_for_comfy_memory_cleanup(
     session: ClientSession, base_url: str, *, timeout_seconds: float = 15.0
 ) -> tuple[bool, dict[str, Any] | None]:

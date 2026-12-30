@@ -34,7 +34,7 @@ import {
   subscribeWorkshopEvents,
 } from "./workshopEvents";
 import { isFinishedQueueItem } from "./workQueue";
-import { useWorkflowAutosave } from "./useWorkflowAutosave";
+import { diffPatch, useWorkflowAutosave } from "./useWorkflowAutosave";
 import { isMissingWorkflowFileError, WorkflowInstallShortcut } from "./WorkflowInstallShortcut";
 import {
   MOSS_REF_DEFAULT_MEGAPIXELS,
@@ -217,16 +217,6 @@ const sdxlPresetFields = [
 function snap16(value: number): number {
   const clamped = Math.max(256, Math.min(4096, Math.round(value)));
   return Math.max(256, Math.min(4096, Math.round(clamped / 16) * 16));
-}
-
-function diffPatch(current: NaiCompatSettings, saved: NaiCompatSettings): Partial<NaiCompatSettings> {
-  const patch: Record<string, unknown> = {};
-  for (const key of Object.keys(current) as (keyof NaiCompatSettings)[]) {
-    if (current[key] !== saved[key]) {
-      patch[key] = current[key];
-    }
-  }
-  return patch as Partial<NaiCompatSettings>;
 }
 
 function llmSlotLabel(slot: string): string {

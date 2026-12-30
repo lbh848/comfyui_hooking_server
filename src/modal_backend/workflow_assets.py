@@ -4,9 +4,14 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import time
 import traceback
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
+
+# 해시 진행 콜백이 받는 값: current_item, hashed_files, total_files, hashed_bytes, total_bytes.
+HashProgressCallback = Callable[[dict[str, Any]], None]
+_HASH_PROGRESS_INTERVAL_SECONDS = 1.0
 
 _LORA_INPUT_FIELDS = {"lora_name", "lora", "snapref_model"}
 _IMAGE_INPUT_FIELDS = {"image"}
@@ -149,8 +154,13 @@ def resolve_workflow_model_files(
     *,
     hash_cache: dict[str, tuple[int, int, str]] | None = None,
     include_hashes: bool = True,
+    progress_callback: HashProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """워크플로우가 실제로 언급하는 로컬 모델만 Modal 동기화 명세로 만든다."""
+    """워크플로우가 실제로 언급하는 로컬 모델만 Modal 동기화 명세로 만든다.
+
+    progress_callback을 주면 캐시에 없는 파일을 해시하는 동안 진행 상황을 최대
+    초당 1회, 그리고 마지막에 한 번 더 알린다.
+    """
 
     lookup = model_index.get("lookup")
     if not isinstance(lookup, Mapping):
@@ -172,11 +182,47 @@ def resolve_workflow_model_files(
             for entry in lookup.get(normalized, []):
                 selected[str(entry["source_path"])] = dict(entry)
 
+    def cached_digest(source_path: str) -> str | None:
+        entry = selected[source_path]
+        cached = hash_cache.get(source_path) if hash_cache is not None else None
+        if cached is not None and cached[:2] == (int(entry["size"]), int(entry["mtime_ns"])):
+            return cached[2]
+        return None
+
+    ordered_paths = sorted(selected, key=str.casefold)
+    hash_progress = {
+        "current_item": "",
+        "hashed_files": 0,
+        "total_files": 0,
+        "hashed_bytes": 0,
+        "total_bytes": 0,
+    }
+    last_report = 0.0
+
+    def report_hash_progress(*, force: bool = False) -> None:
+        nonlocal last_report
+        if progress_callback is None:
+            return
+        now = time.monotonic()
+        if not force and now - last_report < _HASH_PROGRESS_INTERVAL_SECONDS:
+            return
+        last_report = now
+        progress_callback(dict(hash_progress))
+
+    def on_hash_chunk(chunk_bytes: int) -> None:
+        hash_progress["hashed_bytes"] += chunk_bytes
+        report_hash_progress()
+
+    if include_hashes and progress_callback is not None:
+        pending = [path for path in ordered_paths if cached_digest(path) is None]
+        hash_progress["total_files"] = len(pending)
+        hash_progress["total_bytes"] = sum(int(selected[path]["size"]) for path in pending)
+
     next_cache: dict[str, tuple[int, int, str]] = {}
     model_files: list[dict[str, Any]] = []
     lora_files: list[dict[str, Any]] = []
     size_bytes = 0
-    for source_path in sorted(selected, key=str.casefold):
+    for source_path in ordered_paths:
         entry = selected[source_path]
         size = int(entry["size"])
         mtime_ns = int(entry["mtime_ns"])
@@ -186,11 +232,15 @@ def resolve_workflow_model_files(
             "size": size,
         }
         if include_hashes:
-            cached = hash_cache.get(source_path) if hash_cache is not None else None
-            if cached is not None and cached[:2] == (size, mtime_ns):
-                digest = cached[2]
-            else:
-                digest = _sha256(Path(source_path))
+            digest = cached_digest(source_path)
+            if digest is None:
+                hash_progress["current_item"] = Path(source_path).name
+                report_hash_progress()
+                digest = _sha256(
+                    Path(source_path),
+                    on_chunk=on_hash_chunk if progress_callback is not None else None,
+                )
+                hash_progress["hashed_files"] += 1
             payload["sha256"] = digest
             next_cache[source_path] = (size, mtime_ns, digest)
         size_bytes += size
@@ -201,6 +251,9 @@ def resolve_workflow_model_files(
 
     if hash_cache is not None and include_hashes:
         hash_cache.update(next_cache)
+    if include_hashes and hash_progress["total_files"]:
+        hash_progress["current_item"] = ""
+        report_hash_progress(force=True)
     return {
         "model_files": model_files,
         "lora_files": lora_files,
@@ -649,11 +702,13 @@ def _workflow_cache_paths(workflow: Mapping[str, Any]) -> list[str]:
     return list(dict.fromkeys(result))
 
 
-def _sha256(path: Path) -> str:
+def _sha256(path: Path, *, on_chunk: Callable[[int], None] | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         while chunk := handle.read(8 * 1024 * 1024):
             digest.update(chunk)
+            if on_chunk is not None:
+                on_chunk(len(chunk))
     return digest.hexdigest()
 
 

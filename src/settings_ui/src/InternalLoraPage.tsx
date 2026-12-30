@@ -178,7 +178,7 @@ function ProjectDetail({ category, project, notify, onBack, onDuplicate }: { cat
   return <>
     <div className="internal-lora-toolbar"><button className="button" onClick={onBack}><ArrowLeft size={15} />프로젝트 목록</button><div className="internal-lora-heading"><h2>{project.name}</h2><span>{loraProjectLabel(project)}</span></div><div className="internal-lora-actions">{category !== "style" && <button className="button" onClick={onDuplicate}><Copy size={15} />복제</button>}<DeleteProjectButton context={context} notify={notify} onDeleted={onBack} onError={setError} /></div></div>
     {error && <p className="field-error" role="alert">{error}</p>}
-    <InternalLoraProgress category={category} project={project} />
+    <InternalLoraProgress category={category} project={project} notify={notify} />
     <div className="internal-lora-toolbar"><LoraTabs values={{ training: "학습용 이미지", test: "테스트 이미지", config: "학습 설정", results: "학습된 LoRA" }} value={view} onChange={setView} label="프로젝트 관리" /></div>
     {!detail ? <p role="status">프로젝트를 불러오는 중입니다…</p> : <div role="tabpanel" aria-label={{ training: "학습용 이미지", test: "테스트 이미지", config: "학습 설정", results: "학습된 LoRA" }[view]}>
       {(view === "training" || view === "test") && <InternalLoraImages key={view} context={context} detail={detail} test={view === "test"} refresh={refresh} notify={notify} />}

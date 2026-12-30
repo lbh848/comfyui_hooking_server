@@ -8,18 +8,22 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
 import io
 import os
 from pathlib import Path, PurePosixPath
+import re
 import sys
 import time
 import traceback
+from typing import Any, Mapping
 
 import modal
 from modal._logs import LogsFilters, tail_logs
+from modal._utils.async_utils import synchronize_api
 from modal._server import _Server
 from modal.client import _Client
 from modal_proto import api_pb2
@@ -31,17 +35,64 @@ from remote_comfy_vram import normalize_remote_comfy_vram_mode
 MODEL_SYNC_MANIFEST_PATH = "/.soya-local-model-sync-manifest.json"
 # 기존 사용자 LoRA Volume의 동기화 기록을 그대로 이어받는다.
 LORA_SYNC_MANIFEST_PATH = "/.soya-sync-manifest.json"
+# 검증 삭제 1회 호출의 시간 예산. 서비스의 명령 제한(120초) 안에 응답해야 하므로 해시
+# 확인은 50초, 삭제는 시작부터 85초까지만 하고 남은 파일은 pending으로 다음 호출에 넘긴다.
+LORA_DELETE_VERIFY_BUDGET_SECONDS = 50.0
+LORA_DELETE_TOTAL_BUDGET_SECONDS = 85.0
+LORA_DELETE_CHUNK_FILES = 20
 LORA_MANAGER_METADATA_SUFFIX = ".metadata.json"
 INSTALL_PROGRESS_PREFIX = "@@SOYA_MODAL_PROGRESS@@"
 CALL_STARTED_LOG_PREFIX = "@@SOYA_MODAL_CALL_STARTED@@"
+CALL_ID_PREFIX = "@@SOYA_MODAL_CALL_ID@@"
 WORKFLOW_PROGRESS_PREFIX = "@@SOYA_MODAL_WORKFLOW_PROGRESS@@"
 DOWNLOAD_PROGRESS_PREFIX = "@@SOYA_MODAL_DOWNLOAD_PROGRESS@@"
 CALL_START_POLL_SECONDS = 3.0
 CALL_START_LOG_TAIL_ENTRIES = 1000
+# import 단계에서 죽은 컨테이너 로그는 호출 로그에 붙지 않을 수 있어, 원격 메서드
+# 진입 전에는 배포 App 로그도 주기적으로 확인한다.
+STARTUP_APP_LOG_CHECK_SECONDS = 12.0
+STARTUP_APP_LOG_TIMEOUT_SECONDS = 8.0
+STARTUP_APP_LOG_CLOCK_SKEW_SECONDS = 30.0
 
 
 class ModalContainerStartRetryLimitError(RuntimeError):
     """배포 App의 컨테이너 시작 반복이 사용자 설정 한도를 넘었다."""
+
+
+class ModalContainerStartupFailedError(ModalContainerStartRetryLimitError):
+    """컨테이너가 원격 메서드 진입 전 시작 단계에서 반복해서 실패했다."""
+
+
+class ModalCallWaitTimeoutError(TimeoutError):
+    """로컬 결과 대기 시간이 끝나 원격 호출을 포기했다."""
+
+
+# Modal이 컨테이너 시작(import) 단계 실패를 system 로그로 남기는 문구(2026-12-29
+# 실제 장애 로그 기준). 컨테이너 하나가 "failed during startup"(task id 없음)과
+# "Runner failed with exception"(task id 있음)을 함께 남기므로 종류별로 세고
+# 가장 많은 종류를 실패 횟수로 본다.
+STARTUP_FAILURE_LOG_SOURCE = "system"
+STARTUP_FAILURE_LOG_MARKERS = (
+    ("failed_during_startup", re.compile(r"^Function \S+ failed during startup\.?$")),
+    ("runner_failed", re.compile(r"^Runner failed with exception: ")),
+    ("crash_loop", re.compile(r"^Function \S+ is crash-looping\b")),
+)
+STARTUP_EXCEPTION_LINE_PATTERN = re.compile(
+    r"^(?:[A-Za-z_][\w]*\.)*[A-Za-z_]\w*(?:Error|Exception|Exit|Interrupt):\s.*$"
+)
+RUNNER_FAILED_EXCEPTION_PATTERN = re.compile(r"^Runner failed with exception:\s*(.+)$")
+
+
+@dataclass
+class CallLogObservations:
+    started: bool = False
+    container_ids: set[str] = field(default_factory=set)
+    progress_events: list[dict] = field(default_factory=list)
+    # 종류 -> {(timestamp, 정규화 메시지): container/task id 또는 ""}
+    startup_failures: dict[str, dict[tuple, str]] = field(default_factory=dict)
+    # container/task id("" = 알 수 없음) -> 마지막 예외 줄
+    startup_exceptions: dict[str, str] = field(default_factory=dict)
+    runner_exception: str = ""
 
 
 def _container_start_max_retries(payload: dict) -> int:
@@ -54,22 +105,99 @@ def _container_start_max_retries(payload: dict) -> int:
     return retries
 
 
-def _call_log_observations(call) -> tuple[bool, set[str], list[dict]]:
-    """FunctionCall 로그에서 시작 완료, 컨테이너, 진행 이벤트를 함께 읽는다."""
-    started = False
-    container_ids: set[str] = set()
-    progress_events: list[dict] = []
+def _log_timestamp_seconds(value) -> float:
+    if isinstance(value, datetime):
+        return value.timestamp()
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _record_startup_failure_log(
+    observations: CallLogObservations,
+    *,
+    timestamp: float,
+    message: str,
+    source: str,
+    container_id: str,
+) -> None:
+    """호출 로그와 App 로그가 함께 쓰는 컨테이너 시작 실패 파서.
+
+    매 폴링마다 같은 로그 꼬리를 다시 읽고 같은 줄이 두 출처에 함께 나올 수
+    있으므로, 정규화한 (timestamp, 메시지)를 키로 쓰고 container/task id가 있으면
+    컨테이너 단위로 센다.
+    """
+    message = str(message or "").replace("\x00", "").rstrip()
+    container_id = str(container_id or "").strip()
+    for line in message.splitlines():
+        line = line.strip()
+        if STARTUP_EXCEPTION_LINE_PATTERN.match(line):
+            observations.startup_exceptions[container_id] = line
+    if source != STARTUP_FAILURE_LOG_SOURCE:
+        return
+    entry_key = (round(float(timestamp or 0.0), 6), message)
+    for kind, pattern in STARTUP_FAILURE_LOG_MARKERS:
+        if pattern.match(message):
+            failures = observations.startup_failures.setdefault(kind, {})
+            failures[entry_key] = failures.get(entry_key) or container_id
+    runner_match = RUNNER_FAILED_EXCEPTION_PATTERN.match(message)
+    if runner_match:
+        observations.runner_exception = runner_match.group(1).strip()
+
+
+def _merge_startup_failures(
+    target: CallLogObservations,
+    source: CallLogObservations,
+) -> None:
+    for kind, failures in source.startup_failures.items():
+        merged = target.startup_failures.setdefault(kind, {})
+        for entry_key, container_id in failures.items():
+            merged[entry_key] = merged.get(entry_key) or container_id
+    target.startup_exceptions.update(source.startup_exceptions)
+    if source.runner_exception:
+        target.runner_exception = source.runner_exception
+
+
+def _startup_failure_count(observations: CallLogObservations) -> int:
+    """종류별로 서로 다른 컨테이너(id 없는 줄은 줄 단위) 수를 세어 최댓값을 쓴다."""
+    counts = []
+    for failures in observations.startup_failures.values():
+        containers = {container_id for container_id in failures.values() if container_id}
+        unattributed = sum(1 for container_id in failures.values() if not container_id)
+        counts.append(len(containers) + unattributed)
+    return max(counts, default=0)
+
+
+def _startup_failure_exception(observations: CallLogObservations) -> str:
+    """시작에 실패한 컨테이너의 예외 줄을 우선하고, 없으면 Runner 실패 문구를 쓴다."""
+    failed_containers = {
+        container_id
+        for failures in observations.startup_failures.values()
+        for container_id in failures.values()
+        if container_id
+    }
+    for container_id, line in reversed(observations.startup_exceptions.items()):
+        if container_id in failed_containers:
+            return line
+    return observations.runner_exception
+
+
+def _call_log_observations(call) -> CallLogObservations:
+    """FunctionCall 로그에서 시작 완료, 컨테이너, 진행 이벤트, 시작 실패를 함께 읽는다."""
+    observations = CallLogObservations()
     for entry in call.logs.tail(entries=CALL_START_LOG_TAIL_ENTRIES):
         message = str(getattr(entry, "message", "") or "")
+        context_ids = list(getattr(entry, "context_ids", None) or [])
         if message.startswith(CALL_STARTED_LOG_PREFIX):
-            started = True
+            observations.started = True
         if message.startswith(WORKFLOW_PROGRESS_PREFIX):
             raw_event = message[len(WORKFLOW_PROGRESS_PREFIX) :].strip()
             try:
                 event = json.loads(raw_event)
                 if not isinstance(event, dict):
                     raise TypeError("Modal 워크플로우 진행 이벤트는 객체여야 합니다.")
-                progress_events.append(event)
+                observations.progress_events.append(event)
             except Exception as exc:
                 print(
                     "[MODAL_CLIENT] 워크플로우 진행 로그 파싱 실패: "
@@ -77,21 +205,20 @@ def _call_log_observations(call) -> tuple[bool, set[str], list[dict]]:
                     file=sys.stderr,
                 )
                 traceback.print_exc(file=sys.stderr)
-        context_ids = list(getattr(entry, "context_ids", None) or [])
         # Modal 1.5 FunctionCall 로그 컨텍스트는 [input_id, container_id]다.
         # container_id가 없는 레코드에서 input_id를 컨테이너로 오인하지 않는다.
-        if len(context_ids) < 2:
-            continue
-        container_id = str(context_ids[-1] or "").strip()
+        container_id = str(context_ids[-1] or "").strip() if len(context_ids) >= 2 else ""
+        # 컨테이너 시작 실패는 context_ids가 비어 있어도 센다.
+        _record_startup_failure_log(
+            observations,
+            timestamp=_log_timestamp_seconds(getattr(entry, "timestamp", None)),
+            message=message,
+            source=str(getattr(entry, "source", "") or ""),
+            container_id=container_id,
+        )
         if container_id:
-            container_ids.add(container_id)
-    return started, container_ids, progress_events
-
-
-def _call_start_observations(call) -> tuple[bool, set[str]]:
-    """기존 시작 감시 호출자를 위한 하위 호환 래퍼."""
-    started, container_ids, _progress_events = _call_log_observations(call)
-    return started, container_ids
+            observations.container_ids.add(container_id)
+    return observations
 
 
 def _cancel_function_call(
@@ -119,21 +246,98 @@ def _wait_for_call_with_start_retry_limit(
     max_retries: int,
     operation: str,
     stream_progress: bool = False,
+    app_log_scope: Mapping[str, Any] | None = None,
 ):
-    """컨테이너 시작 반복을 감시하다 원격 메서드 진입 후 일반 대기로 전환한다."""
+    """컨테이너 시작 반복을 감시하다 원격 메서드 진입 후 일반 대기로 전환한다.
+
+    ``app_log_scope``가 있으면 원격 메서드 진입 전까지 배포 App 로그에서 같은
+    함수의 시작 실패도 함께 센다. 키: app_name, environment, function_names,
+    function_ids.
+    """
     allowed_attempts = max_retries + 1
     deadline = time.monotonic() + max(1, int(timeout_seconds))
+    app_log_since = time.time() - STARTUP_APP_LOG_CLOCK_SKEW_SECONDS
+    next_app_log_check = time.monotonic() + STARTUP_APP_LOG_CHECK_SECONDS
     observed_container_ids: set[str] = set()
+    observed_startup = CallLogObservations()
     monitoring_start = True
     last_progress_sequence = 0
 
-    def observe_call_logs() -> bool:
+    def app_log_startup_observations() -> CallLogObservations | None:
+        """App 로그 보조 감시. 실패해도 호출을 실패시키지 않고 계속 기다린다."""
+        nonlocal next_app_log_check
+        if not app_log_scope or time.monotonic() < next_app_log_check:
+            return None
+        next_app_log_check = time.monotonic() + STARTUP_APP_LOG_CHECK_SECONDS
+        try:
+            return _startup_app_log_observations(
+                str(app_log_scope["app_name"]),
+                str(app_log_scope["environment"]),
+                tuple(str(name) for name in app_log_scope.get("function_names") or ()),
+                tuple(str(value) for value in app_log_scope.get("function_ids") or () if value),
+                app_log_since,
+            )
+        except Exception as exc:
+            print(
+                f"[MODAL_CLIENT] {operation} App 로그 시작 실패 확인 생략: "
+                f"error={type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            return None
+
+    def startup_failure_count() -> int:
+        return _startup_failure_count(observed_startup)
+
+    def startup_failure_detail() -> str:
+        exception = _startup_failure_exception(observed_startup)
+        if exception:
+            return f" 로그에 기록된 오류: {exception}"
+        return " 자세한 오류는 Modal 로그를 확인하세요."
+
+    def observe_call_logs(*, check_startup_failures: bool = True) -> bool:
         nonlocal last_progress_sequence
-        if stream_progress:
-            started, container_ids, progress_events = _call_log_observations(call)
-        else:
-            started, container_ids = _call_start_observations(call)
-            progress_events = []
+        observations = _call_log_observations(call)
+        started = observations.started
+        container_ids = observations.container_ids
+        progress_events = observations.progress_events if stream_progress else []
+        previous_failures = startup_failure_count()
+        _merge_startup_failures(observed_startup, observations)
+        if check_startup_failures and monitoring_start and not started:
+            app_observations = app_log_startup_observations()
+            if app_observations is not None:
+                _merge_startup_failures(observed_startup, app_observations)
+        failed_starts = startup_failure_count()
+        if failed_starts != previous_failures:
+            print(
+                f"[MODAL_CLIENT] {operation} 컨테이너 시작 실패 감지: "
+                f"failed_starts={failed_starts}/{allowed_attempts}, "
+                f"max_retries={max_retries}, "
+                f"exception={_startup_failure_exception(observed_startup) or '-'}",
+                file=sys.stderr,
+            )
+        # 원격 메서드 진입이 확인되면 앞선 실패는 재시도로 극복된 것이다.
+        if (
+            check_startup_failures
+            and monitoring_start
+            and not started
+            and failed_starts > max_retries
+        ):
+            print(
+                f"[MODAL_CLIENT] {operation} 컨테이너 시작 실패 한도 초과: "
+                f"failed_starts={failed_starts}, max_retries={max_retries}, "
+                "원격 호출과 실행 컨테이너를 취소합니다.",
+                file=sys.stderr,
+            )
+            _cancel_function_call(
+                call,
+                operation=operation,
+                terminate_containers=True,
+            )
+            raise ModalContainerStartupFailedError(
+                f"Modal {operation} 컨테이너가 시작 단계에서 실패해 취소되었습니다 "
+                f"(시작 실패 {failed_starts}회, 허용 추가 재시도 {max_retries}회)."
+                + startup_failure_detail()
+            )
         previous_count = len(observed_container_ids)
         observed_container_ids.update(container_ids)
         observed_count = len(observed_container_ids)
@@ -189,12 +393,23 @@ def _wait_for_call_with_start_retry_limit(
             print(
                 f"[MODAL_CLIENT] {operation} 결과 대기 시간 초과: "
                 f"timeout_seconds={timeout_seconds}, "
-                f"observed_container_starts={len(observed_container_ids)}",
+                f"observed_container_starts={len(observed_container_ids)}, "
+                f"failed_starts={startup_failure_count()}",
                 file=sys.stderr,
             )
-            raise TimeoutError(
-                f"Modal {operation} 결과가 {timeout_seconds}초 안에 도착하지 않았습니다."
+            message = f"Modal {operation} 결과가 {timeout_seconds}초 안에 도착하지 않았습니다."
+            if startup_failure_count():
+                message += (
+                    f" 대기 중 컨테이너 시작 실패가 {startup_failure_count()}회 기록되었습니다."
+                    + startup_failure_detail()
+                )
+            # 결과를 더 기다리지 않고 호출을 포기하므로 실행 컨테이너까지 정리한다.
+            _cancel_function_call(
+                call,
+                operation=operation,
+                terminate_containers=True,
             )
+            raise ModalCallWaitTimeoutError(message)
 
         wait_seconds = (
             min(CALL_START_POLL_SECONDS, remaining)
@@ -205,7 +420,8 @@ def _wait_for_call_with_start_retry_limit(
             result = call.get(timeout=wait_seconds)
             if stream_progress:
                 try:
-                    observe_call_logs()
+                    # 결과가 이미 도착했으므로 앞선 시작 실패로 성공 결과를 버리지 않는다.
+                    observe_call_logs(check_startup_failures=False)
                 except ModalContainerStartRetryLimitError:
                     raise
                 except Exception as monitor_exc:
@@ -274,8 +490,14 @@ def _emit_download_progress(event: str, **payload) -> None:
     )
 
 
+class LoraVolumeMissingError(RuntimeError):
+    """삭제 대상 LoRA Volume이나 그 환경이 없다. 재시도해도 달라지지 않는다."""
+
+
 def _error_reason(exc: Exception) -> str:
     """Map concrete SDK failures to stable reasons consumed by the UI."""
+    if isinstance(exc, LoraVolumeMissingError):
+        return "volume_missing"
     if isinstance(exc, modal.exception.NotFoundError):
         return "app_not_deployed"
     if isinstance(
@@ -333,6 +555,33 @@ def _dynamic_worker_function(payload: dict, function_name: str) -> modal.Functio
         gpu=_worker_gpu(payload),
         env=_worker_environment(payload),
     )
+
+
+def _startup_app_log_scope(
+    payload: dict,
+    function_name: str,
+    function: Any = None,
+) -> dict:
+    """시작 실패 App 로그 보조 감시 범위. runtime_logs와 같은 App/환경/프로필을 쓴다."""
+    function_ids: list[str] = []
+    if function is not None:
+        try:
+            object_id = str(getattr(function, "object_id", "") or "")
+        except Exception as exc:
+            print(
+                f"[MODAL_CLIENT] {function_name} function_id 확인 생략: "
+                f"error={type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            object_id = ""
+        if object_id:
+            function_ids.append(object_id)
+    return {
+        "app_name": str(payload["app_name"]),
+        "environment": str(payload["environment"]),
+        "function_names": (function_name,),
+        "function_ids": tuple(function_ids),
+    }
 
 
 def _web_app_name(payload: dict) -> str:
@@ -916,6 +1165,26 @@ def _lora_volume(payload: dict, *, create_if_missing: bool) -> modal.Volume:
     )
 
 
+def _existing_lora_volume(payload: dict) -> modal.Volume:
+    """삭제용 LoRA Volume. 없는 Volume·환경의 목록 조회는 '파일 없음'과 구별되지 않으므로 먼저 확인한다."""
+    volume = _lora_volume(payload, create_if_missing=False)
+    try:
+        volume.hydrate()
+    except modal.exception.NotFoundError as exc:
+        # Volume이 없을 때와 환경 자체가 없을 때 모두 NotFoundError다.
+        print(
+            "[MODAL_CLIENT] 원격 LoRA Volume 없음: "
+            f"volume={payload['app_name']}-loras, environment={payload['environment']}, "
+            f"error={exc}",
+            file=sys.stderr,
+        )
+        raise LoraVolumeMissingError(
+            f"원격 LoRA Volume이 없습니다: {payload['app_name']}-loras "
+            f"(environment={payload['environment']})"
+        ) from exc
+    return volume
+
+
 def _video_volume(payload: dict, *, create_if_missing: bool) -> modal.Volume:
     return modal.Volume.from_name(
         f"{str(payload['app_name'])}-videos",
@@ -1043,6 +1312,25 @@ def _lora_delete_target_exists(
         ):
             return True
     return False
+
+
+def _lora_file_metadata(volume: modal.Volume, remote_paths: list[str]) -> dict[str, tuple[int, int]]:
+    """원격 LoRA 파일의 (크기, mtime)을 부모 폴더별 목록 한 번으로 얻는다. 없는 파일은 빠진다."""
+    metadata: dict[str, tuple[int, int]] = {}
+    for parent in sorted({path.rpartition("/")[0] for path in remote_paths}):
+        try:
+            entries = volume.listdir(f"/{parent}", recursive=False)
+        except (FileNotFoundError, modal.exception.NotFoundError):
+            continue
+        for entry in entries:
+            if str(getattr(getattr(entry, "type", None), "name", "") or "") != "FILE":
+                continue
+            path = str(getattr(entry, "path", "") or "").replace("\\", "/").lstrip("/")
+            metadata[path] = (
+                max(0, int(getattr(entry, "size", 0) or 0)),
+                int(getattr(entry, "mtime", 0) or 0),
+            )
+    return metadata
 
 
 def _delete_lora_paths(
@@ -1182,6 +1470,14 @@ def generate(payload: dict) -> dict:
         payload.get("video_job_id"),
         list(payload.get("capture_input_paths") or []),
     )
+    call_id = str(getattr(call, "object_id", "") or "").strip()
+    if call_id:
+        print(
+            CALL_ID_PREFIX
+            + json.dumps({"call_id": call_id}, ensure_ascii=False, separators=(",", ":")),
+            file=sys.stderr,
+            flush=True,
+        )
     try:
         remote_result = _wait_for_call_with_start_retry_limit(
             call,
@@ -1189,8 +1485,10 @@ def generate(payload: dict) -> dict:
             max_retries=_container_start_max_retries(payload),
             operation="generate",
             stream_progress=True,
+            app_log_scope=_startup_app_log_scope(payload, "ComfyWorker"),
         )
-    except ModalContainerStartRetryLimitError:
+    except (ModalContainerStartRetryLimitError, ModalCallWaitTimeoutError):
+        # 대기 helper가 이미 terminate_containers=True로 취소했다.
         raise
     except Exception:
         _cancel_function_call(
@@ -1372,6 +1670,9 @@ def download_lora_artifacts(payload: dict) -> dict:
         )
         total_bytes += expected_size
 
+    # 읽기 전에 (크기, mtime)을 기록한다. 다운로드 중이나 뒤에 다시 쓰인 파일은 mtime이
+    # 달라져 검증 삭제 대상에서 빠진다.
+    remote_metadata = _lora_file_metadata(volume, [item["remote_path"] for item in normalized])
     _emit_download_progress(
         "batch_start",
         total_files=len(normalized),
@@ -1441,11 +1742,13 @@ def download_lora_artifacts(payload: dict) -> dict:
             )
             traceback.print_exc(file=sys.stderr)
             raise
+        listed_size, listed_mtime = remote_metadata.get(artifact["remote_path"], (-1, 0))
         downloaded.append(
             {
                 **artifact,
                 "path": str(target),
                 "sha256": file_digest.hexdigest(),
+                "mtime": listed_mtime if listed_size == artifact["size"] else 0,
             }
         )
         _emit_download_progress(
@@ -1567,6 +1870,20 @@ def download_video_artifact(payload: dict) -> dict:
     }
 
 
+def cancel_call(payload: dict) -> dict:
+    call_id = str(payload.get("call_id") or "").strip()
+    if not call_id:
+        raise ValueError("취소할 Modal 호출 ID가 필요합니다.")
+    terminate_containers = bool(payload.get("terminate_containers", True))
+    call = modal.FunctionCall.from_id(call_id)
+    call.cancel(terminate_containers=terminate_containers)
+    return {
+        "cancelled": True,
+        "call_id": call_id,
+        "terminate_containers": terminate_containers,
+    }
+
+
 def convert_workflow(payload: dict) -> dict:
     # 변환은 동기화 없이 원격 ComfyUI에 바로 맡긴다. 모델 동기화는 수동 install 경로에서만.
     worker_cls = _worker_cls(payload)
@@ -1578,8 +1895,10 @@ def convert_workflow(payload: dict) -> dict:
             timeout_seconds=timeout_seconds,
             max_retries=_container_start_max_retries(payload),
             operation="convert_workflow",
+            app_log_scope=_startup_app_log_scope(payload, "ComfyWorker"),
         )
-    except ModalContainerStartRetryLimitError:
+    except (ModalContainerStartRetryLimitError, ModalCallWaitTimeoutError):
+        # 대기 helper가 이미 terminate_containers=True로 취소했다.
         raise
     except Exception:
         _cancel_function_call(
@@ -1694,8 +2013,10 @@ def gpu_probe(payload: dict) -> dict:
             timeout_seconds=900,
             max_retries=_container_start_max_retries(payload),
             operation="gpu_probe",
+            app_log_scope=_startup_app_log_scope(payload, "gpu_probe", probe),
         )
-    except ModalContainerStartRetryLimitError:
+    except (ModalContainerStartRetryLimitError, ModalCallWaitTimeoutError):
+        # 대기 helper가 이미 terminate_containers=True로 취소했다.
         raise
     except Exception:
         _cancel_function_call(
@@ -1863,6 +2184,7 @@ async def _tail_deployed_app_logs(
     environment: str,
     app_role: str,
     entries: int,
+    since: datetime | None = None,
 ) -> list[dict]:
     deployed = await client.stub.AppGetByDeploymentName(
         api_pb2.AppGetByDeploymentNameRequest(
@@ -1875,7 +2197,27 @@ async def _tail_deployed_app_logs(
         raise modal.exception.NotFoundError(
             f"Modal App이 배포되어 있지 않습니다: app={app_name}"
         )
+    return await _app_log_records(
+        client,
+        app_id=app_id,
+        app_name=app_name,
+        app_role=app_role,
+        entries=entries,
+        since=since,
+    )
 
+
+async def _app_log_records(
+    client: _Client,
+    *,
+    app_id: str,
+    app_name: str,
+    app_role: str,
+    entries: int,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> list[dict]:
+    """App 로그를 화면/감시용 레코드로 바꾼다. since가 있으면 한 번만 조회한다."""
     function_names: dict[str, str] = {}
     try:
         layout = await client.stub.AppGetLayout(
@@ -1898,10 +2240,16 @@ async def _tail_deployed_app_logs(
         client,
         app_id,
         entries,
+        since=since,
+        until=until,
         filters=LogsFilters(),
     ):
         function_id = str(batch.function_id or batch.root_function_id or "")
-        function_name = function_names.get(function_id, "")
+        root_function_id = str(batch.root_function_id or "")
+        # with_options로 만든 동적 함수는 별도 function_id를 쓰므로 원본 함수 id로도 찾는다.
+        function_name = function_names.get(function_id, "") or function_names.get(
+            root_function_id, ""
+        )
         for item in batch.items:
             message = str(item.data or "").replace("\x00", "").rstrip("\r\n")
             if not message:
@@ -1933,6 +2281,7 @@ async def _tail_deployed_app_logs(
                     "app_name": app_name,
                     "app_id": app_id,
                     "function_id": function_id,
+                    "root_function_id": root_function_id,
                     "function_name": function_name,
                     "container_id": str(item.container_id or batch.task_id or ""),
                     "function_call_id": str(item.function_call_id or ""),
@@ -1940,6 +2289,85 @@ async def _tail_deployed_app_logs(
                 }
             )
     return records
+
+
+def _app_log_record_matches_function(
+    record: Mapping[str, Any],
+    function_names: tuple[str, ...],
+    function_ids: tuple[str, ...],
+) -> bool:
+    """App 로그 레코드가 감시 중인 함수(클래스면 그 메서드 포함)의 것인지 판정한다."""
+    record_ids = {
+        str(record.get("function_id") or ""),
+        str(record.get("root_function_id") or ""),
+    } - {""}
+    if record_ids.intersection(function_ids):
+        return True
+    record_name = str(record.get("function_name") or "")
+    return any(
+        record_name == name or record_name.startswith(f"{name}.")
+        for name in function_names
+        if name
+    )
+
+
+async def _startup_app_log_observations_async(
+    app_name: str,
+    environment: str,
+    function_names: tuple[str, ...],
+    function_ids: tuple[str, ...],
+    since_timestamp: float,
+) -> CallLogObservations:
+    async def read_records() -> list[dict]:
+        client = await _Client.from_env()
+        return await _tail_deployed_app_logs(
+            client,
+            app_name=app_name,
+            environment=environment,
+            app_role="worker",
+            entries=CALL_START_LOG_TAIL_ENTRIES,
+            # 시작 시각을 하한으로 주면 tail_logs가 창을 넓혀 가며 여러 번 조회하지 않는다.
+            since=datetime.fromtimestamp(since_timestamp, timezone.utc),
+        )
+
+    records = await asyncio.wait_for(
+        read_records(),
+        timeout=STARTUP_APP_LOG_TIMEOUT_SECONDS,
+    )
+    return _startup_observations_from_app_records(
+        records,
+        function_names,
+        function_ids,
+        since_timestamp,
+    )
+
+
+def _startup_observations_from_app_records(
+    records: list[dict],
+    function_names: tuple[str, ...],
+    function_ids: tuple[str, ...],
+    since_timestamp: float,
+) -> CallLogObservations:
+    observations = CallLogObservations()
+    for record in records:
+        timestamp = _log_timestamp_seconds(record.get("time"))
+        if timestamp < since_timestamp:
+            continue
+        if not _app_log_record_matches_function(record, function_names, function_ids):
+            continue
+        _record_startup_failure_log(
+            observations,
+            timestamp=timestamp,
+            message=str(record.get("message") or ""),
+            source=str(record.get("source") or ""),
+            container_id=str(record.get("container_id") or ""),
+        )
+    return observations
+
+
+# 동기 Modal API(FunctionCall.get 등)가 이미 쓰는 SDK 이벤트 루프와 클라이언트에서
+# 실행해야 별도 asyncio.run 루프와 섞여 교착되지 않는다.
+_startup_app_log_observations = synchronize_api(_startup_app_log_observations_async)
 
 
 async def _runtime_logs_async(payload: dict) -> dict:
@@ -1999,7 +2427,7 @@ def runtime_logs(payload: dict) -> dict:
 
 def delete_lora_prefix(payload: dict) -> dict:
     prefix = _safe_managed_lora_path(payload["remote_prefix"])
-    volume = _lora_volume(payload, create_if_missing=True)
+    volume = _existing_lora_volume(payload)
     _delete_lora_paths(volume, [prefix], recursive=True)
     return {"deleted_prefix": prefix}
 
@@ -2010,20 +2438,54 @@ def delete_lora_paths(payload: dict) -> dict:
         print("[MODAL_CLIENT] 삭제할 원격 LoRA 파일 목록이 비어 있습니다.", file=sys.stderr)
         raise ValueError("삭제할 원격 LoRA 파일이 없습니다.")
     paths = [_safe_managed_lora_path(str(path)) for path in raw_paths]
-    volume = _lora_volume(payload, create_if_missing=False)
+    volume = _existing_lora_volume(payload)
     return _delete_lora_paths(volume, paths, recursive=False)
 
 
 def delete_lora_artifacts(payload: dict) -> dict:
-    """다운로드한 내용과 현재 원격 파일이 같을 때만 정확한 파일을 삭제한다."""
+    """다운로드한 내용과 현재 원격 파일이 같을 때만 정확한 파일을 삭제한다.
+
+    다운로드 때 기록한 (크기, mtime)이 현재 폴더 목록과 같으면 내용을 다시 읽지 않는다.
+    mtime 기록이 없는 항목만 해시로 확인한다. 시간 예산을 넘긴 파일은 pending으로
+    돌려주고, 이미 지운 파일은 다음 호출의 목록에서 빠지므로 진행이 호출 사이에 이어진다.
+    partial_ok가 없으면(이전 서비스) pending을 실패로 알려 outbox가 항목을 유지하게 한다.
+    """
     raw_artifacts = payload.get("remote_artifacts") or []
     if not isinstance(raw_artifacts, list) or not raw_artifacts:
         print("[MODAL_CLIENT] 검증 삭제할 원격 LoRA 목록이 비어 있습니다.", file=sys.stderr)
         raise ValueError("검증 삭제할 원격 LoRA 목록이 없습니다.")
-    volume = _lora_volume(payload, create_if_missing=False)
-    deletable: list[str] = []
+    started = time.monotonic()
+    deadline = started + LORA_DELETE_VERIFY_BUDGET_SECONDS
+    delete_deadline = started + LORA_DELETE_TOTAL_BUDGET_SECONDS
+    volume = _existing_lora_volume(payload)
+    remote_metadata = _lora_file_metadata(
+        volume,
+        [
+            _safe_managed_lora_path(str(artifact.get("remote_path") or ""))
+            for artifact in raw_artifacts
+            if isinstance(artifact, dict)
+        ],
+    )
+    batch: list[str] = []
+    deleted: list[str] = []
     skipped_changed: list[str] = []
     already_missing: list[str] = []
+    pending: list[str] = []
+
+    def delete_batch() -> None:
+        # 확인을 마친 묶음은 차는 대로 지워, 예산 끝의 느린 파일 하나가 이번 호출의
+        # 진행을 되돌리지 않게 한다. 첫 묶음은 항상 지워 호출마다 진행이 남는다.
+        if not batch:
+            return
+        if deleted and time.monotonic() >= delete_deadline:
+            pending.extend(batch)
+        else:
+            removed = set(_delete_lora_paths(volume, batch, recursive=False)["deleted"])
+            deleted.extend(path for path in batch if path in removed)
+            # 확인 뒤 삭제 전에 사라진 파일은 이미 없는 것으로 센다.
+            already_missing.extend(path for path in batch if path not in removed)
+        batch.clear()
+
     for artifact in raw_artifacts:
         if not isinstance(artifact, dict):
             print(
@@ -2045,6 +2507,33 @@ def delete_lora_artifacts(payload: dict) -> dict:
                 file=sys.stderr,
             )
             raise ValueError(f"원격 LoRA 삭제 검증 정보가 올바르지 않습니다: {remote_path}")
+        expected_mtime = int(artifact.get("mtime") or 0)
+        listed = remote_metadata.get(remote_path)
+        if listed is None:
+            print(
+                f"[MODAL_CLIENT] 원격 LoRA 검증 삭제 대상이 이미 없음: {remote_path}",
+                file=sys.stderr,
+            )
+            already_missing.append(remote_path)
+            continue
+        if listed[0] != expected_size or (expected_mtime and listed[1] != expected_mtime):
+            print(
+                "[MODAL_CLIENT] 원격 LoRA가 다운로드 뒤 변경되어 삭제 생략: "
+                f"path={remote_path}, expected_size={expected_size}, "
+                f"listed_size={listed[0]}, expected_mtime={expected_mtime}, "
+                f"listed_mtime={listed[1]}",
+                file=sys.stderr,
+            )
+            skipped_changed.append(remote_path)
+            continue
+        if expected_mtime:
+            batch.append(remote_path)
+            if len(batch) >= LORA_DELETE_CHUNK_FILES:
+                delete_batch()
+            continue
+        if time.monotonic() >= deadline:
+            pending.append(remote_path)
+            continue
         digest = hashlib.sha256()
         actual_size = 0
         try:
@@ -2082,16 +2571,26 @@ def delete_lora_artifacts(payload: dict) -> dict:
             )
             skipped_changed.append(remote_path)
             continue
-        deletable.append(remote_path)
-    deleted = (
-        _delete_lora_paths(volume, deletable, recursive=False)
-        if deletable
-        else {"deleted": [], "deleted_count": 0}
-    )
+        batch.append(remote_path)
+        if len(batch) >= LORA_DELETE_CHUNK_FILES:
+            delete_batch()
+    delete_batch()
+    if pending and not payload.get("partial_ok"):
+        print(
+            "[MODAL_CLIENT] 원격 LoRA 검증 삭제 시간 예산 초과: "
+            f"deleted={len(deleted)}, pending={len(pending)}",
+            file=sys.stderr,
+        )
+        raise TimeoutError(
+            f"원격 LoRA 검증 삭제를 나눠 진행 중입니다: 이번 호출 삭제 {len(deleted)}개, "
+            f"남은 파일 {len(pending)}개는 다음 시도에서 확인합니다."
+        )
     return {
-        **deleted,
+        "deleted": deleted,
+        "deleted_count": len(deleted),
         "skipped_changed": skipped_changed,
         "already_missing": already_missing,
+        "pending": pending,
     }
 
 
@@ -2227,6 +2726,8 @@ def main() -> int:
             result = read_workflow(payload)
         elif action == "generate":
             result = generate(payload)
+        elif action == "cancel_call":
+            result = cancel_call(payload)
         elif action == "download_lora_artifacts":
             result = download_lora_artifacts(payload)
         elif action == "download_video_artifact":

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Badge, Panel } from "./components";
-import { loraRequest, type LoraData } from "./internalLora";
+import { isLoraTrainingQueueType, loraRequest, type LoraData } from "./internalLora";
 import { illustrationRequest } from "./illustration";
 import { isFinishedQueueItem, queueHistoryItems } from "./workQueue";
 import { pushQueueStatus, subscribeQueueStatus } from "./workshopEvents";
@@ -28,7 +28,7 @@ export function WorkQueuePage({ notify }: { notify: (message: string) => void })
     },
   ), []);
 
-  async function action(path: string, body: LoraData, item?: LoraData) {
+  async function action(path: string, body: LoraData, item?: LoraData, message?: string) {
     setBusy(true);
     try {
       if (path === "cancel" && item?.type === "visual_profile_guide") {
@@ -36,6 +36,7 @@ export function WorkQueuePage({ notify }: { notify: (message: string) => void })
       } else {
         await loraRequest(`queue/${path}`, body);
       }
+      if (message) notify(message);
       const next = await loraRequest("queue/status");
       pushQueueStatus(next);
     } catch (e) {
@@ -50,6 +51,9 @@ export function WorkQueuePage({ notify }: { notify: (message: string) => void })
   const history = queueHistoryItems(items);
   const renderItem = (item: LoraData) => {
     const finished = isFinishedQueueItem(item);
+    const isLoraTraining = isLoraTrainingQueueType(item.type);
+    const isRunning = item.status === "processing" || item.status === "waiting";
+    const stopping = !finished && Boolean(item.cancel_requested || item.progress_detail?.phase === "cancelling");
     return <div key={item.id} className={`work-queue-row${item.status === "failed" ? " failed" : ""}`}>
       <div>
         <strong>{item.label}</strong>
@@ -67,8 +71,19 @@ export function WorkQueuePage({ notify }: { notify: (message: string) => void })
         </details> : <p>{item.error || item.progress_detail?.message || ""}</p>}
         {!finished && item.status === "processing" && <progress aria-label={`${item.label} 진행률`} max={100} value={item.progress || 0} />}
       </div>
-      <Badge tone={item.status === "failed" ? "rose" : item.status === "completed" ? "green" : "neutral"}>{statusLabels[item.status] || item.status}</Badge>
-      <button className="button" disabled={busy} onClick={() => void action(finished ? "remove" : "cancel", { id: item.id }, item)}>{finished ? "목록에서 제거" : "취소"}</button>
+      <Badge tone={stopping || item.status === "failed" ? "rose" : item.status === "completed" ? "green" : "neutral"}>{stopping ? "중지 중" : statusLabels[item.status] || item.status}</Badge>
+      {!finished && isRunning && isLoraTraining
+        ? <button
+          type="button"
+          className="button danger"
+          disabled={busy || stopping}
+          aria-busy={stopping}
+          onClick={() => {
+            if (!window.confirm(`“${item.label}” 학습을 지금 중지할까요?\n진행 중인 학습이 중단되며, 이미 저장된 중간 체크포인트가 있다면 유지됩니다.`)) return;
+            void action("cancel", { id: item.id }, item, "학습 중지를 요청했습니다.");
+          }}
+        >{stopping ? "중지 중…" : "학습 중지"}</button>
+        : <button className="button" disabled={busy || stopping} onClick={() => void action(finished ? "remove" : "cancel", { id: item.id }, item)}>{finished ? "목록에서 제거" : "취소"}</button>}
     </div>;
   };
 

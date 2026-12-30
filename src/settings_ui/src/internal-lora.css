@@ -10,6 +10,7 @@
 .internal-lora-progress-times { display: flex; flex-wrap: wrap; gap: 12px 32px; margin: 0; }
 .internal-lora-progress-times dt { color: var(--muted); font-size: 11px; }
 .internal-lora-progress-times dd { margin: 4px 0 0; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.internal-lora-progress-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .internal-lora-toolbar, .internal-lora-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .internal-lora-toolbar { justify-content: space-between; }
 .internal-lora-toolbar > .field { min-width: 160px; }
@@ -307,4 +308,5 @@ fieldset.internal-lora-fields { border: 0; margin: 0; padding: 0; min-width: 0; 
   .internal-lora-picker-footer > .internal-lora-actions { margin-left: auto; }
   .internal-lora-tabs { width: 100%; }
   .internal-lora-tabs > button { flex: 1; padding: 8px; }
+  .internal-lora-progress-actions > .button { width: 100%; justify-content: center; }
 }

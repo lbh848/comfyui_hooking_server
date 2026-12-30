@@ -8,7 +8,6 @@ import {
   LogOut,
   Play,
   RefreshCw,
-  Save,
   Search,
   Square,
   Terminal,
@@ -22,13 +21,16 @@ import { usePageVisible } from "./ModalWorkspace";
 import {
   formatElapsed,
   formatLogTime,
+  formatModalBillingFreeAllowanceNote,
   formatModalBillingNote,
-  formatModalRuntimeLogError,
   formatUsd,
   modalDeploymentPhaseLabels,
   modalLoraStateLabels,
+  modalOperationStateLabels,
   modalRequest,
+  modalRuntimeLogNotices,
   modalSyncStateLabels,
+  modalSyncStateTones,
   type ModalBillingResponse,
   type ModalCleanupResponse,
   type ModalConfigResponse,
@@ -44,13 +46,15 @@ import {
   type ModalModelInventoryResponse,
   type ModalModelSource,
   type ModalRemoteWorkflowsResponse,
+  type ModalRuntimeLogNotice,
   type ModalRuntimeLogsResponse,
   type ModalSettingsPayload,
   type ModalStatusResponse,
+  type ModalSyncStateTone,
   type ModalVramMode,
   type ModalWorkflowItem,
 } from "./modalRuntime";
-import { useUnsavedChanges } from "./unsavedChanges";
+import { diffPatch, useWorkflowAutosave } from "./useWorkflowAutosave";
 import {
   resolveWorkflowGroups,
   savedWorkflowGroups,
@@ -88,6 +92,75 @@ type EditableModalSettings = {
   container_start_max_retries: string;
   web_fast: boolean;
 };
+
+type ModalNameField = "profile" | "environment" | "deployment_name";
+
+// Switches save on their own even when another field is invalid, so Modal can always be turned off.
+const modalToggleSettings = ["enabled", "lora_enabled", "web_fast"] as const;
+type ModalToggleSetting = (typeof modalToggleSettings)[number];
+
+function pickToggleSettings(patch: Partial<EditableModalSettings>): Partial<EditableModalSettings> {
+  const toggles: Partial<EditableModalSettings> = {};
+  for (const key of modalToggleSettings) {
+    if (patch[key] !== undefined) toggles[key] = patch[key];
+  }
+  return toggles;
+}
+
+// Saving one of these changes which account, App, or deployed configuration the runtime, ComfyUI 웹, and deploy
+// version describe, so the status refresh after the save re-checks the runtime instead of keeping the last snapshot.
+const runtimeAffectingModalSettings: readonly (keyof EditableModalSettings)[] = [
+  "enabled",
+  "profile",
+  "environment",
+  "deployment_name",
+  "vram_mode",
+  "web_fast",
+  "web_gpu",
+  "worker_gpu",
+];
+
+function changesRuntimeStatus(patch: Partial<EditableModalSettings>): boolean {
+  return runtimeAffectingModalSettings.some((key) => patch[key] !== undefined);
+}
+
+const modalConfigKeys: Record<keyof EditableModalSettings, string> = {
+  enabled: "modal_enabled",
+  lora_enabled: "modal_lora_enabled",
+  profile: "modal_profile",
+  environment: "modal_environment",
+  deployment_name: "modal_deployment_name",
+  worker_gpu: "modal_worker_gpu",
+  web_gpu: "modal_web_gpu",
+  vram_mode: "modal_vram_mode",
+  model_source: "modal_model_source",
+  max_concurrency: "modal_max_concurrency",
+  monthly_credit_usd: "modal_monthly_credit_usd",
+  scaledown_window_seconds: "modal_scaledown_window_seconds",
+  status_refresh_seconds: "modal_status_refresh_seconds",
+  container_start_max_retries: "modal_container_start_max_retries",
+  web_fast: "modal_web_fast",
+};
+
+const numericModalSettings = new Set<keyof EditableModalSettings>([
+  "max_concurrency",
+  "monthly_credit_usd",
+  "scaledown_window_seconds",
+  "status_refresh_seconds",
+  "container_start_max_retries",
+]);
+
+// Converts changed draft fields into the config request body; the server also updates the legacy modal_gpu key.
+function toConfigPatch(patch: Partial<EditableModalSettings>): Record<string, unknown> {
+  return Object.fromEntries(
+    (Object.entries(patch) as [keyof EditableModalSettings, EditableModalSettings[keyof EditableModalSettings]][]).map(
+      ([key, value]) => [
+        modalConfigKeys[key],
+        typeof value !== "string" ? value : numericModalSettings.has(key) ? Number(value) : value.trim(),
+      ],
+    ),
+  );
+}
 
 const fallbackGpuProfiles: ModalGpuProfile[] = [
   { id: "L4", label: "L4", vram_gib: 24, usd_per_second: 0.000222, usd_per_hour: 0.7992, cuda_arch: "8.9" },
@@ -165,18 +238,120 @@ function logMatchesFilter(entry: ModalLogLine, filter: LogFilter): boolean {
   return true;
 }
 
-function workflowSyncBadgeTone(state?: string): "green" | "rose" | "neutral" | "lavender" {
-  if (state === "synced") return "green";
-  if (state === "different" || state === "invalid") return "rose";
-  if (state === "missing") return "lavender";
-  return "neutral";
+const syncStateBadgeTones: Record<ModalSyncStateTone, "green" | "rose" | "neutral" | "lavender"> = {
+  success: "green",
+  attention: "rose",
+  info: "lavender",
+  cleanup: "neutral",
+  error: "neutral",
+  unknown: "neutral",
+};
+
+// Workflow and LoRA checklist state. Each meaning has its own tone; the label always states it in text.
+function SyncStateBadge({ state, label }: { state: string; label: string }) {
+  const tone = modalSyncStateTones[state] || "unknown";
+  return (
+    <Badge tone={syncStateBadgeTones[tone]} className={`modal-state-badge is-${tone}`}>
+      {label}
+    </Badge>
+  );
 }
 
-function loraStateBadgeTone(state: string): "green" | "rose" | "neutral" | "lavender" {
-  if (state === "synced") return "green";
-  if (state === "update") return "rose";
-  if (state === "local_only" || state === "remote_only") return "lavender";
-  return "neutral";
+// Shared by the LoRA, workflow sync, and deploy panels: the bar animates only while running without a value, is full once completed, and
+// stops where it reached on failure. The badge states the result in text, not color alone.
+function OperationStateBadge({ state }: { state?: string }) {
+  const label = state ? modalOperationStateLabels[state] : "";
+  if (!label) return null;
+  return <Badge tone={state === "completed" ? "green" : state === "failed" ? "rose" : "lavender"}>{label}</Badge>;
+}
+
+function OperationProgress({ label, state, max, value }: { label: string; state?: string; max: number; value?: number }) {
+  const shownValue = state === "completed" ? max : state === "running" ? value : value ?? 0;
+  return (
+    <progress
+      className="install-progress"
+      role="progressbar"
+      aria-label={label}
+      aria-valuetext={state && state !== "running" ? modalOperationStateLabels[state] : undefined}
+      max={max}
+      value={shownValue}
+    />
+  );
+}
+
+function percentOf(done: number, total: number): number {
+  return total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : 0;
+}
+
+// Workflow sync progress. Hashing reports real byte progress; Modal's batch upload reports nothing until a batch
+// commits, so the upload bar moves without a value and the text states what is known. Completed/failed use the
+// shared OperationProgress treatment.
+function InstallProgressBox({ install }: { install: ModalInstallState }) {
+  const progress = install.progress || {};
+  const running = install.state === "running";
+  const hashTotalBytes = progress.hash_total_bytes || 0;
+  // A sync that fails while hashing keeps the bar where hashing stopped.
+  const hashing =
+    (running || install.state === "failed") && install.phase === "assets" && hashTotalBytes > 0;
+  const uploading = running && install.phase === "upload";
+  const totalFiles = progress.total_files || 0;
+  const completedFiles = progress.completed_files || 0;
+  const totalBytes = progress.total_bytes || 0;
+  const completedBytes = progress.completed_bytes || 0;
+  const max = hashing ? hashTotalBytes : Math.max(1, totalBytes);
+  const value = hashing ? progress.hash_completed_bytes || 0 : running ? undefined : completedBytes;
+  const step = [install.phase_label, progress.current_label].filter(Boolean).join(" · ");
+  const updatedSecondsAgo = install.updated_at ? Math.max(0, Math.round(Date.now() / 1000 - install.updated_at)) : null;
+  return (
+    <div className="modal-progress-box">
+      <div className="modal-progress-head">
+        <strong>{install.message || "동기화 진행"}</strong>
+        <span className="modal-progress-meta">
+          <OperationStateBadge state={install.state} />
+          {formatElapsed(install.elapsed_seconds)}
+        </span>
+      </div>
+      <OperationProgress label="Modal 동기화 진행" state={install.state} max={max} value={value} />
+      <div className="modal-progress-details">
+        {step && (
+          <p className="field-help">
+            단계: {step}
+            {progress.current_item ? ` · ${progress.current_item}` : ""}
+          </p>
+        )}
+        {hashing ? (
+          <p className="field-help">
+            해시 확인 {progress.hash_completed_files || 0}/{progress.hash_total_files || 0}개 ·{" "}
+            {bytes(progress.hash_completed_bytes || 0)} / {bytes(hashTotalBytes)} (
+            {percentOf(progress.hash_completed_bytes || 0, hashTotalBytes)}%)
+          </p>
+        ) : totalFiles > 0 ? (
+          <p className="field-help">
+            파일 {completedFiles}/{totalFiles}개 · {bytes(completedBytes)} / {bytes(totalBytes)} (
+            {percentOf(completedBytes, totalBytes)}%)
+          </p>
+        ) : null}
+        {uploading && (
+          <p className="field-help">
+            {progress.current_label || "파일"} 업로드 중 · 남은 {Math.max(0, totalFiles - completedFiles)}개 파일 ·{" "}
+            {bytes(Math.max(0, totalBytes - completedBytes))} · Modal 전송 완료 시 갱신됩니다
+          </p>
+        )}
+        {running && updatedSecondsAgo !== null && (
+          <p className="field-help">마지막 갱신 {updatedSecondsAgo}초 전</p>
+        )}
+      </div>
+      {install.logs && install.logs.length > 0 && (
+        <div className="install-console">
+          <div className="install-console-output" role="log" aria-label="동기화 로그" tabIndex={0}>
+            {install.logs.map((line, idx) => (
+              <p key={`${line.time ?? 0}-${idx}`}>{line.message}</p>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function ModalRuntimePage({ notify }: { notify: (message: string) => void }) {
@@ -184,13 +359,18 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
   const [tab, setTab] = useState<TabId>("runtime");
   const [status, setStatus] = useState<ModalStatusResponse | null>(null);
   const [draft, setDraft] = useState<EditableModalSettings | null>(null);
-  const [savedSnapshot, setSavedSnapshot] = useState("");
+  const [savedSettings, setSavedSettings] = useState<EditableModalSettings | null>(null);
+  // Toggles save without the debounce; name fields wait until editing ends (blur or Enter).
+  const [saveImmediately, setSaveImmediately] = useState(false);
+  const [nameFieldEditing, setNameFieldEditing] = useState(false);
+  const nameFieldOriginal = useRef("");
+  const [savingPatch, setSavingPatch] = useState<Partial<EditableModalSettings> | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [pending, setPending] = useState("");
-  const [enabledToggleSaving, setEnabledToggleSaving] = useState(false);
-  const [loraToggleSaving, setLoraToggleSaving] = useState(false);
+  const enabledToggleSaving = savingPatch?.enabled !== undefined;
+  const loraToggleSaving = savingPatch?.lora_enabled !== undefined;
 
   // Billing amounts always come from status; the manual refresh (?refresh=1&volumes=1) only adds volume storage.
   const [volumeStorage, setVolumeStorage] = useState<{
@@ -201,7 +381,10 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
 
   // Runtime Logs
   const [logs, setLogs] = useState<ModalLogLine[]>([]);
-  const [logErrors, setLogErrors] = useState<string[]>([]);
+  const [logNotices, setLogNotices] = useState<ModalRuntimeLogNotice[]>([]);
+  const [logsBusy, setLogsBusy] = useState(false);
+  // Logs load once when the Modal CMD panel is first shown; after that only the log toolbar 새로고침 reloads them.
+  const logsInitialLoadStarted = useRef(false);
   const [logFilter, setLogFilter] = useState<LogFilter>("all");
   const [logOpen, setLogOpen] = useState(true);
   const [logAutoScroll, setLogAutoScroll] = useState(true);
@@ -218,6 +401,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
   const [inventoryFilter, setInventoryFilter] = useState<"all" | "problems" | "orphans" | "present">("problems");
   const [inventoryBusy, setInventoryBusy] = useState(false);
   const [inventoryError, setInventoryError] = useState("");
+  const inventoryAutoLoadStarted = useRef(false);
   const [cleanupDialog, setCleanupDialog] = useState<{
     plan: ModalCleanupResponse | null;
     modelPaths: string[];
@@ -250,62 +434,151 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
   const [loraError, setLoraError] = useState("");
   const [loraOperation, setLoraOperation] = useState<ModalLoraOperation | null>(null);
   const [loraDeleteConfirm, setLoraDeleteConfirm] = useState(false);
+  const [loraDeleteError, setLoraDeleteError] = useState("");
 
-  const draftDirty = draft !== null && savedSnapshot !== "" && JSON.stringify(draft) !== savedSnapshot;
+  const draftChanges = draft && savedSettings ? diffPatch(draft, savedSettings) : {};
+  const draftDirty = Object.keys(draftChanges).length > 0;
   const draftValidation = draft ? validateSettings(draft) : "";
-
-  useUnsavedChanges([
-    {
-      label: "Modal 실행 설정",
-      dirty: draftDirty,
-      busy: pending === "save",
-      error: "",
-      validation: draftValidation,
-      page: "modal-runtime",
-      pageTitle: "Modal 실행 관리",
-      onReview: () => setTab("runtime"),
-    },
-  ]);
+  const toggleChangePending = Object.keys(pickToggleSettings(draftChanges)).length > 0;
+  const [failedToggleSettings, setFailedToggleSettings] = useState<ModalToggleSetting[]>([]);
 
   const loadConfig = useCallback(async (signal?: AbortSignal) => {
     const data = await modalRequest<ModalConfigResponse>("config", undefined, signal);
     if (signal?.aborted) return;
     const nextDraft = toEditable(data.settings);
     setDraft(nextDraft);
-    setSavedSnapshot(JSON.stringify(nextDraft));
+    setSavedSettings(nextDraft);
   }, []);
 
+  // runtime=1 requests in flight; runtime-dependent labels read "확인 중…" meanwhile.
+  const [runtimeChecks, setRuntimeChecks] = useState(0);
+  // Status responses can arrive out of order. Each request and each saved config takes the next sequence number,
+  // and a response older than what is already shown is not applied, so a slow earlier status cannot restore
+  // previous settings. A slow runtime check still fills in the runtime if no later runtime check was started.
+  const statusSequence = useRef(0);
+  const statusAppliedSequence = useRef(0);
+  const runtimeStatusSequence = useRef(0);
+
+  // Polls and other post-save refreshes use the cheap status. It carries no runtime snapshot, so the last runtime,
+  // ComfyUI 웹 state, and deploy version stay until the next runtime check; they are dropped only when Modal is off
+  // or the account is disconnected. includeRuntime is for page open, the status buttons, runtime-changing actions,
+  // and saves of runtime-affecting settings; refreshAccount (status buttons only) re-checks the account instead of
+  // using the server cache.
   const refreshStatus = useCallback(
-    async (includeRuntime = true, signal?: AbortSignal) => {
-      const data = await modalRequest<ModalStatusResponse>(
-        `status${includeRuntime ? "?runtime=1" : ""}`,
-        undefined,
-        signal,
-      );
-      if (signal?.aborted) return;
-      setStatus(data);
-      if (data.lora_operation) setLoraOperation(data.lora_operation);
-      setDraft((prev) => {
-        if (prev) return prev;
-        const nextDraft = toEditable(data.settings);
-        setSavedSnapshot(JSON.stringify(nextDraft));
-        return nextDraft;
-      });
-      setError("");
+    async (includeRuntime = false, signal?: AbortSignal, refreshAccount = false) => {
+      const query = [includeRuntime ? "runtime=1" : "", refreshAccount ? "refresh=1" : ""].filter(Boolean).join("&");
+      const sequence = ++statusSequence.current;
+      if (includeRuntime) runtimeStatusSequence.current = sequence;
+      if (includeRuntime) setRuntimeChecks((count) => count + 1);
+      try {
+        const data = await modalRequest<ModalStatusResponse>(`status${query ? `?${query}` : ""}`, undefined, signal);
+        if (signal?.aborted) return;
+        if (sequence < statusAppliedSequence.current) {
+          if (includeRuntime && sequence === runtimeStatusSequence.current) {
+            setStatus((prev) =>
+              prev && prev.settings.enabled && prev.connected
+                ? { ...prev, runtime: data.runtime, web: data.web, deployment_version: data.deployment_version }
+                : prev,
+            );
+          }
+          return;
+        }
+        statusAppliedSequence.current = sequence;
+        setStatus((prev) =>
+          includeRuntime || !prev || !data.settings.enabled || !data.connected
+            ? data
+            : { ...data, runtime: prev.runtime, web: prev.web, deployment_version: prev.deployment_version },
+        );
+        if (data.lora_operation) setLoraOperation(data.lora_operation);
+        setDraft((prev) => {
+          if (prev) return prev;
+          const nextDraft = toEditable(data.settings);
+          setSavedSettings(nextDraft);
+          return nextDraft;
+        });
+        setError("");
+      } finally {
+        if (includeRuntime) setRuntimeChecks((count) => count - 1);
+      }
     },
     [],
   );
 
+  // Every settings change, including the toggles, goes through this one serialized autosave writer.
+  const autosave = useWorkflowAutosave({
+    label: "Modal 실행 설정",
+    page: "modal-runtime",
+    pageTitle: "Modal 실행 관리",
+    onReview: () => setTab("runtime"),
+    value: JSON.stringify(draft),
+    dirty: draftDirty,
+    // A pending switch change saves even if another field is invalid; only the switches are sent then.
+    validation: toggleChangePending ? "" : draftValidation,
+    delay: saveImmediately ? 0 : 600,
+    paused: nameFieldEditing,
+    save: async () => {
+      if (!draft || !savedSettings) return;
+      const changes = diffPatch(draft, savedSettings);
+      const sent = validateSettings(draft) ? pickToggleSettings(changes) : changes;
+      if (!Object.keys(sent).length) return;
+      setSaveImmediately(false);
+      setSavingPatch(sent);
+      const sentToggles = modalToggleSettings.filter((key) => sent[key] !== undefined);
+      try {
+        const data = await modalRequest<ModalConfigResponse>("config", toConfigPatch(sent));
+        const next = toEditable(data.settings);
+        // Keep fields edited while the request was in flight; take the normalized value for the rest.
+        const base = { ...savedSettings, ...sent };
+        setSavedSettings(next);
+        setDraft((current) => (current ? { ...next, ...diffPatch(current, base) } : next));
+        statusAppliedSequence.current = ++statusSequence.current;
+        setStatus((prev) => (prev ? { ...prev, settings: data.settings } : prev));
+        if (sent.enabled !== undefined) {
+          const msg = next.enabled ? "Modal 사용을 켰습니다." : "Modal 사용을 껐습니다.";
+          setMessage(msg);
+          notify(msg);
+        }
+        if (sent.lora_enabled !== undefined) {
+          const msg = next.lora_enabled ? "Modal LoRA 학습 허용을 켰습니다." : "Modal LoRA 학습 허용을 껐습니다.";
+          setMessage(msg);
+          notify(msg);
+        }
+        setFailedToggleSettings([]);
+        void refreshStatus(changesRuntimeStatus(sent)).catch(() => undefined);
+      } catch (cause) {
+        setFailedToggleSettings(sentToggles);
+        throw cause;
+      } finally {
+        setSavingPatch(null);
+      }
+    },
+  });
+
+  // Shown under the switch whose save failed; the switch keeps the unsaved position until a retry succeeds.
+  function toggleSaveError(key: ModalToggleSetting): string {
+    return autosave.error && failedToggleSettings.includes(key) ? autosave.error : "";
+  }
+
+  // Runs before actions so they use the saved latest settings. Invalid edits stay unsaved; the action then uses
+  // the saved settings and 입력 확인 필요 stays visible. A failed save stops the action, including a failed switch
+  // save while another field is invalid.
+  async function settleSettings(): Promise<boolean> {
+    return (await autosave.settle()) || (!!draftValidation && !toggleChangePending);
+  }
+
   const refreshLogs = useCallback(async (signal?: AbortSignal) => {
+    setLogsBusy(true);
     try {
       const data = await modalRequest<ModalRuntimeLogsResponse>("runtime/logs?entries=400", undefined, signal);
       if (signal?.aborted) return;
       setLogs(data.logs || []);
-      setLogErrors((data.errors || []).map(formatModalRuntimeLogError));
+      setLogNotices(modalRuntimeLogNotices(data.errors));
     } catch (cause) {
       if (!signal?.aborted) {
-        setLogErrors([cause instanceof Error ? cause.message : "로그를 불러오지 못했습니다."]);
+        setLogNotices([{ level: "error", message: cause instanceof Error ? cause.message : "로그를 불러오지 못했습니다." }]);
       }
+    } finally {
+      setLogsBusy(false);
     }
   }, []);
 
@@ -372,7 +645,8 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
     }
   }, [loadWorkflowCatalog]);
 
-  const loadLoras = useCallback(async (includeRemote = false) => {
+  // The reload after an operation passes announce=false so the operation result stays the visible notification.
+  const loadLoras = useCallback(async (includeRemote = false, announce = true) => {
     setLoraBusy(true);
     setLoraError("");
     try {
@@ -385,7 +659,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
         const valid = new Set((data.items || []).map((item) => item.key));
         return new Set([...prev].filter((key) => valid.has(key)));
       });
-      if (includeRemote) notify("원격 LoRA 동기화 상태를 조회했습니다.");
+      if (includeRemote && announce) notify("원격 LoRA 동기화 상태를 조회했습니다.");
     } catch (cause) {
       setLoraError(cause instanceof Error ? cause.message : "LoRA 목록을 불러오지 못했습니다.");
     } finally {
@@ -393,18 +667,23 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
     }
   }, [notify]);
 
+  // The form needs only the saved settings, so it opens as soon as config returns. Status loads in the background:
+  // the cheap status fills the account state first, and one runtime check shows whether ComfyUI 웹 is running.
   useEffect(() => {
     const controller = new AbortController();
+    const reportLoadError = (cause: unknown, fallback: string) => {
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : fallback);
+    };
     setLoading(true);
-    void Promise.all([loadConfig(controller.signal), refreshStatus(true, controller.signal)])
-      .catch((cause) => {
-        if (!controller.signal.aborted) {
-          setError(cause instanceof Error ? cause.message : "Modal 설정을 불러오지 못했습니다.");
-        }
-      })
+    void loadConfig(controller.signal)
+      .catch((cause) => reportLoadError(cause, "Modal 설정을 불러오지 못했습니다."))
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
+    void refreshStatus(false, controller.signal).catch((cause) =>
+      reportLoadError(cause, "Modal 상태를 불러오지 못했습니다."),
+    );
+    void refreshStatus(true, controller.signal).catch(() => undefined);
     return () => controller.abort();
   }, [loadConfig, refreshStatus]);
 
@@ -421,9 +700,45 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
     const nextAuthState = status?.auth?.state || "";
     if (prevAuthState.current === "running" && nextAuthState === "completed") {
       notify("Modal 계정 연결이 완료되었습니다.");
+      // The runtime was not checked while disconnected.
+      void refreshStatus(true).catch(() => undefined);
     }
     prevAuthState.current = nextAuthState;
-  }, [status?.auth?.state, notify]);
+  }, [status?.auth?.state, notify, refreshStatus]);
+
+  // A finished deploy or sync can change the deployed App and its version, which only the runtime check reports.
+  const prevDeployStates = useRef("");
+  useEffect(() => {
+    const next = `${status?.deployment?.state || ""}|${status?.install?.state || ""}`;
+    const [prevDeployment, prevInstall] = prevDeployStates.current.split("|");
+    if (
+      (prevDeployment === "running" && status?.deployment?.state !== "running") ||
+      (prevInstall === "running" && status?.install?.state !== "running")
+    ) {
+      void refreshStatus(true).catch(() => undefined);
+    }
+    prevDeployStates.current = next;
+  }, [status?.deployment?.state, status?.install?.state, refreshStatus]);
+
+  // While ComfyUI 웹 starts or stops, its state is reported only by the runtime check, so polls include it until
+  // the transition ends.
+  const webTransitioning = status?.web?.state === "starting" || status?.web?.state === "stopping";
+
+  // When a LoRA operation finishes (completed or failed), announce the result once and reload the list: remote
+  // contents may have changed, so the selection keeps only items that still exist and a deleted item cannot be
+  // submitted again. Only the running → finished change fires, so polls and page revisits stay quiet.
+  const prevLoraOperationState = useRef("");
+  useEffect(() => {
+    const nextState = loraOperation?.state || "";
+    if (prevLoraOperationState.current === "running" && nextState && nextState !== "running") {
+      notify(
+        loraOperation?.message ||
+          (nextState === "completed" ? "LoRA 작업이 완료되었습니다." : "LoRA 작업이 실패했습니다."),
+      );
+      void loadLoras(loraRemoteLoaded, false);
+    }
+    prevLoraOperationState.current = nextState;
+  }, [loraOperation?.state, loraOperation?.message, loraRemoteLoaded, loadLoras, notify]);
 
   useEffect(() => {
     if (!pageVisible || loading) return;
@@ -433,8 +748,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
     const seconds = Math.max(2, Math.min(60, Number(status?.settings?.status_refresh_seconds || 5)));
     const tick = async () => {
       try {
-        await refreshStatus(tab === "runtime" && Boolean(status?.settings?.enabled), controller.signal);
-        if (tab === "runtime" && logOpen && status?.settings?.enabled) await refreshLogs(controller.signal);
+        await refreshStatus(webTransitioning && Boolean(status?.settings?.enabled), controller.signal);
         if (tab === "loras" && loraOperation?.state === "running") {
           const op = await modalRequest<{ ok: boolean; operation: ModalLoraOperation }>("loras/operation", undefined, controller.signal);
           if (!controller.signal.aborted) setLoraOperation(op.operation);
@@ -450,12 +764,13 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
       controller.abort();
       clearTimeout(timer);
     };
-  }, [pageVisible, loading, status?.settings?.enabled, status?.settings?.status_refresh_seconds, anyOperationRunning, tab, logOpen, loraOperation?.state, refreshStatus, refreshLogs]);
+  }, [pageVisible, loading, status?.settings?.enabled, status?.settings?.status_refresh_seconds, anyOperationRunning, webTransitioning, tab, loraOperation?.state, refreshStatus]);
 
-  // Load logs/tab-specific data on tab open.
+  // Load logs/tab-specific data on tab open. Modal CMD logs load once, the first time the panel is shown.
   useEffect(() => {
     if (!pageVisible) return;
-    if (tab === "runtime" && status?.settings?.enabled && logOpen && logs.length === 0) {
+    if (tab === "runtime" && status?.settings?.enabled && logOpen && !logsInitialLoadStarted.current) {
+      logsInitialLoadStarted.current = true;
       void refreshLogs();
     }
     if (tab === "sync") {
@@ -468,7 +783,19 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
     if (tab === "loras" && !loraCatalog) {
       void loadLoras(false);
     }
-  }, [pageVisible, tab, status?.settings?.enabled, logOpen, logs.length, customNodes, workflows.length, loraCatalog, refreshLogs, loadCustomNodes, loadWorkflows, loadLoras]);
+  }, [pageVisible, tab, status?.settings?.enabled, logOpen, customNodes, workflows.length, loraCatalog, refreshLogs, loadCustomNodes, loadWorkflows, loadLoras]);
+
+  // Load the remote model inventory once when "동기화 · 배포" opens with Modal on and connected, so the cleanup
+  // button shows its count without a manual query. A failed load is not retried automatically; the error and the
+  // "원격 모델 조회" button stay available.
+  const inventoryCanQuery = Boolean(status?.settings?.enabled && status?.connected);
+  useEffect(() => {
+    if (!pageVisible || tab !== "sync" || !inventoryCanQuery) return;
+    if (inventory || inventoryBusy || inventoryAutoLoadStarted.current) return;
+    void queryModelInventory(false);
+    // queryModelInventory is recreated each render; the ref guard keeps this to a single load.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageVisible, tab, inventoryCanQuery, inventory, inventoryBusy]);
 
   useLayoutEffect(() => {
     if (logAutoScroll && logRef.current) {
@@ -476,123 +803,60 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
     }
   }, [logs.length, logFilter, logOpen, logAutoScroll]);
 
-  function updateDraft(patch: Partial<EditableModalSettings>) {
+  // Toggles pass immediate so they skip the debounce; all changes share the autosave writer.
+  function updateDraft(patch: Partial<EditableModalSettings>, immediate = false) {
     setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
+    setSaveImmediately(immediate);
     setMessage("");
     setError("");
   }
 
-  async function saveSettings() {
-    if (!draft || pending || draftValidation) return;
-    setPending("save");
-    setError("");
-    setMessage("");
-    try {
-      const payload = {
-        modal_enabled: draft.enabled,
-        modal_lora_enabled: draft.lora_enabled,
-        modal_profile: draft.profile.trim(),
-        modal_environment: draft.environment.trim(),
-        modal_deployment_name: draft.deployment_name.trim(),
-        modal_worker_gpu: draft.worker_gpu,
-        modal_gpu: draft.worker_gpu,
-        modal_web_gpu: draft.web_gpu,
-        modal_vram_mode: draft.vram_mode,
-        modal_model_source: draft.model_source,
-        modal_max_concurrency: Number(draft.max_concurrency),
-        modal_monthly_credit_usd: Number(draft.monthly_credit_usd),
-        modal_scaledown_window_seconds: Number(draft.scaledown_window_seconds),
-        modal_status_refresh_seconds: Number(draft.status_refresh_seconds),
-        modal_container_start_max_retries: Number(draft.container_start_max_retries),
-        modal_web_fast: draft.web_fast,
-      };
-      const data = await modalRequest<ModalConfigResponse>("config", payload);
-      const nextDraft = toEditable(data.settings);
-      setDraft(nextDraft);
-      setSavedSnapshot(JSON.stringify(nextDraft));
-      setMessage("Modal 설정을 저장하고 적용했습니다.");
-      notify("Modal 설정을 저장했습니다.");
-      await refreshStatus(true);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Modal 설정을 저장하지 못했습니다.");
-    } finally {
-      setPending("");
-    }
+  // Name fields save when editing ends (blur or Enter) so half-typed names are never saved; Escape restores the value at focus.
+  function nameFieldProps(key: ModalNameField) {
+    const commit = (value: string) => {
+      const patch: Partial<EditableModalSettings> = {};
+      patch[key] = value;
+      updateDraft(patch);
+    };
+    return {
+      value: draft?.[key] ?? "",
+      spellCheck: false,
+      autoComplete: "off",
+      onChange: (event: React.ChangeEvent<HTMLInputElement>) => commit(event.target.value),
+      onFocus: () => {
+        nameFieldOriginal.current = draft?.[key] ?? "";
+        setNameFieldEditing(true);
+      },
+      // Save as soon as editing ends so leaving the page right after typing does not drop the change.
+      onBlur: () => {
+        setNameFieldEditing(false);
+        setSaveImmediately(true);
+      },
+      onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          event.currentTarget.blur();
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          commit(nameFieldOriginal.current);
+        }
+      },
+    };
   }
 
-  async function toggleModalEnabled(checked: boolean) {
+  function toggleModalEnabled(checked: boolean) {
     if (enabledToggleSaving) return;
-    setEnabledToggleSaving(true);
-    setError("");
-    setMessage("");
-    try {
-      const data = await modalRequest<ModalConfigResponse>("config", {
-        modal_enabled: checked,
-      });
-      const nextValue = Boolean(data.settings?.enabled);
-      setDraft((prev) => (prev ? { ...prev, enabled: nextValue } : prev));
-      setSavedSnapshot((prev) => {
-        try {
-          const parsed = prev ? (JSON.parse(prev) as EditableModalSettings) : toEditable(data.settings);
-          return JSON.stringify({ ...parsed, enabled: nextValue });
-        } catch {
-          return JSON.stringify(toEditable(data.settings));
-        }
-      });
-      setStatus((prev) =>
-        prev
-          ? { ...prev, settings: { ...prev.settings, enabled: nextValue } }
-          : prev,
-      );
-      const msg = nextValue ? "Modal 사용을 켰습니다." : "Modal 사용을 껐습니다.";
-      setMessage(msg);
-      notify(msg);
-      await refreshStatus(true);
-    } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "Modal 사용 설정을 저장하지 못했습니다.",
-      );
-    } finally {
-      setEnabledToggleSaving(false);
+    // After a failed save the draft already holds this value, so retry the pending save instead.
+    if (draft?.enabled === checked && savedSettings?.enabled !== checked) {
+      void autosave.retry();
+      return;
     }
+    updateDraft({ enabled: checked }, true);
   }
 
-  async function toggleLoraEnabled(checked: boolean) {
+  function toggleLoraEnabled(checked: boolean) {
     if (loraToggleSaving) return;
-    setLoraToggleSaving(true);
-    setError("");
-    setMessage("");
-    try {
-      const data = await modalRequest<ModalConfigResponse>("config", {
-        modal_lora_enabled: checked,
-      });
-      const nextValue = Boolean(data.settings?.lora_enabled);
-      setDraft((prev) => (prev ? { ...prev, lora_enabled: nextValue } : prev));
-      setSavedSnapshot((prev) => {
-        try {
-          const parsed = prev ? (JSON.parse(prev) as EditableModalSettings) : toEditable(data.settings);
-          return JSON.stringify({ ...parsed, lora_enabled: nextValue });
-        } catch {
-          return JSON.stringify(toEditable(data.settings));
-        }
-      });
-      setStatus((prev) =>
-        prev
-          ? { ...prev, settings: { ...prev.settings, lora_enabled: nextValue } }
-          : prev,
-      );
-      const msg = nextValue
-        ? "Modal LoRA 학습 허용을 켰습니다."
-        : "Modal LoRA 학습 허용을 껐습니다.";
-      setMessage(msg);
-      notify(msg);
-    } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "Modal LoRA 학습 허용 설정을 저장하지 못했습니다.",
-      );
-    } finally {
-      setLoraToggleSaving(false);
-    }
+    updateDraft({ lora_enabled: checked }, true);
   }
 
   async function runAction(
@@ -606,6 +870,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
     setError("");
     setMessage("");
     try {
+      if (!(await settleSettings())) return;
       await modalRequest(requestPath, body);
       setMessage(successMessage);
       notify(successMessage);
@@ -631,6 +896,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
       setLogoutConfirm(false);
       setVolumeStorage(null);
       setInventory(null);
+      inventoryAutoLoadStarted.current = false;
       workflowsInitialLoadStarted.current = false;
       setWorkflows([]);
       setWorkflowsCheckedAt("");
@@ -639,7 +905,8 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
       setLoraRemoteLoaded(false);
       setSelectedLoras(new Set());
       setLogs([]);
-      setLogErrors([]);
+      setLogNotices([]);
+      logsInitialLoadStarted.current = false;
       const msg = result.env_override
         ? `프로필(${result.profile}) 토큰을 제거했지만, 환경 변수(MODAL_TOKEN_ID/SECRET)가 설정되어 있어 연결 상태가 유지될 수 있습니다.`
         : `Modal 계정(${result.profile})에서 로그아웃했습니다.`;
@@ -662,7 +929,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
       const data = await modalRequest<ModalBillingResponse>("billing?refresh=1&volumes=1");
       setVolumeStorage(data.volume_storage ? { profile, storage: data.volume_storage } : null);
       // The forced call refilled the server billing cache; status picks it up without another remote query.
-      await refreshStatus(true);
+      await refreshStatus();
       notify("이번 달 비용과 볼륨 저장 용량을 조회했습니다.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "비용 정보를 조회하지 못했습니다.");
@@ -671,14 +938,16 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
     }
   }
 
-  async function queryModelInventory() {
+  // The automatic load on opening the tab stays quiet; only the "원격 모델 조회" button announces the result.
+  async function queryModelInventory(announce = true) {
     if (inventoryBusy) return;
+    inventoryAutoLoadStarted.current = true;
     setInventoryBusy(true);
     setInventoryError("");
     try {
       const data = await modalRequest<ModalModelInventoryResponse>("models");
       setInventory(data);
-      notify("원격 모델 인벤토리를 조회했습니다.");
+      if (announce) notify("원격 모델 인벤토리를 조회했습니다.");
     } catch (cause) {
       setInventoryError(cause instanceof Error ? cause.message : "원격 모델 인벤토리를 조회하지 못했습니다.");
     } finally {
@@ -750,13 +1019,20 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
     if (!itemKeys.length || loraBusy) return;
     setLoraBusy(true);
     setLoraError("");
+    setLoraDeleteError("");
+    // Delete failures stay inside the open confirm dialog so the user sees them and can retry.
+    const reportError = (message: string) => (action === "delete" ? setLoraDeleteError(message) : setLoraError(message));
     try {
+      if (!(await settleSettings())) {
+        reportError("Modal 설정을 자동 저장하지 못해 작업을 시작하지 않았습니다. 자동 저장 다시 시도 후 다시 실행하세요.");
+        return;
+      }
       const data = await modalRequest<{ ok: boolean; operation: ModalLoraOperation }>(
         "loras/operation",
         { action, item_keys: itemKeys },
       );
       setLoraOperation(data.operation);
-      setLoraDeleteConfirm(false);
+      closeLoraDeleteConfirm();
       notify(
         action === "delete"
           ? "선택한 원격 LoRA 삭제를 시작했습니다."
@@ -765,10 +1041,15 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
             : "선택한 LoRA 업로드를 시작했습니다.",
       );
     } catch (cause) {
-      setLoraError(cause instanceof Error ? cause.message : "LoRA 작업을 시작하지 못했습니다.");
+      reportError(cause instanceof Error ? cause.message : "LoRA 작업을 시작하지 못했습니다.");
     } finally {
       setLoraBusy(false);
     }
+  }
+
+  function closeLoraDeleteConfirm() {
+    setLoraDeleteConfirm(false);
+    setLoraDeleteError("");
   }
 
   const gpuProfiles = status?.settings?.gpu_profiles?.length
@@ -786,6 +1067,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
       : null;
   const billingSummary = billing?.summary;
   const billingNote = formatModalBillingNote(billing);
+  const billingFreeAllowanceNote = formatModalBillingFreeAllowanceNote(billingSummary);
   const accountInfo = status?.account;
   const deployVersion = status?.deployment_version;
   const deployVersionLabel = (() => {
@@ -817,7 +1099,19 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
       return (status.runtime.num_total_runners ?? 0) > 0 ? "실행 중" : "유휴 (0개)";
     }
     if (status.runtime?.reason === "app_not_deployed") return "미배포";
+    if (!status.runtime) return runtimeChecks > 0 ? "확인 중…" : "확인 전";
     return "상태 확인 필요";
+  })();
+
+  // ComfyUI 웹 is reported only by the runtime check; until then it is unknown, never "꺼짐".
+  const webStateLabel = (() => {
+    const state = status?.web?.state;
+    if (state === "running") return "실행 중";
+    if (state === "starting") return "시작 중";
+    if (state === "stopping") return "종료 중";
+    if (state === "stopped") return "꺼짐";
+    if (state === "failed" || state === "unknown") return "상태 확인 필요";
+    return !status || runtimeChecks > 0 ? "확인 중…" : "확인 전";
   })();
 
   const runtimeTone: "green" | "rose" | "lavender" | "neutral" =
@@ -918,6 +1212,21 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
     ];
   }, [inventory, inventoryFilter]);
 
+  // Why "미관리(Orphan) 모델 정리" cannot run right now; empty when it can. A query error is shown as the error itself.
+  const orphanCleanupBlockedReason = inventoryBusy
+    ? "원격 모델을 조회하는 중입니다…"
+    : !status?.settings?.enabled
+      ? "Modal 사용이 꺼져 있어 원격 모델을 조회할 수 없습니다."
+      : !status?.connected
+        ? "Modal 계정이 연결되지 않아 원격 모델을 조회할 수 없습니다."
+        : inventoryError
+          ? inventoryError
+          : !inventory
+            ? "원격 모델을 조회하면 정리할 수 있습니다."
+            : !inventory.orphans.length
+              ? "미관리 모델이 없습니다."
+              : "";
+
   const hasInstanceLoras = Boolean(
     loraCatalog?.items.some((item) => item.category === "instance"),
   );
@@ -967,6 +1276,9 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
               ? "실행 관리 탭에서 브라우저로 계정 연결을 먼저 완료하세요."
               : "아래 버튼을 눌러 Modal 사용을 켜면 즉시 배포·동기화를 진행할 수 있습니다."}
           </p>
+          {status.connected && toggleSaveError("enabled") && (
+            <p className="field-error">Modal 사용 설정을 저장하지 못했습니다: {toggleSaveError("enabled")}</p>
+          )}
         </div>
         {!status.connected ? (
           <button
@@ -1008,6 +1320,22 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
           {error}
         </p>
       )}
+      {autosave.error && (
+        <div className="comfy-runtime-actions">
+          <p className="field-error" role="alert">
+            Modal 설정을 자동 저장하지 못했습니다: {autosave.error}
+          </p>
+          <button
+            type="button"
+            className="button secondary"
+            disabled={autosave.busy || !!autosave.inputError}
+            onClick={() => void autosave.retry()}
+          >
+            <RefreshCw size={15} />
+            자동 저장 다시 시도
+          </button>
+        </div>
+      )}
       {message && (
         <p className="field-help" role="status">
           {message}
@@ -1029,7 +1357,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                 title="계정 및 연결 설정"
                 aside={
                   <Badge tone={status?.connected ? "green" : "neutral"}>
-                    {status?.connected ? "계정 연결됨" : "미연결"}
+                    {!status ? "확인 중…" : status.connected ? "계정 연결됨" : "미연결"}
                   </Badge>
                 }
               >
@@ -1046,15 +1374,15 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                       onChange={(enabled) => void toggleModalEnabled(enabled)}
                     />
                   </div>
+                  {toggleSaveError("enabled") && (
+                    <p className="field-error" role="alert">
+                      Modal 사용 설정을 저장하지 못했습니다: {toggleSaveError("enabled")}
+                    </p>
+                  )}
                   <div className="modal-inline-row">
                     <label className="field">
                       Modal 계정 프로필
-                      <input
-                        value={draft.profile}
-                        spellCheck={false}
-                        autoComplete="off"
-                        onChange={(event) => updateDraft({ profile: event.target.value })}
-                      />
+                      <input {...nameFieldProps("profile")} />
                     </label>
                     <button
                       type="button"
@@ -1103,7 +1431,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                       type="button"
                       className="button secondary"
                       disabled={!!pending}
-                      onClick={() => void refreshStatus(true)}
+                      onClick={() => void refreshStatus(true, undefined, true)}
                     >
                       <RefreshCw size={15} />
                       상태 확인
@@ -1185,21 +1513,11 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                   <div className="modal-form-grid">
                     <label className="field">
                       환경 (Environment)
-                      <input
-                        value={draft.environment}
-                        spellCheck={false}
-                        autoComplete="off"
-                        onChange={(event) => updateDraft({ environment: event.target.value })}
-                      />
+                      <input {...nameFieldProps("environment")} />
                     </label>
                     <label className="field">
                       App 이름
-                      <input
-                        value={draft.deployment_name}
-                        spellCheck={false}
-                        autoComplete="off"
-                        onChange={(event) => updateDraft({ deployment_name: event.target.value })}
-                      />
+                      <input {...nameFieldProps("deployment_name")} />
                     </label>
                     <label className="field">
                       모델 다운로드 경로
@@ -1252,6 +1570,11 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                       onChange={(checked) => void toggleLoraEnabled(checked)}
                     />
                   </div>
+                  {toggleSaveError("lora_enabled") && (
+                    <p className="field-error" role="alert">
+                      Modal LoRA 학습 허용 설정을 저장하지 못했습니다: {toggleSaveError("lora_enabled")}
+                    </p>
+                  )}
                   {draft.lora_enabled && (!draft.enabled || !status?.connected) && (
                     <p className="field-help">
                       실제 실행하려면 위에서 Modal 사용을 켜고 계정을 연결하세요.
@@ -1268,7 +1591,9 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                   <div className="modal-metrics-grid">
                     <div className="modal-metric-card">
                       <small>계정</small>
-                      <strong>{status?.connected ? `연결됨 (${status.settings.profile})` : "미연결"}</strong>
+                      <strong>
+                        {!status ? "확인 중…" : status.connected ? `연결됨 (${status.settings.profile})` : "미연결"}
+                      </strong>
                     </div>
                     <div className="modal-metric-card">
                       <small>작업 워커 GPU ({draft.worker_gpu})</small>
@@ -1286,13 +1611,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                     </div>
                     <div className="modal-metric-card">
                       <small>ComfyUI 웹</small>
-                      <strong>
-                        {webState?.state === "running"
-                          ? "실행 중"
-                          : webState?.state === "starting"
-                            ? "시작 중"
-                            : "꺼짐"}
-                      </strong>
+                      <strong>{webStateLabel}</strong>
                     </div>
                     <div className="modal-metric-card">
                       <small>배포 버전</small>
@@ -1333,11 +1652,20 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                   <div className="modal-metrics-grid">
                     <div className="modal-metric-card">
                       <small>이번 달 사용액</small>
-                      <strong>{billing?.available ? formatUsd(billingSummary?.metered_cost) : "—"}</strong>
+                      <strong>
+                        {billing?.available
+                          ? formatUsd(billingSummary?.usage_cost ?? billingSummary?.metered_cost)
+                          : "—"}
+                      </strong>
+                      {billing?.available && billingFreeAllowanceNote && <small>{billingFreeAllowanceNote}</small>}
                     </div>
                     <div className="modal-metric-card">
                       <small>크레딧·할인 조정액</small>
-                      <strong>{billing?.available ? formatUsd(billingSummary?.adjustment_total) : "—"}</strong>
+                      <strong>
+                        {billing?.available
+                          ? formatUsd(billingSummary?.credit_adjustment_total ?? billingSummary?.adjustment_total)
+                          : "—"}
+                      </strong>
                     </div>
                     <div className="modal-metric-card">
                       <small>실제 청구 대상</small>
@@ -1377,12 +1705,22 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
               <Panel
                 title="GPU 및 실행 옵션"
                 aside={
-                  <span className="muted" role="status">
-                    {draftValidation ? "입력 확인 필요" : draftDirty ? "변경됨" : "저장됨"}
+                  <span className={autosave.error ? "field-error" : "muted"} role="status">
+                    {autosave.status}
                   </span>
                 }
               >
                 <div className="panel-body form-stack">
+                  <p className="field-help">
+                    이 탭의 설정은 변경하면 자동 저장되고 바로 적용됩니다. App 이름·환경 (Environment)·VRAM 모드는 동기화 ·
+                    배포 탭의 {primaryDeployLabel} 후에, ComfyUI 웹 GPU·웹 ComfyUI FAST 모드는 다음 ComfyUI 시작 또는{" "}
+                    {primaryDeployLabel} 때 배포된 앱에 반영됩니다.
+                  </p>
+                  {status?.autoscaler?.state === "failed" && status.autoscaler.message && (
+                    <p className="field-error" role="alert">
+                      {status.autoscaler.message}
+                    </p>
+                  )}
                   <div className="modal-form-grid">
                     <label className="field">
                       작업 워커 GPU
@@ -1496,10 +1834,16 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                       <Toggle
                         label="웹 ComfyUI FAST 모드"
                         checked={draft.web_fast}
-                        onChange={(web_fast) => updateDraft({ web_fast })}
+                        disabled={savingPatch?.web_fast !== undefined}
+                        onChange={(web_fast) => updateDraft({ web_fast }, true)}
                       />
                     </div>
                   </div>
+                  {toggleSaveError("web_fast") && (
+                    <p className="field-error" role="alert">
+                      웹 ComfyUI FAST 모드 설정을 저장하지 못했습니다: {toggleSaveError("web_fast")}
+                    </p>
+                  )}
                   {draftValidation && (
                     <p className="field-error" role="alert">
                       {draftValidation}
@@ -1508,18 +1852,9 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                   <div className="comfy-runtime-actions">
                     <button
                       type="button"
-                      className="button primary"
-                      disabled={!!pending || !!draftValidation}
-                      onClick={() => void saveSettings()}
-                    >
-                      <Save size={15} />
-                      {pending === "save" ? "저장 중…" : "설정 저장·적용"}
-                    </button>
-                    <button
-                      type="button"
                       className="button secondary"
                       disabled={!!pending}
-                      onClick={() => void refreshStatus(true)}
+                      onClick={() => void refreshStatus(true, undefined, true)}
                     >
                       <RefreshCw size={15} />
                       상태 새로고침
@@ -1683,9 +2018,13 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                         setLogAutoScroll(el.scrollHeight - el.scrollTop - el.clientHeight < 48);
                       }}
                     >
-                      {logErrors.map((err, idx) => (
-                        <p key={`err-${idx}-${err}`} className="install-console-error">
-                          {err}
+                      {logsBusy && <p className="install-console-empty">Modal 로그를 불러오는 중…</p>}
+                      {logNotices.map((notice) => (
+                        <p
+                          key={`${notice.level}-${notice.message}`}
+                          className={notice.level === "error" ? "install-console-error" : "install-console-empty"}
+                        >
+                          {notice.message}
                         </p>
                       ))}
                       {filteredLogs.length ? (
@@ -1697,7 +2036,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                             {line.message}
                           </p>
                         ))
-                      ) : (
+                      ) : logsBusy || logNotices.length ? null : (
                         <p className="install-console-empty">표시할 Modal 로그가 없습니다.</p>
                       )}
                     </div>
@@ -1822,7 +2161,10 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                 <div className="modal-progress-box">
                   <div className="modal-progress-head">
                     <strong>{deployment.message || "Modal 배포 진행"}</strong>
-                    <span>{formatElapsed(deployment.elapsed_seconds)}</span>
+                    <span className="modal-progress-meta">
+                      <OperationStateBadge state={deployment.state} />
+                      {formatElapsed(deployment.elapsed_seconds)}
+                    </span>
                   </div>
                   <ol className="modal-deploy-steps" aria-label="배포 단계">
                     {deployPhaseOrder.map((phase, idx) => {
@@ -1841,10 +2183,9 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                       );
                     })}
                   </ol>
-                  <progress
-                    className="install-progress"
-                    role="progressbar"
-                    aria-label="Modal 배포 진행"
+                  <OperationProgress
+                    label="Modal 배포 진행"
+                    state={deployment.state}
                     max={deployPhaseOrder.length}
                     value={
                       deployment.state === "completed"
@@ -1877,7 +2218,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                 <button
                   type="button"
                   className="button secondary"
-                  disabled={inventoryBusy || !status?.settings.enabled || !status?.connected}
+                  disabled={inventoryBusy || !inventoryCanQuery}
                   onClick={() => void queryModelInventory()}
                 >
                   <RefreshCw size={15} />
@@ -1886,14 +2227,30 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                 <button
                   type="button"
                   className="button danger"
-                  disabled={inventoryBusy || !inventory?.orphans.length}
+                  disabled={Boolean(orphanCleanupBlockedReason)}
+                  aria-describedby={orphanCleanupBlockedReason ? "modal-orphan-cleanup-reason" : undefined}
                   onClick={() => void previewOrphanCleanup()}
                 >
                   <Trash2 size={15} />
-                  미관리(Orphan) 모델 정리
+                  미관리(Orphan) 모델 정리{inventory?.orphans.length ? ` (${inventory.orphans.length})` : ""}
                 </button>
               </div>
-              {inventoryError && <p className="field-error">{inventoryError}</p>}
+              {orphanCleanupBlockedReason && !inventoryError && (
+                <p className="field-help" id="modal-orphan-cleanup-reason">
+                  {orphanCleanupBlockedReason}
+                </p>
+              )}
+              {inventoryError && (
+                <p className="field-error" id="modal-orphan-cleanup-reason">
+                  {inventoryError}
+                </p>
+              )}
+              {inventory && (inventory.summary.lora_sync_managed || 0) > 0 && (
+                <p className="field-help">
+                  LoRA 동기화가 관리하는 원격 LoRA 파일 {inventory.summary.lora_sync_managed}개는 미관리 대상에서
+                  제외했습니다. 해당 파일은 LoRA 동기화 탭에서 정리하세요.
+                </p>
+              )}
               {inventory && (
                 <>
                   <div className="modal-metrics-grid">
@@ -2013,6 +2370,7 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                   목록 새로고침
                 </button>
               </div>
+              {installState && installState.state !== "idle" && <InstallProgressBox install={installState} />}
               {workflowsCheckedAt && (
                 <p className="field-help">
                   최근 원격 조회: {new Date(workflowsCheckedAt).toLocaleTimeString("ko-KR", { hour12: false })}
@@ -2122,9 +2480,10 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                           </small>
                         </div>
                         {item.sync_state && (
-                          <Badge tone={workflowSyncBadgeTone(item.sync_state)}>
-                            {modalSyncStateLabels[item.sync_state] || item.sync_state}
-                          </Badge>
+                          <SyncStateBadge
+                            state={item.sync_state}
+                            label={modalSyncStateLabels[item.sync_state] || item.sync_state}
+                          />
                         )}
                       </label>
                     );
@@ -2136,34 +2495,6 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                     ? "워크플로우 분류를 불러오지 못해 모든 워크플로우를 미분류 탭에 표시합니다."
                     : "워크플로우 관리에서 워크플로우를 설치하거나 검색 조건을 변경하세요."}
                 </Empty>
-              )}
-              {installState && installState.state !== "idle" && (
-                <div className="modal-progress-box">
-                  <div className="modal-progress-head">
-                    <strong>{installState.message || "동기화 진행"}</strong>
-                    <span>{formatElapsed(installState.elapsed_seconds)}</span>
-                  </div>
-                  <progress
-                    className="install-progress"
-                    role="progressbar"
-                    aria-label="Modal 동기화 진행"
-                    max={Math.max(1, installState.progress?.total_bytes || 1)}
-                    value={
-                      installState.progress?.mode === "determinate"
-                        ? installState.progress.completed_bytes || 0
-                        : undefined
-                    }
-                  />
-                  {installState.logs && installState.logs.length > 0 && (
-                    <div className="install-console">
-                      <div className="install-console-output" role="log" aria-label="동기화 로그" tabIndex={0}>
-                        {installState.logs.map((line, idx) => (
-                          <p key={`${line.time ?? 0}-${idx}`}>{line.message}</p>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
               )}
             </div>
           </Panel>
@@ -2223,7 +2554,10 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                   type="button"
                   className="button danger"
                   disabled={loraBusy || !selectedLoras.size || loraOperation?.state === "running"}
-                  onClick={() => setLoraDeleteConfirm(true)}
+                  onClick={() => {
+                    setLoraDeleteError("");
+                    setLoraDeleteConfirm(true);
+                  }}
                 >
                   <Trash2 size={15} />
                   원격 삭제 ({selectedLoras.size})
@@ -2318,9 +2652,10 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                             {bytes(item.size_bytes)}
                           </small>
                         </div>
-                        <Badge tone={loraStateBadgeTone(item.sync_state)}>
-                          {modalLoraStateLabels[item.sync_state] || item.sync_state}
-                        </Badge>
+                        <SyncStateBadge
+                          state={item.sync_state}
+                          label={modalLoraStateLabels[item.sync_state] || item.sync_state}
+                        />
                       </label>
                     );
                   })}
@@ -2334,12 +2669,14 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
                 <div className="modal-progress-box">
                   <div className="modal-progress-head">
                     <strong>{loraOperation.message || "LoRA 작업 진행"}</strong>
-                    <span>{formatElapsed(loraOperation.elapsed_seconds)}</span>
+                    <span className="modal-progress-meta">
+                      <OperationStateBadge state={loraOperation.state} />
+                      {formatElapsed(loraOperation.elapsed_seconds)}
+                    </span>
                   </div>
-                  <progress
-                    className="install-progress"
-                    role="progressbar"
-                    aria-label="Modal LoRA 작업 진행"
+                  <OperationProgress
+                    label="Modal LoRA 작업 진행"
+                    state={loraOperation.state}
                     max={Math.max(1, loraOperation.progress?.total_bytes || 1)}
                     value={
                       loraOperation.progress?.total_bytes
@@ -2520,9 +2857,10 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
         <Modal
           title="원격 LoRA 삭제"
           onClose={() => {
-            if (!loraBusy) setLoraDeleteConfirm(false);
+            if (!loraBusy) closeLoraDeleteConfirm();
           }}
           closeDisabled={loraBusy}
+          working={loraBusy}
           backgroundable={false}
         >
           <div className="form-stack">
@@ -2530,23 +2868,28 @@ export function ModalRuntimePage({ notify }: { notify: (message: string) => void
               선택한 <strong>{selectedLoras.size}개</strong> 항목을 Modal Volume에서 삭제할까요?
             </p>
             <p className="field-help">로컬 PC의 LoRA 파일은 삭제되지 않습니다.</p>
+            {loraDeleteError && (
+              <p className="field-error" role="alert">
+                {loraDeleteError}
+              </p>
+            )}
             <div className="modal-actions">
               <button
                 type="button"
                 className="button secondary"
                 disabled={loraBusy}
-                onClick={() => setLoraDeleteConfirm(false)}
+                onClick={closeLoraDeleteConfirm}
               >
                 취소
               </button>
               <button
                 type="button"
                 className="button danger"
-                disabled={loraBusy}
+                disabled={loraBusy || !selectedLoras.size}
                 onClick={() => void startLoraAction("delete")}
               >
                 <Trash2 size={15} />
-                원격 삭제
+                {loraBusy ? "삭제 중…" : "원격 삭제"}
               </button>
             </div>
           </div>

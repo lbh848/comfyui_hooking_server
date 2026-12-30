@@ -120,6 +120,7 @@ from queue_manager import (
     CURRENT_COMFY_QUEUE_ITEM,
     DEFAULT_GPU_QUEUE_TYPE_ORDER,
     DEFAULT_LLM_QUEUE_TYPE_ORDER,
+    LORA_TRAINING_QUEUE_TYPES,
     VIDEO_POSTPROCESS_TYPE,
     normalize_queue_priority_orders,
     queue_manager,
@@ -263,6 +264,7 @@ from comfy_runtime import (
     apply_comfy_launch_network_migration,
     apply_comfy_launch_port_migration,
     autostart_comfy_instances,
+    cancel_comfy_prompt,
     normalize_comfy_launch_profiles,
     register_comfy_runtime_routes,
 )
@@ -5025,22 +5027,11 @@ def _extract_stable_model_reuse_traces(real_outputs: Any) -> list[dict[str, Any]
 
 async def _cancel_real_comfy_prompt(prompt_id: str, *, port: int) -> None:
     """Best-effort dequeue or targeted interrupt for a single ComfyUI prompt."""
-    if not prompt_id:
-        return
-    base_url = f"http://{REAL_COMFY_HOST}:{port}"
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as session:
-            async with session.post(f"{base_url}/queue", json={"delete": [prompt_id]}):
-                pass
-            async with session.get(f"{base_url}/queue") as response:
-                if response.status == 200:
-                    state = await response.json()
-                    running = state.get("queue_running", []) if isinstance(state, dict) else []
-                    if any(isinstance(entry, list) and len(entry) > 1 and entry[1] == prompt_id for entry in running):
-                        async with session.post(f"{base_url}/interrupt", json={"prompt_id": prompt_id}):
-                            pass
-    except Exception as exc:
-        print(f"[ASSET] ComfyUI 중단 요청 실패: prompt_id={prompt_id}, port={port}, error={type(exc).__name__}: {exc}")
+    await cancel_comfy_prompt(
+        f"http://{REAL_COMFY_HOST}:{port}",
+        prompt_id,
+        wait_until_stopped=False,
+    )
 
 
 async def submit_workflow_to_comfy(
@@ -42060,12 +42051,10 @@ async def handle_api_style_lora_project_delete(request):
         result = delete_project(project, config.get("style_lora_load_path", ""))
         if result.get("success"):
             try:
-                await modal_service.enqueue_lora_delete(
-                    f"SOYA_CHAR_LORA/SOYA_STYLE_LORA/anima/{_safe_dirname(project)}"
-                )
-                await modal_service.enqueue_lora_delete(
-                    f"SOYA_CHAR_LORA/SOYA_STYLE_LORA/sdxl/{_safe_dirname(project)}"
-                )
+                for profile in ("anima", "sdxl", "moss"):
+                    await modal_service.enqueue_lora_delete(
+                        f"SOYA_CHAR_LORA/SOYA_STYLE_LORA/{profile}/{_safe_dirname(project)}"
+                    )
             except Exception as sync_error:
                 print(
                     f"[MODAL_SYNC] 스타일 LoRA 원격 삭제 예약 실패: "
@@ -42912,8 +42901,21 @@ async def handle_api_queue_cancel(request):
     try:
         body = await request.json()
         item_id = body.get("id", "")
-        cancelled = await queue_manager.cancel_item(item_id)
-        return web.json_response({"success": cancelled})
+        target_item = next((i for i in queue_manager.items if i.id == item_id), None)
+        if target_item is not None and target_item.type in LORA_TRAINING_QUEUE_TYPES:
+            cancelled = await queue_manager.cancel_item(
+                item_id,
+                allow_running=True,
+                reason=str(body.get("reason") or "사용자가 학습을 중지했습니다."),
+            )
+        else:
+            cancelled = await queue_manager.cancel_item(item_id)
+        if not cancelled:
+            return web.json_response({
+                "success": False,
+                "error": "취소할 수 없는 작업입니다. 이미 종료되었거나 실행 중 취소를 지원하지 않는 작업입니다.",
+            })
+        return web.json_response({"success": True})
     except Exception as e:
         return web.json_response({"success": False, "error": str(e)}, status=500)
 

@@ -4,7 +4,7 @@
 """
 
 from app_paths import data_root
-from lora_paths import bot_lora_load_path
+from lora_paths import bot_lora_load_path, lora_artifact_destination
 from lora_training_progress import LoraTrainingProgress
 
 import asyncio
@@ -41,6 +41,8 @@ from comfy_runtime import (
     COMFY_PORT_CONFIG_KEYS,
     DEFAULT_COMFY_PORTS,
     ComfyRuntimeApiError,
+    cancel_comfy_prompt,
+    post_comfy_free,
     request_comfy_memory_cleanup,
     wait_for_comfy_memory_cleanup,
 )
@@ -53,7 +55,62 @@ LORA_TRAINING_TIMEOUT_SECONDS = 7_200
 LORA_TRAINING_MEMORY_CLEANUP_TIMEOUT_SECONDS = 30.0
 QUEUE_HISTORY_LIMIT = 10
 FINISHED_QUEUE_STATUSES = ("completed", "failed", "cancelled")
+LORA_TRAINING_QUEUE_TYPES = frozenset({
+    "asset_lora_training",
+    "bot_lora_training",
+    "instance_lora_training",
+})
 CURRENT_COMFY_QUEUE_ITEM = ContextVar("comfy_queue_item", default=None)
+
+
+def _snapshot_local_training_sessions(
+    config: Mapping[str, object],
+    prefixes: list[str] | None,
+) -> list[tuple[Path, set[str]]]:
+    snapshots: list[tuple[Path, set[str]]] = []
+    for prefix in prefixes or []:
+        try:
+            target_dir = lora_artifact_destination(config, prefix)
+        except Exception as exc:
+            print(
+                "[QUEUE-TRAIN] 학습 세션 스냅샷 경로 확인 생략: "
+                f"prefix={prefix!r}, error={type(exc).__name__}: {exc}"
+            )
+            continue
+        try:
+            before = (
+                {entry.name for entry in target_dir.iterdir() if entry.is_dir()}
+                if target_dir.is_dir()
+                else set()
+            )
+            snapshots.append((target_dir, before))
+        except OSError as exc:
+            print(
+                "[QUEUE-TRAIN] 학습 세션 스냅샷 읽기 실패: "
+                f"path={target_dir}, error={exc}"
+            )
+    return snapshots
+
+
+def _cleanup_empty_cancelled_training_sessions(
+    snapshots: list[tuple[Path, set[str]]],
+) -> None:
+    for target_dir, before_names in snapshots:
+        if not target_dir.is_dir():
+            continue
+        try:
+            for child in list(target_dir.iterdir()):
+                if not child.is_dir() or child.name in before_names:
+                    continue
+                if any(child.rglob("*.safetensors")):
+                    continue
+                shutil.rmtree(child, ignore_errors=True)
+                print(f"[QUEUE-TRAIN] 취소된 빈 학습 세션 폴더 정리: {child}")
+        except OSError as exc:
+            print(
+                "[QUEUE-TRAIN] 취소된 빈 학습 세션 폴더 정리 실패: "
+                f"path={target_dir}, error={exc}"
+            )
 
 
 def _ensure_comfy_input_dir(config: Mapping[str, object]) -> str:
@@ -968,6 +1025,26 @@ class QueueManager:
                     self._video_postprocess_wakeup.set()
                     return True
                 if allow_running and item.status in ("waiting", "processing"):
+                    if item.type in LORA_TRAINING_QUEUE_TYPES:
+                        if getattr(item, "_cancel_requested", False):
+                            return True
+                        cancel_reason = str(reason or "사용자가 학습을 중지했습니다.")
+                        item._cancel_requested = True
+                        item._cancel_reason = cancel_reason
+                        item.progress_detail = {
+                            **(item.progress_detail or {}),
+                            "phase": "cancelling",
+                            "message": "학습 중지 요청됨 · 실행 정리 중…",
+                        }
+                        task = (
+                            getattr(item, "_execution_task", None)
+                            or getattr(item, "_illustration_execution_task", None)
+                        )
+                        if task is not None and not task.done():
+                            task.cancel(cancel_reason)
+                        print(f"[QUEUE] 학습 중지 요청: id={item_id}, label={item.label}, reason={cancel_reason}")
+                        await self._notify_queue_updated()
+                        return True
                     cancel_reason = str(reason or "큐 실행이 취소되었습니다")
                     item.status = "cancelled"
                     item.error = cancel_reason
@@ -1438,6 +1515,7 @@ class QueueManager:
             "comfy_execution_target",
             None,
         )
+        data["cancel_requested"] = bool(getattr(item, "_cancel_requested", False))
         return data
 
     def _prune_finished_items(self) -> None:
@@ -1848,6 +1926,8 @@ class QueueManager:
             await self._notify_queue_updated()
 
     async def _notify_progress(self, item: QueueItem, detail: dict, *, snapshot_detail: dict | None = None):
+        if getattr(item, "_cancel_requested", False) and detail.get("phase") != "cancelling":
+            return
         percentage = detail.get("percentage")
         phase = detail.get("phase", "")
         if percentage is None:
@@ -2134,8 +2214,8 @@ class QueueManager:
         try:
             # Stop may arrive while the initial queue notification is awaited,
             # before this item has an execution task to cancel.
-            if item.status == "cancelled":
-                raise asyncio.CancelledError(item.error)
+            if item.status == "cancelled" or getattr(item, "_cancel_requested", False):
+                raise asyncio.CancelledError(getattr(item, "_cancel_reason", None) or item.error)
             if (
                 is_gpu
                 and self._comfy_task_key_for_item(item)
@@ -2146,8 +2226,8 @@ class QueueManager:
                     str(execution_target or "local"),
                     item,
                 )
-            if item.status == "cancelled":
-                raise asyncio.CancelledError(item.error)
+            if item.status == "cancelled" or getattr(item, "_cancel_requested", False):
+                raise asyncio.CancelledError(getattr(item, "_cancel_reason", None) or item.error)
             illustration_execution_task = None
             cancelled_by_flow = False
             if getattr(item, "_illustration_flow", None):
@@ -2215,8 +2295,19 @@ class QueueManager:
                     item.progress = 100.0
                     print(f"[QUEUE] 처리 완료: id={item.id}")
         except asyncio.CancelledError:
+            cancel_reason = str(
+                getattr(item, "_cancel_reason", "")
+                or getattr(item, "_illustration_cancel_reason", "")
+                or item.error
+                or "큐 실행이 취소되었습니다"
+            )
             item.status = "cancelled"
-            item.error = str(getattr(item, "_illustration_cancel_reason", "") or item.error or "큐 실행이 취소되었습니다")
+            item.error = cancel_reason
+            item.progress_detail = {
+                **(item.progress_detail or {}),
+                "phase": "cancelled",
+                "message": cancel_reason,
+            }
             print(f"[QUEUE] 실행 취소: item={item.id}, reason={item.error}")
         except Exception as e:
             item.status = "failed"
@@ -6044,6 +6135,8 @@ class QueueManager:
                         status = ph.get("status", {})
                         if status.get("status_str") == "error":
                             msgs = status.get("messages", [])
+                            if any(isinstance(msg, (list, tuple)) and msg and msg[0] == "execution_interrupted" for msg in msgs):
+                                return "interrupted"
                             err_msg = str(msgs[-1][-1]) if msgs and msgs[-1] else "Unknown error"
                             return "error"
                         elif status.get("completed", False) or ph.get("outputs"):
@@ -6212,6 +6305,25 @@ class QueueManager:
                     "vast": result,
                     "download_item_id": download_item.id,
                 }
+            except asyncio.CancelledError:
+                cancel_message = str(
+                    getattr(item, "_cancel_reason", "")
+                    or "사용자가 학습을 중지했습니다."
+                )
+                print(
+                    "[QUEUE-MONITOR:VAST] 학습 중지됨: "
+                    f"item={item.id}, type={item.type}, message={cancel_message}"
+                )
+                if self.notify_frontend:
+                    await self.notify_frontend(
+                        event_type,
+                        {
+                            "phase": "cancelled",
+                            "message": cancel_message,
+                            **(extra_data or {}),
+                        },
+                    )
+                raise
             except Exception as exc:
                 print(
                     "[QUEUE-MONITOR:VAST] 학습 실패: "
@@ -6343,6 +6455,25 @@ class QueueManager:
                     "modal": result,
                     "download_item_id": download_item.id,
                 }
+            except asyncio.CancelledError:
+                cancel_message = str(
+                    getattr(item, "_cancel_reason", "")
+                    or "사용자가 학습을 중지했습니다."
+                )
+                print(
+                    "[QUEUE-MONITOR:MODAL] 학습 중지됨: "
+                    f"item={item.id}, type={item.type}, message={cancel_message}"
+                )
+                if self.notify_frontend:
+                    await self.notify_frontend(
+                        event_type,
+                        {
+                            "phase": "cancelled",
+                            "message": cancel_message,
+                            **(extra_data or {}),
+                        },
+                    )
+                raise
             except Exception as e:
                 print(
                     "[QUEUE-MONITOR:MODAL] 학습 실패: "
@@ -6392,10 +6523,23 @@ class QueueManager:
         prompt_id = None
         submit_result = None
         completed = False
+        local_session_snapshots = (
+            _snapshot_local_training_sessions(
+                self.get_config() if self.get_config else {},
+                modal_artifact_prefixes,
+            )
+            if item.type in LORA_TRAINING_QUEUE_TYPES
+            else []
+        )
 
         try:
             async with _aiohttp.ClientSession() as ws_session:
                 async with ws_session.ws_connect(ws_url) as ws:
+                    if getattr(item, "_cancel_requested", False):
+                        raise asyncio.CancelledError(
+                            getattr(item, "_cancel_reason", None)
+                            or "사용자가 학습을 중지했습니다."
+                        )
                     # WS 연결 후 제출 (경쟁 조건 해결)
                     prompt_id, submit_result = await self.submit_to_real_comfy(
                         workflow,
@@ -6452,6 +6596,17 @@ class QueueManager:
                                         })
                                     raise RuntimeError(f"학습 실행 에러: {err_msg}")
 
+                            if msg_type == "execution_interrupted":
+                                int_prompt = msg_data.get("prompt_id", "")
+                                if int_prompt == prompt_id:
+                                    completed = True
+                                    cancel_message = str(
+                                        getattr(item, "_cancel_reason", "")
+                                        or "ComfyUI에서 학습이 중단되었습니다."
+                                    )
+                                    item._cancel_reason = cancel_message
+                                    raise asyncio.CancelledError(cancel_message)
+
                         elif msg.type in (_aiohttp.WSMsgType.ERROR, _aiohttp.WSMsgType.CLOSED):
                             break
 
@@ -6459,6 +6614,10 @@ class QueueManager:
             if not completed and prompt_id:
                 print(f"[QUEUE-MONITOR] WS 종료 후 history 확인: prompt_id={prompt_id}")
                 result = await self._check_prompt_result(prompt_id, host, port)
+                if result == "interrupted":
+                    raise asyncio.CancelledError(
+                        str(getattr(item, "_cancel_reason", "") or "ComfyUI에서 학습이 중단되었습니다.")
+                    )
                 if result == "error":
                     err_msg = "알 수 없는 실행 에러 (history 확인)"
                     if self.notify_frontend:
@@ -6475,6 +6634,44 @@ class QueueManager:
                 else:
                     raise RuntimeError(f"모니터링 실패: WS 종료 및 history 확인 불가 (prompt_id={prompt_id})")
 
+        except asyncio.CancelledError:
+            cancel_message = str(
+                getattr(item, "_cancel_reason", "")
+                or "사용자가 학습을 중지했습니다."
+            )
+            if prompt_id:
+                stopped = await cancel_comfy_prompt(
+                    f"http://{host}:{port}",
+                    prompt_id,
+                    wait_until_stopped=True,
+                    timeout_seconds=25.0,
+                )
+                print(
+                    "[QUEUE-MONITOR] 로컬 ComfyUI 학습 중지 완료: "
+                    f"item={item.id}, prompt_id={prompt_id}, stopped={stopped}"
+                )
+                try:
+                    async with _aiohttp.ClientSession(
+                        timeout=_aiohttp.ClientTimeout(total=3)
+                    ) as free_session:
+                        await post_comfy_free(free_session, f"http://{host}:{port}")
+                except Exception as free_exc:
+                    print(
+                        "[QUEUE-MONITOR] 학습 중지 후 VRAM 정리 요청 생략: "
+                        f"item={item.id}, port={port}, error={type(free_exc).__name__}: {free_exc}"
+                    )
+            if item.type in LORA_TRAINING_QUEUE_TYPES:
+                _cleanup_empty_cancelled_training_sessions(local_session_snapshots)
+            if self.notify_frontend:
+                await self.notify_frontend(
+                    event_type,
+                    {
+                        "phase": "cancelled",
+                        "message": cancel_message,
+                        **(extra_data or {}),
+                    },
+                )
+            raise
         except Exception as e:
             if not isinstance(e, RuntimeError) or "학습 실행 에러" not in str(e):
                 print(f"[QUEUE-MONITOR] 예외: {e}")

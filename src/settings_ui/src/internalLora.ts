@@ -6,6 +6,8 @@ export type LoraData = Record<string, any>;
 export type LoraProject = LoraData & { name: string; id?: string; character?: string; bot?: string; standalone?: boolean };
 export const loraProjectLabel = (project: LoraProject) => project.standalone ? "프로젝트" : project.character || project.bot || "그림체";
 export type LoraContext = { category: LoraCategory; project: LoraProject; character?: LoraData; profile: string };
+export const isLoraTrainingQueueType = (type: unknown): boolean =>
+  type === "asset_lora_training" || type === "bot_lora_training" || type === "instance_lora_training";
 export function isProjectTraining(item: LoraData, { category, project }: Pick<LoraContext, "category" | "project">): boolean {
   const rawParams = item.params || {};
   const isRemoteDownload = item.type === "modal_lora_download" || item.type === "vast_lora_download";

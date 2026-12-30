@@ -40,6 +40,7 @@ from .manifest import (
 )
 from .lora_inventory import (
     build_local_lora_catalog,
+    is_lora_sync_managed_path,
     merge_remote_lora_catalog,
     public_lora_catalog,
 )
@@ -51,6 +52,7 @@ from .settings import (
     ModalSettings,
 )
 from .workflow_assets import (
+    HashProgressCallback,
     build_local_model_index,
     resolve_explicit_input_files,
     resolve_input_files,
@@ -63,6 +65,11 @@ MEMORY_USD_PER_GIB_SECOND = 0.00000222
 RUNTIME_CPU_CORES = 4
 RUNTIME_MEMORY_GIB = 16
 BILLING_CACHE_SECONDS = 60
+# ``modal token info`` 결과 캐시. 5초 상태 폴링마다 subprocess를 띄우지 않도록 하고,
+# 로그인·로그아웃 시 즉시 지우며 화면의 상태 확인 버튼은 캐시를 건너뛴다.
+ACCOUNT_CHECK_CACHE_SECONDS = 60
+# 크레딧·청구에 잡히지 않는 무료 허용량 조정 키. 모르는 새 키는 무료로 보지 않는다.
+BILLING_FREE_ALLOWANCE_KEYS = ("free_storage", "network_egress_allowance")
 # WebUI control-plane 조회(get_url/AppList) 캐시 주기. 브라우저는 5초 폴링하지만
 # WebUI 상태가 초 단위로 움직일 필요는 없으므로 Modal 왕복·rate-limit 부담을 절반
 # 이하로 줄인다(10~15초 범위).
@@ -72,6 +79,7 @@ INSTALL_LOG_LINE_LIMIT = 1_200
 RUNTIME_LOG_LIMIT = 500
 WEB_APP_SUFFIX = "-web"
 INSTALL_PROGRESS_PREFIX = "@@SOYA_MODAL_PROGRESS@@"
+CALL_ID_PREFIX = "@@SOYA_MODAL_CALL_ID@@"
 WORKFLOW_PROGRESS_PREFIX = "@@SOYA_MODAL_WORKFLOW_PROGRESS@@"
 DOWNLOAD_PROGRESS_PREFIX = "@@SOYA_MODAL_DOWNLOAD_PROGRESS@@"
 INSTALL_PHASE_LABELS = {
@@ -333,6 +341,8 @@ class ModalService:
         self._workflow_runs: dict[str, dict[str, Any]] = {}
         self._workflow_run_tasks: dict[str, asyncio.Task] = {}
         self._delete_outbox_path = data_root(self.project_root) / "modal_lora_delete_outbox.json"
+        # 삭제하지 않고 원격에 남긴 파일 기록(다운로드 뒤 바뀜, 대상 Volume·환경 없음).
+        self._delete_kept_path = data_root(self.project_root) / "modal_lora_delete_kept.json"
         self._delete_lock = asyncio.Lock()
         self._delete_flush_task: asyncio.Task | None = None
         self._video_delete_outbox_path = (
@@ -342,6 +352,10 @@ class ModalService:
         self._video_delete_flush_task: asyncio.Task | None = None
         self._billing_lock = asyncio.Lock()
         self._billing_cache: dict[str, Any] | None = None
+        # 상태 조회가 청구 subprocess를 기다리지 않도록 백그라운드 갱신을 하나만 돌린다.
+        # 실패는 캐시 주기 동안 기록해 폴링마다 다시 실행하지 않는다.
+        self._billing_refresh_task: asyncio.Task | None = None
+        self._billing_refresh_failure: dict[str, Any] | None = None
         self._model_sync_lock = asyncio.Lock()
         self._model_hash_cache: dict[str, tuple[int, int, str]] = {}
         self._deploy_lock = asyncio.Lock()
@@ -360,6 +374,10 @@ class ModalService:
         self._status_action_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._account_check_tasks: dict[str, asyncio.Task[bool]] = {}
         self._account_info: dict[str, dict[str, str]] = {}
+        # profile → {"connected": bool, "stored_at_monotonic": float}
+        self._account_connected_cache: dict[str, dict[str, Any]] = {}
+        # 로그인/로그아웃마다 증가한다. 그 전에 시작한 계정 확인·청구 조회 결과는 버린다.
+        self._account_epoch = 0
         # 삽화 LLM 처리와 Modal ComfyWorker 기동을 겹치기 위한 임시 warm pool.
         # 여러 삽화 요청이 겹쳐도 마지막 lease가 끝날 때만 scale-to-zero로 복구한다.
         self._worker_warm_lease_lock = asyncio.Lock()
@@ -442,6 +460,8 @@ class ModalService:
                 )
                 traceback.print_exc()
 
+        subprocess_done = threading.Event()
+
         async def execute_on_subprocess_loop() -> tuple[int, str, str]:
             try:
                 return await ModalService._run_command_async(
@@ -453,6 +473,7 @@ class ModalService:
                     output_callback=(forward_output if output_queue is not None else None),
                 )
             finally:
+                subprocess_done.set()
                 if output_queue is not None:
                     try:
                         caller_loop.call_soon_threadsafe(output_queue.put_nowait, None)
@@ -497,6 +518,7 @@ class ModalService:
             return result
         except asyncio.CancelledError:
             concurrent_future.cancel()
+            await asyncio.to_thread(subprocess_done.wait, 5.0)
             if consumer_task is not None:
                 try:
                     await asyncio.wait_for(
@@ -869,6 +891,30 @@ class ModalService:
             del logs[: len(logs) - INSTALL_LOG_LIMIT]
         self._install_state["updated_at"] = time.time()
 
+    def _apply_install_hash_progress(self, info: Mapping[str, Any]) -> None:
+        """자산 분석 단계의 로컬 모델 해시 진행을 설치 상태에 반영한다(이벤트 루프에서 실행)."""
+
+        if self._install_state.get("state") != "running" or self._install_state.get("phase") != "assets":
+            return
+        progress = self._install_state.setdefault("progress", {})
+        hashed_files = max(0, int(info.get("hashed_files") or 0))
+        total_files = max(0, int(info.get("total_files") or 0))
+        current_item = str(info.get("current_item") or "")
+        progress.update(
+            current_label="모델 해시 확인",
+            current_item=current_item,
+            hash_completed_files=hashed_files,
+            hash_total_files=total_files,
+            hash_completed_bytes=max(0, int(info.get("hashed_bytes") or 0)),
+            hash_total_bytes=max(0, int(info.get("total_bytes") or 0)),
+        )
+        self._install_state["message"] = (
+            f"로컬 모델 해시 확인 중: {current_item} ({min(hashed_files + 1, total_files)}/{total_files}개)"
+            if current_item
+            else f"로컬 모델 해시 확인 완료 ({hashed_files}/{total_files}개)"
+        )
+        self._install_state["updated_at"] = time.time()
+
     def _handle_install_client_output(self, source: str, line: str) -> None:
         if source != "stderr" or not line.startswith(INSTALL_PROGRESS_PREFIX):
             self._append_install_log(source, line)
@@ -1051,7 +1097,7 @@ class ModalService:
             )
             self._append_lora_operation_log(
                 "upload",
-                f"LoRA 업로드 완료: 신규/갱신 {progress['uploaded_files']}개 · "
+                f"파일 전송 단계 완료: 신규/갱신 {progress['uploaded_files']}개 · "
                 f"동일 {progress['skipped_files']}개",
             )
         else:
@@ -1204,6 +1250,7 @@ class ModalService:
         }
 
     async def _account_connected_once(self, settings: ModalSettings) -> bool:
+        epoch = self._account_epoch
         try:
             async with self._status_command_semaphore:
                 code, stdout, _stderr = await self._run_command(
@@ -1212,23 +1259,59 @@ class ModalService:
                     timeout=20,
                 )
             if code != 0:
-                self._account_info.pop(settings.profile, None)
                 print(
                     f"[MODAL] 계정 상태 확인 실패: profile={settings.profile}, exit_code={code}"
                 )
+                # 실패는 캐시하지 않고 다음 조회에서 다시 확인한다.
+                if epoch == self._account_epoch:
+                    self._account_info.pop(settings.profile, None)
+                    self._account_connected_cache.pop(settings.profile, None)
                 return False
-            self._account_info[settings.profile] = self._parse_token_info(stdout)
+            if epoch == self._account_epoch:
+                self._account_info[settings.profile] = self._parse_token_info(stdout)
+                self._account_connected_cache[settings.profile] = {
+                    "connected": True,
+                    "stored_at_monotonic": time.monotonic(),
+                }
             return True
         except Exception as exc:
-            self._account_info.pop(settings.profile, None)
+            # 시간 초과 같은 일시 오류는 캐시하지 않고 다음 조회에서 다시 확인한다.
+            if epoch == self._account_epoch:
+                self._account_info.pop(settings.profile, None)
             print(f"[MODAL] 계정 상태 확인 예외: {type(exc).__name__}: {exc}")
             traceback.print_exc()
             return False
 
-    async def account_connected(self, settings: ModalSettings) -> bool:
-        """동시에 들어온 계정 확인 요청은 하나의 ``modal token info``를 공유한다."""
+    def _forget_account_connected(self, profile: str) -> None:
+        """로그인/로그아웃 후 계정·청구 캐시를 비우고, 진행 중이던 조회 결과를 버린다."""
+
+        self._account_epoch += 1
+        self._account_connected_cache.pop(profile, None)
+        self._account_info.pop(profile, None)
+        self._account_check_tasks.pop(profile, None)
+        self._billing_cache = None
+        self._billing_refresh_failure = None
+
+    async def account_connected(
+        self,
+        settings: ModalSettings,
+        *,
+        force_refresh: bool = False,
+    ) -> bool:
+        """계정 연결 여부. 연결 성공만 ACCOUNT_CHECK_CACHE_SECONDS 동안 프로필별로 캐시한다.
+
+        캐시가 없거나 만료됐거나 force_refresh이면 ``modal token info``를 실행하며,
+        동시에 들어온 확인 요청은 하나의 실행을 공유한다.
+        """
 
         profile = settings.profile
+        cached = self._account_connected_cache.get(profile)
+        if (
+            not force_refresh
+            and cached is not None
+            and time.monotonic() - float(cached["stored_at_monotonic"]) < ACCOUNT_CHECK_CACHE_SECONDS
+        ):
+            return bool(cached["connected"])
         task = self._account_check_tasks.get(profile)
         if task is None or task.done():
             task = asyncio.create_task(self._account_connected_once(settings))
@@ -1419,15 +1502,26 @@ class ModalService:
             traceback.print_exc()
             raise
 
-    async def status(self, *, include_runtime: bool = False) -> dict[str, Any]:
+    async def status(
+        self,
+        *,
+        include_runtime: bool = False,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
         settings = ModalSettings.from_mapping(self.get_config())
         # 토큰(연결) 존재 여부는 modal_enabled와 무관하게 항상 조회한다.
         # 기능이 꺼져 있어도 "방금 인증한 토큰이 등록됐는지" 확인할 수 있어야 한다.
+        # 폴링은 캐시된 결과를 쓰고, 화면의 상태 확인 버튼(force_refresh)만 다시 확인한다.
         connection_checked = True
-        connected = await self.account_connected(settings)
-        pending_deletes, pending_video_deletes = await asyncio.gather(
-            asyncio.to_thread(self._delete_outbox_count),
+        connected = await self.account_connected(settings, force_refresh=force_refresh)
+        (
+            (pending_deletes, pending_deletes_error),
+            pending_video_deletes,
+            (kept_lora_files, kept_lora_files_error),
+        ) = await asyncio.gather(
+            asyncio.to_thread(self._lora_delete_record_count, self._load_delete_outbox),
             asyncio.to_thread(self._video_delete_outbox_count),
+            asyncio.to_thread(self._lora_delete_record_count, self._load_delete_kept),
         )
         if settings.enabled and connected and pending_deletes:
             self._schedule_delete_flush()
@@ -1495,17 +1589,7 @@ class ModalService:
                 "cache_seconds": BILLING_CACHE_SECONDS,
             }
         else:
-            try:
-                billing = await self._billing_for_settings(settings)
-            except Exception as exc:
-                print(f"[MODAL] 청구 자동 조회 실패: {type(exc).__name__}: {exc}")
-                traceback.print_exc()
-                billing = {
-                    "available": False,
-                    "reason": "billing_unavailable",
-                    "error": str(exc),
-                    "cache_seconds": BILLING_CACHE_SECONDS,
-                }
+            billing = self._billing_for_status(settings)
         expected_spec = await asyncio.to_thread(self.compute_deploy_spec, settings)
         account_info = self._account_info.get(settings.profile, {}) if connected else {}
         return {
@@ -1530,6 +1614,11 @@ class ModalService:
             "cost": cost_summary(settings),
             "billing": billing,
             "pending_lora_deletes": pending_deletes,
+            # 삭제하지 않고 기록만 남긴 LoRA 파일 수(data/modal_lora_delete_kept.json):
+            # 다운로드 뒤 바뀐 파일, 대상 Volume·환경이 없어 지우지 못한 항목.
+            "kept_lora_delete_files": kept_lora_files,
+            # 삭제 outbox·유지 기록을 읽지 못했을 때의 오류. 비어 있으면 위 개수가 정확하다.
+            "lora_delete_record_error": pending_deletes_error or kept_lora_files_error,
             "pending_video_deletes": pending_video_deletes,
             "runtime": runtime,
             "web": web_runtime,
@@ -2645,6 +2734,7 @@ class ModalService:
                 }
                 return
             print(f"[MODAL] 브라우저 계정 연결 완료: profile={profile}")
+            self._forget_account_connected(profile)
             self._auth_state = {
                 "state": "completed",
                 "message": "Modal 계정 연결이 완료되었습니다.",
@@ -2714,8 +2804,7 @@ class ModalService:
         env_override = bool(
             os.environ.get("MODAL_TOKEN_ID") or os.environ.get("MODAL_TOKEN_SECRET")
         )
-        self._account_info.pop(target_profile, None)
-        self._billing_cache = None
+        self._forget_account_connected(target_profile)
         self._web_remote_cache = None
         self._runtime_log_cache.clear()
         self._auth_state = {
@@ -3158,6 +3247,7 @@ class ModalService:
                     normalized_action,
                     files,
                     list(dict.fromkeys(scopes)),
+                    [[str(scope) for scope in item.get("scopes") or []] for item in selected],
                 )
             )
             return self._lora_operation_snapshot()
@@ -3168,6 +3258,7 @@ class ModalService:
         action: str,
         files: list[dict[str, Any]],
         scopes: list[str],
+        item_scopes: list[list[str]],
     ) -> None:
         try:
             request_payload = {
@@ -3216,18 +3307,36 @@ class ModalService:
             )
             finished_at = time.time()
             action_label = str(self._lora_operation_state.get("action_label") or action)
+            if action == "delete":
+                # 삭제는 항목 범위(scope) 단위로 지우고, deleted_count는 그 안의 파일 수다.
+                # 그림체·인스턴스 항목은 범위가 여러 개라 deleted_scopes가 아닌 항목 기준으로 센다.
+                deleted_scope_set = {str(path).strip("/") for path in result.get("deleted") or []}
+                deleted_items = sum(
+                    1
+                    for item in item_scopes
+                    if any(str(scope).strip("/") in deleted_scope_set for scope in item)
+                )
+                message = (
+                    f"LoRA {action_label} 완료 · {deleted_items}개 항목 "
+                    f"(파일 {progress['deleted_files']}개)"
+                )
+            else:
+                message = (
+                    f"LoRA {action_label} 완료 · 파일 업로드/갱신 {progress['uploaded_files']}개 · "
+                    f"동일 {progress['skipped_files']}개"
+                )
+                if action == "sync":
+                    message += f" · 원격에서 정리한 파일 {progress['deleted_files']}개"
+            # 완료 문구는 작업 패널 제목에 표시되므로 작업 로그에는 다시 넣지 않는다.
+            # 전체 결과는 아래 서버 로그 출력에 남는다.
             self._lora_operation_state.update(
                 state="completed",
-                message=(
-                    f"LoRA {action_label} 완료 · 업로드/갱신 {progress['uploaded_files']}개 · "
-                    f"동일 {progress['skipped_files']}개 · 원격 삭제 {progress['deleted_files']}개"
-                ),
+                message=message,
                 result=dict(result),
                 progress=progress,
                 finished_at=finished_at,
                 updated_at=finished_at,
             )
-            self._append_lora_operation_log("system", self._lora_operation_state["message"])
             print(
                 "[MODAL_LORA] 작업 완료: "
                 f"action={action}, items={len(self._lora_operation_state.get('item_keys') or [])}, "
@@ -3365,6 +3474,7 @@ class ModalService:
         workflows: list[dict[str, Any]],
         *,
         allow_missing_local: bool = False,
+        progress_callback: HashProgressCallback | None = None,
     ) -> dict[str, Any]:
         async with self._model_sync_lock:
             def resolve() -> dict[str, Any]:
@@ -3384,6 +3494,7 @@ class ModalService:
                     model_index,
                     hash_cache=self._model_hash_cache,
                     include_hashes=True,
+                    progress_callback=progress_callback,
                 )
 
             assets = await asyncio.to_thread(resolve)
@@ -3429,6 +3540,19 @@ class ModalService:
                 str(key): decimal_value(value, f"metered_cost_breakdown.{key}")
                 for key, value in raw_breakdown.items()
             }
+            # 사용액 = metered_cost에서 무료 허용량(음수 조정)만 뺀 금액.
+            # 나머지 조정(credits, plan_cost, 새 키)은 크레딧·할인 조정으로 남겨
+            # usage_cost + credit_adjustment_total == billed_cost가 되게 한다.
+            free_allowances = {
+                key: adjustments[key]
+                for key in BILLING_FREE_ALLOWANCE_KEYS
+                if key in adjustments
+            }
+            free_allowance_total = sum(free_allowances.values(), Decimal("0"))
+            credit_adjustment_total = sum(
+                (value for key, value in adjustments.items() if key not in free_allowances),
+                Decimal("0"),
+            )
             return {
                 "metered_cost": format(metered_cost, "f"),
                 "billed_cost": format(billed_cost, "f"),
@@ -3436,6 +3560,12 @@ class ModalService:
                     key: format(value, "f") for key, value in adjustments.items()
                 },
                 "adjustment_total": format(sum(adjustments.values(), Decimal("0")), "f"),
+                "usage_cost": format(metered_cost + free_allowance_total, "f"),
+                "free_allowances": {
+                    key: format(value, "f") for key, value in free_allowances.items()
+                },
+                "free_allowance_total": format(free_allowance_total, "f"),
+                "credit_adjustment_total": format(credit_adjustment_total, "f"),
                 "metered_cost_breakdown": {
                     key: format(value, "f") for key, value in breakdown.items()
                 },
@@ -3455,12 +3585,21 @@ class ModalService:
     ) -> dict[str, Any]:
         summary = dict(cache["summary"])
         summary["adjustments"] = dict(summary["adjustments"])
+        summary["free_allowances"] = dict(summary["free_allowances"])
         summary["metered_cost_breakdown"] = dict(
             summary["metered_cost_breakdown"]
         )
         configured_credit = Decimal(str(settings.monthly_credit_usd))
-        metered_cost = Decimal(summary["metered_cost"])
-        remaining_credit = max(Decimal("0"), configured_credit - metered_cost)
+        # 월 무료 크레딧은 음수 ``credits`` 조정으로 차감된다. 무료 Volume 저장(free_storage)과
+        # egress 허용량은 별도 조정이라 크레딧을 쓰지 않으므로 metered_cost로 차감하면 안 된다.
+        # 키 이름은 Modal 정책에 따라 바뀔 수 있어, 없을 때만 무료 허용량을 뺀 사용액으로 추정한다.
+        credits_adjustment = summary["adjustments"].get("credits")
+        credit_used = (
+            -Decimal(credits_adjustment)
+            if credits_adjustment is not None
+            else Decimal(summary["usage_cost"])
+        )
+        remaining_credit = max(Decimal("0"), configured_credit - credit_used)
         summary.update(
             configured_credit=format(configured_credit, "f"),
             remaining_credit_estimate=format(remaining_credit, "f"),
@@ -3481,6 +3620,7 @@ class ModalService:
         *,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
+        epoch = self._account_epoch
         async with self._billing_lock:
             now = time.monotonic()
             cache = self._billing_cache
@@ -3523,18 +3663,95 @@ class ModalService:
 
             normalized = self._parse_billing_summary(raw_summary)
             fetched_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            self._billing_cache = {
+            billing_cache = {
                 "profile": settings.profile,
                 "summary": normalized,
                 "fetched_at": fetched_at,
                 "stored_at_monotonic": time.monotonic(),
             }
+            # 조회 중 로그인/로그아웃이 있었으면 이전 계정의 결과를 캐시에 남기지 않는다.
+            if epoch == self._account_epoch:
+                self._billing_cache = billing_cache
+                self._billing_refresh_failure = None
             return self._billing_result(
-                self._billing_cache,
+                billing_cache,
                 settings,
                 cached=False,
                 cache_age_seconds=0.0,
             )
+
+    def _billing_for_status(self, settings: ModalSettings) -> dict[str, Any]:
+        """상태 응답용 청구 정보. ``modal billing summary``를 기다리지 않는다.
+
+        캐시가 유효하면 그대로 쓰고, 만료됐으면 마지막 값을 돌려주며 백그라운드 갱신을
+        시작한다. 캐시가 없으면 billing_loading을 돌려주고, 다음 폴링에서 값이 채워진다.
+        강제 조회는 billing(force_refresh=True)가 따로 담당한다.
+        """
+
+        now = time.monotonic()
+        cache = self._billing_cache
+        if cache is not None and cache.get("profile") == settings.profile:
+            cache_age = now - float(cache["stored_at_monotonic"])
+            if cache_age >= BILLING_CACHE_SECONDS:
+                self._start_billing_refresh(settings)
+            return self._billing_result(
+                cache,
+                settings,
+                cached=True,
+                cache_age_seconds=cache_age,
+            )
+        failure = self._billing_refresh_failure
+        if (
+            failure is not None
+            and failure.get("profile") == settings.profile
+            and now - float(failure["at_monotonic"]) < BILLING_CACHE_SECONDS
+        ):
+            return {
+                "available": False,
+                "reason": "billing_unavailable",
+                "error": str(failure.get("error") or ""),
+                "cache_seconds": BILLING_CACHE_SECONDS,
+            }
+        self._start_billing_refresh(settings)
+        return {
+            "available": False,
+            "reason": "billing_loading",
+            "cache_seconds": BILLING_CACHE_SECONDS,
+        }
+
+    def _start_billing_refresh(self, settings: ModalSettings) -> None:
+        """청구 캐시를 백그라운드에서 한 번만 갱신한다(single-flight)."""
+
+        task = self._billing_refresh_task
+        if task is not None and not task.done():
+            return
+        failure = self._billing_refresh_failure
+        if (
+            failure is not None
+            and failure.get("profile") == settings.profile
+            and time.monotonic() - float(failure["at_monotonic"]) < BILLING_CACHE_SECONDS
+        ):
+            return
+
+        async def refresh() -> None:
+            epoch = self._account_epoch
+            try:
+                await self._billing_for_settings(settings)
+            except Exception as exc:
+                print(
+                    f"[MODAL] 청구 자동 조회 실패: profile={settings.profile}, "
+                    f"error={type(exc).__name__}: {exc}"
+                )
+                traceback.print_exc()
+                if epoch != self._account_epoch:
+                    return
+                self._billing_refresh_failure = {
+                    "profile": settings.profile,
+                    "error": str(exc),
+                    "at_monotonic": time.monotonic(),
+                }
+
+        self._billing_refresh_task = asyncio.create_task(refresh())
 
     async def cleanup_remote_models(
         self,
@@ -3578,6 +3795,16 @@ class ModalService:
         comfy_models_root = data_root(self.project_root) / "comfy" / "models"
 
         def _check(path: str, orphans: set[str], kind: str) -> bool:
+            # 인벤토리가 이미 제외하지만, 요청 경로를 직접 받으므로 서버에서 한 번 더 거부한다.
+            if kind == "lora" and is_lora_sync_managed_path(path):
+                rejected.append(
+                    {
+                        "path": path,
+                        "kind": kind,
+                        "reason": "LoRA 동기화가 관리하는 파일입니다 — LoRA 동기화 탭의 원격 삭제를 사용하세요.",
+                    }
+                )
+                return False
             if path not in orphans:
                 rejected.append(
                     {"path": path, "kind": kind, "reason": "매니페스트가 아는 파일이거나 원격에 없습니다."}
@@ -3740,10 +3967,19 @@ class ModalService:
                     "size_match": bool(found and int(found["size"]) == int(meta["size"])),
                 }
             )
+        # 매니페스트 밖이라도 LoRA 동기화가 관리하는 파일(봇·에셋·그림체·인스턴스 LoRA)은
+        # 미관리가 아니다. 그런 파일은 LoRA 동기화 탭에서만 관리하고 여기서는 개수만 알린다.
+        lora_sync_managed = {
+            key
+            for key, value in present.items()
+            if key not in expected
+            and value["kind"] == "lora"
+            and is_lora_sync_managed_path(str(value["path"]))
+        }
         orphans = [
             {**value, "state": "orphan", "id": ""}
             for key, value in sorted(present.items())
-            if key not in expected
+            if key not in expected and key not in lora_sync_managed
         ]
         summary = {
             "expected": len(expected),
@@ -3755,6 +3991,7 @@ class ModalService:
                 if item["state"] == "present" and not item["size_match"]
             ),
             "orphans": len(orphans),
+            "lora_sync_managed": len(lora_sync_managed),
             "model_bytes": int(remote.get("model_bytes") or 0),
             "lora_bytes": int(remote.get("lora_bytes") or 0),
         }
@@ -3959,6 +4196,12 @@ class ModalService:
                 self._load_workflow_files,
                 plan["workflow_files"],
             )
+            loop = asyncio.get_running_loop()
+
+            # 해시는 작업 스레드에서 돌므로 상태 갱신은 이벤트 루프로 넘긴다.
+            def hash_progress(info: dict[str, Any]) -> None:
+                loop.call_soon_threadsafe(self._apply_install_hash_progress, info)
+
             cloud_direct = settings.model_source == MODEL_SOURCE_CLOUD_DIRECT
             if cloud_direct:
                 # 매니페스트에 있는 모델은 워커가 저장소에서 직접 받는다.
@@ -3968,6 +4211,7 @@ class ModalService:
                 assets = await self._resolve_local_workflow_assets(
                     workflows,
                     allow_missing_local=True,
+                    progress_callback=hash_progress,
                 )
                 assets = await asyncio.to_thread(
                     self._filter_manifest_provided_assets,
@@ -3982,9 +4226,13 @@ class ModalService:
                 assets = await self._resolve_local_workflow_assets(
                     workflows,
                     allow_missing_local=True,
+                    progress_callback=hash_progress,
                 )
             else:
-                assets = await self._resolve_local_workflow_assets(workflows)
+                assets = await self._resolve_local_workflow_assets(
+                    workflows,
+                    progress_callback=hash_progress,
+                )
             plan.update(assets)
             workflow_bytes = sum(
                 Path(str(item["source_path"])).stat().st_size
@@ -4964,6 +5212,44 @@ class ModalService:
                 digest.update(chunk)
         return digest.hexdigest()
 
+    async def _cancel_remote_function_call(
+        self,
+        settings: ModalSettings,
+        call_id: str,
+        *,
+        terminate_containers: bool = True,
+    ) -> None:
+        if not call_id:
+            return
+        try:
+            code, stdout, stderr = await self._run_command(
+                [sys.executable, "-m", "modal_backend.client_cli"],
+                env=self._subprocess_env(settings.profile),
+                stdin_payload={
+                    "action": "cancel_call",
+                    "call_id": call_id,
+                    "terminate_containers": terminate_containers,
+                },
+                timeout=20.0,
+            )
+            if code != 0:
+                print(
+                    "[MODAL] 원격 호출 취소 실패: "
+                    f"call_id={call_id}, exit_code={code}, "
+                    f"stdout={stdout[-500:]}, stderr={stderr[-500:]}"
+                )
+            else:
+                print(
+                    "[MODAL] 원격 호출 취소 완료: "
+                    f"call_id={call_id}, terminate_containers={terminate_containers}"
+                )
+        except Exception as exc:
+            print(
+                "[MODAL] 원격 호출 취소 예외: "
+                f"call_id={call_id}, error={type(exc).__name__}: {exc}"
+            )
+            traceback.print_exc()
+
     async def run_workflow(
         self,
         workflow: dict[str, Any],
@@ -5034,8 +5320,25 @@ class ModalService:
                     )
                     traceback.print_exc()
 
+        active_call_id = {"value": ""}
+
         def handle_client_output(source: str, line: str) -> None:
-            if source != "stderr" or progress_queue is None:
+            if source != "stderr":
+                return
+            if line.startswith(CALL_ID_PREFIX):
+                raw_call = line[len(CALL_ID_PREFIX) :]
+                try:
+                    parsed_call = json.loads(raw_call)
+                    call_id = str(parsed_call.get("call_id") or "").strip() if isinstance(parsed_call, dict) else ""
+                    if call_id:
+                        active_call_id["value"] = call_id
+                except Exception as exc:
+                    print(
+                        "[MODAL] 호출 ID 이벤트 파싱 실패: "
+                        f"error={type(exc).__name__}: {exc}, payload={raw_call[:200]!r}"
+                    )
+                return
+            if progress_queue is None:
                 return
             event: dict[str, Any] | None = None
             raw_event = ""
@@ -5061,6 +5364,7 @@ class ModalService:
             if progress_queue is not None
             else None
         )
+        consumer_cancelled = False
         with tempfile.TemporaryDirectory(prefix="soya-modal-output-") as output_dir:
             payload = {
                 "action": "generate",
@@ -5089,18 +5393,30 @@ class ModalService:
                     "env": self._subprocess_env(settings.profile),
                     "stdin_payload": payload,
                     "timeout": payload["timeout_seconds"] + 180,
+                    "output_callback": handle_client_output,
                 }
-                if progress_queue is not None:
-                    command_kwargs["output_callback"] = handle_client_output
                 code, stdout, stderr = await self._run_command(
                     [sys.executable, "-m", "modal_backend.client_cli"],
                     **command_kwargs,
                 )
+            except asyncio.CancelledError:
+                consumer_cancelled = True
+                if progress_consumer is not None and not progress_consumer.done():
+                    progress_consumer.cancel()
+                    await asyncio.gather(progress_consumer, return_exceptions=True)
+                if active_call_id["value"]:
+                    await self._cancel_remote_function_call(
+                        settings,
+                        active_call_id["value"],
+                        terminate_containers=True,
+                    )
+                raise
             finally:
-                if progress_queue is not None:
-                    progress_queue.put_nowait(None)
-                if progress_consumer is not None:
-                    await progress_consumer
+                if not consumer_cancelled:
+                    if progress_queue is not None:
+                        progress_queue.put_nowait(None)
+                    if progress_consumer is not None:
+                        await progress_consumer
             if code != 0:
                 failure_response: dict[str, Any] = {}
                 if stdout.strip():
@@ -5978,21 +6294,99 @@ class ModalService:
                 )
                 await asyncio.sleep(retry_seconds)
 
-    def _load_delete_outbox(self) -> list[dict[str, Any]]:
-        if not self._delete_outbox_path.is_file():
+    @staticmethod
+    def _load_lora_delete_record(path: Path, label: str) -> list[dict[str, Any]]:
+        """삭제 outbox·유지 기록 JSON 배열을 읽는다.
+
+        내용을 해석할 수 없으면(UTF-8 디코딩·JSON·형식 오류) 빈 목록으로 덮어쓰지 않도록
+        원본을 .corrupt-<시각>으로 옮겨 보관한 뒤 새로 시작한다. 파일을 열 수 없는 OSError는
+        그대로 올린다(내용을 잃지 않도록 빈 목록으로 다루지 않는다).
+        """
+        if not path.is_file():
             return []
         try:
-            data = json.loads(self._delete_outbox_path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, list):
-                raise ValueError("삭제 outbox 루트는 배열이어야 합니다.")
-            return [item for item in data if isinstance(item, dict)]
-        except Exception as exc:
-            print(f"[MODAL_SYNC] 삭제 outbox 읽기 실패: {type(exc).__name__}: {exc}")
+                raise ValueError(f"{label} 루트는 배열이어야 합니다.")
+        except (UnicodeDecodeError, ValueError) as exc:
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            corrupt = path.with_name(f"{path.name}.corrupt-{stamp}")
+            os.replace(path, corrupt)
+            print(
+                f"[MODAL_SYNC] 오류: {label}를 해석할 수 없어 {corrupt}로 보관하고 "
+                f"새로 시작합니다: {type(exc).__name__}: {exc}"
+            )
             traceback.print_exc()
             return []
+        return [item for item in data if isinstance(item, dict)]
 
-    def _delete_outbox_count(self) -> int:
-        return len(self._load_delete_outbox())
+    def _load_delete_outbox(self) -> list[dict[str, Any]]:
+        return self._load_lora_delete_record(self._delete_outbox_path, "LoRA 삭제 outbox")
+
+    def _load_delete_kept(self) -> list[dict[str, Any]]:
+        return self._load_lora_delete_record(self._delete_kept_path, "LoRA 삭제 유지 기록")
+
+    @staticmethod
+    def _lora_delete_record_count(load: Callable[[], list[dict[str, Any]]]) -> tuple[int, str]:
+        """status용 개수. 기록 파일을 열 수 없어도 status 전체가 실패하지 않게 오류를 돌려준다."""
+        try:
+            return len(load()), ""
+        except OSError as exc:
+            print(f"[MODAL_SYNC] 오류: LoRA 삭제 기록을 읽을 수 없습니다: {type(exc).__name__}: {exc}")
+            traceback.print_exc()
+            return 0, f"{type(exc).__name__}: {exc}"
+
+    def _delete_outbox_with_targets(self, settings: ModalSettings) -> list[dict[str, Any]]:
+        """outbox를 읽고, 대상이 기록되지 않은 이전 항목에 지금 설정을 대상으로 채운다.
+
+        이전 항목의 대상은 '처음 읽은 시점의 현재 설정'으로 정하고 바로 저장한다. 이후 설정이
+        바뀌어도 항목 키·중복 판정·삭제 대상이 처음 정한 대상으로 일관되게 유지된다.
+        """
+        items = self._load_delete_outbox()
+        filled = False
+        for item in items:
+            target = self._lora_delete_item_target(item, settings)
+            if item.get("target") != target:
+                item["target"] = target
+                filled = True
+        if filled:
+            self._save_delete_outbox(items, backup=False)
+        return items
+
+    def _record_delete_kept(
+        self,
+        item: Mapping[str, Any],
+        kept_paths: list[str],
+        reason: str,
+    ) -> None:
+        """일부러 원격에 남긴 파일을 기록한다. outbox에서 빠져도 흔적이 남는다.
+
+        reason: changed_after_download(다운로드 뒤 바뀜), volume_missing(대상 Volume·환경 없음).
+        """
+        records = self._load_delete_kept()
+        recorded_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        records.extend(
+            {
+                "remote_path": path,
+                "reason": reason,
+                "target": dict(item.get("target") or {}),
+                "queued_at": str(item.get("created_at") or ""),
+                "recorded_at": recorded_at,
+            }
+            for path in kept_paths
+        )
+        temp_path = self._delete_kept_path.with_name(
+            f".{self._delete_kept_path.name}.{os.getpid()}.tmp"
+        )
+        try:
+            temp_path.write_text(
+                json.dumps(records, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(temp_path, self._delete_kept_path)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
 
     def _save_delete_outbox(
         self,
@@ -6020,6 +6414,29 @@ class ModalService:
             temp_path.unlink(missing_ok=True)
             raise
 
+    @staticmethod
+    def _lora_delete_target(settings: ModalSettings) -> dict[str, str]:
+        """삭제를 예약한 시점의 대상 App·환경·계정. 설정이 바뀌어도 예약한 Volume에만 보낸다."""
+        return {
+            "app_name": settings.deployment_name,
+            "environment": settings.environment,
+            "profile": settings.profile,
+        }
+
+    @classmethod
+    def _lora_delete_item_target(
+        cls,
+        item: Mapping[str, Any],
+        settings: ModalSettings,
+    ) -> dict[str, str]:
+        target = item.get("target")
+        if isinstance(target, Mapping) and all(
+            str(target.get(key) or "").strip() for key in ("app_name", "environment", "profile")
+        ):
+            return {key: str(target[key]).strip() for key in ("app_name", "environment", "profile")}
+        # 대상을 기록하기 전에 예약된 항목은 지금 설정을 쓴다(_delete_outbox_with_targets가 저장).
+        return cls._lora_delete_target(settings)
+
     async def enqueue_lora_delete(self, remote_prefix: str) -> None:
         settings = ModalSettings.from_mapping(self.get_config())
         if not settings.enabled:
@@ -6032,12 +6449,18 @@ class ModalService:
         parts = normalized.split("/") if normalized else []
         if not parts or any(part in ("", ".", "..") for part in parts):
             raise ValueError(f"안전하지 않은 Modal LoRA 삭제 경로입니다: {remote_prefix!r}")
+        target = self._lora_delete_target(settings)
         async with self._delete_lock:
-            items = await asyncio.to_thread(self._load_delete_outbox)
-            if not any(item.get("remote_prefix") == normalized for item in items):
+            items = await asyncio.to_thread(self._delete_outbox_with_targets, settings)
+            # 같은 이름의 프로젝트라도 대상(App·환경·계정)이 다르면 따로 예약한다.
+            if not any(
+                item.get("remote_prefix") == normalized and item.get("target") == target
+                for item in items
+            ):
                 items.append(
                     {
                         "remote_prefix": normalized,
+                        "target": target,
                         "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                         "attempts": 0,
                     }
@@ -6076,11 +6499,14 @@ class ModalService:
                 )
             normalized_paths.append(normalized)
         normalized_paths = sorted(set(normalized_paths), key=str.casefold)
+        target = self._lora_delete_target(settings)
         async with self._delete_lock:
-            items = await asyncio.to_thread(self._load_delete_outbox)
+            items = await asyncio.to_thread(self._delete_outbox_with_targets, settings)
+            # 같은 경로라도 대상(App·환경·계정)이 다른 예약은 중복으로 보지 않는다.
+            same_target = [item for item in items if item.get("target") == target]
             already_queued = {
                 str(path)
-                for item in items
+                for item in same_target
                 for path in (
                     item.get("remote_paths")
                     if isinstance(item.get("remote_paths"), list)
@@ -6089,7 +6515,7 @@ class ModalService:
             }
             already_queued.update(
                 str(artifact.get("remote_path") or "")
-                for item in items
+                for item in same_target
                 for artifact in (
                     item.get("remote_artifacts")
                     if isinstance(item.get("remote_artifacts"), list)
@@ -6102,6 +6528,7 @@ class ModalService:
                 items.append(
                     {
                         "remote_paths": new_paths,
+                        "target": target,
                         "created_at": datetime.datetime.now(
                             datetime.timezone.utc
                         ).isoformat(),
@@ -6177,8 +6604,10 @@ class ModalService:
                     f"path={remote_path!r}, sha256={sha256!r}, size={size}"
                 )
                 raise ValueError("안전하지 않은 Modal LoRA 검증 삭제 artifact입니다.")
+            # 다운로드 때 기록한 원격 mtime. 있으면 삭제 검증이 파일을 다시 읽지 않는다.
+            mtime = max(0, int(artifact.get("mtime") or 0))
             normalized_artifacts.append(
-                {"remote_path": remote_path, "sha256": sha256, "size": size}
+                {"remote_path": remote_path, "sha256": sha256, "size": size, "mtime": mtime}
             )
 
         unique_artifacts = {
@@ -6189,8 +6618,10 @@ class ModalService:
             unique_artifacts[key]
             for key in sorted(unique_artifacts, key=lambda value: value[0].casefold())
         ]
+        target = self._lora_delete_target(settings)
         async with self._delete_lock:
-            items = await asyncio.to_thread(self._load_delete_outbox)
+            items = await asyncio.to_thread(self._delete_outbox_with_targets, settings)
+            # 같은 파일이라도 대상(App·환경·계정)이 다른 예약은 중복으로 보지 않는다.
             already_queued = {
                 (
                     str(artifact.get("remote_path") or ""),
@@ -6198,6 +6629,7 @@ class ModalService:
                     str(artifact.get("size") or ""),
                 )
                 for item in items
+                if item.get("target") == target
                 for artifact in (
                     item.get("remote_artifacts")
                     if isinstance(item.get("remote_artifacts"), list)
@@ -6219,6 +6651,7 @@ class ModalService:
                 items.append(
                     {
                         "remote_artifacts": new_artifacts,
+                        "target": target,
                         "created_at": datetime.datetime.now(
                             datetime.timezone.utc
                         ).isoformat(),
@@ -6239,11 +6672,16 @@ class ModalService:
         self._schedule_delete_flush()
 
     @staticmethod
-    def _delete_outbox_item_key(item: Mapping[str, Any]) -> tuple[str, Any]:
+    def _delete_outbox_item_key(item: Mapping[str, Any]) -> tuple[str, Any, Any]:
+        # 대상이 다르면 같은 경로라도 다른 항목이다. 이전 항목의 대상은
+        # _delete_outbox_with_targets가 처음 읽을 때 채워 저장하므로 키가 바뀌지 않는다.
+        target = item.get("target") if isinstance(item.get("target"), Mapping) else {}
+        target_key = tuple(str(target.get(key) or "") for key in ("app_name", "environment", "profile"))
         remote_artifacts = item.get("remote_artifacts")
         if isinstance(remote_artifacts, list) and remote_artifacts:
             return (
                 "artifacts",
+                target_key,
                 tuple(
                     sorted(
                         (
@@ -6258,8 +6696,8 @@ class ModalService:
             )
         remote_paths = item.get("remote_paths")
         if isinstance(remote_paths, list) and remote_paths:
-            return ("paths", tuple(sorted(str(path) for path in remote_paths)))
-        return ("prefix", str(item.get("remote_prefix") or ""))
+            return ("paths", target_key, tuple(sorted(str(path) for path in remote_paths)))
+        return ("prefix", target_key, str(item.get("remote_prefix") or ""))
 
     def _schedule_delete_flush(self) -> None:
         if self._delete_flush_task and not self._delete_flush_task.done():
@@ -6276,28 +6714,46 @@ class ModalService:
             print("[MODAL_SYNC] Modal 계정이 연결되지 않아 LoRA 삭제 outbox 전송을 보류합니다.")
             return
         while True:
+            # 항목마다 next_attempt_at으로 재시도를 미룬다. 느리거나 실패한 항목이
+            # 뒤의 항목을 막지 않고, 준비된 항목이 없을 때만 가장 이른 재시도까지 쉰다.
             async with self._delete_lock:
-                items = await asyncio.to_thread(self._load_delete_outbox)
+                items = await asyncio.to_thread(self._delete_outbox_with_targets, settings)
                 if not items:
                     return
-                item = dict(items[0])
+                now = time.time()
+                ready = [
+                    queued
+                    for queued in items
+                    if float(queued.get("next_attempt_at") or 0) <= now
+                ]
+                wait_seconds = min(
+                    float(queued.get("next_attempt_at") or 0) for queued in items
+                ) - now
+                item = dict(ready[0]) if ready else None
+            if item is None:
+                await asyncio.sleep(min(60.0, max(1.0, wait_seconds)))
+                continue
+            target = self._lora_delete_item_target(item, settings)
+            item_key = self._delete_outbox_item_key(item)
             remote_artifacts = item.get("remote_artifacts")
             remote_paths = item.get("remote_paths")
             if isinstance(remote_artifacts, list) and remote_artifacts:
-                item_key = self._delete_outbox_item_key(item)
+                item_paths = [str(artifact.get("remote_path") or "") for artifact in remote_artifacts]
                 payload = {
                     "action": "delete_lora_artifacts",
-                    "app_name": settings.deployment_name,
-                    "environment": settings.environment,
+                    "app_name": target["app_name"],
+                    "environment": target["environment"],
                     "remote_artifacts": list(remote_artifacts),
+                    # 시간 예산을 넘긴 파일을 실패 대신 pending으로 받아 이어서 처리한다.
+                    "partial_ok": True,
                 }
                 target_label = f"verified_files={len(remote_artifacts)}"
             elif isinstance(remote_paths, list) and remote_paths:
-                item_key = self._delete_outbox_item_key(item)
+                item_paths = [str(path) for path in remote_paths]
                 payload = {
                     "action": "delete_lora_paths",
-                    "app_name": settings.deployment_name,
-                    "environment": settings.environment,
+                    "app_name": target["app_name"],
+                    "environment": target["environment"],
                     "remote_paths": list(remote_paths),
                 }
                 target_label = f"files={len(remote_paths)}"
@@ -6306,43 +6762,127 @@ class ModalService:
                 if not remote_prefix:
                     print(f"[MODAL_SYNC] 삭제 outbox 항목 경로 누락: item={item!r}")
                     async with self._delete_lock:
-                        current = await asyncio.to_thread(self._load_delete_outbox)
-                        current = current[1:]
+                        current = await asyncio.to_thread(self._delete_outbox_with_targets, settings)
+                        current = [
+                            queued
+                            for queued in current
+                            if self._delete_outbox_item_key(queued) != item_key
+                        ]
                         await asyncio.to_thread(self._save_delete_outbox, current)
                     continue
-                item_key = ("prefix", remote_prefix)
+                item_paths = [remote_prefix]
                 payload = {
                     "action": "delete_lora_prefix",
-                    "app_name": settings.deployment_name,
-                    "environment": settings.environment,
+                    "app_name": target["app_name"],
+                    "environment": target["environment"],
                     "remote_prefix": remote_prefix,
                 }
                 target_label = f"prefix={remote_prefix}"
+            target_label = (
+                f"{target_label}, volume={target['app_name']}-loras, "
+                f"environment={target['environment']}"
+            )
             try:
                 code, stdout, stderr = await self._run_command(
                     [sys.executable, "-m", "modal_backend.client_cli"],
-                    env=self._subprocess_env(settings.profile),
+                    env=self._subprocess_env(target["profile"]),
                     stdin_payload=payload,
                     timeout=120,
                 )
                 response = json.loads(stdout) if stdout.strip() else {}
                 if code != 0 or not response.get("ok"):
+                    if response.get("reason") == "volume_missing":
+                        # 대상 Volume·환경이 없으면 재시도해도 같다. 지운 것으로 처리하지 않고
+                        # 유지 기록에 남긴 뒤 이 항목만 outbox에서 뺀다.
+                        await asyncio.to_thread(
+                            self._record_delete_kept, item, item_paths, "volume_missing"
+                        )
+                        async with self._delete_lock:
+                            current = await asyncio.to_thread(
+                                self._delete_outbox_with_targets, settings
+                            )
+                            current = [
+                                queued
+                                for queued in current
+                                if self._delete_outbox_item_key(queued) != item_key
+                            ]
+                            await asyncio.to_thread(self._save_delete_outbox, current)
+                        print(
+                            "[MODAL_SYNC] 경고: 원격 LoRA 삭제 대상 Volume이 없어 삭제하지 못했습니다"
+                            "(유지 기록에 남김): "
+                            f"target={target_label}, count={len(item_paths)}, "
+                            f"error={response.get('error')}"
+                        )
+                        continue
                     raise RuntimeError(
                         str(
                             response.get("error")
                             or f"Modal client exit_code={code}, stderr={stderr[-1000:]}"
                         )
                     )
+                result = response.get("result") or {}
+                pending = {str(path) for path in (result.get("pending") or [])}
+                skipped = [str(path) for path in (result.get("skipped_changed") or [])]
+                if pending and len(pending) >= len(remote_artifacts):
+                    raise TimeoutError(
+                        f"원격 LoRA 검증 삭제가 시간 예산 안에 진행되지 않았습니다: pending={len(pending)}"
+                    )
+                counts = (
+                    f"deleted={result.get('deleted_count', 0)}, "
+                    f"already_missing={len(result.get('already_missing') or [])}, "
+                    f"skipped_changed={len(skipped)}"
+                )
+                if skipped:
+                    # 다운로드 뒤 바뀐 파일은 일부러 원격에 남긴다. outbox에서 빠지기 전에
+                    # 유지 기록에 남기고, 기록하지 못하면 항목을 지우지 않고 재시도한다.
+                    await asyncio.to_thread(
+                        self._record_delete_kept, item, skipped, "changed_after_download"
+                    )
+                    print(
+                        "[MODAL_SYNC] 경고: 다운로드 뒤 바뀐 원격 LoRA는 삭제하지 않고 남깁니다: "
+                        f"target={target_label}, count={len(skipped)}, paths={skipped!r}"
+                    )
                 async with self._delete_lock:
-                    current = await asyncio.to_thread(self._load_delete_outbox)
+                    current = await asyncio.to_thread(self._delete_outbox_with_targets, settings)
+                    # 키에 대상이 들어 있어, 같은 경로의 다른 대상 항목은 그대로 남는다.
                     filtered = []
                     for queued in current:
                         queued_key = self._delete_outbox_item_key(queued)
                         if queued_key != item_key:
                             filtered.append(queued)
+                    if pending:
+                        # 이번 호출에서 확인하지 못한 파일만 남겨 뒤로 보낸다. 지운 파일은
+                        # 다시 확인하지 않고, 다른 항목이 먼저 처리될 기회를 얻는다.
+                        filtered.append(
+                            {
+                                **item,
+                                "remote_artifacts": [
+                                    artifact
+                                    for artifact in remote_artifacts
+                                    if str(artifact.get("remote_path") or "") in pending
+                                ],
+                                "attempts": 0,
+                                "last_error": "",
+                                "next_attempt_at": 0,
+                            }
+                        )
                     current = filtered
                     await asyncio.to_thread(self._save_delete_outbox, current)
-                print(f"[MODAL_SYNC] 원격 LoRA 삭제 완료: {target_label}")
+                if pending:
+                    print(
+                        "[MODAL_SYNC] 원격 LoRA 검증 삭제 진행: "
+                        f"target={target_label}, {counts}, pending={len(pending)}"
+                    )
+                    continue
+                if skipped:
+                    print(
+                        "[MODAL_SYNC] 원격 LoRA 검증 삭제 종료(일부 원격 유지): "
+                        f"target={target_label}, {counts}"
+                    )
+                elif remote_artifacts:
+                    print(f"[MODAL_SYNC] 원격 LoRA 삭제 완료: target={target_label}, {counts}")
+                else:
+                    print(f"[MODAL_SYNC] 원격 LoRA 삭제 완료: {target_label}")
             except Exception as exc:
                 print(
                     f"[MODAL_SYNC] 원격 LoRA 삭제 실패, outbox 유지: "
@@ -6350,22 +6890,22 @@ class ModalService:
                 )
                 traceback.print_exc()
                 attempts = int(item.get("attempts") or 0) + 1
+                retry_seconds = min(60.0, 2.0 ** min(attempts, 6))
                 async with self._delete_lock:
-                    current = await asyncio.to_thread(self._load_delete_outbox)
+                    current = await asyncio.to_thread(self._delete_outbox_with_targets, settings)
                     for queued in current:
                         queued_key = self._delete_outbox_item_key(queued)
                         if queued_key == item_key:
                             queued["attempts"] = attempts
                             queued["last_error"] = f"{type(exc).__name__}: {exc}"
+                            queued["next_attempt_at"] = time.time() + retry_seconds
                     await asyncio.to_thread(
                         functools.partial(
                             self._save_delete_outbox, current, backup=False
                         )
                     )
-                retry_seconds = min(60.0, 2.0 ** min(attempts, 6))
                 print(
                     "[MODAL_SYNC] 원격 LoRA 삭제 재시도 대기: "
                     f"target={target_label}, attempts={attempts}, "
                     f"retry_seconds={retry_seconds:.0f}"
                 )
-                await asyncio.sleep(retry_seconds)

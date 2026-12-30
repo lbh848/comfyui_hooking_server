@@ -266,6 +266,44 @@
   font-size: 12px;
 }
 
+/* Checklist sync states: larger than the global badge and scoped to this page. Cleanup candidates and errors use
+   solid existing theme colors so they stand apart from the soft tones. */
+.badge.modal-state-badge {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.badge.modal-state-badge.is-cleanup {
+  background: var(--secondary);
+  border-color: var(--secondary);
+  color: #fff;
+}
+
+.badge.modal-state-badge.is-error {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.modal-progress-details {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.modal-progress-details p {
+  margin: 0;
+}
+
+.modal-progress-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .modal-deploy-steps {
   display: flex;
   flex-wrap: wrap;

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from app_paths import config_root, data_root
+from comfy_runtime import cancel_comfy_prompt
 from lora_paths import lora_artifact_destination
 
 import asyncio
@@ -4611,6 +4612,7 @@ class VastService:
                 {
                     "name": str(node.get("name") or ""),
                     "source_path": str(node.get("source_path") or ""),
+                    "copy_rule": str(node.get("copy_rule") or ""),
                 }
             )
         manifest_path = (
@@ -4631,6 +4633,35 @@ class VastService:
     _NODE_IGNORE_DIRS = {"__pycache__", ".git", ".mypy_cache", ".pytest_cache", ".venv", "venv", "node_modules", "runtime"}
     _NODE_IGNORE_EXT = {".pyc", ".pyo", ".dll", ".pyd", ".whl", ".safetensors", ".ckpt", ".pt", ".bin", ".onnx", ".gguf", ".exe"}
 
+    def _local_node_upload_files(self, src: Path, copy_rule: str = "") -> list[tuple[Path, str]]:
+        """로컬 노드에서 업로드할 (파일, 상대 경로) 목록.
+
+        git_worktree 노드는 Modal 업로드와 같은 선택 규칙(.gitignore 제외)을 쓴다.
+        그 외 노드나 Git 목록을 쓸 수 없을 때는 기존 Vast 제외 규칙을 쓴다.
+        """
+        from modal_backend.custom_nodes import _local_copy_selection
+
+        selected, warnings = _local_copy_selection(src, copy_rule)
+        for warning in warnings:
+            print(f"[VAST] 로컬 노드 {src.name}: {warning}")
+        if selected is not None:
+            return [
+                (src / relative, Path(relative).as_posix())
+                for relative in sorted(selected)
+            ]
+        files: list[tuple[Path, str]] = []
+        for file in sorted(src.rglob("*")):
+            self._check_cancelled()
+            if not file.is_file():
+                continue
+            rel = file.relative_to(src)
+            if any(part in self._NODE_IGNORE_DIRS for part in rel.parts[:-1]):
+                continue
+            if file.suffix.lower() in self._NODE_IGNORE_EXT or file.stat().st_size > 100 * 1024 * 1024:
+                continue
+            files.append((file, rel.as_posix()))
+        return files
+
     def _upload_local_nodes(self, sftp, ssh, payload: dict[str, Any]) -> None:
         """로컬 soya 노드를 코드만 골라 sftp 업로드한다.
 
@@ -4646,16 +4677,9 @@ class VastService:
                 print(f"[VAST] 로컬 노드 원본 없음(건너뜀): {node['name']} -> {src}")
                 raise FileNotFoundError(f"로컬 custom node 폴더가 없습니다: {src}")
             count = 0
-            for file in sorted(src.rglob("*")):
+            for file, rel in self._local_node_upload_files(src, str(node.get("copy_rule") or "")):
                 self._check_cancelled()
-                if not file.is_file():
-                    continue
-                rel = file.relative_to(src)
-                if any(part in self._NODE_IGNORE_DIRS for part in rel.parts[:-1]):
-                    continue
-                if file.suffix.lower() in self._NODE_IGNORE_EXT or file.stat().st_size > 100 * 1024 * 1024:
-                    continue
-                remote = f"/opt/soya/local_custom_nodes/{node['name']}/{rel.as_posix()}"
+                remote = f"/opt/soya/local_custom_nodes/{node['name']}/{rel}"
                 ssh.exec_command(f'mkdir -p "$(dirname "{remote}")"')
                 sftp.put(str(file), remote)
                 count += 1
@@ -5090,6 +5114,14 @@ class VastService:
                                         "Vast ComfyUI 실행 오류: "
                                         f"{data.get('exception_message') or data}"
                                     )
+                                if event_type == "execution_interrupted":
+                                    print(
+                                        "[VAST:WORKFLOW] Comfy 실행 중단: "
+                                        f"prompt={prompt_id}, data={data!r}"
+                                    )
+                                    raise asyncio.CancelledError(
+                                        "Vast ComfyUI에서 작업이 중단되었습니다."
+                                    )
                                 progress_event: dict[str, Any] | None = None
                                 if event_type == "md_soya_progress":
                                     progress_event = dict(data)
@@ -5276,6 +5308,19 @@ class VastService:
                         workflow_api, outputs
                     ),
                 }
+            except asyncio.CancelledError:
+                print(
+                    "[VAST:WORKFLOW] 원격 실행 취소 요청: "
+                    f"prompt={prompt_id}"
+                )
+                if prompt_id:
+                    await cancel_comfy_prompt(
+                        base,
+                        prompt_id,
+                        wait_until_stopped=True,
+                        timeout_seconds=20.0,
+                    )
+                raise
             except Exception as exc:
                 print(
                     "[VAST:WORKFLOW][ERROR] 원격 실행 실패: "

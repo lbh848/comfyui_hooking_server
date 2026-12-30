@@ -454,6 +454,15 @@ def _remote_identity(path_value: str) -> dict[str, Any] | None:
     return None
 
 
+def is_lora_sync_managed_path(path_value: str) -> bool:
+    """LoRA 동기화 카탈로그가 항목으로 관리하는 원격 LoRA 경로인지 판단한다.
+
+    카탈로그와 같은 경로 규칙(_remote_identity)을 쓰므로 모델 인벤토리의 미관리 판정과
+    LoRA 동기화 화면이 같은 파일을 서로 다르게 분류하지 않는다.
+    """
+    return _remote_identity(path_value) is not None
+
+
 def merge_remote_lora_catalog(
     local_payload: Mapping[str, Any],
     remote_payload: Mapping[str, Any],

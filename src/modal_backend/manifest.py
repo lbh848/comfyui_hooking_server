@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from app_paths import data_root
-
 import hashlib
 import json
 import re
@@ -67,6 +65,7 @@ def _require_user_workflow(
 
 def _workflow_model_catalog(project_root, workflow_filenames):
     """Combine fixed pack dependencies and selected models using the project catalog."""
+    from app_paths import data_root
     from comfy_installer.model_scope import binding_model_ids
     from modal_backend.workflow_assets import _workflow_string_values
 
@@ -217,6 +216,7 @@ def _soya_user_root(project_root: str | Path) -> Path:
     # 포함하지 않는다. 이 의존성은 로컬 워크플로우를 실제로 탐색할 때만 필요하므로
     # 모듈 import 단계에서는 불러오지 않는다.
     try:
+        from app_paths import data_root
         from comfy_installer.workflow_library import embedded_workflow_base_dir
     except Exception as exc:
         print(

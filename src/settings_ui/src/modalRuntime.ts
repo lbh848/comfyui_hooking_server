@@ -74,6 +74,7 @@ export type ModalInstallState = {
   size_gib?: number;
   size_bytes?: number;
   elapsed_seconds?: number;
+  updated_at?: number;
   progress?: {
     mode?: string;
     completed_files?: number;
@@ -84,6 +85,11 @@ export type ModalInstallState = {
     skipped_files?: number;
     current_label?: string;
     current_item?: string;
+    // Local model hashing during the 자산 분석 phase.
+    hash_completed_files?: number;
+    hash_total_files?: number;
+    hash_completed_bytes?: number;
+    hash_total_bytes?: number;
   };
   logs?: ModalLogLine[];
 };
@@ -121,6 +127,10 @@ export type ModalBillingSummary = {
   billed_cost?: string;
   adjustments?: Record<string, string>;
   adjustment_total?: string;
+  usage_cost?: string;
+  free_allowances?: Record<string, string>;
+  free_allowance_total?: string;
+  credit_adjustment_total?: string;
   configured_credit?: string;
   remaining_credit_estimate?: string;
   fetched_at?: string;
@@ -203,6 +213,7 @@ export type ModalStatusResponse = {
   lora_operation?: ModalLoraOperation;
   deployment?: ModalDeploymentState;
   probe?: { state?: string; message?: string; updated_at?: number };
+  autoscaler?: { state?: string; message?: string };
   cost?: {
     worker?: { container_per_hour?: number; gpu_per_hour?: number };
     web?: { container_per_hour?: number; gpu_per_hour?: number };
@@ -265,6 +276,7 @@ export type ModalModelInventoryResponse = {
     missing: number;
     size_mismatch: number;
     orphans: number;
+    lora_sync_managed?: number;
     model_bytes: number;
     lora_bytes: number;
   };
@@ -394,8 +406,29 @@ export function formatModalBillingNote(billing: ModalBillingResponse | null | un
   if (!billing || billing.available) return "";
   if (billing.reason === "disabled") return "Modal OFF · 원격 계정과 비용을 조회하지 않습니다.";
   if (billing.reason === "account_not_connected") return "Modal 계정 연결 후 비용을 자동 조회합니다.";
+  if (billing.reason === "billing_loading") return "비용 조회 중…";
   if (billing.error) return `비용 조회 실패: ${billing.error}`;
   return `Modal ON 및 계정 연결 후 ${billing.cache_seconds ?? 60}초 캐시로 자동 조회합니다.`;
+}
+
+export const modalOperationStateLabels: Record<string, string> = {
+  running: "진행 중",
+  completed: "완료",
+  failed: "실패",
+};
+
+export const modalBillingFreeAllowanceLabels: Record<string, string> = {
+  free_storage: "Volume 무료 저장",
+  network_egress_allowance: "무료 네트워크 전송",
+};
+
+// Lists the free allowances excluded from 이번 달 사용액, skipping amounts that round to $0.00.
+export function formatModalBillingFreeAllowanceNote(summary: ModalBillingSummary | undefined): string {
+  const parts = Object.entries(summary?.free_allowances || {})
+    .map(([key, value]) => [key, Math.abs(Number(value))] as const)
+    .filter(([, amount]) => Number.isFinite(amount) && amount >= 0.01)
+    .map(([key, amount]) => `${modalBillingFreeAllowanceLabels[key] || key} ${formatUsd(amount)}`);
+  return parts.length ? `${parts.join(" · ")} 제외` : "";
 }
 
 export const modalSyncStateLabels: Record<string, string> = {
@@ -403,6 +436,20 @@ export const modalSyncStateLabels: Record<string, string> = {
   different: "클라우드 내용 다름",
   missing: "클라우드 미설치",
   invalid: "클라우드 오류",
+};
+
+// One state → tone mapping for the workflow and LoRA checklists, so equal meanings look the same in both.
+export type ModalSyncStateTone = "success" | "attention" | "info" | "cleanup" | "error" | "unknown";
+
+export const modalSyncStateTones: Record<string, ModalSyncStateTone> = {
+  synced: "success",
+  update: "attention",
+  different: "attention",
+  local_only: "info",
+  missing: "info",
+  remote_only: "cleanup",
+  invalid: "error",
+  unchecked: "unknown",
 };
 
 export const modalLoraStateLabels: Record<string, string> = {
@@ -433,15 +480,39 @@ export const modalRuntimeLogErrorReasonLabels: Record<string, string> = {
   runtime_unavailable: "원격 로그를 불러오지 못했습니다.",
 };
 
-export function formatModalRuntimeLogError(item: ModalRuntimeLogError | null | undefined): string {
-  if (typeof item === "string") return item;
-  if (!item || typeof item !== "object") return "원격 로그를 불러오지 못했습니다.";
+// The "최초 앱 배포" label is the 동기화 · 배포 button shown while the 작업 App has never been deployed.
+export const modalWorkerNotDeployedLogNotice =
+  "작업 App이 아직 배포되지 않았습니다. 동기화 · 배포 탭에서 최초 앱 배포를 실행하세요.";
+
+export type ModalRuntimeLogNotice = { level: "error" | "info"; message: string };
+
+// Classifies one Modal CMD log retrieval result. A stopped 웹 App is the normal state after every deploy, so it
+// produces no notice; a never-deployed 작업 App is a muted first-deploy hint; real failures stay errors with detail.
+export function classifyModalRuntimeLogError(
+  item: ModalRuntimeLogError | null | undefined,
+): ModalRuntimeLogNotice | null {
+  if (typeof item === "string") return { level: "error", message: item };
+  if (!item || typeof item !== "object") return { level: "error", message: "원격 로그를 불러오지 못했습니다." };
   const reason = typeof item.reason === "string" ? item.reason : "";
-  const detail = typeof item.error === "string" ? item.error.trim() : "";
   const role = typeof item.app_role === "string" ? item.app_role : "";
+  if (reason === "app_not_deployed") {
+    if (role === "web") return null;
+    if (role === "worker") return { level: "info", message: modalWorkerNotDeployedLogNotice };
+  }
+  const detail = typeof item.error === "string" ? item.error.trim() : "";
   const appName = typeof item.app_name === "string" ? item.app_name : "";
   const target = [role ? modalAppRoleLabels[role] || role : "", appName].filter(Boolean).join(" · ");
   const summary = (reason && modalRuntimeLogErrorReasonLabels[reason]) || reason || detail || "원격 로그를 불러오지 못했습니다.";
   const withDetail = detail && detail !== summary ? `${summary} (${detail})` : summary;
-  return target ? `[${target}] ${withDetail}` : withDetail;
+  return { level: "error", message: target ? `[${target}] ${withDetail}` : withDetail };
+}
+
+// Notices for a whole response, one line per distinct message.
+export function modalRuntimeLogNotices(errors: ModalRuntimeLogError[] | null | undefined): ModalRuntimeLogNotice[] {
+  const notices: ModalRuntimeLogNotice[] = [];
+  for (const item of errors || []) {
+    const notice = classifyModalRuntimeLogError(item);
+    if (notice && !notices.some((existing) => existing.message === notice.message)) notices.push(notice);
+  }
+  return notices;
 }

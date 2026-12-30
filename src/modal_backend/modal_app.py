@@ -16,7 +16,8 @@ import modal
 
 from huggingface_urls import huggingface_main_fallback_url
 from modal_backend.comfy_http import raise_for_comfy_status
-from modal_backend.custom_nodes import LOCAL_COPY_IGNORE_PATTERNS
+from modal_backend.custom_nodes import local_copy_ignore
+from modal_backend.image_install import LOCAL_CUSTOM_NODES_ROOT
 from modal_backend.settings import (
     MAX_WORKFLOW_TIMEOUT_SECONDS,
     RUNTIME_IMAGE_REF,
@@ -88,12 +89,30 @@ def _emit_workflow_progress(sequence: int, data: dict) -> None:
     )
 
 
+def _summarize_node_errors(node_errors: dict) -> str:
+    parts = []
+    for node_id, info in node_errors.items():
+        info = info if isinstance(info, dict) else {}
+        for error in info.get("errors") or [{}]:
+            message = " ".join(
+                str(value) for value in (error.get("message"), error.get("details")) if value
+            )
+            parts.append(f"{info.get('class_type', '?')} {node_id}: {message[:300]}")
+    return " | ".join(parts)
+
+
 async def _execute_comfy_workflow(
     workflow: dict,
     timeout_seconds: int,
     progress_callback,
+    *,
+    reject_node_errors: bool = False,
 ) -> tuple[str, dict]:
-    """WebSocket을 먼저 연결해 진행 이벤트를 놓치지 않고 최종 history를 반환한다."""
+    """WebSocket을 먼저 연결해 진행 이벤트를 놓치지 않고 최종 history를 반환한다.
+
+    ComfyUI는 일부 출력만 검증에 실패하면 200으로 받고 나머지만 실행한다.
+    reject_node_errors이면(LoRA 학습처럼 결과가 특정 출력에 달린 작업) 즉시 실패한다.
+    """
     import aiohttp
 
     client_id = uuid.uuid4().hex
@@ -120,6 +139,19 @@ async def _execute_comfy_workflow(
                         f"payload={payload!r}"
                     )
                     raise RuntimeError("ComfyUI prompt_id가 비어 있습니다.")
+                node_errors = payload.get("node_errors") or {}
+                if node_errors:
+                    summary = _summarize_node_errors(node_errors)
+                    print(
+                        "[MODAL_COMFY] prompt 검증에서 제외된 노드: "
+                        f"prompt_id={prompt_id}, {summary}"
+                    )
+                    if reject_node_errors:
+                        raise RuntimeError(
+                            "Modal ComfyUI가 워크플로우 노드를 거부했습니다. 모델 목록 오류이면 "
+                            "백엔드 관리 → Modal 실행 관리 → 동기화 · 배포에서 이 워크플로우를 "
+                            f"동기화하세요: {summary}"
+                        )
 
                 while time.monotonic() < deadline:
                     remaining = max(0.1, deadline - time.monotonic())
@@ -366,14 +398,20 @@ for extra_node in EXTRA_CUSTOM_NODES:
             raise FileNotFoundError(
                 f"로컬 custom node 원본 폴더가 없습니다: {source_path}"
             )
-        bundled_path = f"/opt/soya/local_custom_nodes/{extra_node['name']}"
+        bundled_path = f"{LOCAL_CUSTOM_NODES_ROOT}/{extra_node['name']}"
+        # 이 루프는 배포 프로세스에서만 항목이 있다(컨테이너에는 인벤토리 env가 없다).
+        # 인벤토리 크기 계산과 같은 규칙으로 업로드 파일을 고른다.
         runtime_image = runtime_image.add_local_dir(
             source_path,
             bundled_path,
             copy=True,
-            ignore=LOCAL_COPY_IGNORE_PATTERNS,
+            ignore=local_copy_ignore(
+                source_path,
+                str(extra_node.get("copy_rule") or ""),
+            ),
         )
         node_for_image.pop("source_path", None)
+        node_for_image.pop("copy_rule", None)
         node_for_image["bundled_path"] = bundled_path
     image_install_nodes.append(node_for_image)
 
@@ -1261,6 +1299,7 @@ class ComfyWorker:
                     workflow,
                     timeout_seconds,
                     emit_progress,
+                    reject_node_errors=bool(normalized_artifact_roots),
                 )
             )
             collect_captured_inputs()

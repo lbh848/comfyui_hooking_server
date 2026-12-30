@@ -70,7 +70,8 @@
 .bot-lora-settings .internal-lora-fields { grid-template-columns: minmax(0, 1fr); }
 .bot-lora-settings .internal-lora-preset-picker { padding: 8px; }
 .bot-lora-settings .internal-lora-preset-select { min-width: 0; }
-.bot-lora-settings .internal-lora-toolbar > .button { width: 100%; }
+.bot-lora-settings .internal-lora-toolbar > .button,
+.bot-lora-settings .internal-lora-progress-actions > .button { width: 100%; }
 .bot-lora-settings .button { white-space: normal; }
 .internal-lora-results.bot-lora-results { grid-template-columns: minmax(0, 1fr); }
 .bot-lora-results .internal-lora-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 18px; }

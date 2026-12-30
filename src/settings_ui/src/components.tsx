@@ -22,11 +22,13 @@ export function SettingsTabs({ values, value, onChange, label, id, className = "
 export function Badge({
   children,
   tone = "neutral",
+  className,
 }: {
   children: ReactNode;
   tone?: "neutral" | "rose" | "green" | "lavender";
+  className?: string;
 }) {
-  return <span className={`badge ${tone}`}>{children}</span>;
+  return <span className={`badge ${tone}${className ? ` ${className}` : ""}`}>{children}</span>;
 }
 export function IconBox({
   icon: Icon,

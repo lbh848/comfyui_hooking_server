@@ -19,11 +19,17 @@ from pathlib import Path
 
 COMFY_ROOT = Path("/root/ComfyUI")
 MANIFEST_PATH = Path("/opt/soya/install_manifest.json")
+# Modal(add_local_dir)과 Vast(sftp)가 로컬 custom node 사본을 올려 두는 위치.
+LOCAL_CUSTOM_NODES_ROOT = "/opt/soya/local_custom_nodes"
+# 이미지 빌드 때 노드 자신의 install.py로 고정 학습 엔진(runtime/)을 미리 받는 노드.
+# 컨테이너 시작 때 같은 install.py가 기존 엔진을 재사용해 ComfyUI 준비 시간을 넘기지 않는다.
+# 다른 노드의 install.py(예: soya-custom-nodes의 제약 없는 pip install)는 실행하지 않는다.
+BUILD_ENGINE_PREFETCH_NODE_NAMES = ("comfyui-instant-lora_v_soya",)
 
 
-def _run(args: list[str], cwd: Path | None = None) -> None:
+def _run(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
     print(f"[MODAL_IMAGE] 실행: {' '.join(args[:3])}")
-    subprocess.run(args, cwd=cwd, check=True)
+    subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
 def _download(node: dict, target: Path) -> None:
@@ -55,6 +61,19 @@ def _download(node: dict, target: Path) -> None:
 
 
 _PROTECTED_PACKAGES = ("torch", "torchvision", "torchaudio", "sageattention")
+
+# MOSS V2 학습 엔진은 flash_attn이 없으면 SDPA로 내려가고, compile된 블록에
+# 토큰 길이 % 8 guard가 생겨 LoKr/LoRA 학습의 동적 토큰 범위와 충돌한다.
+# 런타임 이미지(torch 2.11.0+cu128, Python 3.12)에 맞는 로컬과 같은 2.8.3 빌드.
+FLASH_ATTN_WHEEL = {
+    "name": "flash_attn-2.8.3+cu128torch2.11-cp312-cp312-linux_x86_64.whl",
+    "url": (
+        "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/"
+        "v0.9.4/flash_attn-2.8.3%2Bcu128torch2.11-cp312-cp312-linux_x86_64.whl"
+    ),
+    "size": 253571348,
+    "sha256": "a16162f436286cc03ebbfb174c0853343ed98ae13c37abf1042947668ec40549",
+}
 
 
 def _write_runtime_constraints(temp_dir: Path) -> Path:
@@ -143,6 +162,24 @@ def _sync_comfyui(manifest: dict, constraints: Path) -> None:
         _pip_install_requirements(comfy_requirements, constraints)
 
 
+def _install_flash_attn() -> None:
+    try:
+        print(f"[MODAL_IMAGE] flash_attn 설치됨: {importlib.metadata.version('flash_attn')}")
+        return
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    print(f"[MODAL_IMAGE] flash_attn 설치: {FLASH_ATTN_WHEEL['name']}")
+    with tempfile.TemporaryDirectory(prefix="soya-modal-flash-attn-") as temp_dir:
+        wheel = Path(temp_dir) / FLASH_ATTN_WHEEL["name"]
+        _download(FLASH_ATTN_WHEEL, wheel)
+        # 의존성(torch, einops)은 이미 고정 설치되어 있다. 해석 단계에서 torch를 건드리지 않는다.
+        if shutil.which("uv"):
+            _run(["uv", "pip", "install", "--python", sys.executable, "--no-deps", str(wheel)])
+        else:
+            _run([sys.executable, "-m", "pip", "install", "--no-cache-dir", "--no-deps", str(wheel)])
+    _run([sys.executable, "-c", "import flash_attn, flash_attn_2_cuda; print('[MODAL_IMAGE] flash_attn:', flash_attn.__version__)"])
+
+
 def _install_archive(node: dict, destination: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="soya-modal-node-") as temp_dir:
         suffix = ".tar.gz" if str(node.get("url") or "").lower().endswith((".tar.gz", ".tgz")) else ".zip"
@@ -194,7 +231,10 @@ def _install_git(node: dict, destination: Path) -> None:
 
 
 def _install_local(node: dict, destination: Path) -> None:
-    bundled_path = Path(str(node.get("bundled_path") or ""))
+    # Vast 인벤토리 env에는 bundled_path가 없다. 빈 값이 Path(".")가 되어
+    # 현재 폴더를 복사하지 않도록 공통 업로드 위치를 기본값으로 쓴다.
+    raw_bundled_path = str(node.get("bundled_path") or "").strip()
+    bundled_path = Path(raw_bundled_path or f"{LOCAL_CUSTOM_NODES_ROOT}/{node['name']}")
     if not bundled_path.is_dir():
         raise FileNotFoundError(
             f"{node['name']}의 패키징된 로컬 소스가 없습니다: {bundled_path}"
@@ -223,16 +263,25 @@ def install() -> None:
     with tempfile.TemporaryDirectory(prefix="soya-modal-constraints-") as temp_dir:
         constraints = _write_runtime_constraints(Path(temp_dir))
         _sync_comfyui(manifest, constraints)
+        _install_flash_attn()
         custom_root = COMFY_ROOT / "custom_nodes"
         custom_root.mkdir(parents=True, exist_ok=True)
         nodes = list(manifest.get("custom_nodes", []))
-        known_names = {str(node.get("name") or "").casefold() for node in nodes}
+        known_names = {
+            str(node.get("name") or "").casefold(): index
+            for index, node in enumerate(nodes)
+        }
         for node in _extra_nodes():
             normalized = str(node.get("name") or "").casefold()
             if normalized in known_names:
+                if node.get("source_type") == "local":
+                    # 로컬 사본(사용자 관리 soya 노드)은 manifest Git 설치를 대체한다.
+                    print(f"[MODAL_IMAGE] manifest 노드를 로컬 사본으로 대체: {node.get('name')}")
+                    nodes[known_names[normalized]] = node
+                    continue
                 print(f"[MODAL_IMAGE] manifest 중복 추가 노드 제외: {node.get('name')}")
                 continue
-            known_names.add(normalized)
+            known_names[normalized] = len(nodes)
             nodes.append(node)
         for node in nodes:
             destination = custom_root / str(node["name"])
@@ -255,6 +304,32 @@ def install() -> None:
         for requirements in requirement_files:
             print(f"[MODAL_IMAGE] 의존성 설치: {requirements.parent.name}")
             _pip_install_requirements(requirements, constraints)
+
+        for name in BUILD_ENGINE_PREFETCH_NODE_NAMES:
+            _prefetch_node_engines(custom_root / name, constraints)
+
+
+def _prefetch_node_engines(node_root: Path, constraints: Path) -> None:
+    installer = node_root / "install.py"
+    if not installer.is_file():
+        print(f"[MODAL_IMAGE] 학습 엔진 사전 준비 생략(install.py 없음): {node_root.name}")
+        return
+    # ComfyUI도 같은 PATH의 python으로 실행되므로 install.py의 준비 표식 서명
+    # (sys.executable, Python, torch 버전)이 컨테이너 시작 때와 일치한다.
+    print(f"[MODAL_IMAGE] 학습 엔진 사전 준비: {node_root.name}, python={sys.executable}")
+    # install.py 안의 uv/pip 설치가 torch·sageattention 고정 버전을 바꾸지 못하게 한다.
+    env = {
+        **os.environ,
+        "UV_CONSTRAINT": str(constraints),
+        "PIP_CONSTRAINT": str(constraints),
+    }
+    try:
+        _run([sys.executable, str(installer)], node_root, env)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"{node_root.name} 학습 엔진 사전 준비(install.py)가 실패했습니다: "
+            f"exit_code={exc.returncode}"
+        ) from exc
 
 
 if __name__ == "__main__":
