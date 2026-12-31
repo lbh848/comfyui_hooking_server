@@ -2438,6 +2438,7 @@ def reassemble_moss(
         MOSS_BBOX_FORMAT,
         add_character_lora_triggers,
         clamp_centered_bbox,
+        resync_dialogue_meta,
     )
 
     valid, reason = validate_moss_edit_result(
@@ -2458,6 +2459,7 @@ def reassemble_moss(
     orig_items = _moss_original_items(document)
     bbox_errors: list[str] = []
     layout_changed = False
+    kept_indices: list[int] = []
 
     if orig_items:
         width, height = _moss_canvas_size(document)
@@ -2478,6 +2480,7 @@ def reassemble_moss(
             if entry.get("remove") is True and orig_label in ("object", "text"):
                 layout_changed = True
                 continue
+            kept_indices.append(idx)
 
             item_out = deepcopy(orig)
             item_out["label"] = orig_label
@@ -2555,6 +2558,9 @@ def reassemble_moss(
 
     workflow = updated.get("workflow") if isinstance(updated.get("workflow"), dict) else {}
     add_character_lora_triggers(updated_moss, workflow.get("loras") or {})
+    if workflow.get("dialogue_meta"):
+        workflow["dialogue_meta"] = resync_dialogue_meta(
+            workflow["dialogue_meta"], updated_moss, kept_indices, *_moss_canvas_size(document))
     updated["moss"] = updated_moss
     return updated, {"plan": plan_text}, "; ".join(bbox_errors), layout_changed
 

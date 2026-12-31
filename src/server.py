@@ -29985,6 +29985,11 @@ def _recent_session_generated_prompt(backup_name: str) -> dict | None:
         # 어긋나므로, 모델이 실제로 쓴 크기를 그대로 유지한다.
         workflow = document.get("workflow") if isinstance(
             document.get("workflow"), dict) else {}
+        # 말풍선 배치 노드는 화자 정보가 있어야 실행되므로 레이아웃과 함께 넘긴다.
+        from modes.moss_prompt_builder import carry_dialogue_meta
+        dialogue_meta = carry_dialogue_meta(workflow.get("dialogue_meta"))
+        if dialogue_meta:
+            moss_layout["_dialogue_meta"] = dialogue_meta
         for source in (layout.get("image_size"), workflow):
             if not isinstance(source, dict):
                 continue
@@ -42079,6 +42084,32 @@ async def handle_api_style_lora_project_update(request):
         return web.json_response({"success": False, "error": str(e)}, status=500)
 
 
+async def handle_api_style_lora_project_duplicate(request):
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return web.json_response({"success": False, "error": "요청 형식이 올바르지 않습니다"}, status=400)
+        project = (body.get("project") or body.get("id") or "").strip()
+        name = (body.get("name") or "").strip()
+        if not project or not name:
+            return web.json_response({"success": False, "error": "원본 프로젝트와 새 프로젝트 이름이 필요합니다"}, status=400)
+        trigger = str(body["trigger"]) if "trigger" in body and body["trigger"] is not None else None
+        description = str(body["description"]) if "description" in body and body["description"] is not None else None
+        from modes.style_lora_mode import duplicate_project
+        result = await asyncio.to_thread(
+            duplicate_project,
+            project,
+            name,
+            trigger=trigger,
+            description=description,
+        )
+        return web.json_response(result, status=200 if result.get("success") else 400)
+    except Exception as e:
+        print(f"[STYLE_LORA_API] project duplicate 실패: {e}")
+        traceback.print_exc()
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
 async def handle_api_style_lora_detail(request):
     try:
         project = (request.query.get("project") or "").strip()
@@ -42824,6 +42855,7 @@ app.router.add_get("/api/style_lora/projects", handle_api_style_lora_projects)
 app.router.add_post("/api/style_lora/projects", handle_api_style_lora_projects)
 app.router.add_post("/api/style_lora/project/delete", handle_api_style_lora_project_delete)
 app.router.add_post("/api/style_lora/project/update", handle_api_style_lora_project_update)
+app.router.add_post("/api/style_lora/project/duplicate", handle_api_style_lora_project_duplicate)
 app.router.add_get("/api/style_lora/detail", handle_api_style_lora_detail)
 app.router.add_get("/api/style_lora/image_page", handle_api_style_lora_image_page)
 app.router.add_get("/api/style_lora/image/{project}/{filename}", handle_api_style_lora_image)

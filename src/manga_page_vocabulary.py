@@ -35,12 +35,19 @@ PANEL_CAMERA_ANGLE = ("eye_level", "high_angle", "low_angle", "side_view",
 PANEL_FOCUS = ("deep_focus", "shallow_focus", "selective_focus")
 ACTOR_PANEL_RELATION = ("breaks_border", "spans_adjacent_panels",
                         "page_foreground_overlay")
+_ACTOR_COVERAGE_CUES = frozenset({
+    "completely nude",
+    "nude",
+    "topless",
+    "shirtless",
+    "bottomless",
+})
 _ACTOR_GARMENT_CUE_RE = re.compile(
     r"\b("
     r"(?:(?:white|black|dark|light|red|blue|navy|green|gray|grey|brown|pink|beige|cream|yellow|purple|crimson|silver|gold|plaid|striped)(?:-(?:white|black|dark|light|red|blue|navy|green|gray|grey|brown|pink|beige|cream|yellow|purple|crimson|silver|gold))?\s+){1,2}"
-    r"(?:(?:high-collar|cross-collar|wide-sleeved|sleeveless|long|short|loose|fitted|martial|sect|inner|outer|hemp|silk|linen|fur-trimmed|embroidered)\s+){0,3}"
-    r"(?:t[\s-]?shirt|shirt|blouse|sweater|vest|cardigan|hoodie|jacket|blazer|coat|dress|skirt|pants|jeans|shorts|uniform|kimono|qipao|cloak|cape|tunic|robe|apron|bra|panties)"
-    r"|completely\s+nude|nude|topless|shirtless|bottomless"
+    r"(?:(?:high-collar|high-collared|cross-collar|wide-sleeved|long-sleeved|sleeveless|hooded|padded|long|short|loose|fitted|martial|sect|scholar['’]s|inner|outer|hemp|silk|linen|cotton|wool|fur-trimmed|gold-trimmed|embroidered)\s+){0,3}"
+    r"(?:t[\s-]?shirt|shirt|blouse|sweater|vest|cardigan|hoodie|jacket|blazer|coat|dress|skirt|pants|jeans|shorts|uniform|kimono|qipao|cloak|cape|tunic|robes?|apron|bra|panties)"
+    r"|completely\s+nude|(?<!-)nude(?![\s-]+(?:lipstick|lips?|nails?|polish|heels?|shoes?|pantyhose|stockings?|tights?|bra|panties|lingerie|dress|skirt|shirt|top|blouse|coat|jacket|tone|colou?r(?:ed)?|shade|beige|pink|brown|palette)\b)|topless|shirtless|bottomless"
     r")\b",
     re.IGNORECASE,
 )
@@ -87,23 +94,70 @@ _ACTOR_BIOLOGICAL_GENDER_RE = re.compile(
     r"\b(female|male)\b",
     re.IGNORECASE,
 )
+_FEMALE_NOUNS = {"girl", "girls", "woman", "women"}
+_MALE_NOUNS = {"boy", "boys", "man", "men"}
+_HAIR_COLOR = (
+    r"(?:blonde|blond|black|brown|white|gray|grey|silver|gold|golden|red|blue|green|"
+    r"pink|purple|violet|orange|yellow|aqua|teal|platinum|chestnut|auburn|ginger|raven|"
+    r"crimson|emerald|indigo|lavender|magenta|cyan)"
+)
+# "pale-gray", "dark brown", "silver-white": up to two shades before the color itself.
+_HAIR_TONE = (
+    r"(?:(?:light|dark|pale|deep|bright|pastel|ash|strawberry|sandy|jet|snow|reddish|silvery|"
+    + _HAIR_COLOR + r")[\s-]+){0,2}" + _HAIR_COLOR
+)
+_HAIR_CUT = r"(?:bob(?:[\s-]cut)?|(?:hime|pixie|bowl|wolf)[\s-]cut)"
+_HAIR_STYLE = (
+    rf"(?:{_HAIR_CUT}|"
+    r"very|short|long|medium|(?:shoulder|waist|chin)[\s-]length|straight|wavy|curly|spiky|"
+    r"messy|tousled|shaggy|loose|unbound|tied(?:-back)?|swept-back|slicked-back|braided|"
+    r"(?:close-)?cropped|cut|thick|silky)"
+)
+# Hair itself, not "hair ribbons" or another accessory named after it.
+_HAIR_WORD = (
+    r"hair\b(?![\s-]*(?:ribbon|tie|clip|pin|ornament|accessory|accessorie|band|bow|net|comb|cord|"
+    r"flower|bead|jewel|scrunchie|ring|tube)s?\b)"
+)
 _ACTOR_HAIR_RE = re.compile(
-    r"\b("
-    r"(?:(?:light|dark|pale|deep|bright|pastel|ash|golden|platinum|strawberry|"
-    r"chestnut|auburn|ginger|sandy|jet|raven|snow|crimson|emerald|indigo|"
-    r"lavender|magenta|cyan)\s+)?"
-    r"(?:blonde|blond|black|brown|white|gray|grey|silver|red|blue|green|"
-    r"pink|purple|violet|orange|yellow|aqua|teal)"
-    r"\s+hair)\b",
+    rf"\b({_HAIR_TONE})\s+(?:{_HAIR_STYLE}\s+){{0,3}}"
+    rf"(?:{_HAIR_WORD}|{_HAIR_CUT}\b(?![\s-]+(?:cut[\s-]+)?hair\b)"
+    r"|twin\s+braids\b|twin[\s-]?tails\b|ponytail\b|pigtails\b|(?:side)?locks\b)",
     re.IGNORECASE,
 )
+# Fallback when no hair color is stated. Bare strands may be thread or trim, so they must lie
+# on a face; the match ends before the face word so its owner can be checked.
+_ACTOR_STRANDS_RE = re.compile(
+    rf"\b({_HAIR_TONE})\s+(?:{_HAIR_STYLE}\s+){{0,3}}"
+    r"strands\s+(?:(?!of\b)\w+\s+){1,3}(?:his|her|their)\s+(?=(?:cheek|temple|brow|forehead|face|eye)s?\b)",
+    re.IGNORECASE,
+)
+# "the grey-haired man": trusted only right before the noun that names the actor.
+_ACTOR_HAIRED_RE = re.compile(rf"\b({_HAIR_TONE})-haired\s+(?:[\w-]+\s+){{0,2}}$", re.IGNORECASE)
+# A tag list may split one hair tag in two; the color must be a whole tag, not "eyes blue, long hair".
 _ACTOR_SPLIT_HAIR_RE = re.compile(
-    r"\b("
-    r"blonde|blond|black|brown|white|gray|grey|silver|red|blue|green|"
-    r"pink|purple|violet|orange|yellow|aqua|teal"
-    r")\s*,\s*(?:short|long|medium|very\s+long|shoulder[- ]length|straight|wavy|curly)\s+hair\b",
+    rf"(?:^|,|\b(?:with|has|having)\b)\s*({_HAIR_TONE})\s*,\s*(?:{_HAIR_STYLE}\s+){{1,4}}{_HAIR_WORD}",
     re.IGNORECASE,
 )
+_ACTOR_OWNER_RE = re.compile(
+    r"\b(his|her|[\w-]+['’]s)\s+"
+    r"(?:(?!(?:with|in|and|of|on|at|against|under|over|behind|wearing)\b)[\w-]+\s+){0,3}$",
+    re.IGNORECASE,
+)
+# Only the opening clause places the actor itself; later ones often place a limb or a prop.
+_ACTOR_POSITION_RE = re.compile(
+    r"^\s*(?:on|at|in)\s+(?:the\s+)?(?:(?:far|lower|upper)[\s-]+)?"
+    r"(left|right|center|centre|foreground|background)"
+    r"(?:\s+(?:side|half))?(?:\s+of\s+the\s+(?:frame|panel|page|image|scene))?\s*,",
+    re.IGNORECASE,
+)
+_ACTOR_POSITION_PHRASES = {
+    "left": "on the left",
+    "right": "on the right",
+    "center": "in the center",
+    "centre": "in the center",
+    "foreground": "in the foreground",
+    "background": "in the background",
+}
 
 SHAPE_PHRASES = {
     "regular": "rectangular",
@@ -277,29 +331,52 @@ def resolve_balloon_tail(
     return _TAIL_COMPASS[int(math.floor((angle + 202.5) / 45.0)) % 8]
 
 
+def _actor_sex(noun: str) -> str:
+    last_word = noun.split()[-1]
+    return "female" if last_word in _FEMALE_NOUNS else "male" if last_word in _MALE_NOUNS else ""
+
+
+def _belongs_to_another(text: str, start: int, noun: str) -> bool:
+    """Return whether the phrase at ``start`` is possessed by someone other than the actor."""
+    owner_match = _ACTOR_OWNER_RE.search(text[:start])
+    if not owner_match:
+        return False
+    owner = owner_match.group(1).lower()
+    if owner in ("his", "her"):
+        return _actor_sex(noun) == ("female" if owner == "his" else "male")
+    return owner[:-2] != noun.split()[-1]
+
+
+def _actor_noun_and_hair(instruction: str) -> tuple[str, str]:
+    """Return the actor's gender noun and hair color; the color is empty when unstated."""
+    text = str(instruction or "")
+    noun = "character"
+    noun_match = _ACTOR_GENDER_RE.search(text)
+    if noun_match:
+        noun = _ACTOR_GENDER_NOUN.get(noun_match.group(1).lower(), "character")
+    elif noun_match := _ACTOR_NATURAL_GENDER_RE.search(text):
+        noun = " ".join(noun_match.group(1).lower().split())
+    elif noun_match := _ACTOR_BIOLOGICAL_GENDER_RE.search(text):
+        noun = "woman" if noun_match.group(1).lower() == "female" else "man"
+    hair_match = _ACTOR_HAIRED_RE.search(text[:noun_match.start()]) if noun_match else None
+    hair_match = hair_match or next(
+        (match for match in _ACTOR_HAIR_RE.finditer(text)
+         if not _belongs_to_another(text, match.start(), noun)),
+        None,
+    ) or _ACTOR_SPLIT_HAIR_RE.search(text)
+    if not hair_match and not _ACTOR_HAIR_RE.search(text):
+        hair_match = next(
+            (match for match in _ACTOR_STRANDS_RE.finditer(text)
+             if not any(_belongs_to_another(text, edge, noun) for edge in match.span())),
+            None,
+        )
+    return noun, " ".join(hair_match.group(1).lower().split()) if hair_match else ""
+
+
 def describe_actor_visual(instruction: str) -> str:
     """Extract a short visual noun phrase from an actor instruction without internal IDs."""
-    text = str(instruction or "")
-    gender_match = _ACTOR_GENDER_RE.search(text)
-    if gender_match:
-        noun = _ACTOR_GENDER_NOUN.get(gender_match.group(1).lower(), "character")
-    else:
-        natural_match = _ACTOR_NATURAL_GENDER_RE.search(text)
-        if natural_match:
-            noun = " ".join(natural_match.group(1).lower().split())
-        else:
-            bio_match = _ACTOR_BIOLOGICAL_GENDER_RE.search(text)
-            if bio_match:
-                noun = "woman" if bio_match.group(1).lower() == "female" else "man"
-            else:
-                noun = "character"
-    hair_match = _ACTOR_HAIR_RE.search(text)
-    if hair_match:
-        return f"the {noun} with {hair_match.group(1).lower()}"
-    split_hair_match = _ACTOR_SPLIT_HAIR_RE.search(text)
-    if split_hair_match:
-        return f"the {noun} with {split_hair_match.group(1).lower()} hair"
-    return f"the {noun}"
+    noun, hair = _actor_noun_and_hair(instruction)
+    return f"the {noun} with {hair} hair" if hair else f"the {noun}"
 
 
 def _relative_actor_position(
@@ -350,14 +427,38 @@ def _relative_actor_position(
     return ""
 
 
+def _stated_actor_position(instruction: str) -> str:
+    match = _ACTOR_POSITION_RE.search(str(instruction or ""))
+    return _ACTOR_POSITION_PHRASES[match.group(1).lower()] if match else ""
+
+
+def _looks_alike(look: tuple[str, str], other_look: tuple[str, str]) -> bool:
+    """Return whether an actor's noun and hair color leave it confusable with another actor."""
+    (noun, hair), (other_noun, other_hair) = look, other_look
+    if hair:
+        # A hair color both share points at neither of them, even across genders.
+        color, other_color = (
+            value.replace("-", " ").split(" ")[-1]
+            .replace("grey", "gray").replace("golden", "gold").removesuffix("e")
+            for value in (hair, other_hair)
+        )
+        return color == other_color
+    sex, other_sex = _actor_sex(noun), _actor_sex(other_noun)
+    return not sex or not other_sex or sex == other_sex
+
+
 def _extract_actor_garment_cue(instruction: str) -> str:
-    match = _ACTOR_GARMENT_CUE_RE.search(str(instruction or ""))
+    text = str(instruction or "")
+    noun, _hair = _actor_noun_and_hair(text)
+    match = next(
+        (match for match in _ACTOR_GARMENT_CUE_RE.finditer(text)
+         if not _belongs_to_another(text, match.start(), noun)),
+        None,
+    )
     if not match:
         return ""
     cue = " ".join(match.group(1).lower().split())
-    if cue in {"completely nude", "nude", "topless", "shirtless", "bottomless"}:
-        return cue
-    return f"in the {cue}"
+    return cue if cue in _ACTOR_COVERAGE_CUES else f"in the {cue}"
 
 
 def describe_distinct_actors(
@@ -369,61 +470,36 @@ def describe_distinct_actors(
     """Map actor names (casefolded) to collision-safe visual descriptions without internal IDs.
 
     Escalates from gender + hair color -> distinguishing garment/coverage cue ->
-    relative bbox screen position whenever two visible actors share the same phrase.
+    screen position (from bboxes, else as the instruction states it) for every actor
+    whose phrase would also fit another one. Actors nothing sets apart keep the short phrase.
     """
-    entries = [
-        actor for actor in (panel_actors or [])
-        if isinstance(actor, dict) and str(actor.get("name") or "").strip()
-    ]
-    if not entries:
-        return {}
-    labels = {
-        str(actor["name"]).strip().casefold(): describe_actor_visual(actor.get("instruction") or "")
-        for actor in entries
-    }
-    counts: dict[str, int] = {}
-    for phrase in labels.values():
-        counts[phrase] = counts.get(phrase, 0) + 1
-    if all(count == 1 for count in counts.values()):
-        return labels
-
-    # Fallback 1: add a distinguishing garment/coverage cue for colliding entries.
-    garment_candidates = {}
-    for actor in entries:
-        key = str(actor["name"]).strip().casefold()
-        base = labels[key]
-        if counts.get(base, 0) > 1:
-            cue = _extract_actor_garment_cue(actor.get("instruction") or "")
-            garment_candidates[key] = f"{base} {cue}" if cue else base
-        else:
-            garment_candidates[key] = base
-    garment_counts: dict[str, int] = {}
-    for phrase in garment_candidates.values():
-        garment_counts[phrase] = garment_counts.get(phrase, 0) + 1
-    for key, candidate in garment_candidates.items():
-        if garment_counts.get(candidate, 0) == 1:
-            labels[key] = candidate
-
-    # Fallback 2: add relative bbox position for any remaining collision.
-    final_counts: dict[str, int] = {}
-    for phrase in labels.values():
-        final_counts[phrase] = final_counts.get(phrase, 0) + 1
-    for actor in entries:
-        key = str(actor["name"]).strip().casefold()
-        if final_counts.get(labels[key], 0) <= 1:
+    actors: dict[str, dict] = {}
+    for actor in panel_actors or []:
+        if isinstance(actor, dict) and str(actor.get("name") or "").strip():
+            actors.setdefault(str(actor["name"]).strip().casefold(), actor)
+    instructions = {key: actor.get("instruction") or "" for key, actor in actors.items()}
+    looks = {key: _actor_noun_and_hair(instruction) for key, instruction in instructions.items()}
+    labels = {key: describe_actor_visual(instruction) for key, instruction in instructions.items()}
+    for key, actor in actors.items():
+        lookalikes = [other for other in actors if other != key and _looks_alike(looks[key], looks[other])]
+        if not lookalikes:
             continue
-        other_boxes = [
-            other["bbox"] for other in entries
-            if other is not actor and other.get("bbox")
-        ]
-        pos = _relative_actor_position(
+        cue = _extract_actor_garment_cue(instructions[key])
+        if cue and all(_extract_actor_garment_cue(instructions[other]) != cue for other in lookalikes):
+            labels[key] += f" {cue}"
+            continue
+        position = _relative_actor_position(
             actor.get("bbox"),
-            other_boxes,
+            [other["bbox"] for other_key, other in actors.items() if other_key != key and other.get("bbox")],
             panel_bbox=panel_bbox,
             camera_distance=camera_distance,
         )
-        if pos:
-            labels[key] = f"{labels[key]} {pos}"
+        if not position:
+            position = _stated_actor_position(instructions[key])
+            if any(_stated_actor_position(instructions[other]) == position for other in lookalikes):
+                position = ""
+        if position:
+            labels[key] += f" {position}"
     return labels
 
 
@@ -434,8 +510,10 @@ def describe_speaker_target(
     panel_bbox=None,
     camera_distance: str = "medium",
 ) -> str:
-    """Describe the visible speaker visually and, in multi-character shots, by relative position."""
-    base = describe_actor_visual(speaker_actor.get("instruction") or "")
+    """Describe the speaker so it fits no other panel actor, plus its relative position when boxed."""
+    base = describe_distinct_actors(
+        panel_actors, panel_bbox=panel_bbox, camera_distance=camera_distance,
+    )[str(speaker_actor["name"]).strip().casefold()]
     speaker_bbox = speaker_actor.get("bbox")
     other_bboxes = [
         actor["bbox"] for actor in panel_actors
@@ -449,7 +527,7 @@ def describe_speaker_target(
         panel_bbox=panel_bbox,
         camera_distance=camera_distance,
     )
-    return f"{base} {position}" if position else base
+    return f"{base} {position}" if position and not base.endswith(position) else base
 
 
 def balloon_caption(balloon: str, tail: str, *, target: str = "") -> str:

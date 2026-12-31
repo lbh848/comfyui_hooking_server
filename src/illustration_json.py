@@ -1567,7 +1567,7 @@ def _moss_regeneration(document: dict, negative: str, workflow_defaults: dict,
     """Re-emit a saved MOSS document, filling missing values from the preset."""
     from modes.moss_prompt_builder import (
         MossPromptBuilder, build_controller, drop_empty_moss_boxes,
-        merge_lora_lists, prune_dropped_character_loras,
+        merge_lora_lists, prune_dropped_character_loras, resync_dialogue_meta,
     )
 
     workflow = document.get("workflow") or {}
@@ -1646,6 +1646,14 @@ def _moss_regeneration(document: dict, negative: str, workflow_defaults: dict,
     )
     if has_text_items and isinstance(saved_dmeta, list) and saved_dmeta:
         rebuilt["workflow"]["dialogue_meta"] = copy.deepcopy(saved_dmeta)
+        saved_items = document["moss"]["items"]
+        if len(moss["items"]) != len(saved_items):
+            kept_indices = [
+                index for index, item in enumerate(saved_items)
+                if drop_empty_moss_boxes({**document["moss"], "items": [item]}, width, height).get("items")
+            ]
+            rebuilt["workflow"]["dialogue_meta"] = resync_dialogue_meta(
+                saved_dmeta, rebuilt["moss"], kept_indices, width, height)
     i2i = workflow.get("i2i")
     if isinstance(i2i, dict) and i2i.get("activate"):
         rebuilt["workflow"]["i2i"] = copy.deepcopy(i2i)

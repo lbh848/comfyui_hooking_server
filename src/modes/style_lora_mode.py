@@ -22,10 +22,13 @@ from lora_training_results import (
 )
 from lora_training_steps import training_step_settings
 
+import copy
 import datetime
 import hashlib
 import json
 import os
+from pathlib import Path
+import secrets
 import shutil
 import tempfile
 import threading
@@ -247,6 +250,109 @@ def create_project(name: str, trigger: str = "", description: str = "", profile:
     os.makedirs(_project_dir(project_id), exist_ok=True)
     print(f"[STYLE_LORA] 프로젝트 생성: {project_id} (name={name}, trigger={trigger})")
     return {"success": True, "id": project_id}
+
+
+def duplicate_project(
+    source_project_id: str,
+    name: str,
+    trigger: str | None = None,
+    description: str | None = None,
+) -> dict:
+    """그림체 LoRA 프로젝트 복제 (학습/테스트 이미지, 캡션, 설정만 복제. 학습된 LoRA는 복제하지 않음)."""
+    raw_src = (source_project_id or "").strip()
+    if not raw_src:
+        print("[STYLE_LORA] 프로젝트 복제 실패: 원본 프로젝트 ID 누락")
+        return {"success": False, "error": "원본 프로젝트를 찾을 수 없습니다"}
+    name = (name or "").strip()
+    if not name:
+        print("[STYLE_LORA] 프로젝트 복제 실패: 이름 누락")
+        return {"success": False, "error": "프로젝트 이름이 필요합니다"}
+    name_error = validate_lora_project_name(name)
+    if name_error:
+        print(f"[STYLE_LORA] 복제 잘못된 프로젝트명: name={name!r}, error={name_error}")
+        return {"success": False, "error": name_error}
+
+    data = _load_data()
+    projects = data.setdefault("projects", {})
+    src_id = _safe_dirname(raw_src)
+    src_project = projects.get(src_id)
+    if not isinstance(src_project, dict):
+        print(f"[STYLE_LORA] 복제 원본 없음: {src_id}")
+        return {"success": False, "error": "원본 프로젝트를 찾을 수 없습니다"}
+
+    target_folded = name.casefold()
+    if any(
+        isinstance(proj, dict) and str(proj.get("name") or "").strip().casefold() == target_folded
+        for proj in projects.values()
+    ):
+        print(f"[STYLE_LORA] 복제 대상 이름 중복: {name}")
+        return {"success": False, "error": "이미 존재하는 프로젝트명입니다"}
+
+    dst_project_id = _gen_id(name)
+    safe_base = _safe_dirname(name)
+    while dst_project_id in projects or os.path.exists(_project_dir(dst_project_id)):
+        dst_project_id = f"{safe_base}-{secrets.token_hex(3)}"
+
+    style_root = Path(STYLE_LORA_DIR).resolve()
+    src_dir = Path(_project_dir(src_id)).resolve()
+    dst_dir = Path(_project_dir(dst_project_id)).resolve()
+    if style_root not in src_dir.parents or style_root not in dst_dir.parents or src_dir == dst_dir:
+        return {"success": False, "error": "허용된 폴더 범위를 벗어난 프로젝트입니다"}
+
+    try:
+        if src_dir.is_dir():
+            shutil.copytree(src_dir, dst_dir, ignore=shutil.ignore_patterns("*.tmp"))
+        else:
+            os.makedirs(dst_dir, exist_ok=True)
+    except Exception as e:
+        shutil.rmtree(dst_dir, ignore_errors=True)
+        print(f"[STYLE_LORA] 프로젝트 폴더 복제 실패: {src_dir} -> {dst_dir} - {e}")
+        traceback.print_exc()
+        return {"success": False, "error": f"프로젝트 폴더 복제 실패: {e}"}
+
+    data = _load_data()
+    projects = data.setdefault("projects", {})
+    src_project = projects.get(src_id)
+    if not isinstance(src_project, dict):
+        shutil.rmtree(dst_dir, ignore_errors=True)
+        return {"success": False, "error": "원본 프로젝트를 찾을 수 없습니다"}
+    if dst_project_id in projects or any(
+        isinstance(proj, dict) and str(proj.get("name") or "").strip().casefold() == target_folded
+        for proj in projects.values()
+    ):
+        shutil.rmtree(dst_dir, ignore_errors=True)
+        return {"success": False, "error": "이미 존재하는 프로젝트명입니다"}
+
+    raw_cfg = src_project.get("training_config")
+    if isinstance(raw_cfg, dict):
+        training_config = copy.deepcopy(raw_cfg)
+        for profile_key in ("anima", "sdxl", "moss"):
+            if not isinstance(training_config.get(profile_key), dict):
+                training_config[profile_key] = {}
+    else:
+        training_config = {"anima": {}, "sdxl": {}, "moss": {}}
+
+    dst_project = {
+        "name": name,
+        "trigger": (str(src_project.get("trigger") or "").strip() or name) if trigger is None else str(trigger).strip(),
+        "description": str(src_project.get("description") or "") if description is None else str(description),
+        "images": list(src_project.get("images") or []),
+        "test_images": list(src_project.get("test_images") or []),
+        "sessions": {},
+        "training_config": training_config,
+        "usage_count": 0,
+        "created_at": datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
+    }
+    if src_project.get("profile") is not None:
+        dst_project["profile"] = src_project["profile"]
+
+    projects[dst_project_id] = dst_project
+    if not _save_data(data):
+        shutil.rmtree(dst_dir, ignore_errors=True)
+        return {"success": False, "error": "프로젝트를 저장하지 못했습니다."}
+
+    print(f"[STYLE_LORA] 프로젝트 복제: {src_id} -> {dst_project_id} (name={name})")
+    return {"success": True, "id": dst_project_id, "name": name}
 
 
 def delete_project(project_id: str, style_lora_load_path: str = "", _data: dict = None) -> dict:

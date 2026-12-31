@@ -788,12 +788,49 @@ def _centered_yxyx_to_norm_xyxy(box, image_width: int, image_height: int) -> lis
     return [round(nx0, 5), round(ny0, 5), round(nx1, 5), round(ny1, 5)]
 
 
+def carry_dialogue_meta(dialogue_meta) -> list[dict]:
+    """Turn saved ``workflow.dialogue_meta`` back into a layout's ``_dialogue_meta``.
+
+    Saved boxes are already normalized, so they are marked to skip pixel conversion.
+    """
+    if not isinstance(dialogue_meta, list):
+        return []
+    return [{**copy.deepcopy(entry), "boxes_normalized": True}
+            for entry in dialogue_meta if isinstance(entry, dict)]
+
+
+def resync_dialogue_meta(dialogue_meta, moss: dict, kept_indices: list[int],
+                         image_width: int, image_height: int) -> list[dict]:
+    """Realign saved ``workflow.dialogue_meta`` after items were removed or appended.
+
+    ``kept_indices`` holds the previous index of each leading item in ``moss['items']``.
+    Entries follow their item, never its text, which may be edited or repeated.
+    """
+    new_indices = {old_index: new_index for new_index, old_index in enumerate(kept_indices)}
+    text_indices: dict[int, int] = {}
+    for index, item in enumerate(moss.get("items") or []):
+        if _text(item.get("label")).lower() == "text" and _text(item.get("text")):
+            text_indices[index] = len(text_indices)
+    moved = []
+    for entry in carry_dialogue_meta(dialogue_meta):
+        text_index = text_indices.get(new_indices.get(entry.get("item_index")))
+        if text_index is None:
+            continue
+        entry["text_index"] = text_index
+        entry["speaker_item_index"] = new_indices.get(entry.get("speaker_item_index"))
+        moved.append(entry)
+    return extract_dialogue_meta({"_dialogue_meta": moved}, moss, image_width, image_height)
+
+
 def extract_dialogue_meta(source_layout, moss: dict, image_width: int, image_height: int) -> list[dict]:
     """Build normalized ``workflow.dialogue_meta`` entries aligned to ``moss['items']``."""
     raw_list = source_layout.get("_dialogue_meta") if isinstance(source_layout, dict) else None
     if not isinstance(raw_list, list) or not raw_list:
         return []
     moss_items = moss.get("items") if isinstance(moss, dict) and isinstance(moss.get("items"), list) else []
+    # A dropped item shifts the ones after it; the scout then finds the speaker by name.
+    source_items = source_layout.get("items")
+    items_kept = not isinstance(source_items, list) or len(source_items) == len(moss_items)
     text_entries: list[tuple[int, int, dict]] = []
     t_idx = 0
     for idx, item in enumerate(moss_items):
@@ -826,13 +863,16 @@ def extract_dialogue_meta(source_layout, moss: dict, image_width: int, image_hei
         if meta is None:
             continue
         used_raw.add(id(meta))
+        def meta_box(box):
+            return box if meta.get("boxes_normalized") else _centered_yxyx_to_norm_xyxy(box, image_width, image_height)
+
         balloon_box = _centered_yxyx_to_norm_xyxy(item.get("bbox"), image_width, image_height)
         if balloon_box is None:
-            balloon_box = _centered_yxyx_to_norm_xyxy(meta.get("balloon_bbox"), image_width, image_height)
-        panel_box = _centered_yxyx_to_norm_xyxy(meta.get("panel_bbox"), image_width, image_height) or [0.0, 0.0, 1.0, 1.0]
+            balloon_box = meta_box(meta.get("balloon_bbox"))
+        panel_box = meta_box(meta.get("panel_bbox")) or [0.0, 0.0, 1.0, 1.0]
         excluded = [
             box for raw_ex in (meta.get("excluded_boxes") or [])
-            if (box := _centered_yxyx_to_norm_xyxy(raw_ex, image_width, image_height)) is not None
+            if (box := meta_box(raw_ex)) is not None
         ]
         entry_out = {
             "item_index": item_index,
@@ -848,7 +888,7 @@ def extract_dialogue_meta(source_layout, moss: dict, image_width: int, image_hei
             "visible_names": [_text(n) for n in (meta.get("visible_names") or []) if _text(n)],
             "balloon_bbox": balloon_box,
         }
-        if isinstance(meta.get("speaker_item_index"), int):
+        if items_kept and isinstance(meta.get("speaker_item_index"), int):
             entry_out["speaker_item_index"] = int(meta["speaker_item_index"])
         out.append(entry_out)
     return out

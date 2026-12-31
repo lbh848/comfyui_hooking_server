@@ -1487,6 +1487,8 @@ def _manga_dialogue_item(
             "speaker": str(speaker_actor.get("name") or "").strip() if speaker_visible else "",
             "speaker_raw": speaker,
             "speaker_visible": speaker_visible,
+            # Replaced by speaker_item_index once the page's item order is final.
+            "speaker_item": speaker_actor["item"] if speaker_visible else None,
             "balloon": balloon,
             "tail": tail,
             "panel_bbox": effective_panel_bbox,
@@ -1812,7 +1814,7 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
         owned = linked[:1] if relation == "page_foreground_overlay" else linked
         owned_numbers = {panel_ids[panel_id] for panel_id in owned}
         cross_panels[key] = owned_numbers
-        actor_record = {"name": name, "bbox": bbox, "instruction": instruction}
+        actor_record = {"name": name, "bbox": bbox, "instruction": instruction, "item": cross_items[-1]}
         for panel_number in owned_numbers:
             cross_panel_actors_by_panel.setdefault(panel_number, []).append(actor_record)
 
@@ -1903,6 +1905,7 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
                 "name": actor_item["name"],
                 "bbox": actor_item.get("bbox"),
                 "instruction": actor_instruction,
+                "item": actor_item,
             })
             panel_actor_keys.add(actor_item["name"].casefold())
         for cross_actor in cross_panel_actors_by_panel.get(number, []):
@@ -2032,8 +2035,14 @@ def _flatten_layered_manga_page(layout: dict, width: int, height: int,
     # may have nudged inset boxes.
     for entry in items:
         dmeta = entry.get("_dialogue_meta") if isinstance(entry, dict) else None
-        if isinstance(dmeta, dict) and dmeta.get("panel_shape") == "borderless":
+        if not isinstance(dmeta, dict):
+            continue
+        if dmeta.get("panel_shape") == "borderless":
             dmeta["excluded_boxes"] = [list(box) for box in inset_boxes]
+        speaker_item = dmeta.pop("speaker_item")
+        if speaker_item is not None:
+            dmeta["speaker_item_index"] = next(
+                item_index for item_index, item in enumerate(items) if item is speaker_item)
     if not caption:
         caption = next((str(item.get("caption") or "").strip() for item in items
                         if item.get("caption")), "")
