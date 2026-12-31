@@ -10,7 +10,7 @@ import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
-from configuration import read_config, write_config
+from configuration import FUNNEL_SETTINGS, read_config, settings_lock, write_config
 from app_paths import portable_app_paths, resolve_app_paths
 from lora_paths import ASSET_LORA_FOLDER, default_lora_load_paths
 
@@ -156,10 +156,19 @@ def _write_json_atomic(path: Path, value: dict) -> dict:
         raise
 
 
+def _without_funnel_settings(config: dict) -> dict:
+    return {key: value for key, value in config.items() if key not in FUNNEL_SETTINGS}
+
+
 def _copy_file_atomic(source: Path, destination: Path) -> None:
     if destination.name == "settings.json":
         # Installer rollback owns application paths, not newer provider edits.
-        write_config(destination, read_config(source))
+        restored = _without_funnel_settings(read_config(source))
+        with settings_lock(destination):
+            # The backup may hold a revoked Funnel key, so the current values stay, even if absent.
+            current = read_config(destination)
+            restored.update({key: current[key] for key in FUNNEL_SETTINGS if key in current})
+            write_config(destination, restored)
         return
     part_path = destination.with_name(f"{destination.name}.part")
     try:
@@ -180,7 +189,9 @@ def _copy_file_atomic(source: Path, destination: Path) -> None:
 def _restored_config_matches(source: Path, destination: Path) -> bool:
     if destination.name == "settings.json":
         from llm_settings import without_migrated_llm_settings
-        return read_config(destination) == without_migrated_llm_settings(read_config(source))
+        return _without_funnel_settings(read_config(destination)) == _without_funnel_settings(
+            without_migrated_llm_settings(read_config(source))
+        )
     return _sha256_file(source) == _sha256_file(destination)
 
 

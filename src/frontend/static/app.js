@@ -2785,12 +2785,12 @@
             el.style.color = isError ? 'var(--error)' : 'var(--text2)';
         }
 
-        async function issueTunnelUrl() {
+        async function issueTunnelUrl(restart = false) {
             const issueBtn = document.getElementById('share-issue-btn');
             if (issueBtn) { issueBtn.disabled = true; issueBtn.textContent = '발급 중...'; }
-            _setShareStatus('터널 연결 중... (최대 20초)');
+            _setShareStatus((restart ? '재발급 중...' : '터널 연결 중...') + ' 최신 cloudflared를 내려받는 경우 2분 정도 걸릴 수 있습니다.');
             try {
-                const res = await fetch('/api/tunnel/start', {method:'POST'});
+                const res = await fetch('/api/tunnel/start' + (restart ? '?restart=1' : ''), {method:'POST'});
                 const data = await res.json();
                 if (data && data.url) {
                     tunnelActive = true;
@@ -2821,17 +2821,14 @@
         }
 
         async function regenTunnelUrl() {
-            // 끄고 바로 다시 켜기
+            // 서버가 cloudflared를 먼저 준비한 뒤 기존 연결을 끄고 바로 다시 켠다.
             const regenBtn = document.getElementById('share-regen-btn');
+            const stopBtn = document.getElementById('share-stop-btn');
             if (regenBtn) { regenBtn.disabled = true; regenBtn.textContent = '재발급 중...'; }
-            _setShareStatus('재발급 중... 기존 연결을 종료하고 다시 엽니다.');
-            try { await fetch('/api/tunnel/stop', {method:'POST'}); } catch(e) {}
-            tunnelActive = false;
-            tunnelUrl = null;
-            _renderShareState();
-            await issueTunnelUrl();
+            if (stopBtn) stopBtn.disabled = true;
+            await issueTunnelUrl(true);
             if (regenBtn) { regenBtn.textContent = '재발급'; }
-            _renderShareState();
+            await _refreshTunnelStatus();
         }
 
         async function stopTunnelUrl() {

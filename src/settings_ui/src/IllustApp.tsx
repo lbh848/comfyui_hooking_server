@@ -4,6 +4,7 @@ import {
   Bot,
   ChevronRight,
   Images,
+  Earth,
   Globe,
   Link2,
   GitBranch,
@@ -40,7 +41,7 @@ import { NaiCompatActivity, NaiCompatPage } from "./NaiCompatPage";
 import { useExternalConnections } from "./externalConnection";
 import "./illust.css";
 
-type IllustTab = "backup" | "flow" | "workflow" | "bot" | "prompt" | "tunnel" | "tailscale" | "nai-compat" | WorkPage;
+type IllustTab = "backup" | "flow" | "workflow" | "bot" | "prompt" | "tunnel" | "funnel" | "tailscale" | "nai-compat" | WorkPage;
 
 const illustTabs: {
   id: IllustTab;
@@ -87,6 +88,7 @@ const illustTabs: {
     description: "삽화 프롬프트를 조립하는 단계와 지침을 설정하세요.",
   },
   { id: "tunnel", icon: Globe, label: "랜덤 주소", description: "외부에서 삽화를 요청할 HTTPS 주소를 발급하고 관리하세요." },
+  { id: "funnel", icon: Earth, label: "공개 고정 주소", description: "어디서나 삽화를 요청할 HTTPS 고정 주소를 발급하고 관리하세요. 접속하는 기기에는 Tailscale이 필요 없습니다." },
   { id: "tailscale", icon: Link2, label: "고정 주소", description: "Tailscale로 같은 tailnet에서 사용할 HTTPS 고정 주소를 관리하세요." },
   ...workNavigation.items.map(item => ({ ...item, description: pageInfo[item.id].description })),
 ];
@@ -100,7 +102,7 @@ const navigation: { group: string; items: readonly { id: IllustTab; icon: Lucide
     group: "프리셋 설정",
     items: ["workflow", "bot", "nai-compat", "prompt"].map(id => illustTabs.find(item => item.id === id)!),
   },
-  { group: "외부 연결", items: illustTabs.filter(item => ["tunnel", "tailscale"].includes(item.id)) },
+  { group: "외부 연결", items: illustTabs.filter(item => ["tunnel", "funnel", "tailscale"].includes(item.id)) },
   workNavigation,
 ];
 
@@ -117,7 +119,7 @@ export default function IllustApp() {
 function IllustrationAppContent() {
   const { active, hash, navigate: navigatePage } = useWorkshopScreen();
   const tab = currentTab(hash);
-  const connections = useExternalConnections(active, tab === "tunnel" || tab === "tailscale");
+  const connections = useExternalConnections(active, tab === "tunnel" || tab === "funnel" || tab === "tailscale");
   const model = useIllustrationModelSelection();
   const { entries: modals } = useModalWorkspace();
   const hasBackgroundModals = modals.some(modal => modal.backgrounded);
@@ -273,7 +275,7 @@ function IllustrationAppContent() {
                     </span>
                     {id === "flow" && <IllustrationFlowActivity />}
                     {id === "nai-compat" && <NaiCompatActivity />}
-                    {(id === "tunnel" || id === "tailscale") && <ExternalConnectionStatus connections={connections} kind={id} sidebar />}
+                    {(id === "tunnel" || id === "funnel" || id === "tailscale") && <ExternalConnectionStatus connections={connections} kind={id} sidebar />}
                     {(id === "work-queue" || id === "llm-logs") && <WorkActivityCount page={id} />}
                     {tab === id && <span className="active-dot" />}
                     {(id === "workflow" || id === "bot") && <span className="illust-nav-selection">
@@ -329,7 +331,7 @@ function IllustrationAppContent() {
               : id === "workflow" ? <IllustModelPresets />
               : id === "bot" ? <IllustBots botSelected={botSelected} addedBot={addedBot} onBotSelected={selectBot} onCatalogChange={bots.reload} onAdd={() => setAddingBot(true)} />
               : id === "prompt" ? <IllustPrompts botSelected={botSelected} />
-              : id === "tunnel" || id === "tailscale" ? <ExternalConnectionPage connections={connections} kind={id} notify={setToast} />
+              : id === "tunnel" || id === "funnel" || id === "tailscale" ? <ExternalConnectionPage connections={connections} kind={id} notify={setToast} />
               : id === "nai-compat" ? <NaiCompatPage notify={setToast} />
               : id === "work-queue" ? <WorkQueuePage notify={setToast} />
               : id === "program-logs" ? <ProgramLogsPage notify={setToast} />

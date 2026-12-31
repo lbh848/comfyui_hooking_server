@@ -12,12 +12,16 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
+from cloudflared_binary import build_cloudflared_ssl_contexts
 from tunnel_reachability import TunnelReachability
 
 WORKSHOP_PORT = 28201
 WORKSHOP_TARGET = f"http://127.0.0.1:{WORKSHOP_PORT}"
 EXTERNAL_PORT = 28202
 EXTERNAL_TARGET = f"http://127.0.0.1:{EXTERNAL_PORT}"
+# Tailscale Funnel exposes only this keyed loopback listener, never 28202.
+FUNNEL_PORT = 28203
+FUNNEL_TARGET = f"http://127.0.0.1:{FUNNEL_PORT}"
 CONTROL_PREFIX = "/api/external-connection"
 _WORKSHOP_SHELL_PATHS = frozenset({
     "/",
@@ -147,16 +151,37 @@ def allowed_external_path(path: str, method: str) -> bool:
     return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in _EXTERNAL_PATTERNS)
 
 
+def split_funnel_path(path: str) -> tuple[str, str]:
+    """Split /k/<key>/<rest> into (key, /<rest>); both are empty for any other path."""
+    if not path.startswith("/k/"):
+        return "", ""
+    key, separator, rest = path[3:].partition("/")
+    return (key, "/" + rest) if separator else ("", "")
+
+
+def funnel_external_path(path: str, method: str) -> str | None:
+    """Allowlisted path for a Funnel request whose /k/<key> is already removed.
+
+    The issued address ends with /api, so one leading /api is dropped when the
+    path is not an external route by itself.
+    """
+    for candidate in (path, path[4:] if path.startswith("/api/") else ""):
+        if candidate and allowed_external_path(candidate, method):
+            return candidate
+    return None
+
+
 def allowed_external_control(path: str, method: str) -> bool:
     return (method == "GET" and path == CONTROL_PREFIX + "/status") or (
         method == "POST" and bool(re.fullmatch(
-            re.escape(CONTROL_PREFIX) + r"/(?:tunnel|tailscale|workshop-tailscale)/(?:start|stop|restart)", path,
+            re.escape(CONTROL_PREFIX)
+            + r"/(?:(?:tunnel|tailscale|workshop-tailscale)/(?:start|stop|restart)|funnel/(?:start|stop))", path,
         ))
     )
 
 
 def register_external_connection_control(server) -> None:
-    """Reuse the existing tunnel lifecycle in the shared worker for 28202 and optional 28201 Tailscale Serve."""
+    """Reuse the existing tunnel lifecycle in the shared worker for 28202, optional 28201 Tailscale Serve and Funnel."""
     server._TUNNEL_TARGET = EXTERNAL_TARGET
     server._TAILSCALE_SERVE_HTTPS_PORT = EXTERNAL_PORT
     server._TAILSCALE_SERVE_TARGET = EXTERNAL_TARGET
@@ -174,8 +199,12 @@ def register_external_connection_control(server) -> None:
         return result
 
     async def connection_status(kind):
-        if kind in {"tailscale", "workshop_tailscale"} and not server._tailscale_bin():
+        if kind in {"tailscale", "workshop_tailscale", "funnel"} and not server._tailscale_bin():
             return dict(unavailable_tailscale)
+        if kind == "funnel":
+            if hasattr(server, "_tailscale_funnel_status_for"):
+                return parse_json_response(kind, await server._tailscale_funnel_status_for(FUNNEL_TARGET))
+            return {"status": "stopped", "url": None}
         if kind == "workshop_tailscale":
             if hasattr(server, "_tailscale_serve_status_for"):
                 response = await server._tailscale_serve_status_for(WORKSHOP_PORT, WORKSHOP_TARGET)
@@ -190,11 +219,21 @@ def register_external_connection_control(server) -> None:
             raise RuntimeError(state.get("error") or "tunnel 연결 상태를 확인할 수 없습니다.")
         return state.get("url") if state.get("status") == "running" else None
 
-    reachability_options = {}
-    if hasattr(server, "_build_cloudflared_ssl_contexts"):
-        reachability_options["ssl_context_factory"] = lambda: server._build_cloudflared_ssl_contexts()[0][1]
-    reachability = TunnelReachability(current_tunnel_url, **reachability_options)
+    reachability = TunnelReachability(
+        current_tunnel_url, ssl_context_factory=lambda: build_cloudflared_ssl_contexts()[0][1],
+    )
     server.app.on_shutdown.append(reachability.close)
+    preparing: set[asyncio.Task] = set()
+    tunnel_stops = 0
+
+    async def cancel_tunnel_issue(_app=None):
+        """Drop addresses that are still waiting for cloudflared to be ready."""
+        nonlocal tunnel_stops
+        tunnel_stops += 1
+        for task in preparing:
+            task.cancel()
+
+    server.app.on_shutdown.append(cancel_tunnel_issue)
 
     def with_reachability(tunnel):
         result = reachability.snapshot(tunnel.get("url"))
@@ -215,7 +254,7 @@ def register_external_connection_control(server) -> None:
 
     async def safe_tailscale_statuses():
         if not server._tailscale_bin():
-            return dict(unavailable_tailscale), dict(unavailable_tailscale)
+            return dict(unavailable_tailscale), dict(unavailable_tailscale), dict(unavailable_tailscale)
         if hasattr(server, "_tailscale_serve_status_data") and hasattr(server, "_tailscale_serve_status_for"):
             try:
                 data = await server._tailscale_serve_status_data()
@@ -229,7 +268,7 @@ def register_external_connection_control(server) -> None:
                     "url": None,
                     "error": str(exc) or "tailscale 연결 상태를 확인할 수 없습니다.",
                 }
-                return dict(error_state), dict(error_state)
+                return dict(error_state), dict(error_state), dict(error_state)
             try:
                 external_response = await server._tailscale_serve_status_for(
                     EXTERNAL_PORT, EXTERNAL_TARGET, data=data,
@@ -252,18 +291,27 @@ def register_external_connection_control(server) -> None:
                     "url": None,
                     "error": str(exc) or "공방 고정 주소 상태를 확인할 수 없습니다.",
                 }
-            return external_state, workshop_state
-        external_state, workshop_state = await asyncio.gather(
+            try:
+                funnel_response = await server._tailscale_funnel_status_for(FUNNEL_TARGET, data=data)
+                funnel_state = parse_json_response("funnel", funnel_response)
+            except Exception as exc:
+                funnel_state = {
+                    "status": "error",
+                    "url": None,
+                    "error": str(exc) or "공개 고정 주소 상태를 확인할 수 없습니다.",
+                }
+            return external_state, workshop_state, funnel_state
+        return await asyncio.gather(
             safe_connection_status("tailscale"),
             safe_connection_status("workshop_tailscale"),
+            safe_connection_status("funnel"),
         )
-        return external_state, workshop_state
 
     async def status(request):
         if request.query.get("check") == "1":
             reachability.check_now()
         # Status reads must not block behind a long-running start/stop lock.
-        tunnel, (tailscale, workshop_tailscale) = await asyncio.gather(
+        tunnel, (tailscale, workshop_tailscale, funnel) = await asyncio.gather(
             safe_connection_status("tunnel"),
             safe_tailscale_statuses(),
         )
@@ -271,11 +319,62 @@ def register_external_connection_control(server) -> None:
             "tunnel": with_reachability(tunnel),
             "tailscale": tailscale,
             "workshop_tailscale": workshop_tailscale,
+            "funnel": funnel,
         })
+
+    async def other_connection_error(kind):
+        """Error response when the other address prevents issuing this one."""
+        other = "tailscale" if kind == "tunnel" else "tunnel"
+        try:
+            state = await connection_status(other)
+        except Exception as exc:
+            print(
+                f"[EXTERNAL] {other} 상태 조회 실패: "
+                f"error={type(exc).__name__}: {exc}"
+            )
+            return web.json_response(
+                {"error": f"{other} 연결 상태를 확인할 수 없습니다: {exc}"},
+                status=503,
+            )
+        if state.get("status") == "running":
+            return web.json_response({"error": "사용 중인 다른 주소의 연결을 먼저 종료하세요."}, status=409)
+        if state.get("status") == "error":
+            return web.json_response({"error": state.get("error") or "다른 주소의 연결 상태를 확인할 수 없습니다."}, status=503)
+        return None
 
     async def change(request):
         kind, action = request.match_info["kind"], request.match_info["action"]
+        if kind != "tunnel" and action == "stop" and not server._tailscale_bin():
+            # Without Tailscale there is no connection to end, so shutdown must not report a failure.
+            return web.json_response({"status": "stopped"})
+        start_options = {}
+        stops = tunnel_stops
+        if kind == "tunnel" and action == "stop":
+            await cancel_tunnel_issue()
+        elif kind == "tunnel":
+            # A download can take long: wait before taking the lock and before stopping the current address.
+            error = await other_connection_error(kind)
+            if error is not None:
+                return error
+            task = asyncio.create_task(server._ensure_cloudflared())
+            preparing.add(task)
+            try:
+                await asyncio.wait({task})
+                if not task.cancelled():
+                    start_options["cf_bin"] = task.result()
+            except RuntimeError as exc:
+                return web.json_response({"error": str(exc)}, status=503)
+            finally:
+                task.cancel()
+                preparing.discard(task)
         async with lock:
+            if kind == "tunnel" and action != "stop" and stops != tunnel_stops:
+                return web.json_response({"error": "연결을 종료하여 주소 발급을 취소했습니다."}, status=409)
+            if kind == "funnel":
+                # Independent of the one-address rule: it has its own listener and port.
+                if action == "start":
+                    return await server._tailscale_serve_start_for(None, FUNNEL_TARGET, subcommand="funnel")
+                return await server._tailscale_funnel_stop_for(FUNNEL_TARGET)
             if kind == "workshop-tailscale":
                 if action == "restart":
                     response = await server._tailscale_serve_stop_for(WORKSHOP_PORT, WORKSHOP_TARGET)
@@ -289,22 +388,9 @@ def register_external_connection_control(server) -> None:
                 )
                 return await handler(WORKSHOP_PORT, WORKSHOP_TARGET)
             if action != "stop":
-                other = "tailscale" if kind == "tunnel" else "tunnel"
-                try:
-                    state = await connection_status(other)
-                except Exception as exc:
-                    print(
-                        f"[EXTERNAL] {other} 상태 조회 실패: "
-                        f"error={type(exc).__name__}: {exc}"
-                    )
-                    return web.json_response(
-                        {"error": f"{other} 연결 상태를 확인할 수 없습니다: {exc}"},
-                        status=503,
-                    )
-                if state.get("status") == "running":
-                    return web.json_response({"error": "사용 중인 다른 주소의 연결을 먼저 종료하세요."}, status=409)
-                if state.get("status") == "error":
-                    return web.json_response({"error": state.get("error") or "다른 주소의 연결 상태를 확인할 수 없습니다."}, status=503)
+                error = await other_connection_error(kind)
+                if error is not None:
+                    return error
             if action == "restart":
                 response = await getattr(server, f"handle_api_{kind}_stop")(request)
                 if response.status >= 400:
@@ -312,7 +398,7 @@ def register_external_connection_control(server) -> None:
                 if kind == "tunnel":
                     reachability.stop()
                 action = "start"
-            response = await getattr(server, f"handle_api_{kind}_{action}")(request)
+            response = await getattr(server, f"handle_api_{kind}_{action}")(request, **start_options)
             if kind != "tunnel" or response.status >= 400:
                 return response
             if action == "stop":
@@ -325,3 +411,4 @@ def register_external_connection_control(server) -> None:
 
     server.app.router.add_get(CONTROL_PREFIX + "/status", status)
     server.app.router.add_post(CONTROL_PREFIX + "/{kind:tunnel|tailscale|workshop-tailscale}/{action:start|stop|restart}", change)
+    server.app.router.add_post(CONTROL_PREFIX + "/{kind:funnel}/{action:start|stop}", change)

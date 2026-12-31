@@ -1,37 +1,63 @@
-"""28201 local controls (with opt-in Tailscale Serve) and a separate, allowlisted 28202 illustration gateway."""
+"""28201 local controls (with opt-in Tailscale Serve), a separate, allowlisted 28202 illustration gateway,
+and a loopback 28203 listener that serves the same allowlist to Tailscale Funnel behind a key."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
+import re
+import secrets
 
 import aiohttp
 from aiohttp import web
+from aiohttp.http_exceptions import BadHttpMessage
 
+from cloudflared_binary import CloudflaredBinary
 from configuration import config_path, read_config, settings_lock, write_config
 from external_connection import (
     CONTROL_PREFIX,
     EXTERNAL_PORT,
     EXTERNAL_ROUTES,
+    FUNNEL_PORT,
     WORKSHOP_ACCESS_KEY,
     WORKSHOP_PORT,
     allowed_external_path,
+    funnel_external_path,
+    split_funnel_path,
 )
 
 AUTO_START_KEYS = {
     "tailscale/auto-start": "tailscale_auto_start",
     "workshop-tailscale/auto-start": "workshop_tailscale_auto_start",
+    "funnel/auto-start": "funnel_auto_start",
 }
+# aiohttp quotes the raw request line, which holds the Funnel key, when it cannot parse a request.
+funnel_logger = logging.getLogger("aiohttp.server.funnel")
+funnel_logger.addFilter(lambda record: not (record.exc_info and isinstance(record.exc_info[1], BadHttpMessage)))
+FUNNEL_BLOCKED_ERROR = (
+    "이전에 발급한 공개 고정 주소의 연결이 Tailscale에 남아 있습니다. 이 주소로 들어오는 요청은 모두 차단하고 있습니다. "
+    "「연결 종료」를 누르면 남은 연결을 제거하고, 「주소 발급」을 누르면 다시 사용할 수 있습니다."
+)
+FUNNEL_STOP_FAILED_NOTE = (
+    "연결이 Tailscale에 남아 있을 수 있지만, 이 주소로 들어오는 요청은 모두 차단했습니다. 「연결 종료」를 다시 누르세요."
+)
 
 
 def register_external_connection(app, runtime, schema):
     state = {"port": EXTERNAL_PORT, "status": "stopped", "error": ""}
+    funnel_state = {"port": FUNNEL_PORT, "status": "stopped", "error": ""}
     sockets = set()
+    funnel_sockets = set()
+    funnel_key = ""
+    funnel_key_lock = asyncio.Lock()
     connection_lock = asyncio.Lock()
     path = config_path(runtime.root)
     workshop_access = app.get(WORKSHOP_ACCESS_KEY)
     shutting_down = False
     auto_start_task: asyncio.Task | None = None
     stale_cleanup_task: asyncio.Task | None = None
+    # Refreshed here after an app update, so the memory-heavy worker need not start for it.
+    cloudflared = CloudflaredBinary(runtime.root)
     auto_starting = False
     auto_start_error = ""
     auto_start_enable_url = ""
@@ -40,6 +66,16 @@ def register_external_connection(app, runtime, schema):
     workshop_auto_starting = False
     workshop_auto_start_error = ""
     workshop_auto_start_enable_url = ""
+    funnel_auto_starting = False
+    funnel_auto_start_error = ""
+    funnel_auto_start_enable_url = ""
+    # 28203 answers only while an address issued in this session is in use. Tailscale keeps its
+    # mapping across a crash, so the mapping alone must never open the listener.
+    funnel_issued = False
+    funnel_blocks = 0
+    funnel_mapped = False
+    funnel_cleanup_tried = False
+    funnel_cleanup_task: asyncio.Task | None = None
 
     def set_workshop_tailscale_access(url: str | None) -> None:
         if workshop_access is not None:
@@ -50,14 +86,72 @@ def register_external_connection(app, runtime, schema):
         return {
             "tailscale_auto_start": config.get("tailscale_auto_start") is True,
             "workshop_tailscale_auto_start": config.get("workshop_tailscale_auto_start") is True,
+            "funnel_auto_start": config.get("funnel_auto_start") is True,
         }
 
-    def save_auto_start(key, enabled):
+    def save_connection_setting(key, value):
         with settings_lock(path):
             config = read_config(path)
-            config[key] = enabled
+            config[key] = value
             write_config(path, config)
-        return {key: enabled}
+        return {key: value}
+
+    def read_funnel_key():
+        key = read_config(path).get("funnel_key")
+        return key if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{22}", key) else ""
+
+    def save_funnel_key(replace):
+        with settings_lock(path):
+            key = "" if replace else read_funnel_key()
+            if not key:
+                key = secrets.token_urlsafe(16)
+                save_connection_setting("funnel_key", key)
+            return key
+
+    async def prepare_funnel_key(*, replace=False):
+        """Create the key on first issue, or replace it and drop everything opened with the old one."""
+        nonlocal funnel_key
+        async with funnel_key_lock:
+            funnel_key = await asyncio.to_thread(save_funnel_key, replace)
+        if replace:
+            await close_funnel_sockets(b"Address reissued")
+
+    async def close_funnel_sockets(message):
+        closing = asyncio.gather(*(
+            socket.close(code=1008, message=message) for socket in list(funnel_sockets)
+        ), return_exceptions=True)
+        # An unresponsive peer must not hold up removing the Tailscale mapping.
+        await asyncio.wait({closing}, timeout=2)
+
+    def block_funnel():
+        """Refuse every Funnel request from now on, including for a start that is still running."""
+        nonlocal funnel_issued, funnel_blocks
+        funnel_issued = False
+        funnel_blocks += 1
+
+    async def start_funnel(blocks):
+        """Issue the address under connection_lock, unless block_funnel() ran since blocks was read."""
+        nonlocal funnel_issued, funnel_mapped
+        cancelled = {"error": "연결을 종료하여 주소 발급을 취소했습니다."}, 409
+        if blocks != funnel_blocks:
+            return cancelled
+        result, status = await connection_request("POST", "funnel/start")
+        if status < 400 and result.get("status") == "running" and result.get("url"):
+            funnel_mapped = True
+            if blocks != funnel_blocks:
+                return cancelled
+            funnel_issued = True
+        return result, status
+
+    def funnel_accepts(key):
+        return funnel_issued and bool(funnel_key) and secrets.compare_digest(
+            key.encode("utf-8", "surrogatepass"), funnel_key.encode("utf-8"),
+        )
+
+    def add_funnel_address(result):
+        """The worker only knows the public host; the key is added here for the local UI."""
+        url = result.get("url")
+        result["url"] = f"{url}/k/{funnel_key}/api" if url and funnel_key else None
 
     async def connection_request(method, connection_path):
         await runtime.start()
@@ -89,9 +183,36 @@ def register_external_connection(app, runtime, schema):
         if stale_cleanup_task is None or stale_cleanup_task.done():
             stale_cleanup_task = asyncio.create_task(cleanup_stale_workshop_tailscale())
 
+    async def cleanup_stale_funnel():
+        # As above, but for 28203. The worker removes only the mapping to our own target.
+        nonlocal funnel_mapped
+        try:
+            async with connection_lock:
+                if shutting_down or funnel_issued:
+                    return
+                _result, status = await connection_request("POST", "funnel/stop")
+                if status >= 400:
+                    print(f"[EXTERNAL] 남아 있던 공개 고정 주소 정리 실패: HTTP {status}")
+                    return
+                funnel_mapped = False
+                print("[EXTERNAL] 남아 있던 공개 고정 주소 연결을 정리했습니다.")
+        except (RuntimeError, OSError, ValueError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            print(f"[EXTERNAL] 남아 있던 공개 고정 주소 정리 실패: {type(exc).__name__}")
+
+    def schedule_stale_funnel_cleanup():
+        # Tried once; after a failure the user decides with 연결 종료 or 주소 발급.
+        nonlocal funnel_cleanup_task, funnel_cleanup_tried
+        if shutting_down or funnel_auto_starting or funnel_cleanup_tried:
+            return
+        funnel_cleanup_tried = True
+        funnel_cleanup_task = asyncio.create_task(cleanup_stale_funnel())
+
     async def auto_start():
         nonlocal auto_starting, auto_start_error, auto_start_enable_url
         nonlocal workshop_unlocked, workshop_auto_starting, workshop_auto_start_error, workshop_auto_start_enable_url
+        nonlocal funnel_auto_starting, funnel_auto_start_error, funnel_auto_start_enable_url
+        # Read before the first await, so 연결 종료 counts while the earlier addresses are being issued.
+        blocks = funnel_blocks
         try:
             settings = await asyncio.to_thread(auto_start_settings)
         except (OSError, ValueError) as exc:
@@ -143,18 +264,63 @@ def register_external_connection(app, runtime, schema):
             finally:
                 workshop_auto_starting = False
 
-    @web.middleware
-    async def external_requests(request, handler):
-        method = request.headers.get("Access-Control-Request-Method", "GET") if request.method == "OPTIONS" else request.method
-        if not allowed_external_path(request.path, method):
+        if settings["funnel_auto_start"] and funnel_state["status"] == "running":
+            funnel_auto_starting = True
+            try:
+                async with connection_lock:
+                    if shutting_down or funnel_state["status"] != "running" or blocks != funnel_blocks:
+                        return
+                    await prepare_funnel_key()
+                    result, status = await start_funnel(blocks)
+                    if status >= 400 or result.get("error"):
+                        funnel_auto_start_enable_url = str(result.get("enable_url") or "")
+                        raise RuntimeError(result.get("error") or "공개 고정 주소를 발급하지 못했습니다.")
+                funnel_auto_start_error = ""
+                funnel_auto_start_enable_url = ""
+                print("[EXTERNAL] 시작 시 공개 고정 주소 자동 발급 완료")
+            except (RuntimeError, OSError, ValueError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                funnel_auto_start_error = f"시작 시 공개 고정 주소 자동 발급 실패: {exc}"
+                suffix = f" ({funnel_auto_start_enable_url})" if funnel_auto_start_enable_url else ""
+                print(f"[EXTERNAL] {funnel_auto_start_error}{suffix}")
+            finally:
+                funnel_auto_starting = False
+
+    def external_method(request):
+        return request.headers.get("Access-Control-Request-Method", "GET") if request.method == "OPTIONS" else request.method
+
+    async def answer_external(request, allowed, listener, handler):
+        """Shared by the 28202 and Funnel listeners once each has resolved its own path."""
+        if not allowed:
             raise web.HTTPNotFound()
-        if state["status"] != "running":
+        if listener["status"] != "running":
             return web.json_response({"error": "외부 연결 서버를 종료하고 있습니다."}, status=503)
         if request.method == "OPTIONS":
             response = web.Response(status=204)
         else:
             response = await handler(request)
         return response
+
+    @web.middleware
+    async def external_requests(request, handler):
+        return await answer_external(
+            request, allowed_external_path(request.path, external_method(request)), state, handler,
+        )
+
+    async def funnel_requests(request):
+        key, path = split_funnel_path(request.path)
+        if not funnel_accepts(key):
+            raise web.HTTPNotFound()
+        path = funnel_external_path(path, external_method(request))
+        return await answer_external(
+            request, path is not None, funnel_state,
+            lambda request: forward_external(request, path, funnel_sockets, lambda: funnel_accepts(key)),
+        )
+
+    async def funnel_headers(request, response):
+        response.headers["Referrer-Policy"] = "no-referrer"
+        # A refused request gets the bare 404, without the CORS headers of the external protocol.
+        if funnel_accepts(split_funnel_path(request.path)[0]):
+            await external_headers(request, response)
 
     async def external_headers(request, response):
         # RisuAI uses cross-origin fetches, and Tailscale Serve resolves to
@@ -171,8 +337,11 @@ def register_external_connection(app, runtime, schema):
         })
 
     async def gateway(request):
-        if request.path != "/ws":
-            return await runtime.request(request, external=True)
+        return await forward_external(request, request.path, sockets)
+
+    async def forward_external(request, path, open_sockets, still_allowed=lambda: True):
+        if path != "/ws":
+            return await runtime.request(request, external=True, external_path=path)
         try:
             await runtime.start()
             upstream = await runtime.session.ws_connect(
@@ -185,7 +354,10 @@ def register_external_connection(app, runtime, schema):
         tasks = []
         try:
             await socket.prepare(request)
-            sockets.add(socket)
+            open_sockets.add(socket)
+            if not still_allowed():
+                # The key was replaced or the address stopped while this socket was opening.
+                return socket
 
             async def relay(source, destination):
                 async for message in source:
@@ -200,7 +372,7 @@ def register_external_connection(app, runtime, schema):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            sockets.discard(socket)
+            open_sockets.discard(socket)
             await upstream.close()
             await socket.close()
         return socket
@@ -208,6 +380,7 @@ def register_external_connection(app, runtime, schema):
     async def controls(request):
         nonlocal auto_start_error, auto_start_enable_url
         nonlocal workshop_unlocked, workshop_starting, workshop_auto_start_error, workshop_auto_start_enable_url
+        nonlocal funnel_auto_start_error, funnel_auto_start_enable_url, funnel_mapped, funnel_cleanup_tried
         if request.headers.get("X-Comfy-Settings") != "1":
             raise web.HTTPForbidden()
         if request.headers.get("X-Comfy-Settings-Schema") != schema:
@@ -222,16 +395,28 @@ def register_external_connection(app, runtime, schema):
             except (ValueError, UnicodeDecodeError) as exc:
                 return web.json_response({"error": str(exc)}, status=400)
             try:
-                result = await asyncio.to_thread(save_auto_start, auto_start_key, body[auto_start_key])
+                result = await asyncio.to_thread(save_connection_setting, auto_start_key, body[auto_start_key])
                 return web.json_response(result, headers={"Cache-Control": "no-store"})
             except (OSError, ValueError):
                 return web.json_response({"error": "자동 발급 설정을 저장할 수 없습니다. 다시 시도하세요."}, status=500)
         is_workshop_tailscale = connection_path.startswith("workshop-tailscale/")
+        is_funnel = connection_path.startswith("funnel/")
+        reissue_key = connection_path == "funnel/reissue-key"
+        stop_funnel = connection_path == "funnel/stop"
+        blocks = funnel_blocks
         if request.method == "POST" and not connection_path.endswith("/stop"):
             if shutting_down:
                 return web.json_response({"error": "외부 연결 서버를 종료하고 있습니다."}, status=503)
-            if not is_workshop_tailscale and state["status"] != "running":
-                return web.json_response({"error": state["error"] or "외부 연결 서버를 시작할 수 없습니다."}, status=503)
+            listener = funnel_state if is_funnel else state
+            if not is_workshop_tailscale and not reissue_key and listener["status"] != "running":
+                return web.json_response({"error": listener["error"] or "외부 연결 서버를 시작할 수 없습니다."}, status=503)
+            if is_funnel:
+                try:
+                    await prepare_funnel_key(replace=reissue_key)
+                except (OSError, ValueError):
+                    return web.json_response({"error": "공개 고정 주소의 키를 저장할 수 없습니다. 다시 시도하세요."}, status=500)
+                if reissue_key:
+                    return web.json_response({"reissued": True}, headers={"Cache-Control": "no-store"})
         try:
             if request.method == "GET":
                 # Keep status queries responsive while auto_start or a slow start runs.
@@ -269,19 +454,63 @@ def register_external_connection(app, runtime, schema):
                         workshop_tailscale["error"] = workshop_auto_start_error
                         if workshop_auto_start_enable_url:
                             workshop_tailscale["enable_url"] = workshop_auto_start_enable_url
+                funnel = result.get("funnel")
+                if isinstance(funnel, dict):
+                    if funnel.get("status") == "running" and not funnel_issued:
+                        funnel = {"status": "stopped"} if funnel_auto_starting else {
+                            "status": "error", "blocked": True, "error": FUNNEL_BLOCKED_ERROR,
+                        }
+                        result["funnel"] = funnel
+                        schedule_stale_funnel_cleanup()
+                    add_funnel_address(funnel)
+                    if funnel_auto_starting and funnel.get("status") != "running":
+                        funnel["auto_starting"] = True
+                    if funnel_state["error"] and not funnel.get("error"):
+                        funnel["error"] = funnel_state["error"]
+                    if funnel_auto_start_error and funnel.get("status") != "running" and not funnel.get("error"):
+                        funnel["error"] = funnel_auto_start_error
+                        if funnel_auto_start_enable_url:
+                            funnel["enable_url"] = funnel_auto_start_enable_url
                 return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+            if connection_path.startswith("tunnel/"):
+                # The worker may wait for a cloudflared download first and then checks the
+                # one-address rule under its own lock, so this must not hold connection_lock.
+                result, status = await connection_request(request.method, connection_path)
+                return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+            if is_workshop_tailscale and connection_path.endswith("/stop"):
+                # Revoke remote workshop access immediately so no further remote requests enter.
+                workshop_unlocked = False
+                set_workshop_tailscale_access(None)
+            if stop_funnel:
+                # Block first: the address stays closed even if removing the mapping fails.
+                block_funnel()
+                funnel_cleanup_tried = True
+                await close_funnel_sockets(b"Address stopped")
             if is_workshop_tailscale and not connection_path.endswith("/stop"):
                 workshop_starting = True
             try:
                 async with connection_lock:
+                    if shutting_down and not connection_path.endswith("/stop"):
+                        return web.json_response({"error": "외부 연결 서버를 종료하고 있습니다."}, status=503)
                     if is_workshop_tailscale and connection_path.endswith("/stop"):
-                        # Revoke remote workshop access immediately so no further remote requests enter.
+                        # A start that held the lock may have enabled it again.
                         workshop_unlocked = False
                         set_workshop_tailscale_access(None)
-                    result, status = await connection_request(request.method, connection_path)
+                    result, status = await (
+                        start_funnel(blocks) if connection_path == "funnel/start"
+                        else connection_request(request.method, connection_path)
+                    )
                     if connection_path.startswith("tailscale/"):
                         auto_start_error = ""
                         auto_start_enable_url = ""
+                    elif is_funnel:
+                        funnel_auto_start_error = ""
+                        funnel_auto_start_enable_url = ""
+                        if stop_funnel and status < 400:
+                            funnel_mapped = False
+                        elif stop_funnel:
+                            result["error"] = f"{result.get('error') or ''} {FUNNEL_STOP_FAILED_NOTE}".strip()
+                        add_funnel_address(result)
                     elif is_workshop_tailscale:
                         workshop_auto_start_error = ""
                         workshop_auto_start_enable_url = ""
@@ -298,34 +527,47 @@ def register_external_connection(app, runtime, schema):
                 if is_workshop_tailscale and not connection_path.endswith("/stop"):
                     workshop_starting = False
         except (RuntimeError, OSError, ValueError, aiohttp.ClientError, asyncio.TimeoutError):
-            return web.json_response({"error": "외부 연결 상태를 확인할 수 없습니다. 다시 시도하세요."}, status=503)
+            return web.json_response({
+                "error": FUNNEL_STOP_FAILED_NOTE if stop_funnel else "외부 연결 상태를 확인할 수 없습니다. 다시 시도하세요.",
+            }, status=503)
 
     async def stop_connections():
-        nonlocal shutting_down, workshop_unlocked
+        nonlocal shutting_down, workshop_unlocked, funnel_mapped
         shutting_down = True
+        block_funnel()
         state["status"] = "stopped"
+        funnel_state["status"] = "stopped"
         workshop_unlocked = False
         set_workshop_tailscale_access(None)
-        for task in (auto_start_task, stale_cleanup_task):
+        await close_funnel_sockets(b"Server shutdown")
+        for task in (auto_start_task, stale_cleanup_task, funnel_cleanup_task):
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+        await cloudflared.close()
         async with connection_lock:
             # Never launch a worker just to stop it.
             if runtime.is_ready():
-                for kind in ("tunnel", "tailscale", "workshop-tailscale"):
+                for kind in ("funnel", "tunnel", "tailscale", "workshop-tailscale"):
                     try:
                         async with runtime.session.post(
                             runtime.url + CONTROL_PREFIX + f"/{kind}/stop",
                             headers={"X-Internal-Lora": runtime.token},
-                            timeout=aiohttp.ClientTimeout(total=35 if "tailscale" in kind else 15),
+                            timeout=aiohttp.ClientTimeout(total=35),
                         ) as response:
                             await response.read()
-                    except (aiohttp.ClientError, asyncio.TimeoutError):
-                        pass
+                            # The worker's error text can name the address, so only the status is logged.
+                            if response.status >= 400:
+                                print(f"[EXTERNAL] 종료 중 {kind} 연결 해제 실패: HTTP {response.status}")
+                            elif kind == "funnel":
+                                funnel_mapped = False
+                    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                        print(f"[EXTERNAL] 종료 중 {kind} 연결 해제 실패: {type(exc).__name__}")
+            elif funnel_mapped:
+                print("[EXTERNAL] 종료 중 funnel 연결 해제 실패: 작업 서버가 실행 중이 아닙니다.")
 
     async def lifecycle(_app):
-        nonlocal auto_start_task
+        nonlocal auto_start_task, funnel_key, shutting_down
         public = web.Application(middlewares=[external_requests], client_max_size=200 * 1024 * 1024)
         public.on_response_prepare.append(external_headers)
         for method, path in EXTERNAL_ROUTES:
@@ -341,15 +583,34 @@ def register_external_connection(app, runtime, schema):
             state.update(status="running", error="")
         except OSError:
             state.update(status="error", error=f"외부 연결 포트 {EXTERNAL_PORT}을 사용할 수 없습니다. 이 포트를 사용하는 프로그램을 종료하고 공방을 다시 시작하세요.")
+        try:
+            funnel_key = await asyncio.to_thread(read_funnel_key)
+        except (OSError, ValueError) as exc:
+            print(f"[EXTERNAL] 공개 고정 주소 설정 읽기 실패: {type(exc).__name__}")
+        keyed = web.Application(client_max_size=200 * 1024 * 1024)
+        keyed.on_response_prepare.append(funnel_headers)
+        keyed.router.add_route("*", "/{path:.*}", funnel_requests)
+        funnel_runner = web.AppRunner(keyed, access_log=None, logger=funnel_logger, shutdown_timeout=5)
+        await funnel_runner.setup()
+        try:
+            await web.TCPSite(funnel_runner, "127.0.0.1", FUNNEL_PORT).start()
+            funnel_state.update(status="running", error="")
+        except OSError:
+            funnel_state.update(status="error", error=f"Funnel 연결 포트 {FUNNEL_PORT}을 사용할 수 없습니다. 이 포트를 사용하는 프로그램을 종료하고 공방을 다시 시작하세요.")
         auto_start_task = asyncio.create_task(auto_start())
+        await cloudflared.refresh_after_update()
         try:
             yield
         finally:
-            for socket in list(sockets):
+            shutting_down = True
+            block_funnel()
+            for socket in [*sockets, *funnel_sockets]:
                 await socket.close(code=1001, message=b"Server shutdown")
             await runner.cleanup()
+            await funnel_runner.cleanup()
             state["status"] = "stopped"
-            # Stop only our 28202 and 28201 mappings; the original project's 8189 mapping
+            funnel_state["status"] = "stopped"
+            # Stop only our 28202, 28201 and 28203 mappings; the original project's 8189 mapping
             # and any other Tailscale services must remain intact.
             await stop_connections()
 
@@ -358,8 +619,9 @@ def register_external_connection(app, runtime, schema):
 
     prefix = "/api/illust/external-connection/"
     app.router.add_get(prefix + "{path:status}", controls)
-    app.router.add_post(prefix + "{path:(?:tailscale|workshop-tailscale)/auto-start}", controls)
+    app.router.add_post(prefix + "{path:(?:tailscale|workshop-tailscale|funnel)/auto-start}", controls)
     app.router.add_post(prefix + "{path:(?:tunnel|tailscale|workshop-tailscale)/(?:start|stop|restart)}", controls)
+    app.router.add_post(prefix + "{path:funnel/(?:start|stop|reissue-key)}", controls)
     app.router.add_get("/api/illust/connection-guide/{name:img[12]\\.jpg}", guide_image)
     app.cleanup_ctx.append(lifecycle)
     return stop_connections

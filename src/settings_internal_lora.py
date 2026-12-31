@@ -153,9 +153,9 @@ class InternalLoraRuntime:
                 await asyncio.to_thread(self.stop)
                 raise
 
-    async def request(self, request: web.Request, *, illustration: bool = False, external: bool = False, asset: bool = False, bg_asset: bool = False, modal: bool = False) -> web.StreamResponse:
+    async def request(self, request: web.Request, *, illustration: bool = False, external: bool = False, external_path: str | None = None, asset: bool = False, bg_asset: bool = False, modal: bool = False) -> web.StreamResponse:
         path = (
-            request.path if external
+            (request.path if external_path is None else external_path) if external
             else "/api/modal/" + request.match_info["path"] if modal
             else "/api/bg-asset/" + request.match_info["path"] if bg_asset
             else "/api/" + request.match_info["path"]

@@ -223,6 +223,7 @@ from modes.danbooru_rag import (
 from modes.asset_mode import ASSET_DIR, CHARACTER_MAKER_TEMP_DIR
 import workflow_profiles
 import importlib.util
+from cloudflared_binary import CloudflaredBinary
 from comfy_installer.http_api import register_comfy_installer_routes
 from comfy_installer.input_patcher import patch_comfy_input
 from comfy_installer.patch_importer import register_patch_import_routes
@@ -298,7 +299,7 @@ WORKFLOW_BACKUP_DIR = os.path.join(data_root(BASE_DIR), "workflow_backup")
 EMOTION_WORKFLOW_BACKUP_DIR = os.path.join(data_root(BASE_DIR), "emotion_workflow_backup")
 LOG_DIR = os.path.join(data_root(BASE_DIR), "logs")
 FRONTEND_DIR = os.path.join(BASE_DIR, "frontend")
-from configuration import config_path as application_config_path, read_config, write_config, migrate_legacy_config, settings_lock
+from configuration import FUNNEL_SETTINGS, config_path as application_config_path, read_config, write_config, migrate_legacy_config, settings_lock
 from app_paths import comfy_input_root
 CONFIG_FILE = str(application_config_path(BASE_DIR))
 migrate_legacy_config(CONFIG_FILE)
@@ -1167,6 +1168,8 @@ def load_config() -> dict:
                 # 기본값과 병합 (deepcopy로 중첩 dict 오염 방지)
                 merged = copy.deepcopy(DEFAULT_CONFIG)
                 merged.update(config)
+                for key in FUNNEL_SETTINGS:
+                    merged.pop(key, None)
                 merged.update(portable_app_paths(merged, BASE_DIR))
                 merged.update(resolve_app_paths(merged, BASE_DIR))
                 merged["comfy_input_dir"] = str(comfy_input_root(BASE_DIR))
@@ -1445,6 +1448,11 @@ def save_config(config: dict):
         if not isinstance(previous_config, dict):
             print("[CONFIG_DIFF] 이전 설정이 객체가 아니어서 변경 키 비교를 생략합니다.")
             previous_config = {}
+        # 외부 연결 화면이 소유한 값은 이 프로세스의 사본 대신 디스크 값을 유지한다.
+        config = {key: value for key, value in config.items() if key not in FUNNEL_SETTINGS}
+        previous_config = {
+            key: value for key, value in previous_config.items() if key not in FUNNEL_SETTINGS
+        }
         changed_keys = _config_diff_keys(previous_config, config)
         origin = CONFIG_SAVE_ORIGIN.get() or "unknown"
         if changed_keys:
@@ -1455,7 +1463,11 @@ def save_config(config: dict):
             print(f"[CONFIG_DIFF] 변경 {len(changed_keys)}건 origin={origin}: {details}{more}")
         else:
             print(f"[CONFIG_DIFF] 변경 없음 origin={origin}")
-        write_config(CONFIG_FILE, config)
+        with settings_lock(CONFIG_FILE):
+            stored = read_config(CONFIG_FILE)
+            write_config(CONFIG_FILE, {
+                **config, **{key: stored[key] for key in FUNNEL_SETTINGS if key in stored},
+            })
         print(f"[CONFIG] 설정 저장 완료")
     except Exception as e:
         print(f"[CONFIG] 설정 파일 저장 실패: {e}")
@@ -35959,202 +35971,38 @@ async def _run_on_tunnel_subprocess_loop(coroutine):
 _tunnel_process: asyncio.subprocess.Process | None = None
 _TUNNEL_TARGET = "http://localhost:8189"
 _tunnel_url: str | None = None
-_cloudflared_path: str | None = None
-_tunnel_stderr_task: asyncio.Task | None = None
+_tunnel_binary: str | None = None  # 실행 중인 터널이 쓰는 cloudflared 경로
+_tunnel_unconfirmed_version: str | None = None  # 최신인지 확인하지 못한 채 발급한 cloudflared 버전
+_cloudflared_binary = CloudflaredBinary(running_path=lambda: _tunnel_binary)
+_tunnel_output_task: asyncio.Task | None = None
+_tunnel_stops = 0  # 사용자가 연결을 종료한 횟수; 준비 중인 주소 발급을 취소하는 데 쓴다.
+# api·login은 cloudflared가 오류나 안내에 적는 서비스 주소이며 발급된 주소가 아니다.
+_TUNNEL_URL_RE = re.compile(
+    r"https?://(?!(?:api|login)\.)([a-z0-9-]+(?:\.[a-z0-9-]+)*\.trycloudflare\.com)(?![a-z0-9-])", re.IGNORECASE,
+)
 
 def _browser_autostart_disabled() -> bool:
     """NO_BROWSER 가 켜져 있는지. 헤드리스/원격 실행에서 쓴다."""
     return os.environ.get("NO_BROWSER", "").strip().lower() not in ("", "0", "false")
 
 
-def _cloudflared_asset(system: str, machine: str) -> tuple[str, str]:
-    """(릴리스 자산 이름, 저장할 파일명).
-
-    macOS 자산만 tgz 아카이브다. Windows 는 arm64 자산이 없어 amd64 를 쓴다.
-    """
-    name = machine.lower()
-    arch = "arm64" if name in ("arm64", "aarch64") else (
-        "arm" if name.startswith("arm") else "amd64"
-    )
-    if system == "Windows":
-        return "cloudflared-windows-amd64.exe", "cloudflared.exe"
-    if system == "Darwin":
-        return f"cloudflared-darwin-{arch}.tgz", "cloudflared"
-    return f"cloudflared-linux-{arch}", "cloudflared"
-
-
-def _is_ssl_error(exc: BaseException) -> bool:
-    """예외 체인에 SSL 오류가 포함되어 있는지 확인한다."""
-    import ssl
-
-    current: BaseException | None = exc
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, ssl.SSLError):
-            return True
-        current = current.__cause__ or current.__context__
-    return False
-
-
-def _build_cloudflared_ssl_contexts() -> list[tuple[str, Any]]:
-    """OS 인증서 저장소와 certifi CA 번들을 활용한 SSL 컨텍스트 목록을 만든다."""
-    import ssl
-
-    ca_bundle: str | None = None
-    try:
-        import certifi
-
-        candidate = certifi.where()
-        if candidate and os.path.isfile(candidate):
-            ca_bundle = candidate
-    except ImportError:
-        ca_bundle = None
-
-    contexts: list[tuple[str, Any]] = []
-    try:
-        combined = ssl.create_default_context()
-        if ca_bundle:
-            combined.load_verify_locations(cafile=ca_bundle)
-            contexts.append(("system+certifi", combined))
-        else:
-            contexts.append(("system", combined))
-    except ssl.SSLError as exc:
-        print(
-            "[TUNNEL] OS 기본 SSL 컨텍스트 생성 실패; certifi 번들로 대체합니다: "
-            f"{exc}"
-        )
-
-    if ca_bundle:
-        contexts.append(("certifi", ssl.create_default_context(cafile=ca_bundle)))
-
-    if not contexts:
-        contexts.append(("system", ssl.create_default_context()))
-    return contexts
-
-
-async def _download_cloudflared_file(url: str, dest_path: str) -> None:
-    """httpx로 cloudflared 릴리스 파일을 다운로드한다."""
-    import httpx
-    import ssl
-
-    contexts = _build_cloudflared_ssl_contexts()
-    timeout = httpx.Timeout(120.0, connect=30.0, read=60.0)
-    headers = {"User-Agent": "comfyui-hooking-server/1.0"}
-
-    for index, (label, ssl_context) in enumerate(contexts):
-        try:
-            async with httpx.AsyncClient(
-                timeout=timeout,
-                follow_redirects=True,
-                headers=headers,
-                verify=ssl_context,
-            ) as client:
-                async with client.stream("GET", url) as response:
-                    response.raise_for_status()
-                    written = 0
-                    with open(dest_path, "wb") as handle:
-                        async for chunk in response.aiter_bytes(256 * 1024):
-                            if not chunk:
-                                continue
-                            handle.write(chunk)
-                            written += len(chunk)
-            if written <= 0:
-                raise RuntimeError(f"cloudflared 다운로드 결과가 비어 있습니다: {url}")
-            return
-        except (httpx.HTTPError, ssl.SSLError, OSError) as exc:
-            if _is_ssl_error(exc) and index + 1 < len(contexts):
-                next_label = contexts[index + 1][0]
-                print(
-                    "[TUNNEL] cloudflared 다운로드 SSL 검증 실패; "
-                    f"다른 인증서 저장소로 재시도합니다 ({label} -> {next_label}): {exc}"
-                )
-                continue
-            if _is_ssl_error(exc):
-                raise RuntimeError(
-                    "cloudflared 다운로드 중 SSL 인증서 검증에 실패했습니다. "
-                    "백신의 HTTPS 검사, 프록시/보안 프로그램 설정을 확인하거나 "
-                    f"cloudflared를 직접 설치한 뒤 다시 시도하세요. ({exc})"
-                ) from exc
-            raise
-
-
 async def _ensure_cloudflared() -> str:
-    """cloudflared 바이너리 경로 반환. 없으면 자동 다운로드."""
-    global _cloudflared_path
-    if _cloudflared_path and os.path.isfile(_cloudflared_path):
-        return _cloudflared_path
-    # 시스템에 설치된 경우
-    found = shutil.which("cloudflared")
-    if found:
-        _cloudflared_path = found
-        return found
-    # 로컬에 다운로드
-    import platform
-    import tempfile
+    """새 주소를 발급할 cloudflared 경로. 최신 버전을 먼저 확인한다."""
+    return await _cloudflared_binary.ensure()
 
-    local_dir = os.path.join(os.path.dirname(__file__), ".bin")
-    os.makedirs(local_dir, exist_ok=True)
-    asset, filename = _cloudflared_asset(platform.system(), platform.machine())
-    bin_path = os.path.join(local_dir, filename)
-    url = (
-        "https://github.com/cloudflare/cloudflared/releases/latest/download/"
-        + asset
-    )
-    archive = asset.endswith(".tgz")
-    if not (os.path.isfile(bin_path) and os.path.getsize(bin_path) > 0):
-        print(f"[INFO] cloudflared 다운로드 중... url={url}")
-        with tempfile.TemporaryDirectory(
-            dir=local_dir, prefix="cloudflared_"
-        ) as temp_dir:
-            staged_path = os.path.join(temp_dir, filename)
-            if archive:
-                import tarfile
 
-                tgz_path = os.path.join(temp_dir, "cloudflared.tgz")
-                await _download_cloudflared_file(url, tgz_path)
-                with tarfile.open(tgz_path, "r:gz") as archive_file:
-                    member = next(
-                        (
-                            m for m in archive_file.getmembers()
-                            if m.isfile()
-                            and os.path.basename(m.name) == "cloudflared"
-                        ),
-                        None,
-                    )
-                    if member is None:
-                        raise RuntimeError(
-                            f"cloudflared 아카이브에 실행 파일이 없습니다: {url}"
-                        )
-                    extracted = archive_file.extractfile(member)
-                    if extracted is None:
-                        raise RuntimeError(
-                            f"cloudflared 실행 파일을 읽지 못했습니다: {member.name}"
-                        )
-                    with extracted, open(staged_path, "wb") as handle:
-                        shutil.copyfileobj(extracted, handle)
-            else:
-                await _download_cloudflared_file(url, staged_path)
-            if not (os.path.isfile(staged_path) and os.path.getsize(staged_path) > 0):
-                raise RuntimeError(f"cloudflared 실행 파일이 비어 있습니다: {url}")
-            os.chmod(staged_path, 0o755)
-            os.replace(staged_path, bin_path)
-        print(f"[INFO] cloudflared 다운로드 완료: {bin_path}")
-    _cloudflared_path = bin_path
-    return bin_path
-
-async def _drain_stderr(proc: asyncio.subprocess.Process):
-    """cloudflared stderr를 계속 소비해서 버퍼가 꽉 차 프로세스가 블록되지 않도록 한다."""
+async def _drain_tunnel_output(proc: asyncio.subprocess.Process):
+    """cloudflared 출력을 계속 소비해서 버퍼가 꽉 차 프로세스가 블록되지 않도록 한다."""
     try:
         while True:
-            chunk = await proc.stderr.read(4096)
+            chunk = await proc.stdout.read(4096)
             if not chunk:
                 break
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         print(
-            "[TUNNEL] cloudflared stderr 소비 실패: "
+            "[TUNNEL] cloudflared 출력 소비 실패: "
             f"error={type(exc).__name__}: {exc}"
         )
         traceback.print_exc()
@@ -36162,9 +36010,9 @@ async def _drain_stderr(proc: asyncio.subprocess.Process):
 
 async def _stop_cloudflared_on_subprocess_loop() -> None:
     """cloudflared를 소유한 subprocess 루프에서 종료한다."""
-    global _tunnel_process, _tunnel_url, _tunnel_stderr_task
+    global _tunnel_process, _tunnel_url, _tunnel_output_task, _tunnel_binary
     proc = _tunnel_process
-    drain_task = _tunnel_stderr_task
+    drain_task = _tunnel_output_task
     if proc is not None and proc.returncode is None:
         try:
             proc.kill()
@@ -36182,32 +36030,36 @@ async def _stop_cloudflared_on_subprocess_loop() -> None:
         try:
             await asyncio.wait_for(drain_task, timeout=3.0)
         except asyncio.TimeoutError:
-            print("[TUNNEL] cloudflared stderr 정리 시간 초과; 태스크를 취소합니다")
+            print("[TUNNEL] cloudflared 출력 정리 시간 초과; 태스크를 취소합니다")
             drain_task.cancel()
             await asyncio.gather(drain_task, return_exceptions=True)
         except Exception as exc:
             print(
-                "[TUNNEL] cloudflared stderr 정리 실패: "
+                "[TUNNEL] cloudflared 출력 정리 실패: "
                 f"error={type(exc).__name__}: {exc}"
             )
             traceback.print_exc()
     _tunnel_process = None
+    _tunnel_binary = None
     _tunnel_url = None
-    _tunnel_stderr_task = None
+    _tunnel_output_task = None
 
 
 async def _start_cloudflared_on_subprocess_loop(
     cf_bin: str,
 ) -> tuple[dict[str, str | None], int]:
     """cloudflared 시작·출력 읽기를 전용 subprocess 루프에서 수행한다."""
-    global _tunnel_process, _tunnel_url, _tunnel_stderr_task
+    global _tunnel_process, _tunnel_url, _tunnel_output_task, _tunnel_binary, _tunnel_unconfirmed_version
     if _tunnel_process is not None and _tunnel_process.returncode is None:
         return {"status": "already_running", "url": _tunnel_url}, 200
 
+    _tunnel_binary = cf_bin
+    _tunnel_unconfirmed_version = _cloudflared_binary.unconfirmed.get(cf_bin)
+    # 자동 업데이트로 cloudflared가 다시 시작되면 사용 중인 주소가 바뀐다.
     _tunnel_process = await asyncio.create_subprocess_exec(
-        cf_bin, "tunnel", "--url", _TUNNEL_TARGET,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
+        cf_bin, "tunnel", "--no-autoupdate", "--url", _TUNNEL_TARGET,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
     )
     # 1) URL 파싱  2) "Registered tunnel connection" 대기
     # URL만 파싱해서 바로 반환하면 엣지 연결이 아직 안 된 상태라 Error 1033 발생
@@ -36218,7 +36070,7 @@ async def _start_cloudflared_on_subprocess_loop(
     while asyncio.get_running_loop().time() < deadline:
         try:
             chunk = await asyncio.wait_for(
-                _tunnel_process.stderr.read(4096), timeout=2.0
+                _tunnel_process.stdout.read(4096), timeout=2.0
             )
         except asyncio.TimeoutError:
             continue
@@ -36227,41 +36079,56 @@ async def _start_cloudflared_on_subprocess_loop(
         buf += chunk
         text = buf.decode("utf-8", errors="ignore")
         if not url:
-            match = re.search(
-                r'(https://[a-z0-9\-]+\.trycloudflare\.com)', text
-            )
+            match = _TUNNEL_URL_RE.search(text)
             if match:
-                url = match.group(1)
+                url = "https://" + match.group(1).lower()
                 print(f"[TUNNEL] URL 발급: {url}, 엣지 등록 대기 중...")
         if url and "Registered tunnel connection" in text:
             registered = True
             break
-        if "ERR " in text and url is None:
-            break
     if url and registered:
         _tunnel_url = url
-        _tunnel_stderr_task = asyncio.create_task(_drain_stderr(_tunnel_process))
+        _tunnel_output_task = asyncio.create_task(_drain_tunnel_output(_tunnel_process))
         return {"status": "running", "url": url}, 200
 
-    diagnostic = buf.decode("utf-8", errors="ignore").strip()
+    # 사전 점검 표까지 남도록 넉넉히 기록하고 주소는 가린다.
+    diagnostic = re.sub(
+        r"[^\s/|\"]+(?=\.trycloudflare\.com)", lambda m: m[0] if m[0] in ("api", "login") else "<주소>",
+        buf.decode("utf-8", errors="replace"), flags=re.IGNORECASE,
+    )[-16000:]
     if url:
         print(
             "[TUNNEL] URL 발급됐으나 엣지 등록 실패 (20초 타임아웃): "
-            f"output={diagnostic[-2000:]!r}"
+            f"output={diagnostic!r}"
         )
         message = "터널 엣지 연결에 실패했습니다. 네트워크를 확인하고 재시도하세요."
     else:
         print(
             "[TUNNEL] URL 발급 실패: "
-            f"returncode={_tunnel_process.returncode}, output={diagnostic[-2000:]!r}"
+            f"returncode={_tunnel_process.returncode}, registered={'Registered tunnel connection' in diagnostic}, "
+            f"output={diagnostic!r}"
         )
         message = "터널 URL을 가져오지 못했습니다. (20초 타임아웃)"
     await _stop_cloudflared_on_subprocess_loop()
     return {"status": "error", "error": message}, 500
 
-async def handle_api_tunnel_start(request: web.Request) -> web.Response:
+async def handle_api_tunnel_start(request: web.Request, cf_bin: str | None = None) -> web.Response:
+    if cf_bin is None:
+        stops = _tunnel_stops
+        # 준비에 실패하면 사용 중인 주소를 그대로 둔다.
+        try:
+            cf_bin = await _ensure_cloudflared()
+        except RuntimeError as exc:
+            return web.json_response({"status": "error", "error": str(exc)}, status=503)
+        if request.query.get("restart") == "1":
+            response = await _stop_tunnel()
+            if response.status >= 400:
+                return response
+        if stops != _tunnel_stops:
+            return web.json_response(
+                {"status": "error", "error": "연결을 종료하여 주소 발급을 취소했습니다."}, status=409
+            )
     try:
-        cf_bin = await _ensure_cloudflared()
         payload, status = await _run_on_tunnel_subprocess_loop(
             _start_cloudflared_on_subprocess_loop(cf_bin)
         )
@@ -36282,16 +36149,16 @@ async def handle_api_tunnel_start(request: web.Request) -> web.Response:
         return web.json_response({"status": "error", "error": str(e)}, status=500)
 
 async def handle_api_tunnel_status(request: web.Request) -> web.Response:
-    async def _state() -> tuple[bool, str | None]:
-        running = _tunnel_process is not None and _tunnel_process.returncode is None
-        return running, _tunnel_url if running else None
+    async def _state() -> dict[str, str | None]:
+        if _tunnel_process is None or _tunnel_process.returncode is not None:
+            return {"status": "stopped", "url": None}
+        state = {"status": "running", "url": _tunnel_url}
+        if _tunnel_unconfirmed_version:
+            state["unconfirmed_cloudflared_version"] = _tunnel_unconfirmed_version
+        return state
 
     try:
-        running, url = await _run_on_tunnel_subprocess_loop(_state())
-        return web.json_response({
-            "status": "running" if running else "stopped",
-            "url": url,
-        })
+        return web.json_response(await _run_on_tunnel_subprocess_loop(_state()))
     except Exception as exc:
         print(
             "[TUNNEL] cloudflared 상태 조회 실패: "
@@ -36303,6 +36170,11 @@ async def handle_api_tunnel_status(request: web.Request) -> web.Response:
         )
 
 async def handle_api_tunnel_stop(request: web.Request) -> web.Response:
+    global _tunnel_stops
+    _tunnel_stops += 1
+    return await _stop_tunnel()
+
+async def _stop_tunnel() -> web.Response:
     try:
         await _run_on_tunnel_subprocess_loop(
             _stop_cloudflared_on_subprocess_loop()
@@ -36340,6 +36212,8 @@ _tailscale_active: bool = False
 _tailscale_url: str | None = None
 _TAILSCALE_SERVE_HTTPS_PORT = 8189
 _TAILSCALE_SERVE_TARGET = "http://127.0.0.1:8189"
+# Funnel은 이 HTTPS 포트에서만 공개할 수 있다. 앞의 포트를 먼저 쓴다.
+_TAILSCALE_FUNNEL_HTTPS_PORTS = (443, 8443, 10000)
 # 첫 HTTPS 인증서 발급이 끝날 때까지 serve 명령이 오래 걸릴 수 있다.
 _TAILSCALE_SERVE_START_TIMEOUT = 60.0
 # CLI가 실패·시간 초과를 보고해도 데몬이 매핑을 적용했을 수 있어 잠시 재확인한다.
@@ -36458,6 +36332,12 @@ def _format_tailscale_cli_error(raw: str, fallback: str) -> str:
             "Tailscale에 로그인되어 있지 않습니다. "
             "Tailscale 앱에서 로그인한 뒤 다시 시도하세요."
         )
+    if "funnel not available" in lower:
+        return (
+            "이 Tailscale 계정에서 Funnel 사용이 허용되어 있지 않습니다. "
+            "Tailscale 관리 콘솔에서 HTTPS Certificates와 Funnel을 허용한 뒤 "
+            "다시 시도하세요."
+        )
     return text or fallback
 
 
@@ -36495,10 +36375,11 @@ async def _run_tailscale_serve_start(
     timeout: float,
     https_port: int | None = None,
     target: str | None = None,
+    subcommand: str = "serve",
 ) -> dict[str, Any]:
-    """`tailscale serve`를 실행하며 tailnet 활성화 주소가 나오는 즉시 감지한다.
+    """`tailscale serve|funnel`을 실행하며 tailnet 활성화 주소가 나오는 즉시 감지한다.
 
-    Serve/HTTPS가 꺼진 tailnet에서는 CLI가 활성화 주소를 stdout 또는 stderr에
+    Serve·Funnel/HTTPS가 꺼진 tailnet에서는 CLI가 활성화 주소를 stdout 또는 stderr에
     출력한 뒤 사용자 승인을 기다리며 끝나지 않는다. 출력을 실시간으로 읽지 않으면
     그 주소를 잃고 단순 시간 초과로만 보인다.
     """
@@ -36506,7 +36387,7 @@ async def _run_tailscale_serve_start(
     serve_target = _TAILSCALE_SERVE_TARGET if target is None else target
     proc = await asyncio.create_subprocess_exec(
         ts,
-        "serve",
+        subcommand,
         "--bg",
         f"--https={port}",
         serve_target,
@@ -36707,15 +36588,23 @@ async def _tailscale_serve_state(
     https_port: int | None = None,
     target: str | None = None,
     data: dict[str, Any] | None = None,
+    funnel: bool = False,
 ) -> tuple[bool, str | None, str | None]:
-    """`tailscale serve status --json`에서 지정 포트 매핑을 조회한다."""
+    """`tailscale serve status --json`에서 지정 포트 매핑을 조회한다.
+
+    funnel이면 그 매핑에 Funnel도 허용돼 있어야 active이다.
+    """
     status_data = await _tailscale_serve_status_data() if data is None else data
     try:
-        return _parse_tailscale_serve_state(
+        active, url, conflict = _parse_tailscale_serve_state(
             status_data,
             https_port=https_port,
             target=target,
         )
+        if funnel and active and url:
+            url = _tailscale_funnel_url(status_data, url)
+            active = url is not None
+        return active, url, conflict
     except Exception as exc:
         print(
             "[TAILSCALE] Serve 상태 JSON 해석 실패: "
@@ -36725,7 +36614,39 @@ async def _tailscale_serve_state(
         raise RuntimeError(f"tailscale serve status JSON 파싱 실패: {exc}") from exc
 
 
-async def _tailscale_status_preflight(ts: str) -> dict[str, Any]:
+def _tailscale_funnel_port(data: dict[str, Any], target: str) -> tuple[int | None, bool]:
+    """(Funnel에 쓸 HTTPS 포트, 이미 target에 연결된 포트인지)를 정한다.
+
+    다른 용도로 사용 중인 포트는 건너뛰며, 남은 포트가 없으면 포트는 None이다.
+    """
+    sessions = data.get("Foreground")
+    foreground = [item for item in sessions.values() if isinstance(item, dict)] if isinstance(sessions, dict) else []
+    free: int | None = None
+    for port in _TAILSCALE_FUNNEL_HTTPS_PORTS:
+        owned, _url, conflict = _parse_tailscale_serve_state(data, https_port=port, target=target)
+        if owned:
+            return port, True
+        # `--bg` 없이 실행 중인 serve·funnel은 Foreground 아래에 따로 기록된다.
+        if free is None and not conflict and not any(
+            str(port) in (item.get("TCP") or {}) for item in foreground
+        ):
+            free = port
+    return free, False
+
+
+def _tailscale_funnel_url(data: dict[str, Any], url: str) -> str | None:
+    """url의 host:port에 Funnel이 허용돼 있으면 공개 주소를, 아니면 None을 돌려준다."""
+    allowed = data.get("AllowFunnel")
+    if not isinstance(allowed, dict) or allowed.get(url.removeprefix("https://")) is not True:
+        return None
+    return url.removesuffix(":443")
+
+
+async def _tailscale_status_preflight(
+    ts: str,
+    *,
+    address_name: str = "고정 주소",
+) -> dict[str, Any]:
     """`tailscale status --json`으로 로그인·연결·MagicDNS·인증서 상태를 사전 확인한다."""
     try:
         out, err, returncode = await _run_on_tunnel_subprocess_loop(
@@ -36818,7 +36739,7 @@ async def _tailscale_status_preflight(ts: str) -> dict[str, Any]:
                 "status": 409,
                 "error": (
                     "Tailscale 관리 콘솔에서 MagicDNS와 HTTPS Certificates가 켜져 있어야 "
-                    "고정 주소를 발급할 수 있습니다. 아래 설정 페이지를 열어 켠 뒤 "
+                    f"{address_name}를 발급할 수 있습니다. 아래 설정 페이지를 열어 켠 뒤 "
                     "다시 주소 발급을 눌러주세요."
                 ),
                 "enable_url": _TAILSCALE_ADMIN_DNS_URL,
@@ -36863,6 +36784,7 @@ async def _wait_tailscale_serve_state(
     *,
     https_port: int | None = None,
     target: str | None = None,
+    funnel: bool = False,
 ) -> tuple[bool, str | None, str | None]:
     """serve 상태가 늦게 반영되는 경우를 위해 짧게 재확인한다."""
     deadline = asyncio.get_running_loop().time() + timeout
@@ -36870,6 +36792,7 @@ async def _wait_tailscale_serve_state(
         active, url, conflict = await _tailscale_serve_state(
             https_port=https_port,
             target=target,
+            funnel=funnel,
         )
         if active or conflict or asyncio.get_running_loop().time() >= deadline:
             return active, url, conflict
@@ -36892,16 +36815,22 @@ def _sync_default_tailscale_globals(
 
 
 async def _tailscale_serve_start_for(
-    https_port: int,
+    https_port: int | None,
     target: str,
+    *,
+    subcommand: str = "serve",
 ) -> web.Response:
+    """target을 HTTPS로 연결한다. Funnel은 https_port가 None이면 사용할 포트를 고른다."""
+    funnel = subcommand == "funnel"
+    address_name = "공개 고정 주소" if funnel else "고정 주소"
+    label = f"{subcommand.capitalize()} {https_port}" if https_port else subcommand.capitalize()
     ts = _tailscale_bin()
     if not ts:
         msg = "tailscale CLI를 찾을 수 없습니다. Tailscale을 설치하고 로그인한 뒤 다시 시도하세요."
         print(f"[TAILSCALE] {msg}")
         return web.json_response({"status": "error", "error": msg}, status=500)
     try:
-        preflight = await _tailscale_status_preflight(ts)
+        preflight = await _tailscale_status_preflight(ts, address_name=address_name)
         if not preflight["ok"]:
             payload: dict[str, Any] = {
                 "status": "error",
@@ -36910,7 +36839,7 @@ async def _tailscale_serve_start_for(
             if preflight["enable_url"]:
                 payload["enable_url"] = preflight["enable_url"]
             print(
-                f"[TAILSCALE] Serve {https_port} 시작 사전 확인 실패: {preflight['error']}"
+                f"[TAILSCALE] {label} 시작 사전 확인 실패: {preflight['error']}"
                 + (
                     f" ({preflight['enable_url']})"
                     if preflight["enable_url"]
@@ -36919,15 +36848,31 @@ async def _tailscale_serve_start_for(
             )
             return web.json_response(payload, status=preflight["status"])
 
+        if funnel and https_port is None:
+            https_port, _owned = _tailscale_funnel_port(
+                await _tailscale_serve_status_data(), target
+            )
+            if https_port is None:
+                msg = (
+                    "Funnel에 쓸 수 있는 Tailscale HTTPS 포트(443, 8443, 10000)가 모두 "
+                    "다른 용도로 사용 중입니다. 기존 설정은 변경하지 않았습니다."
+                )
+                print(f"[TAILSCALE] {label} 시작 거부: {msg}")
+                return web.json_response(
+                    {"status": "error", "error": msg, "conflict": True}, status=409
+                )
+            label = f"{subcommand.capitalize()} {https_port}"
+
         active, url, conflict = await _tailscale_serve_state(
             https_port=https_port,
             target=target,
+            funnel=funnel,
         )
         if active and url:
             _sync_default_tailscale_globals(https_port, target, True, url)
             return web.json_response({"status": "running", "url": url})
         if conflict:
-            print(f"[TAILSCALE] Serve {https_port} 시작 거부: {conflict}")
+            print(f"[TAILSCALE] {label} 시작 거부: {conflict}")
             return web.json_response(
                 {"status": "error", "error": conflict, "conflict": True},
                 status=409,
@@ -36941,6 +36886,7 @@ async def _tailscale_serve_start_for(
                 timeout=_TAILSCALE_SERVE_START_TIMEOUT,
                 https_port=https_port,
                 target=target,
+                subcommand=subcommand,
             )
         )
         command_output = (
@@ -36952,6 +36898,12 @@ async def _tailscale_serve_start_for(
                 msg = (
                     "Tailscale 로그인이 필요합니다. 아래 링크를 브라우저에서 "
                     "열어 로그인한 뒤 다시 주소 발급을 눌러주세요."
+                )
+            elif funnel:
+                msg = (
+                    "Tailscale에서 Funnel 사용을 한 번 허용해야 공개 고정 주소를 발급할 수 "
+                    "있습니다. 아래 링크를 브라우저에서 열어 허용한 뒤 다시 주소 발급을 "
+                    "눌러주세요."
                 )
             else:
                 msg = (
@@ -36970,7 +36922,7 @@ async def _tailscale_serve_start_for(
             )
         if result["timed_out"]:
             command_error = (
-                f"tailscale serve 시작 시간 초과({int(_TAILSCALE_SERVE_START_TIMEOUT)}초). "
+                f"tailscale {subcommand} 시작 시간 초과({int(_TAILSCALE_SERVE_START_TIMEOUT)}초). "
                 "HTTPS 인증서를 처음 발급하는 중이면 더 오래 걸릴 수 있습니다. "
                 "Tailscale 관리 콘솔의 DNS에서 HTTPS Certificates가 켜져 있는지 "
                 "확인한 뒤 다시 시도하세요."
@@ -36982,13 +36934,13 @@ async def _tailscale_serve_start_for(
         elif result["returncode"] != 0:
             command_error = _format_tailscale_cli_error(
                 command_output,
-                f"tailscale serve 실행 실패 (code {result['returncode']})",
+                f"tailscale {subcommand} 실행 실패 (code {result['returncode']})",
             )
             if not preflight["cert_domains"]:
                 fallback_enable_url = _TAILSCALE_ADMIN_DNS_URL
             confirm_timeout = 2.0
             print(
-                f"[TAILSCALE] Serve {https_port} 시작 실패 rc={result['returncode']}: "
+                f"[TAILSCALE] {label} 시작 실패 rc={result['returncode']}: "
                 f"{command_error}"
             )
         # The CLI can fail or time out while the daemon still applies the
@@ -36997,13 +36949,14 @@ async def _tailscale_serve_start_for(
             confirm_timeout,
             https_port=https_port,
             target=target,
+            funnel=funnel,
         )
         if active and url:
             _sync_default_tailscale_globals(https_port, target, True, url)
-            print(f"[TAILSCALE] Serve HTTPS {https_port} 고정 주소 발급: {url}")
+            print(f"[TAILSCALE] {subcommand.capitalize()} HTTPS {https_port} {address_name} 발급: {url}")
             return web.json_response({"status": "running", "url": url})
         if conflict:
-            print(f"[TAILSCALE] Serve {https_port} 시작 후 충돌: {conflict}")
+            print(f"[TAILSCALE] {label} 시작 후 충돌: {conflict}")
             return web.json_response(
                 {"status": "error", "error": conflict, "conflict": True},
                 status=409,
@@ -37020,13 +36973,13 @@ async def _tailscale_serve_start_for(
                 status=409 if fallback_enable_url else 500,
             )
         msg = (
-            "Serve 주소를 확인하지 못했습니다. "
-            "`tailscale serve status --json` 출력을 확인하세요."
+            f"{subcommand.capitalize()} 주소를 확인하지 못했습니다. "
+            f"`tailscale {subcommand} status --json` 출력을 확인하세요."
         )
-        print(f"[TAILSCALE] Serve {https_port} 시작 후 주소 확인 실패: {msg}")
+        print(f"[TAILSCALE] {label} 시작 후 주소 확인 실패: {msg}")
         return web.json_response({"status": "error", "error": msg}, status=500)
     except Exception as exc:
-        print(f"[TAILSCALE] Serve {https_port} 시작 중 예외: {exc}")
+        print(f"[TAILSCALE] {label} 시작 중 예외: {exc}")
         traceback.print_exc()
         return web.json_response({"status": "error", "error": str(exc)}, status=500)
 
@@ -37063,6 +37016,8 @@ async def _tailscale_serve_status_for(
 async def _tailscale_serve_stop_for(
     https_port: int,
     target: str,
+    *,
+    off_options: tuple[str, ...] = (),
 ) -> web.Response:
     ts = _tailscale_bin()
     if not ts:
@@ -37090,6 +37045,7 @@ async def _tailscale_serve_stop_for(
                 ts,
                 "serve",
                 f"--https={https_port}",
+                *off_options,
                 "off",
                 timeout=10.0,
             )
@@ -37112,7 +37068,8 @@ async def _tailscale_serve_stop_for(
             https_port=https_port,
             target=target,
         )
-        if active or conflict:
+        # 경로를 지정해 끄면 같은 포트의 다른 경로가 남아 conflict로 보일 수 있다.
+        if active or (conflict and not off_options):
             msg = conflict or f"Serve {https_port} 설정이 종료 후에도 활성 상태입니다."
             print(f"[TAILSCALE] Serve {https_port} 종료 확인 실패: {msg}")
             return web.json_response(
@@ -37127,6 +37084,41 @@ async def _tailscale_serve_stop_for(
     _sync_default_tailscale_globals(https_port, target, False, None)
     print(f"[TAILSCALE] Serve HTTPS {https_port} 연결 종료 완료")
     return web.json_response({"status": "stopped"})
+
+
+async def _tailscale_funnel_status_for(
+    target: str,
+    *,
+    data: dict[str, Any] | None = None,
+) -> web.Response:
+    """target의 Funnel 상태. 연결된 포트가 있고 Funnel이 허용돼 있을 때만 running이다."""
+    try:
+        status_data = await _tailscale_serve_status_data() if data is None else data
+        https_port, owned = _tailscale_funnel_port(status_data, target)
+        active, url = False, None
+        if owned:
+            active, url, _conflict = await _tailscale_serve_state(
+                https_port=https_port, target=target, data=status_data, funnel=True,
+            )
+        return web.json_response({"status": "running" if active else "stopped", "url": url})
+    except Exception as exc:
+        print(f"[TAILSCALE] Funnel 상태 API 실패: {exc}")
+        traceback.print_exc()
+        return web.json_response({"status": "error", "error": str(exc)}, status=500)
+
+
+async def _tailscale_funnel_stop_for(target: str) -> web.Response:
+    """target의 Funnel 매핑만 제거한다. 같은 포트의 다른 경로와 다른 포트는 유지한다."""
+    try:
+        https_port, owned = _tailscale_funnel_port(await _tailscale_serve_status_data(), target)
+    except Exception as exc:
+        print(f"[TAILSCALE] Funnel 종료 전 상태 조회 실패: {exc}")
+        return web.json_response({"status": "error", "error": str(exc)}, status=500)
+    if not owned:
+        return web.json_response({"status": "stopped"})
+    # `funnel ... off`는 끌 때도 Funnel 사용 허용을 요구해 멈출 수 있다. 매핑이 없어지면
+    # `serve ... off`도 Funnel 허용을 함께 지운다.
+    return await _tailscale_serve_stop_for(https_port, target, off_options=("--set-path=/",))
 
 
 async def handle_api_tailscale_start(request: web.Request) -> web.Response:
@@ -43497,8 +43489,10 @@ async def _video_postprocess_background_cleanup(_app: web.Application) -> None:
 
 
 app.on_startup.append(on_startup)
+app.on_startup.append(_cloudflared_binary.refresh_after_update)
 app.on_cleanup.append(_regeneration_background_cleanup)
 app.on_cleanup.append(_video_postprocess_background_cleanup)
+app.on_cleanup.append(_cloudflared_binary.close)
 app.on_cleanup.append(_tunnel_cleanup)
 app.on_cleanup.append(_character_maker_rag_runtime_cleanup)
 app.on_cleanup.append(_system_monitor_cleanup)

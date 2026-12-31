@@ -13,6 +13,10 @@ import threading
 from app_paths import SOURCE_DIR, config_root, portable_app_paths, resolve_app_paths
 from json_store import write_json_atomic
 
+# Written only by the external connection controls. The generation engine keeps a
+# long-lived copy of appConfig, which must neither expose nor restore these values.
+FUNNEL_SETTINGS = ("funnel_key", "funnel_auto_start")
+
 _locks: dict[str, threading.RLock] = {}
 _locks_guard = threading.Lock()
 _held = threading.local()

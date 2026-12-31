@@ -54,6 +54,7 @@ ANIMA Ref 이미지와 LoRA를 지원하며, 에셋 작업 공간에서는 IPA�
 React 설정 화면과 설치 실행 방법은 [settings_ui/README.md](settings_ui/README.md)에 있습니다.
 설정 화면은 로컬 전용 `http://127.0.0.1:28201/setting`으로 열립니다.
 외부 삽화 요청은 `28202` 포트에서 받습니다. **삽화 → 외부 연결**에서 랜덤 주소(Cloudflare)와 고정 주소(Tailscale)를 발급할 수 있으며, 설정 화면과 관리 API는 `28201` 로컬 전용으로 유지됩니다.
+같은 메뉴의 **공개 고정 주소**(Tailscale Funnel)는 키가 포함된 공개 주소이며, 키를 검사하는 로컬 전용 `28203` 포트로만 연결됩니다.
 초기 설치는 암호화된 동봉 팩의 기본 워크플로우 5개를 ComfyUI에 읽기 전용으로 설치합니다.
 Anima 2.9B (`Anima-2.9B-preview-v1.safetensors`)와 기존 Anima용 텍스트 인코더·VAE,
 설치 매니페스트의 `models/loras/`에 등록된 LoRA도 워크플로우 참조 여부와 관계없이 초기 설치에 포함합니다.

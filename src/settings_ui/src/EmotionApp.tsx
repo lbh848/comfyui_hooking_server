@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Blend, Bot, ChevronRight, GitBranch, Globe, ImageIcon, Images, Link2, Menu, PenLine, Workflow, X, type LucideIcon } from "lucide-react";
+import { Blend, Bot, ChevronRight, GitBranch, Earth, Globe, ImageIcon, Images, Link2, Menu, PenLine, Workflow, X, type LucideIcon } from "lucide-react";
 import { pageInfo } from "./data";
 import { IllustBackups, IllustrationFeedback } from "./IllustBackups";
 import { AddIllustrationBot } from "./IllustBots";
@@ -28,7 +28,7 @@ import { useExternalConnections } from "./externalConnection";
 import "./illust.css";
 
 type EmotionPage = "model" | "prompts" | "bot" | "background" | "backup" | "flow";
-type EmotionTab = EmotionPage | "tunnel" | "tailscale" | WorkPage;
+type EmotionTab = EmotionPage | "tunnel" | "funnel" | "tailscale" | WorkPage;
 type NavTab = { id: EmotionTab; label: string; description: string; icon: LucideIcon };
 const tabInfo: Record<EmotionPage, { label: string; description: string; icon: LucideIcon }> = {
   model: {
@@ -69,6 +69,7 @@ const backupPage: NavTab = { id: "backup", ...tabInfo.backup };
 const flowPage: NavTab = { id: "flow", ...tabInfo.flow };
 const externalTabs: NavTab[] = [
   { id: "tunnel", icon: Globe, label: "랜덤 주소", description: "외부에서 삽화를 요청할 HTTPS 주소를 발급하고 관리하세요." },
+  { id: "funnel", icon: Earth, label: "공개 고정 주소", description: "어디서나 삽화를 요청할 HTTPS 고정 주소를 발급하고 관리하세요. 접속하는 기기에는 Tailscale이 필요 없습니다." },
   { id: "tailscale", icon: Link2, label: "고정 주소", description: "Tailscale로 같은 tailnet에서 사용할 HTTPS 고정 주소를 관리하세요." },
 ];
 const workTabs: NavTab[] = workNavigation.items.map(item => ({ ...item, description: pageInfo[item.id].description }));
@@ -93,7 +94,7 @@ export default function EmotionApp() {
 function EmotionAppContent() {
   const { active, hash, navigate } = useWorkshopScreen();
   const tab = currentTab(hash);
-  const connections = useExternalConnections(active, tab === "tunnel" || tab === "tailscale");
+  const connections = useExternalConnections(active, tab === "tunnel" || tab === "funnel" || tab === "tailscale");
   const { entries: modals } = useModalWorkspace();
   const hasBackgroundModals = modals.some(modal => modal.backgrounded);
   const model = useIllustrationModelSelection();
@@ -217,7 +218,7 @@ function EmotionAppContent() {
                 <Icon size={18} strokeWidth={1.7} />
                 <span className="illust-nav-label">{label}</span>
                 {id === "flow" && <IllustrationFlowActivity />}
-                {(id === "tunnel" || id === "tailscale") && <ExternalConnectionStatus connections={connections} kind={id} sidebar />}
+                {(id === "tunnel" || id === "funnel" || id === "tailscale") && <ExternalConnectionStatus connections={connections} kind={id} sidebar />}
                 {(id === "work-queue" || id === "llm-logs") && <WorkActivityCount page={id} />}
                 {tab === id && <span className="active-dot" />}
                 {(id === "bot" || id === "background") && <span className="illust-nav-selection">
@@ -264,7 +265,7 @@ function EmotionAppContent() {
             : tab === "prompts" ? <EmotionBotApiProvider><IllustPrompts botSelected={botSelected} scope="emotion" /></EmotionBotApiProvider>
             : tab === "bot" ? <EmotionBotApiProvider><EmotionBots botSelected={botSelected} addedBot={addedBot} onBotSelected={selectBot} onCatalogChange={bots.reload} onAdd={() => setAddingBot(true)} /></EmotionBotApiProvider>
             : tab === "background" ? null
-            : tab === "tunnel" || tab === "tailscale" ? <ExternalConnectionPage connections={connections} kind={tab} notify={setToast} />
+            : tab === "tunnel" || tab === "funnel" || tab === "tailscale" ? <ExternalConnectionPage connections={connections} kind={tab} notify={setToast} />
             : tab === "work-queue" ? <WorkQueuePage notify={setToast} />
             : tab === "program-logs" ? <ProgramLogsPage notify={setToast} />
             : tab === "memo" ? <MemoPage />

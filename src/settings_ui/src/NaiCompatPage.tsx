@@ -704,7 +704,7 @@ export function NaiCompatPage({ notify }: { notify: (message: string) => void })
             </span>
           </div>
           <p className="field-help">
-            외부 요청 주소는 외부 연결(고정 주소·랜덤 주소)의 NAI → Comfy 엔드포인트를 사용하며, 클라이언트 API 키는 아무 값이나 허용합니다.
+            외부 요청 주소는 외부 연결(랜덤 주소·공개 고정 주소·고정 주소)의 NAI → Comfy 엔드포인트를 사용하며, 클라이언트 API 키는 아무 값이나 허용합니다.
           </p>
           {isMoss && effectiveOutputMode === "manga" && activeConvertMode !== "llm" && (
             <p className="field-help">
@@ -822,7 +822,7 @@ export function NaiCompatPage({ notify }: { notify: (message: string) => void })
           <p className="field-help">기록을 불러오는 중…</p>
         ) : !historyItems.length ? (
           <Empty title="최근 변환 · 생성 기록이 없습니다">
-            외부 연결(고정 주소·랜덤 주소)의 NAI → Comfy 엔드포인트로 요청이 들어오면 이곳에 기록됩니다.
+            외부 연결(랜덤 주소·공개 고정 주소·고정 주소)의 NAI → Comfy 엔드포인트로 요청이 들어오면 이곳에 기록됩니다.
           </Empty>
         ) : (
           <div className="nai-compat-history-list">
