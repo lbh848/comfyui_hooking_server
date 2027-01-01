@@ -5155,6 +5155,157 @@ def _strip_data_uri_prefix(raw_b64: str) -> tuple[str, str]:
     return text, ""
 
 
+SYSTEMONE_IMAGE_MIN_SIDE = 280
+SYSTEMONE_IMAGE_MAX_SIDE = 1568
+SYSTEMONE_IMAGE_MAX_BYTES = 3_500_000
+
+
+def _fit_systemone_image_dimensions(raw_b64: str, mime: str) -> tuple[str, str]:
+    """System One 판단 모델 이미지 규격(280~1568px, 정지 이미지)에 맞게 리사이즈·보정한다."""
+    if not raw_b64:
+        return raw_b64, mime
+    clean_mime = str(mime or "").strip().lower() or "image/png"
+    try:
+        import io
+        from PIL import Image, ImageOps
+
+        raw_bytes = base64.b64decode(raw_b64)
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            orig_w, orig_h = opened.size
+            try:
+                orientation = int(opened.getexif().get(274, 1) or 1)
+            except Exception:
+                orientation = 1
+            if (
+                orientation == 1
+                and clean_mime != "image/gif"
+                and SYSTEMONE_IMAGE_MIN_SIDE <= orig_w <= SYSTEMONE_IMAGE_MAX_SIDE
+                and SYSTEMONE_IMAGE_MIN_SIDE <= orig_h <= SYSTEMONE_IMAGE_MAX_SIDE
+            ):
+                return raw_b64, clean_mime
+
+            img: Image.Image | None = None
+            resized: Image.Image | None = None
+            final_img: Image.Image | None = None
+            try:
+                img = ImageOps.exif_transpose(opened) if orientation != 1 else opened.copy()
+                w, h = img.size
+                if w > SYSTEMONE_IMAGE_MAX_SIDE or h > SYSTEMONE_IMAGE_MAX_SIDE:
+                    scale = min(SYSTEMONE_IMAGE_MAX_SIDE / w, SYSTEMONE_IMAGE_MAX_SIDE / h)
+                    new_w = max(1, min(SYSTEMONE_IMAGE_MAX_SIDE, round(w * scale)))
+                    new_h = max(1, min(SYSTEMONE_IMAGE_MAX_SIDE, round(h * scale)))
+                elif w < SYSTEMONE_IMAGE_MIN_SIDE or h < SYSTEMONE_IMAGE_MIN_SIDE:
+                    up_scale = max(SYSTEMONE_IMAGE_MIN_SIDE / w, SYSTEMONE_IMAGE_MIN_SIDE / h)
+                    down_cap = min(SYSTEMONE_IMAGE_MAX_SIDE / w, SYSTEMONE_IMAGE_MAX_SIDE / h)
+                    scale = min(up_scale, down_cap)
+                    new_w = max(1, min(SYSTEMONE_IMAGE_MAX_SIDE, round(w * scale)))
+                    new_h = max(1, min(SYSTEMONE_IMAGE_MAX_SIDE, round(h * scale)))
+                else:
+                    new_w, new_h = w, h
+
+                if (new_w, new_h) != (w, h):
+                    resampling = getattr(Image, "Resampling", Image).LANCZOS
+                    if img.mode in ("P", "PA", "LA"):
+                        converted = img.convert("RGBA")
+                        img.close()
+                        img = converted
+                    elif img.mode not in ("RGB", "RGBA"):
+                        converted = img.convert("RGB")
+                        img.close()
+                        img = converted
+                    resized = img.resize((new_w, new_h), resample=resampling)
+                else:
+                    resized = img
+
+                if new_w < SYSTEMONE_IMAGE_MIN_SIDE or new_h < SYSTEMONE_IMAGE_MIN_SIDE:
+                    canvas_w = max(SYSTEMONE_IMAGE_MIN_SIDE, new_w)
+                    canvas_h = max(SYSTEMONE_IMAGE_MIN_SIDE, new_h)
+                    canvas = Image.new("RGB", (canvas_w, canvas_h), (232, 232, 232))
+                    if resized.mode in ("RGBA", "LA"):
+                        rgba_bg = Image.new("RGBA", resized.size, (232, 232, 232, 255))
+                        rgba_src = resized.convert("RGBA")
+                        try:
+                            rgba_bg.alpha_composite(rgba_src)
+                            paste_img = rgba_bg.convert("RGB")
+                        finally:
+                            rgba_src.close()
+                            rgba_bg.close()
+                    else:
+                        paste_img = resized.convert("RGB")
+                    try:
+                        canvas.paste(paste_img, ((canvas_w - new_w) // 2, (canvas_h - new_h) // 2))
+                    finally:
+                        paste_img.close()
+                    final_img = canvas
+                else:
+                    final_img = resized
+
+                final_w, final_h = final_img.size
+
+                def _flatten_rgb(src: Image.Image, bg: tuple[int, int, int, int]) -> Image.Image:
+                    if src.mode in ("RGBA", "LA"):
+                        base = Image.new("RGBA", src.size, bg)
+                        rgba = src.convert("RGBA")
+                        try:
+                            base.alpha_composite(rgba)
+                            return base.convert("RGB")
+                        finally:
+                            rgba.close()
+                            base.close()
+                    return src.convert("RGB")
+
+                out = io.BytesIO()
+                if clean_mime == "image/webp":
+                    save_img = final_img if final_img.mode in ("RGB", "RGBA") else final_img.convert("RGB")
+                    try:
+                        save_img.save(out, format="WEBP", quality=85, method=4)
+                    finally:
+                        if save_img is not final_img:
+                            save_img.close()
+                    out_mime = "image/webp"
+                elif clean_mime in ("image/jpeg", "image/jpg"):
+                    save_img = _flatten_rgb(final_img, (255, 255, 255, 255))
+                    try:
+                        save_img.save(out, format="JPEG", quality=90, optimize=True)
+                    finally:
+                        save_img.close()
+                    out_mime = "image/jpeg"
+                else:
+                    save_img = final_img if final_img.mode in ("RGB", "RGBA") else final_img.convert("RGB")
+                    try:
+                        save_img.save(out, format="PNG", optimize=True)
+                    finally:
+                        if save_img is not final_img:
+                            save_img.close()
+                    out_mime = "image/png"
+                    if len(out.getvalue()) > SYSTEMONE_IMAGE_MAX_BYTES:
+                        jpg_img = _flatten_rgb(final_img, (255, 255, 255, 255))
+                        try:
+                            for quality in (88, 75):
+                                jpg_buf = io.BytesIO()
+                                jpg_img.save(jpg_buf, format="JPEG", quality=quality, optimize=True)
+                                if len(jpg_buf.getvalue()) <= SYSTEMONE_IMAGE_MAX_BYTES or quality == 75:
+                                    out = jpg_buf
+                                    out_mime = "image/jpeg"
+                                    break
+                        finally:
+                            jpg_img.close()
+                out_bytes = out.getvalue()
+            finally:
+                for candidate_img in {id(x): x for x in (final_img, resized, img) if x is not None}.values():
+                    candidate_img.close()
+
+        out_b64 = base64.b64encode(out_bytes).decode("ascii")
+        _llm_log(
+            f"_fit_systemone_image_dimensions: {orig_w}x{orig_h} -> {final_w}x{final_h} "
+            f"({clean_mime} -> {out_mime}, {len(raw_bytes)}B -> {len(out_bytes)}B)"
+        )
+        return out_b64, out_mime
+    except Exception as exc:
+        _llm_log(f"_fit_systemone_image_dimensions 실패({type(exc).__name__}: {exc}): 원본 유지")
+        return raw_b64, clean_mime
+
+
 def _prepare_systemone_images(images: list | None) -> list[tuple[str, str]]:
     """System One API용 (raw_base64, mime) 튜플 목록으로 이미지를 정규화한다."""
     if not images:
@@ -5176,6 +5327,7 @@ def _prepare_systemone_images(images: list | None) -> list[tuple[str, str]]:
         clean_mime = str(normalized_mime or "").strip().lower()
         if not clean_mime or not clean_mime.startswith("image/"):
             clean_mime = "image/png"
+        clean_b64, clean_mime = _fit_systemone_image_dimensions(clean_b64, clean_mime)
         prepared.append((clean_b64, clean_mime))
     return prepared
 
