@@ -3,10 +3,10 @@ import { ChevronRight, FlaskConical, KeyRound, Plus, RefreshCw, Trash2 } from "l
 import { Badge, CredentialField, Empty, Modal, Panel, Toggle } from "./components";
 import { type Draft } from "./data";
 import {
-  imagePdfDefaults, isDecisionService, isDecisionSlot, isRisuSlot,
-  LLM_DECISION_DEFAULT_MODEL, LLM_DECISION_DEFAULT_URL,
+  decisionImageFormats, imagePdfDefaults, isDecisionService, isDecisionSlot, isRisuSlot,
+  LLM_DECISION_DEFAULT_IMAGE_FORMAT, LLM_DECISION_DEFAULT_MODEL, LLM_DECISION_DEFAULT_URL,
   llmSp, llmSpProfile, llmSpReasoningSummary, llmSpWorkflow,
-  llmSlotLabel, risuModelModeLabel, services, serviceName, type LlmSlot, type LocalReasoningEffort, type LocalVisionDevice,
+  llmSlotLabel, risuModelModeLabel, services, serviceName, type DecisionImageFormat, type LlmSlot, type LocalReasoningEffort, type LocalVisionDevice,
 } from "./llm";
 import { httpUrl } from "./urls";
 import { LlmTestModal } from "./LlmTestModal";
@@ -100,6 +100,15 @@ function BaseUrlField({ service, value, onChange }: { service: string; value: st
   </label>;
 }
 
+function DecisionImageFormatField({ value, onChange }: { value: DecisionImageFormat; onChange: (format: DecisionImageFormat) => void }) {
+  return <label className="field">이미지 전송 형식
+    <select aria-label="이미지 전송 형식" value={value} onChange={(e) => onChange(e.target.value as DecisionImageFormat)}>
+      {decisionImageFormats.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+    </select>
+    <span className="field-help">자동 감지는 OpenRouter·Ollama·TypeSafe 주소를 즉시 구분하고, 서드파티 프록시에서 형식 오류가 나면 자동으로 재시도합니다. 프록시가 이미지를 무시하거나 특정 규격만 받는 경우 직접 선택하세요.</span>
+  </label>;
+}
+
 export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revision }: {
   draft: Draft; setDraft: Dispatch<SetStateAction<Draft>>;
   apiKeys: Record<string, string>; setApiKeys: Dispatch<SetStateAction<Record<string, string>>>;
@@ -113,6 +122,7 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
   const [name, setName] = useState("");
   const [newService, setNewService] = useState("");
   const [newUrl, setNewUrl] = useState("");
+  const [newDecisionImageFormat, setNewDecisionImageFormat] = useState<DecisionImageFormat>(LLM_DECISION_DEFAULT_IMAGE_FORMAT);
   const [newKey, setNewKey] = useState("");
   const [newConcurrency, setNewConcurrency] = useState(1);
   const [keyValid, setKeyValid] = useState(true);
@@ -218,7 +228,7 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
     </div>
     <div className="llm-tab-panel" id="llm-panel-providers" role="tabpanel" aria-labelledby="llm-tab-providers" hidden={tab !== "providers"}>
       <div className="content-grid api-layout llm-provider-layout">
-        <Panel title="프로바이더" aside={<button type="button" className="button" onClick={() => { setName(""); setNewService(""); setNewUrl(""); setNewKey(""); setNewConcurrency(1); setKeyValid(true); setAdding(true); }}><Plus size={15} />프로바이더 추가</button>}>
+        <Panel title="프로바이더" aside={<button type="button" className="button" onClick={() => { setName(""); setNewService(""); setNewUrl(""); setNewDecisionImageFormat(LLM_DECISION_DEFAULT_IMAGE_FORMAT); setNewKey(""); setNewConcurrency(1); setKeyValid(true); setAdding(true); }}><Plus size={15} />프로바이더 추가</button>}>
           <div className="provider-list" aria-label="프로바이더 선택">
             {draft.llmProviders.map((entry, index) => <button type="button" key={entry.id}
               className={`provider-option ${entry.id === selectedProvider?.id ? "selected" : ""}`}
@@ -238,12 +248,17 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
               const prevIsDecision = isDecisionService(selectedProvider.service);
               return {
                 ...current,
-                llmProviders: current.llmProviders.map((entry) => entry.id === selectedProvider.id ? {
-                  ...entry,
-                  service,
-                  url: hasFixedBaseUrl(service) ? "" : entry.url,
-                  name: entry.name === serviceName(entry.service) ? serviceName(service) : entry.name,
-                } : entry),
+                llmProviders: current.llmProviders.map((entry) => {
+                  if (entry.id !== selectedProvider.id) return entry;
+                  const { decisionImageFormat, ...rest } = entry;
+                  return {
+                    ...rest,
+                    service,
+                    url: hasFixedBaseUrl(service) ? "" : entry.url,
+                    name: entry.name === serviceName(entry.service) ? serviceName(service) : entry.name,
+                    ...(nextIsDecision ? { decisionImageFormat: decisionImageFormat ?? LLM_DECISION_DEFAULT_IMAGE_FORMAT } : {}),
+                  };
+                }),
                 llms: nextIsDecision === prevIsDecision
                   ? current.llms
                   : current.llms.map((entry) =>
@@ -258,6 +273,7 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
               if (value.trim()) setDraft((current) => ({ ...current, llmProviders: current.llmProviders.map((entry) => entry.id === selectedProvider.id ? { ...entry, name: value } : entry) }));
             }} /></label>
             <BaseUrlField service={selectedProvider.service} value={selectedProvider.url} onChange={(url) => setDraft((current) => ({ ...current, llmProviders: current.llmProviders.map((entry) => entry.id === selectedProvider.id ? { ...entry, url } : entry) }))} />
+            {isDecisionService(selectedProvider.service) && <DecisionImageFormatField value={selectedProvider.decisionImageFormat ?? LLM_DECISION_DEFAULT_IMAGE_FORMAT} onChange={(decisionImageFormat) => setDraft((current) => ({ ...current, llmProviders: current.llmProviders.map((entry) => entry.id === selectedProvider.id ? { ...entry, decisionImageFormat } : entry) }))} />}
             {selectedProvider.service === "vertex" ? <JsonField label="서비스 계정 JSON" value={apiKeys[selectedProvider.id] ?? ""} credential onChange={(value) => setApiKeys((keys) => ({ ...keys, [selectedProvider.id]: value }))} /> :
               <CredentialField label="API 키" value={apiKeys[selectedProvider.id] ?? ""} onChange={(value) => setApiKeys((keys) => ({ ...keys, [selectedProvider.id]: value }))} />}
             <NumberField label="동시 요청 수" value={selectedProvider.maxConcurrency} min={1} max={20} onChange={(maxConcurrency) => setDraft((current) => ({ ...current, llmProviders: current.llmProviders.map((entry) => entry.id === selectedProvider.id ? { ...entry, maxConcurrency } : entry) }))} help="같은 프로바이더를 선택한 LLM의 합계 상한입니다." />
@@ -553,15 +569,16 @@ export function LlmPage({ draft, setDraft, apiKeys, setApiKeys, isSaved, revisio
         let number = 2;
         while (draft.llmProviders.some((entry) => entry.name === providerName)) providerName = `${serviceName(newService)} · ${number++}`;
       }
-      setDraft((current) => ({ ...current, llmProviders: [...current.llmProviders, { id, name: providerName, service: newService, url: newUrl, maxConcurrency: newConcurrency }] }));
+      setDraft((current) => ({ ...current, llmProviders: [...current.llmProviders, { id, name: providerName, service: newService, url: newUrl, ...(isDecisionService(newService) ? { decisionImageFormat: newDecisionImageFormat } : {}), maxConcurrency: newConcurrency }] }));
       setApiKeys((keys) => ({ ...keys, [id]: newKey }));
       setSelectedProviderId(id);
       setAdding(false);
     }}>
-      <ServiceField value={newService} onChange={(service) => { setNewService(service); setNewUrl(""); setNewKey(""); setKeyValid(true); }} />
+      <ServiceField value={newService} onChange={(service) => { setNewService(service); setNewUrl(""); setNewDecisionImageFormat(LLM_DECISION_DEFAULT_IMAGE_FORMAT); setNewKey(""); setKeyValid(true); }} />
       {newService && <>
         <label className="field">프로바이더 이름 (선택)<input value={name} maxLength={128} onChange={(e) => setName(e.target.value)} placeholder={serviceName(newService)} /></label>
         <BaseUrlField service={newService} value={newUrl} onChange={setNewUrl} />
+        {isDecisionService(newService) && <DecisionImageFormatField value={newDecisionImageFormat} onChange={setNewDecisionImageFormat} />}
         {newService === "vertex" ? <JsonField key={newService} label="서비스 계정 JSON" value={newKey} credential onChange={setNewKey} onValidityChange={setKeyValid} /> :
           <CredentialField label="API 키" value={newKey} onChange={setNewKey} />}
         <NumberField label="동시 요청 수" value={newConcurrency} min={1} max={20} onChange={setNewConcurrency} />

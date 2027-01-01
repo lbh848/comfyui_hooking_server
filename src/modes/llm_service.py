@@ -16,15 +16,17 @@ from llm_token_usage import (
     approx_tokens as _approx_tokens,
     output_token_stats,
     SystemOnePrefixCacheTracker,
+    systemone_canonical_text,
     systemone_image_signature,
 )
 from llm_failure_details import format_llm_failure, is_undecoded_base64_value
 from llm_settings import (
     DERIVED_LLM_ROUTING_TASKS,
-    LLM_DECISION_DEFAULT_MODEL, LLM_DECISION_DEFAULT_URL, LLM_DECISION_SERVICE, LLM_DECISION_SLOT, LLM_DECISION_SLOTS,
+    LLM_DECISION_DEFAULT_IMAGE_FORMAT, LLM_DECISION_DEFAULT_MODEL, LLM_DECISION_DEFAULT_URL,
+    LLM_DECISION_IMAGE_FORMATS, LLM_DECISION_SERVICE, LLM_DECISION_SLOT, LLM_DECISION_SLOTS,
     LLM_RISU_DEFAULT_MODE, LLM_RISU_SERVICE, LLM_RISU_SLOT, LLM_SP,
     LLM_SP_DEFAULT_REASONING_EFFORT, LLM_SP_DEFAULT_THINKING_MODE, LLM_SP_DEFAULT_VISION_DEVICE, LLM_SP_DEFAULT_WORKFLOW, LLM_SP_SLOTS,
-    SLOT_DEFAULTS, fixed_sp_slot, local_workflow_spec, normalize_sp_slot_id, risu_slot_display_model,
+    SLOT_DEFAULTS, fixed_sp_slot, local_workflow_spec, normalize_decision_image_format, normalize_sp_slot_id, risu_slot_display_model,
     RuntimeSettingsReader, SLOT_COUNT, SLOT_IDS, SLOT_SUFFIXES, UNCONFIGURED_SERVICE, runtime_config,
 )
 
@@ -43,6 +45,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import traceback
 import uuid
@@ -596,6 +599,7 @@ _current_config = _ContextConfig({
     "llm_model": "",
     "llm_api_key": "",        # OpenAI 호환 URL / Claude API 키
     "llm_url": "",            # 베이스 URL 오버라이드 (모든 OpenAI 호환 서비스). {model} 치환 지원
+    "llm_decision_image_format": LLM_DECISION_DEFAULT_IMAGE_FORMAT,
     "llm_reasoning_preset": "auto",   # auto|gpt|gemini|claude|deepseek|kimi|glm|custom|none
     "llm_reasoning_effort": "",       # ""|low|medium|high|none (OpenAI reasoning_effort)
     "llm_reasoning_budget_tokens": 0, # GLM/deepseek thinking budget_tokens
@@ -624,6 +628,7 @@ for _suffix in LLM_SLOT_SUFFIXES[1:]:
         f"llm_model{_suffix}": "",
         f"llm_api_key{_suffix}": "",
         f"llm_url{_suffix}": "",
+        f"llm_decision_image_format{_suffix}": LLM_DECISION_DEFAULT_IMAGE_FORMAT,
         f"llm_reasoning_preset{_suffix}": "auto",
         f"llm_reasoning_effort{_suffix}": "",
         f"llm_reasoning_budget_tokens{_suffix}": 0,
@@ -660,6 +665,7 @@ for _decision_slot_id, _decision_profile in LLM_DECISION_SLOTS.items():
         f"llm_service{_decision_suffix}": LLM_DECISION_SERVICE,
         f"llm_model{_decision_suffix}": _decision_profile["default_model"],
         f"llm_url{_decision_suffix}": LLM_DECISION_DEFAULT_URL,
+        f"llm_decision_image_format{_decision_suffix}": LLM_DECISION_DEFAULT_IMAGE_FORMAT,
         f"llm_stream{_decision_suffix}": False,
     })
 
@@ -768,6 +774,7 @@ def _slot_config_overrides(slot: str) -> dict:
         ("llm_stream_idle_timeout_seconds", f"llm_stream_idle_timeout_seconds{suffix}", 90.0),
         ("llm_api_key", f"llm_api_key{suffix}", ""),
         ("llm_url", f"llm_url{suffix}", ""),
+        ("llm_decision_image_format", f"llm_decision_image_format{suffix}", LLM_DECISION_DEFAULT_IMAGE_FORMAT),
         ("llm_reasoning_preset", f"llm_reasoning_preset{suffix}", "auto"),
         ("llm_reasoning_effort", f"llm_reasoning_effort{suffix}", ""),
         ("llm_custom_body", f"llm_custom_body{suffix}", ""),
@@ -3473,6 +3480,10 @@ def _normalize_systemone_url(base_url: str, model: str = "") -> str:
     raw = (base_url or LLM_DECISION_DEFAULT_URL).strip() or LLM_DECISION_DEFAULT_URL
     if "{model}" in raw and model:
         raw = raw.replace("{model}", model)
+    parsed = urlsplit(raw)
+    host = (parsed.hostname or "").strip().lower()
+    if (host == "openrouter.ai" or host.endswith(".openrouter.ai")) and (parsed.path or "").rstrip("/") == "":
+        raw = urlunsplit((parsed.scheme, parsed.netloc, "/api", parsed.query, parsed.fragment))
     return _normalize_openai_compat_url(raw, suffix="/systemone")
 
 
@@ -5144,11 +5155,11 @@ def _strip_data_uri_prefix(raw_b64: str) -> tuple[str, str]:
     return text, ""
 
 
-def _prepare_systemone_images(images: list | None) -> list[str]:
-    """System One API가 요구하는 raw base64 문자열 목록으로 이미지를 정규화한다."""
+def _prepare_systemone_images(images: list | None) -> list[tuple[str, str]]:
+    """System One API용 (raw_base64, mime) 튜플 목록으로 이미지를 정규화한다."""
     if not images:
         return []
-    prepared: list[str] = []
+    prepared: list[tuple[str, str]] = []
     for index, item in enumerate(images, start=1):
         if isinstance(item, str):
             raw_b64, parsed_mime = _strip_data_uri_prefix(item)
@@ -5160,9 +5171,191 @@ def _prepare_systemone_images(images: list | None) -> list[str]:
             raise ValueError(f"System One 이미지 형식이 올바르지 않습니다: index={index}")
         if not raw_b64:
             continue
-        normalized_b64, _ = _normalize_vision_image(raw_b64, mime)
-        prepared.append(normalized_b64)
+        normalized_b64, normalized_mime = _normalize_vision_image(raw_b64, mime)
+        clean_b64 = "".join(str(normalized_b64).split())
+        clean_mime = str(normalized_mime or "").strip().lower()
+        if not clean_mime or not clean_mime.startswith("image/"):
+            clean_mime = "image/png"
+        prepared.append((clean_b64, clean_mime))
     return prepared
+
+
+def _coerce_systemone_asset_image(raw_b64: str, mime: str) -> tuple[str, str]:
+    """TypeSafe assets 규격(png/jpeg)에 맞게 이미지를 정규화한다."""
+    clean_mime = str(mime or "").strip().lower()
+    if clean_mime == "image/png":
+        return raw_b64, "png"
+    if clean_mime in ("image/jpeg", "image/jpg"):
+        return raw_b64, "jpeg"
+    try:
+        import io
+        from PIL import Image
+
+        raw_bytes = base64.b64decode(raw_b64)
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img.load()
+            save_img = img.convert("RGBA") if img.mode in ("RGBA", "LA") else img.convert("RGB")
+            out = io.BytesIO()
+            save_img.save(out, format="PNG")
+        return base64.b64encode(out.getvalue()).decode("ascii"), "png"
+    except Exception:
+        return raw_b64, "png"
+
+
+def _build_systemone_request_payload(
+    model: str,
+    state: Any,
+    questions: dict[str, dict],
+    prepared_images: list[tuple[str, str]],
+    image_format: str,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """System One 이미지 전송 형식별 요청 본문과 추가 헤더를 생성한다."""
+    if not prepared_images:
+        return {"model": model, "state": state, "questions": questions}, {}
+
+    fmt = image_format if image_format in ("images", "state_image_url", "assets") else "images"
+    if fmt == "images":
+        return {
+            "model": model,
+            "state": state,
+            "questions": questions,
+            "images": [b64 for b64, _ in prepared_images],
+        }, {}
+
+    if isinstance(state, list):
+        state_items = list(state)
+    elif state is None or state == "":
+        state_items = []
+    else:
+        state_items = [state]
+
+    if fmt == "state_image_url":
+        for b64, mime in prepared_images:
+            state_items.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+        return {
+            "model": model,
+            "state": state_items,
+            "questions": questions,
+        }, {}
+
+    # TypeSafe assets format
+    existing_text = systemone_canonical_text(state) + "\n" + systemone_canonical_text(questions)
+    assets: dict[str, dict[str, str]] = {}
+    for idx, (b64, mime) in enumerate(prepared_images, start=1):
+        base_key = f"systemone_image_{idx}"
+        asset_key = base_key
+        suffix_num = 2
+        while asset_key in existing_text or asset_key in assets:
+            asset_key = f"{base_key}_{suffix_num}"
+            suffix_num += 1
+        asset_b64, asset_fmt = _coerce_systemone_asset_image(b64, mime)
+        assets[asset_key] = {
+            "type": "image",
+            "format": asset_fmt,
+            "data_base64": asset_b64,
+        }
+        state_items.append(asset_key)
+    return {
+        "model": model,
+        "state": state_items,
+        "assets": assets,
+        "questions": questions,
+    }, {"TypeSafe-Danger-Zone-Images": "true"}
+
+
+_SYSTEMONE_DETECTED_IMAGE_FORMAT_CACHE_MAX = 128
+_systemone_detected_image_formats_lock = threading.Lock()
+_systemone_detected_image_formats: dict[str, str] = {}
+
+
+def _systemone_endpoint_cache_key(endpoint: str) -> str:
+    try:
+        parsed = urlsplit(endpoint)
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".lower()
+    except Exception:
+        return str(endpoint or "").strip().lower()
+
+
+def _resolve_systemone_image_format(endpoint: str, configured_format: str) -> str:
+    normalized = normalize_decision_image_format(configured_format)
+    if normalized != "auto":
+        return normalized
+    cache_key = _systemone_endpoint_cache_key(endpoint)
+    with _systemone_detected_image_formats_lock:
+        cached = _systemone_detected_image_formats.get(cache_key)
+        if cached in ("images", "state_image_url", "assets"):
+            return cached
+    try:
+        host = (urlsplit(endpoint).hostname or "").strip().lower()
+    except Exception:
+        host = ""
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        return "state_image_url"
+    if host == "typesafe.ai" or host.endswith(".typesafe.ai"):
+        return "assets"
+    if host == "ollama.com" or host.endswith(".ollama.com") or _is_local_decision_url(endpoint):
+        return "images"
+    return "images"
+
+
+def _remember_systemone_image_format(endpoint: str, image_format: str) -> None:
+    if image_format not in ("images", "state_image_url", "assets"):
+        return
+    cache_key = _systemone_endpoint_cache_key(endpoint)
+    with _systemone_detected_image_formats_lock:
+        if cache_key not in _systemone_detected_image_formats and len(_systemone_detected_image_formats) >= _SYSTEMONE_DETECTED_IMAGE_FORMAT_CACHE_MAX:
+            oldest_key = next(iter(_systemone_detected_image_formats))
+            _systemone_detected_image_formats.pop(oldest_key, None)
+        _systemone_detected_image_formats[cache_key] = image_format
+
+
+def _extract_systemone_error_detail(response: httpx.Response) -> str:
+    error_detail = ""
+    try:
+        parsed_error = response.json()
+        if isinstance(parsed_error, dict):
+            err = parsed_error.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                error_detail = str(err["message"])
+            elif err:
+                error_detail = str(err)
+            elif parsed_error.get("detail"):
+                error_detail = str(parsed_error["detail"])
+    except Exception:
+        pass
+    if not error_detail:
+        error_detail = response.text[:500]
+    return _redact_in_text(error_detail)
+
+
+def _infer_systemone_fallback_image_format(
+    status_code: int,
+    error_detail: str,
+    attempted_format: str,
+) -> str | None:
+    if status_code not in (400, 422) or not error_detail:
+        return None
+    low = error_detail.lower()
+    if attempted_format != "state_image_url" and (
+        ("image_url" in low and ("state" in low or "images" in low))
+        or ("top-level" in low and "images" in low and "not supported" in low)
+        or (
+            "images" in low
+            and "state" in low
+            and any(tok in low for tok in ("array", "not supported", "unsupported", "unknown field", "additional properties", "extra_forbidden"))
+        )
+    ):
+        return "state_image_url"
+    if attempted_format != "assets" and (
+        "typesafe-danger-zone-images" in low
+        or ("assets" in low and any(tok in low for tok in ("data_base64", "images", "image_url", "not supported", "unsupported")))
+    ):
+        return "assets"
+    if attempted_format != "images" and (
+        "state" in low and any(tok in low for tok in ("must be a string", "cannot unmarshal array", "expected string"))
+    ):
+        return "images"
+    return None
 
 
 def format_systemone_result(result: dict) -> str:
@@ -5243,6 +5436,7 @@ def decision_slot_status(slot: str = LLM_DECISION_SLOT) -> dict[str, Any]:
         "service": service,
         "model": model,
         "alias": alias,
+        "decision_image_format": normalize_decision_image_format(overrides.get("llm_decision_image_format")),
         "max_concurrency": _llm_max_concurrency(normalized_slot),
     }
 
@@ -5280,23 +5474,31 @@ async def callSystemOne(
         if config_error:
             raise SystemOneError(config_error)
 
-        try:
-            headers = _build_openai_compat_headers(api_key=api_key)
-        except (TypeError, ValueError) as exc:
-            raise SystemOneError(f"System One Custom Headers 오류: {exc}") from None
-
+        configured_image_format = normalize_decision_image_format(
+            _current_config.get("llm_decision_image_format")
+        )
         prepared_images = (
             await asyncio.to_thread(_prepare_systemone_images, images)
             if images
             else []
         )
-        body: dict[str, Any] = {
-            "model": use_model,
-            "state": state,
-            "questions": questions,
-        }
-        if prepared_images:
-            body["images"] = prepared_images
+        active_image_format = (
+            _resolve_systemone_image_format(endpoint, configured_image_format)
+            if prepared_images
+            else "none"
+        )
+        body, extra_headers = await asyncio.to_thread(
+            _build_systemone_request_payload,
+            use_model,
+            state,
+            questions,
+            prepared_images,
+            active_image_format,
+        )
+        try:
+            headers = _build_openai_compat_headers(api_key=api_key, extra_headers=extra_headers)
+        except (TypeError, ValueError) as exc:
+            raise SystemOneError(f"System One Custom Headers 오류: {exc}") from None
 
         raw_timeout = _current_config.get("llm_stream_idle_timeout_seconds", 90.0)
         try:
@@ -5321,9 +5523,10 @@ async def callSystemOne(
             "call_name": str(call_name or ctx_meta.get("call_name") or "판단 모델 호출"),
         }
 
+        image_format_log = f" image_format={active_image_format}" if prepared_images else ""
         _llm_log(
             f"systemone 요청: slot={normalized_slot} url={endpoint} model={use_model} "
-            f"questions={len(questions)} images={len(prepared_images)}"
+            f"questions={len(questions)} images={len(prepared_images)}{image_format_log}"
         )
 
         async with _limit_llm_request(normalized_slot):
@@ -5339,29 +5542,63 @@ async def callSystemOne(
             )
             try:
                 async with httpx.AsyncClient(timeout=timeout_sec) as client:
-                    post_task = asyncio.create_task(client.post(endpoint, json=body, headers=headers))
-                    cancel_task = asyncio.create_task(stream_record["_control_event"].wait())
-                    try:
-                        done, pending = await asyncio.wait(
-                            {post_task, cancel_task},
-                            return_when=asyncio.FIRST_COMPLETED,
+                    async def _post_with_cancel(req_body: dict[str, Any], req_headers: dict[str, str]) -> httpx.Response:
+                        post_task = asyncio.create_task(client.post(endpoint, json=req_body, headers=req_headers))
+                        cancel_task = asyncio.create_task(stream_record["_control_event"].wait())
+                        try:
+                            done, pending = await asyncio.wait(
+                                {post_task, cancel_task},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            cancelled_by_user = cancel_task in done and post_task in pending
+                            for pending_task in pending:
+                                pending_task.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                        except BaseException:
+                            for task in (post_task, cancel_task):
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(post_task, cancel_task, return_exceptions=True)
+                            raise
+                        if cancelled_by_user:
+                            stream_record["status"] = "중지"
+                            _llm_log(f"systemone 중지: slot={normalized_slot} model={use_model}")
+                            raise SystemOneError("사용자가 판단 모델 요청을 중지했습니다.")
+                        return post_task.result()
+
+                    response = await _post_with_cancel(body, headers)
+                    if response.status_code != 200 and prepared_images and configured_image_format == "auto":
+                        first_error_detail = _extract_systemone_error_detail(response)
+                        fallback_format = _infer_systemone_fallback_image_format(
+                            response.status_code,
+                            first_error_detail,
+                            active_image_format,
                         )
-                        cancelled_by_user = cancel_task in done and post_task in pending
-                        for pending_task in pending:
-                            pending_task.cancel()
-                        if pending:
-                            await asyncio.gather(*pending, return_exceptions=True)
-                    except BaseException:
-                        for task in (post_task, cancel_task):
-                            if not task.done():
-                                task.cancel()
-                        await asyncio.gather(post_task, cancel_task, return_exceptions=True)
-                        raise
-                    if cancelled_by_user:
-                        stream_record["status"] = "중지"
-                        _llm_log(f"systemone 중지: slot={normalized_slot} model={use_model}")
-                        raise SystemOneError("사용자가 판단 모델 요청을 중지했습니다.")
-                    response = post_task.result()
+                        if fallback_format and fallback_format != active_image_format:
+                            _llm_log(
+                                f"systemone 이미지 형식 자동 전환 재시도: endpoint={endpoint} "
+                                f"{active_image_format} -> {fallback_format} ({response.status_code})"
+                            )
+                            retry_body, retry_extra_headers = await asyncio.to_thread(
+                                _build_systemone_request_payload,
+                                use_model,
+                                state,
+                                questions,
+                                prepared_images,
+                                fallback_format,
+                            )
+                            retry_headers = _build_openai_compat_headers(
+                                api_key=api_key,
+                                extra_headers=retry_extra_headers,
+                            )
+                            retry_response = await _post_with_cancel(retry_body, retry_headers)
+                            if retry_response.status_code == 200:
+                                _remember_systemone_image_format(endpoint, fallback_format)
+                                response = retry_response
+                                active_image_format = fallback_format
+                            else:
+                                response = retry_response
             except SystemOneError:
                 raise
             except httpx.TimeoutException:
@@ -5380,16 +5617,7 @@ async def callSystemOne(
 
         elapsed = time.monotonic() - started
         if response.status_code != 200:
-            error_detail = ""
-            try:
-                parsed_error = response.json()
-                if isinstance(parsed_error, dict) and parsed_error.get("error"):
-                    error_detail = str(parsed_error["error"])
-            except Exception:
-                pass
-            if not error_detail:
-                error_detail = response.text[:500]
-            error_detail = _redact_in_text(error_detail)
+            error_detail = _extract_systemone_error_detail(response)
             _llm_log(f"systemone 실패: {response.status_code} - {error_detail}")
             req_tokens, max_tokens, is_token_limit = _parse_systemone_token_limit_error(
                 error_detail,
@@ -5424,7 +5652,7 @@ async def callSystemOne(
         if completion_tokens is None:
             completion_tokens = 0
         actual_cached_tokens = _extract_cached_tokens(usage)
-        image_signature = systemone_image_signature(prepared_images)
+        image_signature = systemone_image_signature([b64 for b64, _ in prepared_images])
         scope_key = (endpoint, use_model)
         cache_now = time.monotonic()
         if actual_cached_tokens is not None:

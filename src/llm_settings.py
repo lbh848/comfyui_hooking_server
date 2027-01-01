@@ -29,6 +29,16 @@ LLM_DECISION_SLOT = "llm_decision"
 LLM_DECISION_SERVICE = "systemone"
 LLM_DECISION_DEFAULT_URL = "https://ollama.com"
 LLM_DECISION_DEFAULT_MODEL = "clef:cloud"
+LLM_DECISION_IMAGE_FORMATS = ("auto", "images", "state_image_url", "assets")
+LLM_DECISION_DEFAULT_IMAGE_FORMAT = "auto"
+
+
+def normalize_decision_image_format(value: object) -> str:
+    if isinstance(value, str) and value in LLM_DECISION_IMAGE_FORMATS:
+        return value
+    return LLM_DECISION_DEFAULT_IMAGE_FORMAT
+
+
 LLM_DECISION_SLOTS = {
     LLM_DECISION_SLOT: {
         "id": LLM_DECISION_SLOT,
@@ -102,7 +112,7 @@ def migrate_reasoning_preset(preset: str, model: str = "", service: str = "") ->
 
 def without_migrated_llm_settings(config: dict) -> dict:
     """Drop only settings now owned by settings.json; retain queue/app options."""
-    fields = (*SLOT_DEFAULTS, "service", "url", "api_key", "provider_id", "max_concurrency")
+    fields = (*SLOT_DEFAULTS, "service", "url", "api_key", "provider_id", "max_concurrency", "decision_image_format")
     all_suffixes = (*SLOT_SUFFIXES, *(slot_id[3:] for slot_id in RETIRED_LLM_SP_SLOTS))
     migrated = {f"llm_{field}{suffix}" for field in fields for suffix in all_suffixes}
     migrated.update(f"custom_api_url{suffix}" for suffix in all_suffixes)
@@ -221,6 +231,7 @@ def default_decision_provider(provider_id: str = LLM_DECISION_SERVICE) -> dict:
         "name": SERVICE_NAMES[LLM_DECISION_SERVICE],
         "service": LLM_DECISION_SERVICE,
         "url": LLM_DECISION_DEFAULT_URL,
+        "decisionImageFormat": LLM_DECISION_DEFAULT_IMAGE_FORMAT,
         "maxConcurrency": 1,
     }
 
@@ -640,6 +651,14 @@ def migrate_document(value: dict, root: Path) -> dict:
                     provider_id=decision_provider["id"],
                     model=LLM_DECISION_SLOTS[slot_id]["default_model"],
                 ))
+        for provider in value["draft"].get("llmProviders", []):
+            if not isinstance(provider, dict):
+                continue
+            if provider.get("service") == LLM_DECISION_SERVICE:
+                if "decisionImageFormat" not in provider or provider.get("decisionImageFormat") is None:
+                    provider["decisionImageFormat"] = LLM_DECISION_DEFAULT_IMAGE_FORMAT
+            else:
+                provider.pop("decisionImageFormat", None)
         return value
     value = copy.deepcopy(value)
     imported = import_llm_settings(root, value)
@@ -674,6 +693,11 @@ def runtime_config(document: dict) -> dict:
         result[f"llm_provider_id{suffix}"] = provider["id"] if provider else ""
         result[f"llm_api_key{suffix}"] = document["apiKeys"].get(provider["id"], "") if provider else ""
         result[f"llm_max_concurrency{suffix}"] = provider["maxConcurrency"] if provider else 1
+        result[f"llm_decision_image_format{suffix}"] = (
+            normalize_decision_image_format(provider.get("decisionImageFormat"))
+            if (provider and provider.get("service") == LLM_DECISION_SERVICE)
+            else LLM_DECISION_DEFAULT_IMAGE_FORMAT
+        )
         if slot["id"] in LLM_SP_SLOTS:
             result[f"llm_vram_headroom_mib{suffix}"] = slot["vram_headroom_mib"]
             result[f"llm_local_workflow{suffix}"] = slot["local_workflow"]

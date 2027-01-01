@@ -73,14 +73,16 @@ _TAIL_COMPASS = (
     "right", "down_right", "down", "down_left",
 )
 _ACTOR_GENDER_RE = re.compile(
-    r"\b(1girl|1female|1boy|1male|2girls|2boys|multiple girls|multiple boys)\b",
+    r"\b(1girl|1female|1woman|1boy|1male|1man|2girls|2boys|multiple girls|multiple boys)\b",
     re.IGNORECASE,
 )
 _ACTOR_GENDER_NOUN = {
     "1girl": "girl",
     "1female": "woman",
+    "1woman": "woman",
     "1boy": "boy",
     "1male": "man",
+    "1man": "man",
     "2girls": "girls",
     "2boys": "boys",
     "multiple girls": "girls",
@@ -140,7 +142,59 @@ _ACTOR_SPLIT_HAIR_RE = re.compile(
 )
 _ACTOR_OWNER_RE = re.compile(
     r"\b(his|her|[\w-]+['’]s)\s+"
-    r"(?:(?!(?:with|in|and|of|on|at|against|under|over|behind|wearing)\b)[\w-]+\s+){0,3}$",
+    r"(?:(?!(?:with|in|and|of|on|at|against|under|over|behind|wearing|his|her)\b)[\w-]+\s+){0,3}$",
+    re.IGNORECASE,
+)
+# The noun phrase before a gender noun: "the tall, lean " or, in tag lists, a bare "young ".
+_NOUN_PHRASE_RE = re.compile(
+    r"\b(?:the|an?|another)\s+(?:(?!(?:the|an?|another)\b)[\w'’-]+,?\s+){0,6}$", re.IGNORECASE)
+_BARE_NOUN_PHRASE_RE = re.compile(
+    r"(?:^|[.!?;:,])\s*(?:(?!(?:with|in|and|of|on|at|to|by|against|under|over|behind|beside|near|"
+    r"towards?|from|as|while|around|between|\w+ing)\b)[\w'’-]+\s+){0,3}$",
+    re.IGNORECASE,
+)
+# "A close-up of the woman" and "She is a tall woman" name the actor despite the words before.
+_ACTOR_LEAD_RE = re.compile(
+    r"(?:\b(?:close-?up|shot|view|portrait|profile|silhouette)\s+of|\b(?:he|she)\s+is|(?:^|[.!?;:,]\s*)only)\s*$",
+    re.IGNORECASE,
+)
+# "the man with black hair" / "a woman in a red coat": the noun wearing what follows.
+_BEARER_RE = re.compile(
+    r"\b(girls?|wom[ae]n|boys?|m[ae]n)\s+(?:with|in|wearing)\s+(?:[\w'’-]+\s+){0,4}$", re.IGNORECASE)
+_BODY_PART = (
+    r"(?:hair|head|face|eye|eyebrow|brow|cheek|lip|mouth|smile|jaw|chin|neck|shoulder|arm|hand|finger|chest|breast|"
+    r"back|torso|body|leg|knee|foot|feet|toe|gaze|expression)"
+)
+_NOT_A_ROLE_RE = re.compile(
+    rf"{_BODY_PART}s?|\w+ly|\w+ing|left|right|center|side|edge|frame|panel|scene|view|shot|camera|"
+    rf"light|shadow|fire|cloak|sleeve|cuff|boot|low|{_HAIR_COLOR}",
+    re.IGNORECASE,
+)
+_NOT_IN_ROLE_PHRASE = (
+    rf"(?!(?:with|in|and|or|of|on|at|to|by|against|under|over|behind|beside|near|towards?|from|as|while|"
+    rf"around|between|up|down|the|an?|his|her|their|other|one|two|three|few|is|are|{_BODY_PART}s?)\b)"
+)
+# "the stocky middle-aged forester sits", "the knight's jaw": a common noun acting as the subject.
+_ACTOR_ROLE_RE = re.compile(
+    rf"(?:^|[,:]\s*)(?:[Tt]he|[Aa]n?)\s+((?:{_NOT_IN_ROLE_PHRASE}[\w'’-]+,?\s+){{0,6}}?){_NOT_IN_ROLE_PHRASE}([a-z]+)"
+    rf"(?:['’]s\s+(?:(?!(?:his|her|the)\b)[\w-]+\s+){{0,3}}(?={_BODY_PART}s?\b)"
+    rf"|(?:\s+(?:\w+ly|just|half))?\s+(?=(?!(?:{_BODY_PART}|boot|shoe|sock|glove|sleeve|robe)s\b)[a-z-]+(?<![su])s\b|with\b|who\b|in\b|under\b))"
+)
+# A clause that already has a subject: "Her face fills the frame, the gold tiara glints".
+_EARLIER_SUBJECT_RE = re.compile(r"(?:^|[,:]\s*)(?:his|her|this)\b|\b(?:he|she)\b", re.IGNORECASE)
+_GENDERED_ROLE_RE = re.compile(
+    r"[a-z]+(woman|girl)|(?!(?:hu|sha|ger|ro|nor)man\b|tomboy\b)[a-z]+(?:man|boy)")
+_CHILD_RE = re.compile(r"\b(?:child|kid|toddler|teen\w*|little)\b", re.IGNORECASE)
+_SUBJECT_PRONOUN_RE = re.compile(r"(?:^|[.!?;,]\s*)(he|she)\b", re.IGNORECASE)
+# Pronouns that point back at the subject; "strokes her cheek" may be about someone else.
+_OWN_PRONOUN_RE = re.compile(
+    r"\b(himself|herself)\b|(?:[.!?;,]|\bwith|\b(?:inclines|bows|cocks|ducks|hunches|squares|shifts|"
+    r"leans|twists|narrows|furrows))\s+(his|her)\s+[\w-]",
+    re.IGNORECASE,
+)
+# Every pronoun except a plain object ("toward her,", "meeting hers"), which can only be someone else.
+_NON_OBJECT_PRONOUN_RE = re.compile(
+    r"\b(he|she|his|himself|herself|her(?=\s+(?!(?:in|on|at|with|and|as|from|to|while|over|by)\b)[\w-]))\b",
     re.IGNORECASE,
 )
 # Only the opening clause places the actor itself; later ones often place a limb or a prop.
@@ -336,8 +390,89 @@ def _actor_sex(noun: str) -> str:
     return "female" if last_word in _FEMALE_NOUNS else "male" if last_word in _MALE_NOUNS else ""
 
 
+def _opens_clause(text: str, start: int) -> bool:
+    """Return whether the noun at ``start`` heads a clause, as an actor does and "beside the man" does not."""
+    before = text[:start]
+    phrase_match = _NOUN_PHRASE_RE.search(before)
+    if not phrase_match:
+        return bool(_BARE_NOUN_PHRASE_RE.search(before))
+    if re.search(r"\b(?:an)?other\b", phrase_match.group(0), re.IGNORECASE):
+        return False
+    lead = before[:phrase_match.start()].rstrip()
+    return not lead or lead[-1] in ".!?;:," or bool(_ACTOR_LEAD_RE.search(lead))
+
+
+def _own_noun_match(text: str):
+    """Return the first gender noun that names the actor rather than someone near them."""
+    return next((match for match in _ACTOR_NATURAL_GENDER_RE.finditer(text)
+                 if _opens_clause(text, match.start())), None)
+
+
+def _role_match(text: str):
+    """Return the role noun ("forester", "knight") that is the subject of the opening sentence."""
+    opening = re.split(r"[.!?;]", text, maxsplit=1)[0]
+    return next((match for match in _ACTOR_ROLE_RE.finditer(opening)
+                 if not _EARLIER_SUBJECT_RE.search(opening[:match.start()])
+                 and not _NOT_A_ROLE_RE.fullmatch(match.group(2))
+                 and not _ACTOR_NATURAL_GENDER_RE.fullmatch(match.group(2))), None)
+
+
+def _pronoun_sex(text: str) -> str:
+    """Return the actor's sex when the pronouns can only be the actor's own, else an empty string."""
+    def sexes(pattern) -> set[str]:
+        return {"male" if next(filter(None, match.groups())).lower() in ("he", "his", "himself") else "female"
+                for match in pattern.finditer(text)}
+
+    subject_sexes = sexes(_SUBJECT_PRONOUN_RE)
+    if len(subject_sexes) == 1:
+        return subject_sexes.pop()
+    own_sexes = sexes(_OWN_PRONOUN_RE)
+    others = {_actor_sex(match.group(1).lower()) for match in _ACTOR_NATURAL_GENDER_RE.finditer(text)}
+    all_sexes = sexes(_NON_OBJECT_PRONOUN_RE)
+    if len(all_sexes) != 1 or all_sexes & others:
+        return ""
+    # With only a man nearby, "her" cannot be his, so any "her" is the actor's.
+    return all_sexes.pop() if own_sexes or others in ({"male"}, {"female"}) else ""
+
+
+def _natural_actor_noun(text: str) -> tuple[str, int | None]:
+    """Return the actor's noun in prose and where it stands; the noun is empty when unstated."""
+    own_match, role_match = _own_noun_match(text), _role_match(text)
+    if own_match and role_match and own_match.start() < role_match.start(2):
+        role_match = None
+    first_match = own_match or _ACTOR_NATURAL_GENDER_RE.search(text)
+    first_noun = " ".join(first_match.group(1).lower().split()) if first_match else ""
+    if own_match and not role_match:
+        return first_noun, own_match.start()
+    role = role_match.group(2) if role_match else ""
+    gendered_role = _GENDERED_ROLE_RE.fullmatch(role)
+    if gendered_role:
+        sex = "female" if gendered_role.group(1) else "male"
+    else:
+        sex = _pronoun_sex(text[role_match.end(2):] if role_match else text)
+    if own_match and sex in ("", _actor_sex(first_noun)):
+        return first_noun, own_match.start()
+    if sex:
+        if not role_match:
+            for match in _ACTOR_NATURAL_GENDER_RE.finditer(text):
+                if _actor_sex(match.group(1).lower()) == sex:
+                    return " ".join(match.group(1).lower().split()), match.start()
+        young = bool(role_match and _CHILD_RE.search(role_match.group(0)))
+        noun = ("girl" if young else "woman") if sex == "female" else ("boy" if young else "man")
+        return noun, role_match.start(2) if role_match else None
+    biological_match = _ACTOR_BIOLOGICAL_GENDER_RE.search(text)
+    if role and not (biological_match and _opens_clause(text, biological_match.start())):
+        return role, role_match.start(2)
+    return first_noun, first_match.start() if first_match else None
+
+
 def _belongs_to_another(text: str, start: int, noun: str) -> bool:
     """Return whether the phrase at ``start`` is possessed by someone other than the actor."""
+    bearer_match = _BEARER_RE.search(text[:start])
+    if bearer_match and not _opens_clause(text, bearer_match.start()) and (
+        _actor_sex(bearer_match.group(1).lower()) != _actor_sex(noun) or _own_noun_match(text)
+    ):
+        return True
     owner_match = _ACTOR_OWNER_RE.search(text[:start])
     if not owner_match:
         return False
@@ -352,13 +487,14 @@ def _actor_noun_and_hair(instruction: str) -> tuple[str, str]:
     text = str(instruction or "")
     noun = "character"
     noun_match = _ACTOR_GENDER_RE.search(text)
+    noun_start = noun_match.start() if noun_match else None
     if noun_match:
         noun = _ACTOR_GENDER_NOUN.get(noun_match.group(1).lower(), "character")
-    elif noun_match := _ACTOR_NATURAL_GENDER_RE.search(text):
-        noun = " ".join(noun_match.group(1).lower().split())
+    elif (natural := _natural_actor_noun(text))[0]:
+        noun, noun_start = natural
     elif noun_match := _ACTOR_BIOLOGICAL_GENDER_RE.search(text):
-        noun = "woman" if noun_match.group(1).lower() == "female" else "man"
-    hair_match = _ACTOR_HAIRED_RE.search(text[:noun_match.start()]) if noun_match else None
+        noun, noun_start = "woman" if noun_match.group(1).lower() == "female" else "man", noun_match.start()
+    hair_match = _ACTOR_HAIRED_RE.search(text[:noun_start]) if noun_start is not None else None
     hair_match = hair_match or next(
         (match for match in _ACTOR_HAIR_RE.finditer(text)
          if not _belongs_to_another(text, match.start(), noun)),

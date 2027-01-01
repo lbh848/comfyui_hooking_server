@@ -1,4 +1,4 @@
-import { llmProviders, llms, llmSlotIds, type LlmProvider, type LlmSlot } from "./llm";
+import { isDecisionImageFormat, llmProviders, llms, llmSlotIds, type LlmProvider, type LlmSlot } from "./llm";
 import { llmRouting, isLlmRouting, type LlmRoute } from "./llmRouting";
 export type Page =
   "install" | "updates" | "migration" | "notifications" | "models" | "loras" | "workflows" | "presets" | "api" | "other-api" | "comfy-runtime" | "modal-runtime" | "work-queue" | "llm-logs" | "program-logs" | "memo";
@@ -195,7 +195,7 @@ export function isDraft(value: unknown): value is Draft {
     providers(d.providers) &&
     isLlmRouting(d.llmRouting) &&
     Array.isArray(d.llmProviders) &&
-    d.llmProviders.every((p) => p && string(p.id) && string(p.name) && string(p.service) && string(p.url) && Number.isInteger(p.maxConcurrency) && p.maxConcurrency >= 1 && p.maxConcurrency <= 20) &&
+    d.llmProviders.every((p) => p && string(p.id) && string(p.name) && string(p.service) && string(p.url) && (p.decisionImageFormat === undefined || isDecisionImageFormat(p.decisionImageFormat)) && Number.isInteger(p.maxConcurrency) && p.maxConcurrency >= 1 && p.maxConcurrency <= 20) &&
     Array.isArray(d.llms) && d.llms.length === llmSlotIds.length &&
     new Set(d.llms.map((slot) => slot.id)).size === llmSlotIds.length &&
     d.llms.every((slot) => slot && llmSlotIds.includes(slot.id) && (slot.providerId === "" || d.llmProviders.some((p) => p.id === slot.providerId)) &&

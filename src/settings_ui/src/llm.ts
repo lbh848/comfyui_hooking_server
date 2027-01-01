@@ -7,6 +7,16 @@ export const llmRisuSlots = [
 export const LLM_DECISION_SERVICE = "systemone";
 export const LLM_DECISION_DEFAULT_URL = "https://ollama.com";
 export const LLM_DECISION_DEFAULT_MODEL = "clef:cloud";
+export type DecisionImageFormat = "auto" | "images" | "state_image_url" | "assets";
+export const LLM_DECISION_DEFAULT_IMAGE_FORMAT: DecisionImageFormat = "auto";
+export const decisionImageFormats: readonly [DecisionImageFormat, string][] = [
+  ["auto", "자동 감지 (권장)"],
+  ["images", "Ollama 형식 (최상위 images)"],
+  ["state_image_url", "OpenRouter 형식 (state 배열 image_url)"],
+  ["assets", "TypeSafe 표준 (assets 맵)"],
+];
+export const isDecisionImageFormat = (value: unknown): value is DecisionImageFormat =>
+  decisionImageFormats.some(([id]) => id === value);
 export const llmDecisionSlots = [
   { id: "llm_decision", label: "판단 모델", default_model: LLM_DECISION_DEFAULT_MODEL },
 ] as const;
@@ -51,6 +61,7 @@ export interface LlmProvider {
   name: string;
   service: string;
   url: string;
+  decisionImageFormat?: DecisionImageFormat;
   maxConcurrency: number;
 }
 export interface LlmSlot {
@@ -101,6 +112,7 @@ export const llmProviders: LlmProvider[] = [
     name: "커스텀 판단모델 URL",
     service: LLM_DECISION_SERVICE,
     url: LLM_DECISION_DEFAULT_URL,
+    decisionImageFormat: LLM_DECISION_DEFAULT_IMAGE_FORMAT,
     maxConcurrency: 1,
   },
 ];

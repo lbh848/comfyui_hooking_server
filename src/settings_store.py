@@ -11,6 +11,7 @@ from app_paths import SOURCE_DIR, config_root
 from json_store import write_json_atomic
 from configuration import migrate_legacy_config, read_document, settings_lock, settings_revision
 from llm_settings import (
+    LLM_DECISION_DEFAULT_IMAGE_FORMAT,
     LLM_DECISION_SERVICE,
     LLM_DECISION_SLOTS,
     LLM_SP,
@@ -97,12 +98,18 @@ class LlmProvider(SettingsValue):
     service: Identifier
     name: Annotated[str, Field(min_length=1, max_length=128)]
     url: Text = ""
+    decisionImageFormat: Literal["auto", "images", "state_image_url", "assets"] | None = None
     maxConcurrency: Annotated[int, Field(ge=1, le=20)]
 
     @model_validator(mode="after")
-    def normalize_url(self):
+    def normalize_provider(self):
         if self.service in ("vertex", "gemini", "claude"):
             self.url = ""
+        if self.service == LLM_DECISION_SERVICE:
+            if self.decisionImageFormat is None:
+                self.decisionImageFormat = LLM_DECISION_DEFAULT_IMAGE_FORMAT
+        else:
+            self.decisionImageFormat = None
         return self
 
 
